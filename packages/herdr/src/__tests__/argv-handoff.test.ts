@@ -13,6 +13,8 @@ import * as argvClient from '../client/argv-client.js';
 import * as coreClient from '../client/hc.js';
 import * as liveness from '../client/liveness.js';
 import { createTransport } from '../../../roam/src/transport.js';
+import { retryBoxStep } from '../../../roam/src/deploy-min-owner.js';
+import { waitDetached } from '../../../roam/src/deploy-min-site.js';
 
 vi.mock('node:child_process', async original => {
   const actual = await original<typeof import('node:child_process')>();
@@ -24,6 +26,67 @@ function client(binary = 'fixture-hc') {
   vi.spyOn(liveness, 'requireCoreAvailable').mockResolvedValue();
   return createArgvClient({ binary, env: { HC_SOCKET: resolve(testTmpDir(), `handoff-${randomUUID()}.sock`), HC_SESSION: 'handoff-test' } });
 }
+
+function replyFromHc(reply: (argv: readonly string[], stdout: PassThrough, stderr: PassThrough) => Promise<number>) {
+  vi.mocked(spawn).mockImplementation(((_binary: string, argv: string[]) => {
+    const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(), pid: undefined });
+    queueMicrotask(() => {
+      void reply(argv, child.stdout, child.stderr).then(code => child.emit('close', code, null), error => {
+        child.stderr.write(String(error));
+        child.emit('close', 1, null);
+      });
+    });
+    return child;
+  }) as unknown as typeof spawn);
+}
+
+it('reattaches to the same detached step after the hc exec limit expires', async () => {
+  const files = new Map<string, string>();
+  let calls = 0, launches = 0;
+  replyFromHc(async (argv, stdout, stderr) => {
+    const token = argv.at(-1);
+    const paths = { done: `${token}.done`, busy: `${token}.pid`, failed: `${token}.failed` };
+    const timedOut = Error('fixture waiter timed out');
+    calls++;
+    try {
+      await waitDetached(paths, () => { launches++; files.set(paths.busy, '42'); }, {
+        exists: path => files.has(path), read: path => files.get(path)!, alive: () => true,
+        now: () => 0, pause: async () => {
+          if (calls === 1) throw timedOut;
+          files.set(paths.done, '');
+        },
+      });
+    } catch (error) {
+      if (error !== timedOut) throw error;
+      stderr.write('[hc] timed out after 1059 ms: ended\n');
+      return 124;
+    }
+    stdout.write('ok');
+    return 0;
+  });
+  const argv = ['fixture-step', 'same-token'];
+  const hc = client();
+  await expect(retryBoxStep(() => hc.exec('box.invalid', argv, { timeoutMs: 2000, maxBytes: 16 }), async () => {}))
+    .resolves.toEqual(Buffer.from('ok'));
+  expect([calls, launches]).toEqual([2, 1]);
+});
+
+it('surfaces cli-timeout when both calls reach the hc exec limit', async () => {
+  replyFromHc(async (_argv, _stdout, stderr) => { stderr.write('[hc] timed out after 1059 ms: ended'); return 124; });
+  const hc = client();
+  await expect(retryBoxStep(() => hc.exec('box.invalid', ['fixture-step'], { timeoutMs: 2000, maxBytes: 16 }), async () => {}))
+    .rejects.toMatchObject({ code: 'cli-timeout' });
+  expect(spawn).toHaveBeenCalledTimes(2);
+});
+
+it.each([[124, 'program failed'], [1, '[hc] timed out after 1059 ms: ended'],
+  [124, 'program: [hc] timed out after 1059 ms: ended']] as const)('does not retry exit %s with stderr %s', async (code, text) => {
+  replyFromHc(async (_argv, _stdout, stderr) => { stderr.write(text); return code; });
+  const hc = client();
+  await expect(retryBoxStep(() => hc.exec('box.invalid', ['fixture-step'], { timeoutMs: 2000, maxBytes: 16 }), async () => {}))
+    .rejects.toMatchObject({ code: 'cli-exit', details: { exitCode: code } });
+  expect(spawn).toHaveBeenCalledOnce();
+});
 
 it('does not report handoff when spawn fails after input preparation', async () => {
   const child = Object.assign(new EventEmitter(), {

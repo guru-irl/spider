@@ -5,6 +5,7 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createArgvClient } from '@spider/herdr/client/argv-client';
+import { HerdrError } from '@spider/herdr/client/parse';
 import { loadConfig } from './config';
 import { localHerdrConnection } from './relocate/local';
 import { launchctlBinary } from './service-manager';
@@ -49,13 +50,25 @@ export function launchMinimal(root: string, archive: string, trial: boolean): st
   return log;
 }
 
+export function retryBoxStep(call: () => Promise<Buffer>, pause?: (ms: number) => Promise<unknown>): Promise<Buffer> {
+  return retryUnavailable(() => call().catch(error => {
+    if (error instanceof HerdrError && error.code === 'cli-exit') {
+      const details = error.details as { exitCode?: number; stderr?: string } | undefined;
+      if (details?.exitCode === 124 && details.stderr?.startsWith('[hc] timed out after'))
+        throw new HerdrError('cli-timeout', 'hc exec timed out', details);
+    }
+    throw error;
+  }), undefined, pause);
+}
+
 function box(hub: Site, peer: ReturnType<typeof config>['peers'][number]) {
   const { alias, node, globalRoot: root } = peer, dir = runDirectory(root, hub.run);
   const client = createArgvClient(localHerdrConnection(hub.root));
   const site: Site = { ...hub, dir, alias, root, machine: peer.machineId, pkg: resolve(dirname(peer.cli), '../..'),
     agentDir: peer.agentDir ?? join(dirname(root), 'agent') };
   const chunk = 4 * 1024 * 1024;
-  const exec = (argv: string[], stdin?: Buffer) => retryUnavailable(() => client.exec(alias, argv, { stdin, timeoutMs: 600_000, maxBytes: chunk }));
+  const call = (argv: string[], stdin?: Buffer) => client.exec(alias, argv, { stdin, timeoutMs: 600_000, maxBytes: chunk });
+  const exec = (argv: string[], stdin?: Buffer) => retryUnavailable(() => call(argv, stdin));
   async function put(name: string, bytes: Buffer) {
     for (let at = 0; at < bytes.length; at += chunk) {
       await exec(['/bin/dd', `of=${join(dir, name)}`, 'bs=4M', `seek=${at / chunk}`, 'status=none'], bytes.subarray(at, at + chunk));
@@ -76,8 +89,9 @@ function box(hub: Site, peer: ReturnType<typeof config>['peers'][number]) {
     await exec(['/bin/ln', '-sfn', resolve(site.pkg, '../..'), join(dir, 'node_modules')]);
   }
   async function run(step: Step, committed: boolean) {
-    const output = await exec(['/usr/bin/env', `SPIDER_GLOBAL_ROOT=${root}`, `PI_CODING_AGENT_DIR=${site.agentDir}`, `SPIDER_ROAM_PI=${peer.pi}`,
-      node, '--input-type=module', '-e', stepScript, entry(dir), JSON.stringify({ ...site, committed }), step, randomUUID()]);
+    const argv = ['/usr/bin/env', `SPIDER_GLOBAL_ROOT=${root}`, `PI_CODING_AGENT_DIR=${site.agentDir}`, `SPIDER_ROAM_PI=${peer.pi}`,
+      node, '--input-type=module', '-e', stepScript, entry(dir), JSON.stringify({ ...site, committed }), step, randomUUID()];
+    const output = await retryBoxStep(() => call(argv));
     if (output.length) process.stdout.write(output);
   }
   return { alias, machine: peer.machineId, put, get, stage, run };

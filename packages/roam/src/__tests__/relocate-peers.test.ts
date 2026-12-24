@@ -256,12 +256,46 @@ it.each([[0, false], [3, false], [3, true]] as const)("logs round boundaries wit
   expect(lines[0]).toMatch(/sync round=1 start=/);
   expect(lines.at(-1)).toMatch(/round=2 end=.*status=ok peerTiming=unavailable/);
   if (code !== 0) {
-    expect(lines[3]).toBe("sync round=1 incomplete; retry 1 of 5");
+    expect(lines[3]).toBe("sync round=1 incomplete; retry 1 of 20");
     expect(lines[1]).toMatch(/round=1 end=.*status=failed peerTiming=unavailable/);
     expect(lines[2]).toBe("sync round=1 Synchronization needs attention code=3" + (operations
       ? ". Causes: SQLITE_BUSY. Operations: import: code=3 [SQLITE_BUSY] (op-1), code=3, Peer command failed (exit 7) (op-2)" : ""));
   }
   expect(lines.join("\n")).not.toContain("not-for-the-deploy-log");
+});
+
+it.each([[12, true], [21, false]] as const)("keeps retrying dropped links in slow rounds (%i drops, delivered: %s)", async (drops, delivered) => {
+  const root = mkdtempSync(join(testTmpDir(), "slow-sync-"));
+  const log = vi.spyOn(console, "log").mockImplementation(() => {});
+  const wait = globalThis.setTimeout, limits: number[] = [];
+  const timer = vi.spyOn(globalThis, "setTimeout").mockImplementation(((run: () => void, ms?: number) => {
+    if (ms === 30_000) ms = 0;
+    else if (ms && ms >= 600_000) limits.push(ms);
+    return wait(run, ms);
+  }) as typeof setTimeout);
+  // Every round takes nine minutes, as over a slow relay.
+  let rounds = 0;
+  const real = performance.now.bind(performance);
+  const clock = vi.spyOn(performance, "now").mockImplementation(() => real() + rounds * 9 * 60_000);
+  let hub: Awaited<ReturnType<typeof serveV0Control>> | undefined;
+  onTestFinished(async () => {
+    clock.mockRestore(); timer.mockRestore(); log.mockRestore();
+    try { await hub?.close(); } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+  const unexpected = async () => { throw Error("Unexpected control request"); };
+  hub = await serveV0Control(root, { relocate: unexpected, setHome: unexpected, async sync() {
+    const dropped = ++rounds > 1 && rounds <= drops + 1;
+    const row = { operationId: "", home: null, epoch: null, repairCommand: null };
+    return { ...row, code: dropped ? 1 as const : 0 as const, reason: "round", value: { outcomes: dropped
+      ? [{ ...row, code: 1 as const, reason: "Peer command failed (unavailable)", value: null }] : [] } };
+  } });
+  const running = runDeploySite({ root, dir: root, machine: mac, alias: "hub", agentDir: root,
+    pkg: root, trial: true, controller: "", run: "fixture" }, "sync");
+  if (delivered) await expect(running).resolves.toBeUndefined();
+  else await expect(running).rejects.toThrow("Synchronization needs attention");
+  // One quiet round after the last drop is still required.
+  expect(rounds).toBe(delivered ? drops + 2 : 22);
+  expect(Math.min(...limits)).toBeGreaterThanOrEqual(30 * 60_000);
 });
 
 it("passes skipped store diagnostics through the control socket to the deploy log", async () => {

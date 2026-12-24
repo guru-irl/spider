@@ -11,7 +11,8 @@ import { createReplica } from '../../../db-core/src/__tests__/roam-v14-replica';
 import { verifyDelivery } from '../deploy-min-facts';
 import { cleanTrial, decode, earlierStepRunning, encode, runDeploySite, switchPackage, waitDetached, type Site } from '../deploy-min-site';
 import { matchesSavedInodeAtSamePath } from '@spider/db-core/roam/store-links';
-import { drainChildren } from '../deploy-min-agents';
+import { drainChildren, restartSaved } from '../deploy-min-agents';
+import * as agentSteps from '../deploy-min-agents';
 import { afterAll, beforeAll, expect, it, onTestFinished, vi } from 'vitest';
 import * as service from '../relocate/service';
 
@@ -66,7 +67,7 @@ it.each(['install', 'convert'] as const)('restores all sites after a partial %s'
   expect(starts.at(-1)).toBe(-1);
 });
 
-it.each(['local', 'remote'] as const)('restarts an already-stopped site after a %s stop refusal and names the site and agent', async transport => {
+it.each(['local', 'remote', 'detached remote'] as const)('restarts an already-stopped site after a %s stop refusal and names the site and agent', async transport => {
   const sites = [
     { alias: 'site-1', agents: new Set(['first-agent', 'first-controller']) },
     { alias: 'site-2', agents: new Set(['second-agent']) },
@@ -81,9 +82,10 @@ it.each(['local', 'remote'] as const)('restarts an already-stopped site after a 
       await stopped;
       events.push('site-2:refused');
       if (transport === 'local') throw Error('Cannot verify Pi second-agent (PID 42)');
-      throw Object.assign(Error('CLI exited with 1'), { code: 'cli-exit', details: {
-        stderr: 'Error: Cannot verify Pi second-agent (PID 42)\n    at stop (fixture)',
-      } });
+      const stderr = transport === 'detached remote'
+        ? 'Error: Step failed: Error: Cannot verify Pi second-agent (PID 42)\n    at stop (fixture)'
+        : 'Error: Cannot verify Pi second-agent (PID 42)\n    at stop (fixture)';
+      throw Object.assign(Error('CLI exited with 1'), { code: 'cli-exit', details: { stderr } });
     }
     if (site.alias === 'site-1' && step === 'restart') site.agents.add('first-agent');
     if (site.alias === 'site-1' && step === 'controller') site.agents.add('first-controller');
@@ -236,7 +238,7 @@ it('logs skipped stores per peer without failing deploy or leaking paths', async
 });
 
 // Rounds are quiet, changed, down (code 3), gone (box unreachable, code 1), mixed, failed or a lost hub request.
-type SyncRound = 'quiet' | 'changed' | 'down' | 'gone' | 'mixed' | 'failed' | 'exited' | 'unexplained' | 'lost';
+type SyncRound = 'quiet' | 'changed' | 'down' | 'gone' | 'mixed' | 'holder' | 'held-back' | 'failed' | 'exited' | 'unexplained' | 'lost';
 function syncRounds(rounds: readonly SyncRound[], roundMs = 0) {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
   const base = { operationId: '', home: null, epoch: null, repairCommand: null };
@@ -244,8 +246,11 @@ function syncRounds(rounds: readonly SyncRound[], roundMs = 0) {
   const pending = row(3, 'Peer operation is pending reconciliation'), refused = row(1, 'Peer store is quarantined');
   const outcomes = { quiet: [], changed: [row(0, 'pushed')], down: [pending], mixed: [pending, row(1, 'Peer command failed (unavailable) (global)')],
     gone: [row(1, 'Peer command failed (unavailable)'), row(1, 'Peer command failed (unreachable) (global)')], failed: [refused, row(1, 'Peer command failed (unavailable)')],
+    holder: [row(1, 'Ledger holder unavailable'), row(1, 'Peer command failed (unavailable)'), row(1, 'Ledger holder unavailable (repo:fixture)'),
+      row(1, 'Global synchronization did not complete')],
+    'held-back': [row(1, 'Ledger holder unavailable (repo:fixture)')],
     exited: [row(1, 'Peer command failed (exit 1)')], unexplained: [] };
-  const seen = { calls: 0 };
+  const seen = { calls: 0, reverted: false };
   const request = vi.spyOn(service, 'requestV0Services').mockReturnValue({ sync: async () => {
     const round = rounds[seen.calls++];
     if (roundMs) await new Promise(done => setTimeout(done, roundMs));
@@ -257,7 +262,10 @@ function syncRounds(rounds: readonly SyncRound[], roundMs = 0) {
   onTestFinished(() => { vi.useRealTimers(); request.mockRestore(); log.mockRestore(); });
   const dir = process.env.SPIDER_GLOBAL_ROOT!;
   const site: Site = { root: dir, dir, machine: 'fixture.invalid', alias: 'hub', agentDir: dir, pkg: dir, trial: true, controller: '', run: 'fixture' };
-  const done = runDeploySite(site, 'sync').then(() => undefined, (error: Error) => error.message);
+  const done = deployFleet([site], false, async (site, step) => {
+    if (step === 'sync') await runDeploySite(site, step);
+    if (step === 'revert') seen.reverted = true;
+  }).then(() => undefined, (error: Error) => error.message);
   return { seen, done, output: () => log.mock.calls.map(args => args.join(' ')).join('\n') };
 }
 
@@ -266,10 +274,12 @@ it.each([
   ['a dropped link', ['down', 'quiet'], 2, undefined],
   ['an unreachable box', ['gone', 'quiet'], 2, undefined],
   ['a dropped link with other boxes unreachable', ['mixed', 'quiet'], 2, undefined],
+  ['stores held back by a dropped link', ['quiet', 'down', 'holder', 'quiet'], 4, undefined],
   ['a dropped link before changes', ['down', 'changed', 'quiet'], 3, undefined],
   ['dropped links after changes', ['changed', 'down', 'gone', 'quiet'], 4, undefined],
-  ['a link that stays down', ['down', 'down', 'gone', 'down', 'down', 'down'], 6, 'Synchronization needs attention'],
-  ['too many drops between changes', ['down', 'changed', 'down', 'down', 'down', 'down', 'down'], 7, 'Synchronization needs attention'],
+  ['a link that stays down', ['gone', ...Array<SyncRound>(20).fill('down')], 21, 'Synchronization needs attention'],
+  ['too many drops between changes', ['down', 'changed', ...Array<SyncRound>(20).fill('down')], 22, 'Synchronization needs attention'],
+  ['a held-back store without a dropped link', ['held-back', 'quiet'], 1, 'Synchronization needs attention'],
   ['a real failure beside an unreachable box', ['failed'], 1, 'Synchronization needs attention'],
   ['a real failure after a dropped link', ['down', 'failed'], 2, 'Synchronization needs attention'],
   ['a failed command on a box', ['exited'], 1, 'Synchronization needs attention'],
@@ -277,9 +287,10 @@ it.each([
   ['a lost hub request', ['lost'], 1, 'The roaming hub is unavailable'],
 ] as const)('handles %s during deploy sync', async (_label, rounds, expected, message) => {
   const { seen, done } = syncRounds(rounds);
-  await vi.advanceTimersByTimeAsync(10 * 60_000);
+  await vi.advanceTimersByTimeAsync(30 * 60_000);
   expect(await done).toBe(message);
   expect(seen.calls).toBe(expected);
+  expect(seen.reverted).toBe(message !== undefined);
 });
 
 it('waits half a minute before it retries a dropped link and names the cause', async () => {
@@ -292,11 +303,11 @@ it('waits half a minute before it retries a dropped link and names the cause', a
   expect(output()).toContain('Peer command failed (unavailable) (batch)');
 });
 
-it('stops retrying a dropped link a quarter of an hour after the sync began', async () => {
-  const { seen, done } = syncRounds(['down', 'down', 'down', 'down', 'down', 'down'], 5 * 60_000);
-  await vi.advanceTimersByTimeAsync(60 * 60_000);
-  expect(await done).toBe('Synchronization needs attention');
-  expect(seen.calls).toBe(3);
+it('keeps retrying a dropped link when every round is slow', async () => {
+  const { seen, done } = syncRounds(['changed', 'changed', 'down', 'gone', 'down', 'quiet'], 9 * 60_000);
+  await vi.advanceTimersByTimeAsync(120 * 60_000);
+  expect(await done).toBeUndefined();
+  expect(seen.calls).toBe(6);
 });
 
 it('logs safe sync operation details without exposing untrusted fields', async () => {
@@ -330,7 +341,7 @@ it.each([true, false])('warns only in trials that the installed supervisor is no
   expect(warnings.filter(warning => warning === 'supervisor from installed release; launches not serialized')).toHaveLength(trial ? 1 : 0);
 });
 
-it('runs a box restart in a detached unit that a retry can reattach to', async () => {
+it.each(['quiet', 'stop', 'backup', 'install', 'collect', 'convert', 'repos', 'restore', 'revert', 'services', 'restart'] as const)('runs a box %s in a detached unit that a retry can reattach to', async step => {
   const dir = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, 'restart-detached-'));
   const site: Site = { root: dir, dir, machine: 'fixture.invalid', alias: 'box', agentDir: dir, pkg: dir, trial: true, controller: '', run: 'fixture' };
   const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
@@ -344,11 +355,110 @@ it('runs a box restart in a detached unit that a retry can reattach to', async (
   vi.stubEnv('HC_SOCKET', join(dir, 'core.sock'));
   vi.stubEnv('PI_INTERCOM_SCOPE_ID', 'fixture-scope');
   Object.defineProperty(process, 'platform', { ...platform, value: 'linux' });
-  await runDeploySite(site, 'restart', 'restart-test');
-  await runDeploySite(site, 'restart', 'restart-test');
+  await runDeploySite(site, step, 'restart-test');
+  await runDeploySite(site, step, 'restart-test');
   const launches = spawn.mock.calls.filter(([command]) => command === 'systemd-run');
   expect(launches).toHaveLength(1);
   expect(launches[0][1]).toEqual(expect.arrayContaining(['HC_SESSION=fixture-core', `HC_SOCKET=${join(dir, 'core.sock')}`, 'PI_INTERCOM_SCOPE_ID=fixture-scope']));
+});
+
+function recoverySite(detached = true) {
+  const dir = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, 'rollback-wait-'));
+  const site: Site = { root: dir, dir, machine: 'fixture.invalid', alias: 'box', agentDir: dir, pkg: dir, trial: true, controller: '', run: 'fixture' };
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+  Object.defineProperty(process, 'platform', { ...platform, value: detached ? 'linux' : 'darwin' });
+  vi.stubEnv('SPIDER_DEPLOY_DETACHED', detached ? '1' : undefined);
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+  writeFileSync(join(dir, 'step-stop.pid'), String(process.pid));
+  onTestFinished(() => {
+    vi.useRealTimers(); vi.unstubAllEnvs(); vi.restoreAllMocks();
+    Object.defineProperty(process, 'platform', platform);
+    rmSync(dir, { recursive: true, force: true });
+  });
+  return { site, dir, finishStop: () => writeFileSync(join(dir, 'step-stop.done'), '') };
+}
+
+it.each(['restore', 'revert', 'services', 'restart'] as const)('waits for the earlier detached step before %s', async step => {
+  const { site, dir, finishStop } = recoverySite();
+  const noop = async () => {};
+  const work = vi.fn(noop);
+  vi.spyOn(agentSteps, 'agents').mockReturnValue({ stop: noop, quiet: noop, services: work, restart: work });
+  writeFileSync(join(dir, 'stores.json'), '[]');
+  const next = runDeploySite(site, step, 'next').catch(error => error);
+  await vi.advanceTimersByTimeAsync(999);
+  expect(work).not.toHaveBeenCalled();
+  expect(existsSync(join(dir, 'step-next.done'))).toBe(false);
+  finishStop();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(await next).toBeUndefined();
+  expect(existsSync(join(dir, 'step-next.done'))).toBe(true);
+});
+
+it('bounds recovery at fifteen minutes and continues recovery on the other sites', async () => {
+  const { site, dir } = recoverySite();
+  const attempts: string[] = [];
+  const pending = deployFleet(['hub', 'stuck', 'healthy'], false, async (alias, step) => {
+    attempts.push(`${alias}:${step}`);
+    if (alias !== 'stuck') return;
+    if (step === 'stop') throw Error('Stop call expired');
+    if (step === 'revert') await runDeploySite(site, step, 'next');
+  }).catch(error => error);
+  await vi.advanceTimersByTimeAsync(15 * 60_000 - 1);
+  expect(attempts).toContain('healthy:revert');
+  expect(existsSync(join(dir, 'step-next.done'))).toBe(false);
+  expect(existsSync(join(dir, 'step-next.failed'))).toBe(false);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(await pending).toMatchObject({ message: expect.stringMatching(/earlier step.*still running.*15 minutes.*revert/i) });
+  expect(attempts).toContain('healthy:restart');
+  expect(attempts).not.toContain('stuck:restart');
+});
+
+it.each(['dead', 'done', 'failed', 'Mac'] as const)('reverts without waiting when the earlier step is %s', async state => {
+  const { site, dir } = recoverySite(state !== 'Mac');
+  if (state === 'dead') {
+    const kill = process.kill;
+    vi.spyOn(process, 'kill').mockImplementation((pid, signal) => {
+      if (pid === process.pid && signal === 0) throw Object.assign(Error('No such process'), { code: 'ESRCH' });
+      return kill(pid, signal);
+    });
+  } else if (state !== 'Mac') writeFileSync(join(dir, `step-stop.${state}`), '');
+  let done = false;
+  const next = runDeploySite(site, 'revert', 'next').then(() => { done = true; });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(done).toBe(true);
+  await next;
+});
+
+it('cleanup still refuses immediately while an earlier step is alive', async () => {
+  const { site } = recoverySite(false);
+  await expect(runDeploySite(site, 'cleanup', 'next')).rejects.toThrow('An earlier step is still running; not cleaning up');
+});
+
+it('replays the agent after stop finishes instead of reporting it already running', async () => {
+  const { site, finishStop } = recoverySite();
+  let stopping = true, replayed = false, clock = 0;
+  const output: string[] = [];
+  const noop = async () => {};
+  vi.spyOn(agentSteps, 'agents').mockReturnValue({ stop: noop, quiet: noop, services: noop, async restart() {
+    const failures = await restartSaved([{ session: 'saved', launcher: 'deploy', agent: { address: 'old', file: '/fixture/saved',
+      record: { argv: ['pi'], cwd: '/fixture', keep: true, labels: {}, restart_env: {} } } }], {
+      async observe() {
+        if (stopping) return { kind: 'live', pid: 1, birth: 'old', address: 'old' };
+        return replayed ? { kind: 'live', pid: 2, birth: 'new', address: 'new' } : { kind: 'free' };
+      },
+      async replay() { replayed = true; return 'new'; },
+      async terminal() { return { state: 'live', pid: 2 }; },
+      restore: noop, async registered() { return true; }, async locked() { return true; }, async servicesActive() { return true; },
+      now: () => clock, async pause(ms) { clock += ms; }, log: message => output.push(message),
+    });
+    expect(failures).toEqual([]);
+  } });
+  setTimeout(() => { stopping = false; finishStop(); }, 1000);
+  const next = runDeploySite(site, 'restart', 'next').catch(error => error);
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(await next).toBeUndefined();
+  expect(output.join('\n')).not.toContain('already running; not replayed');
+  expect(replayed).toBe(true);
 });
 
 it('retries a dropped tunnel but not a failed command', async () => {

@@ -1,4 +1,4 @@
-import { existsSync, statSync } from "node:fs";
+import { existsSync, realpathSync, statSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { openDb, openDbReadOnly, openSqliteRaw, type Db } from "@spider/db-core";
 import { USAGE_SCHEMA, USAGE_SCHEMA_V2, USAGE_SCHEMA_VERSION, USAGE_SCHEMA_LAYOUT, USAGE_LEASE_SCHEMA, USAGE_LEASE_COLUMNS, upgradeReportedCostSchema } from "./schema.js";
@@ -111,7 +111,8 @@ function upgradeFailure(error: unknown, fallback: UpgradeFailure["reason"] = "fa
 /** Upgrade an offline ledger. The caller must stop writers and back it up first. */
 export function upgradeUsage(file: string): UsageUpgradeResult {
   const started = performance.now();
-  try { statSync(file); }
+  // SQLite keeps -wal and -shm beside the real file, not beside a symlink.
+  try { file = realpathSync(file); }
   catch (error) {
     return (error as NodeJS.ErrnoException).code === "ENOENT" ? { status: "missing" } : upgradeFailure(error, "io-error");
   }

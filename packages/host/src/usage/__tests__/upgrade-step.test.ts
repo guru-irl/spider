@@ -1,4 +1,4 @@
-import nodeFs, { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import nodeFs, { mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { EventEmitter, once } from "node:events";
@@ -82,15 +82,18 @@ it("upgrades an old ledger once, verifies its layout and preserves calls and rea
   } finally { db.close(); }
 });
 
-it("fails when the WAL is still nonempty after the upgrade closes", () => {
+it.each(["file", "symlink"])("fails when the WAL is still nonempty after the upgrade closes (%s)", kind => {
   oldFile();
+  const opened = kind === "file" ? file : `${file}-link`;
+  if (kind === "symlink") symlinkSync(file, opened);
+  const wal = `${realpathSync(file)}-wal`;
   const nonempty = statSync(file);
   const realStat = nodeFs.statSync;
   const spy = vi.spyOn(nodeFs, "statSync").mockImplementation(((path, ...args) =>
-    path === `${file}-wal` ? nonempty : realStat(path, ...args)) as typeof nodeFs.statSync);
+    path === wal ? nonempty : realStat(path, ...args)) as typeof nodeFs.statSync);
   syncBuiltinESMExports();
   try {
-    expect(upgradeUsage(file)).toEqual({ status: "failed", reason: "checkpoint-failed" });
+    expect(upgradeUsage(opened)).toEqual({ status: "failed", reason: "checkpoint-failed" });
   } finally { spy.mockRestore(); syncBuiltinESMExports(); }
 });
 
@@ -125,11 +128,9 @@ it.each([
 
 it("distinguishes a full disk when inspecting the file", () => {
   oldFile();
-  const realStat = nodeFs.statSync;
-  const spy = vi.spyOn(nodeFs, "statSync").mockImplementation(((path, ...args) => {
-    if (path === file) throw Object.assign(new Error(`private ${file}`), { code: "ENOSPC" });
-    return realStat(path, ...args);
-  }) as typeof nodeFs.statSync);
+  const spy = vi.spyOn(nodeFs, "realpathSync").mockImplementation((() => {
+    throw Object.assign(new Error(`private ${file}`), { code: "ENOSPC" });
+  }) as unknown as typeof nodeFs.realpathSync);
   syncBuiltinESMExports();
   try { expect(upgradeUsage(file)).toEqual({ status: "failed", reason: "disk-full" }); }
   finally { spy.mockRestore(); syncBuiltinESMExports(); }

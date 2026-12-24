@@ -129,7 +129,7 @@ it("blocks moves while an exited subagent's group still has a writer", async () 
   const legacy = await blockers();
   db.prepare("UPDATE runs SET started_at=1").run();
   expect(await blockers()).toEqual([]);
-  const writer = [`PID ${leader.pid} (pi)`];
+  const writer = [`PID ${leader.pid} (pi; this session)`];
   expect({ current, legacy }).toEqual({ current: writer, legacy: writer });
 });
 
@@ -152,7 +152,7 @@ it("ignores dead and recycled subagent runs but blocks a matching live child", a
       return "current";
     });
     vi.spyOn(backgroundJob, "groupHasLiveMembers").mockImplementation(pid => pid !== 43210);
-    expect(await localWriterBlockers(session, root, [], {} as RelocateAdapterOptions)).toEqual(["PID 43212 (pi)", "PID 43214 (pi)"]);
+    expect(await localWriterBlockers(session, root, [], {} as RelocateAdapterOptions)).toEqual(["PID 43212 (pi; this session)", "PID 43214 (pi; this session)"]);
   } finally { db.close(); }
 });
 
@@ -165,7 +165,7 @@ it("checks a legacy run store without a process birth column", async () => {
     db.prepare("INSERT INTO runs VALUES (?, ?, ?, 'running')").run("gone", session, 43210);
     vi.spyOn(identities, "processStartIdentity").mockReturnValue(null);
     const group = vi.spyOn(backgroundJob, "groupHasLiveMembers").mockReturnValue(null);
-    expect(await localWriterBlockers(session, root, [], {} as RelocateAdapterOptions)).toEqual(["PID 43210 (pi)"]);
+    expect(await localWriterBlockers(session, root, [], {} as RelocateAdapterOptions)).toEqual(["PID 43210 (pi; this session)"]);
     group.mockReturnValue(false);
     expect(await localWriterBlockers(session, root, [], {} as RelocateAdapterOptions)).toEqual([]);
   } finally { db.close(); }

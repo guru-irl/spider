@@ -201,7 +201,10 @@ export function captureSql(scope: Scope, schema: 14 | 15 = SCHEMA_VERSION): stri
   return triggers.join("\n");
 }
 
-/** Kept out of the canonical store until session row replication is activated. */
+/**
+ * Not installed in ordinary stores. Question numbers start at 1 again after a move, so copies on
+ * two machines can hold different questions under one key. Replicating them would overwrite one.
+ */
 export function sessionRowsCaptureSql(schema: 14 | 15 = SCHEMA_VERSION): string {
   return SESSION_ROW_ENTITIES.flatMap(entity => entityTriggers({ ...DESCRIPTORS[entity], schema })).join("\n");
 }

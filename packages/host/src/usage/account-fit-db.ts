@@ -106,7 +106,7 @@ function localCharges(all: DashboardSources): string {
     r.started_at AS rStart,r.finished_at AS rEnd,r.start_mono AS rMono,r.finish_mono AS rFinish,r.uncertainty_ms AS rBound,
     CASE WHEN h.kind='inferred' AND h.at=c.ts AND o.at=c.ts AND c.raw_provider='github-copilot' AND c.source_kind='transcript'
       AND NOT (c.copied OR c.aggregate OR o.copied OR o.aggregate) AND l.state='ok' AND r.state='ok'
-      AND o.request_started_at<=c.ts AND l.clock_epoch=r.clock_epoch AND l.source_sequence+1=r.source_sequence
+      AND o.request_started_at<=c.ts AND l.clock_epoch=r.clock_epoch AND l.source_sequence<r.source_sequence
       AND lower(trim(l.login))=h.account AND lower(trim(r.login))=h.account AND substr(l.reset_date,1,10)=substr(r.reset_date,1,10)
       AND NOT EXISTS (SELECT 1 FROM call_conflicts x WHERE x.retained_id=c.id AND x.retained_generation=c.source_generation)
       THEN 0 ELSE 1 END AS blocked

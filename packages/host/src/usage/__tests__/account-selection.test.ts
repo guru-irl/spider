@@ -191,7 +191,7 @@ it("retains source links and incomplete coverage without borrowing another colle
   const local = attribute({ occurrence: hub.occurrence.occurrence, at: c.ts, uncertaintyMs: 101, copied: false,
     aggregate: false, proof: "live", machine: hub.source, directAccount: null }, [hub.left, hub.right].map(({ attempt: p }) => ({
     source: hub.source, id: p.attemptId, state: p.state, sequence: p.sequence, at: p.startedAt!, intervalMs: p.intervalMs,
-    uncertaintyMs: 11, resetEnd: Date.UTC(2026, 1, 1), login: p.login,
+    uncertaintyMs: 11, resetEnd: Date.UTC(2026, 1, 1), login: p.login, clockEpoch: p.clockEpoch,
   })));
   assert.equal(local.kind, "inferred");
   assert.deepEqual(select([hub]).charges[0]?.evidence[0]?.attribution, local);

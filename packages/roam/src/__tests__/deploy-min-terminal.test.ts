@@ -1,6 +1,6 @@
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { createServer, type Server } from 'node:net';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import timers from 'node:timers/promises';
@@ -82,7 +82,7 @@ async function fixture(options: { notPi?: boolean; changedSession?: boolean; cor
     return true;
   });
   return { root, socket, file, requests, kill, identity, terminal, probe, stopped,
-    stop: (again = false) => agents(root, root, 'fixture', '', 'fixture').stop(again),
+    stop: () => agents(root, root, 'fixture.invalid', '', 'fixture.invalid').stop(),
     restart: () => agents(root, root, 'fixture', '', 'fixture').restart(false) };
 }
 
@@ -112,6 +112,118 @@ it('stops only the recorded process and replays its saved session and arguments'
     labels: { 'herdr.tab': 'tab-a' }, keep: true, env: { FOO: 'bar' },
     no_parent: true, no_notify: true, outlive_parent: true,
   } }]);
+});
+
+it('retries a brief terminal outage before signalling either agent', async () => {
+  const f = await fixture({ second: true });
+  let time = 0;
+  vi.spyOn(performance, 'now').mockImplementation(() => time);
+  vi.spyOn(timers, 'setTimeout').mockImplementation(async ms => { time += Number(ms); });
+  syncBuiltinESMExports();
+  f.terminal.mockImplementationOnce(async () => { expect(f.kill).not.toHaveBeenCalled(); throw Error('temporary outage'); });
+  vi.spyOn(hc, 'invokeCli').mockImplementationOnce(async () => { expect(f.kill).not.toHaveBeenCalled(); throw Error('temporary outage'); });
+  await f.stop();
+  expect(JSON.parse(readFileSync(join(f.root, 'agents.json'), 'utf8')).map((agent: Agent) => agent.session).sort()).toEqual(['saved', 'second']);
+  expect(f.kill.mock.calls.map(call => call[0]).sort()).toEqual([pid, secondPid]);
+});
+
+it('continues after the lookup deadline even if Herdr never replies', async () => {
+  const f = await fixture();
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  onTestFinished(() => { vi.useRealTimers(); });
+  let requested!: () => void;
+  const started = new Promise<void>(resolve => { requested = resolve; });
+  f.terminal.mockImplementationOnce(async () => { requested(); return new Promise(() => {}); });
+  const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const stopped = f.stop();
+  await started;
+  expect(f.kill).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(10_000);
+  expect(f.kill.mock.calls).toEqual([[pid, 'SIGTERM']]);
+  await expect(stopped).resolves.toBeUndefined();
+  expect(warning.mock.calls.flat().join(' ')).toMatch(/saved.*resume manually/);
+});
+
+it('does not continue scanning terminals after the lookup deadline', async () => {
+  const f = await fixture();
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  onTestFinished(() => { vi.useRealTimers(); });
+  let requested!: () => void, release!: () => void;
+  const started = new Promise<void>(resolve => { requested = resolve; });
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  f.terminal.mockImplementation(async (_binary, _env, _core, address) => {
+    if (address === 't1') throw Error('unavailable');
+    if (address === 't3') { requested(); await blocked; }
+    return { pid: stalePid, state: 'live', keep: false, argv: ['pi'], cwd: '/work', labels: {}, restart_env: {} };
+  });
+  vi.spyOn(hc, 'invokeCli').mockResolvedValue({ terminals: [{ address: 't3' }, { address: 't4' }] });
+  vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const stopped = f.stop();
+  await started;
+  await vi.advanceTimersByTimeAsync(10_000);
+  await stopped;
+  release();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(f.terminal.mock.calls.map(call => call[3])).not.toContain('t4');
+});
+
+it('warns and continues if a terminal remains unavailable', async () => {
+  const f = await fixture({ second: true });
+  let time = 0;
+  vi.spyOn(performance, 'now').mockImplementation(() => time);
+  vi.spyOn(timers, 'setTimeout').mockImplementation(async ms => { time += Number(ms); });
+  syncBuiltinESMExports();
+  const original = f.terminal.getMockImplementation()!;
+  f.terminal.mockImplementation(async (...args) => { if (args[3] === 't1') throw Error('unavailable'); return original(...args); });
+  vi.spyOn(hc, 'invokeCli').mockResolvedValue({ terminals: [] });
+  const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  await f.stop();
+  expect(time).toBeGreaterThanOrEqual(9000);
+  expect(time).toBeLessThanOrEqual(11_000);
+  expect(f.kill.mock.calls.map(call => call[0]).sort()).toEqual([pid, secondPid]);
+  expect(JSON.parse(readFileSync(join(f.root, 'agents.json'), 'utf8')).map((agent: Agent) => agent.session)).toEqual(['second']);
+  expect(warning.mock.calls.flat().join(' ')).toMatch(/saved.*resume manually.*--session/);
+});
+
+it('ends an empty Pi with no saved conversation and warns by name', async () => {
+  const f = await fixture({ second: true });
+  unlinkSync(f.file);
+  const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  await expect(f.stop()).resolves.toBeUndefined();
+  expect(f.kill.mock.calls.map(call => call[0]).sort()).toEqual([pid, secondPid]);
+  expect(JSON.parse(readFileSync(join(f.root, 'agents.json'), 'utf8')).map((agent: Agent) => agent.session)).toEqual(['second']);
+  expect(warning.mock.calls.flat().join(' ')).toMatch(/saved.*(?:no|not).*conversation/i);
+  expect(readFileSync(join(f.root, 'stop-warnings.json'), 'utf8')).toMatch(/saved.*conversation/i);
+});
+
+it('names an unsaved conversation even if its terminal is unavailable', async () => {
+  const f = await fixture();
+  unlinkSync(f.file);
+  let time = 0;
+  vi.spyOn(performance, 'now').mockImplementation(() => time);
+  vi.spyOn(timers, 'setTimeout').mockImplementation(async ms => { time += Number(ms); });
+  syncBuiltinESMExports();
+  f.terminal.mockRejectedValue(Error('unavailable'));
+  vi.spyOn(hc, 'invokeCli').mockResolvedValue({ terminals: [] });
+  const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  await f.stop();
+  expect(f.kill.mock.calls).toEqual([[pid, 'SIGTERM']]);
+  expect(warning.mock.calls.flat().join(' ')).toMatch(/saved.*no saved conversation/i);
+});
+
+it('does not signal a Pi with a damaged saved conversation', async () => {
+  const f = await fixture();
+  writeFileSync(f.file, 'not a session');
+  await expect(f.stop()).rejects.toThrow('Session has no valid persistent header');
+  expect(f.kill).not.toHaveBeenCalled();
+});
+
+it('does not treat a broken conversation link as an unsaved session', async () => {
+  const f = await fixture();
+  unlinkSync(f.file);
+  symlinkSync(join(f.root, 'missing.jsonl'), f.file);
+  await expect(f.stop()).rejects.toThrow('Session has no valid persistent header');
+  expect(f.kill).not.toHaveBeenCalled();
 });
 
 it('keeps waiting after a slow identity read and confirms the agent exited', async () => {
@@ -389,7 +501,7 @@ it('checks other agents while one identity remains unreadable', async () => {
   expect(time).toBeGreaterThanOrEqual(30_000);
 });
 
-it.each([false, true])('records signals if a later signal fails (rollback=%s)', async again => {
+it('records signals if a later signal fails', async () => {
   const f = await fixture({ child: true });
   let clock = Date.now();
   vi.spyOn(Date, 'now').mockImplementation(() => clock += 120_001);
@@ -399,10 +511,9 @@ it.each([false, true])('records signals if a later signal fails (rollback=%s)', 
     expect(value).toBe(secondPid);
     f.stopped.add(value); return true;
   });
-  await expect(f.stop(again)).rejects.toThrow('signal failed');
-  const name = again ? 'rollback-signalled-children.json' : 'signalled-children.json';
-  expect(JSON.parse(readFileSync(join(f.root, name), 'utf8'))).toMatchObject([{ pid: secondPid, session: 'second' }]);
-  expect(() => readFileSync(join(f.root, again ? 'rollback-children.json' : 'stopped-children.json'))).toThrow();
+  await expect(f.stop()).rejects.toThrow('signal failed');
+  expect(JSON.parse(readFileSync(join(f.root, 'signalled-children.json'), 'utf8'))).toMatchObject([{ pid: secondPid, session: 'second' }]);
+  expect(() => readFileSync(join(f.root, 'stopped-children.json'))).toThrow();
 });
 
 it('refuses rather than treating an unknown discovery identity as gone', async () => {

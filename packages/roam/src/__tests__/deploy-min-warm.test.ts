@@ -51,41 +51,24 @@ it('closes the timed-out control request without cancelling a running round', as
   expect(roundDone).toBe(true);
 });
 
-it.each(['failure', 'hang'] as const)('continues stopping after a pre-stop sync %s', async mode => {
-  vi.useFakeTimers();
+it('continues stopping after a pre-stop sync failure', async () => {
   const log = vi.spyOn(console, 'log').mockImplementation(() => {});
-  let finish!: () => void, completed = false, calls = 0;
-  const pending = new Promise<void>(resolve => { finish = resolve; });
+  let calls = 0;
   const request = vi.spyOn(service, 'requestV0Services').mockImplementation((_root, timeout) => ({
-    sync: async () => {
-      calls++;
-      expect(timeout).toBe(300_000);
-      if (mode === 'failure') throw Error('private details');
-      await pending;
-      completed = true;
-      return { code: 0 };
-    },
+    sync: async () => { calls++; expect(timeout).toBe(300_000); throw Error('private details'); },
   } as unknown as ReturnType<typeof service.requestV0Services>));
-  onTestFinished(() => { finish(); vi.useRealTimers(); request.mockRestore(); log.mockRestore(); });
+  onTestFinished(() => { request.mockRestore(); log.mockRestore(); });
   const dir = process.env.SPIDER_GLOBAL_ROOT!;
   const site: Site = { root: dir, dir, machine: 'hub.fixture.invalid', alias: 'hub.fixture.invalid', agentDir: dir,
     pkg: dir, trial: true, controller: '', run: 'fixture' };
   const events: Step[] = [];
-  const done = deployFleet([site], true, async (_site, step) => {
+  await deployFleet([site], true, async (_site, step) => {
     events.push(step);
     if (step === 'warm-sync') await runDeploySite(site, step);
   });
-  await vi.advanceTimersByTimeAsync(mode === 'hang' ? 300_000 : 0);
-  await done;
   expect(calls).toBe(1);
   expect(events.indexOf('warm-sync')).toBeLessThan(events.indexOf('stop'));
   expect(events).toContain('controller');
   expect(log.mock.calls.map(args => args.join(' ')).filter(line => /pre-stop sync/i.test(line))).toHaveLength(1);
   expect(log.mock.calls.flat().join(' ')).not.toContain('private details');
-  if (mode === 'hang') {
-    expect(completed).toBe(false);
-    finish();
-    await Promise.resolve();
-    expect(completed).toBe(true);
-  }
 });

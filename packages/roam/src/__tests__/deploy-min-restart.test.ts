@@ -81,6 +81,25 @@ function restartFixture() {
   return { ports, launches, restored, messages };
 }
 
+it('allows a full startup window after a slow old Pi exits', async () => {
+  const row = item('saved', 'deploy');
+  row.agent.registeredBefore = false;
+  let now = 0, launchedAt = -1;
+  const ports: RestartPorts = {
+    async observe() {
+      if (now < 58_500) return { kind: 'live', pid: 1, birth: 'old', address: 'old' };
+      if (launchedAt < 0 || now < launchedAt + 3000) return { kind: 'free' };
+      return { kind: 'live', pid: 2, birth: 'new', address: 'new' };
+    },
+    async replay() { launchedAt = now; return 'new'; },
+    async terminal() { return { state: 'live', pid: 2 }; },
+    async restore() {}, async registered() { return true; }, async locked() { return true; },
+    async servicesActive() { return true; }, now: () => now, async pause(ms) { now += ms; }, log() {},
+  };
+  expect(await restartSaved([row], ports, { signalled: [{ session: 'saved', pid: 1, birth: 'old' }] })).toEqual([]);
+  expect(launchedAt).toBeGreaterThanOrEqual(58_500);
+});
+
 it('splits the real saved roster so only the native session is replayed', async () => {
   const { db, root } = createReplica('global', BOX);
   db.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,updated_at,state) VALUES (?, ?, 1, 1, 'running')").run('roaming', BOX);

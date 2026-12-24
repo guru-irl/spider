@@ -1,5 +1,4 @@
 import type { Db } from "../db";
-import { SCHEMA_VERSION } from "../schema-version";
 import { isRoamUuid, normalizeHomeProjection } from "./codec";
 import { canonicalScopedJson, portableEnvelope, scopedHomeDigest, type ScopedLedgerRow } from "./scoped-prefix";
 import type { HomeHistory, Sha } from "./upgrade-contracts";
@@ -76,9 +75,8 @@ export function runningEpochsAtHome(db: Db, hub: MachineId, home: Extract<Replic
         tip.destination !== home.destination) throw new Error("Ledger home history does not prove the current home");
     const epochs = new Set<number>();
     for (let i = records.length - 1; i >= 0; i--) {
-      const { body, schema } = records[i];
-      if (schema !== SCHEMA_VERSION || !body || body.machine_id !== home.machineId || body.move_id !== home.moveId ||
-          (body.state !== "running" && body.state !== "stopped")) break;
+      const { body } = records[i];
+      if (!body || body.machine_id !== home.machineId) break;
       if (body.state === "running" && typeof body.epoch === "number") epochs.add(body.epoch);
     }
     return epochs;

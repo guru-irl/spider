@@ -425,7 +425,7 @@ function mergeChanges(db: Db, records: readonly RecordChange[], meta: Meta, opti
       const hubHistory = sender === options.hubMachine && (meta.machine_id !== sender || (mode.kind === "normal" && mode.mapping));
       if (mode.kind === "normal" && current && stableLedgerHome(current) && current.sessionId === change.writerSession &&
           isRoamUuid(current.machineId) && Number.isSafeInteger(current.epoch) && change.writerEpoch < current.epoch &&
-          (hubHistory || fromHomePeer && current.moveId && (restoredSource || provedRunningEpoch(current, change.writerEpoch)))) {
+          (hubHistory || fromHomePeer && (current.moveId && restoredSource || provedRunningEpoch(current, change.writerEpoch)))) {
         // An older row may be a loser to a newer winner, but cannot replace it.
         owner = { sessionId: change.writerSession, epoch: change.writerEpoch };
         historyEpoch = current.epoch;

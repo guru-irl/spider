@@ -463,6 +463,11 @@ export function guardV0PeerTransport(create: () => Transport, authorize: (peer: 
     async bootstrapProbe() { throw new Error("V0 requires an enrolled peer"); },
     async resolve(peer, options) { return checked(peer).resolve(peer, options); },
     async exec(peer, argv, options) { return checked(peer).exec(peer, argv, options); },
+    async request(peer, argv, options) {
+      const port = checked(peer);
+      if (port.request) return port.request(peer, argv, options);
+      return port.exec(await port.resolve(peer, { timeoutMs: options.timeoutMs, signal: options.signal }), argv, options);
+    },
     async run(peer, argv, operationId) { return checked(peer).run(peer, argv, operationId); },
     async read(peer, path, options) { return checked(peer).read(peer, path, options); },
     async write(peer, path, bytes, timeoutMs) { return checked(peer).write(peer, path, bytes, timeoutMs); },
@@ -489,11 +494,11 @@ export function createV0ArtifactTransport(transport:Transport,sourceMachine:stri
   }};
 }
 export function createV0SyncTransport(transport: Transport): Transport {
-  return {...transport, async exec(peer,argv,options) {
-    if (argv.length !== 3 || argv[0] !== "roam" || argv[1] !== "agent" || argv[2] === "--v0") return transport.exec(peer,argv,options);
+  async function send(call: Transport["exec"], peer: Peer, argv: readonly string[], options: import("../contracts").CallOptions): Promise<Buffer> {
+    if (argv.length !== 3 || argv[0] !== "roam" || argv[1] !== "agent" || argv[2] === "--v0") return call(peer,argv,options);
     const operation = parseDataOperation(JSON.parse(argv[2]));
     if (options.move && operation.kind === "ledger-proof") throw new Error("Ledger proof is not move scoped");
-    const bytes = await transport.exec(peer,["roam","agent","--v0"],{...options,stdin:Buffer.from(JSON.stringify({version:1,kind:"data",operation,...(options.move && {move:options.move})}))});
+    const bytes = await call(peer,["roam","agent","--v0"],{...options,stdin:Buffer.from(JSON.stringify({version:1,kind:"data",operation,...(options.move && {move:options.move})}))});
     if (!Buffer.isBuffer(bytes) || bytes.length > options.maxBytes) throw new Error("Invalid v0 data reply size");
     const reply = object(JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(bytes)));
     if (reply.ok === false && options.move) rejectMoveReply(reply.refusal);
@@ -503,5 +508,10 @@ export function createV0SyncTransport(transport: Transport): Transport {
     const outcome = object(value.outcome);
     if (![0,1,2,3].includes(outcome.code as number) || outcome.operationId !== operation.id) throw new Error("Mismatched v0 data reply");
     return Buffer.from(JSON.stringify(outcome as JsonObject));
-  }};
+  }
+  return { ...transport,
+    exec: (peer, argv, options) => send(transport.exec.bind(transport), peer, argv, options),
+    ...(transport.request && { request: (peer: Peer, argv: readonly string[], options: import("../contracts").CallOptions) =>
+      send(transport.request!.bind(transport), peer, argv, options) }),
+  };
 }

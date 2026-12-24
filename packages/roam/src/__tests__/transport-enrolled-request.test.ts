@@ -1,0 +1,165 @@
+import { afterEach, expect, it, onTestFinished, vi } from "vitest";
+import { spawn } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import * as bytesClient from "../../../herdr/src/client/bytes";
+import * as hc from "@spider/herdr/client/hc";
+import * as liveness from "../../../herdr/src/client/liveness";
+import { HerdrError } from "@spider/herdr/client/parse";
+import { createTransport } from "../transport";
+import { createV0SyncTransport } from "../relocate/remote";
+import { createSync } from "../sync";
+import { network, BOX } from "./sync-fixture";
+import type { CallOptions, Peer, Transport } from "../contracts";
+
+afterEach(() => vi.restoreAllMocks());
+
+const machineId = "00000000-0000-4000-8000-000000000002";
+const otherId = "00000000-0000-4000-8000-000000000003";
+type RequestTransport = Transport & { request?: (peer: Peer, argv: readonly string[], options: CallOptions) => Promise<Buffer> };
+
+function fixture() {
+  const root = mkdtempSync(join(resolve(".spider/scratch"), "enrolled-request-"));
+  onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+  const box = join(root, "box"), marker = join(root, "agent-ran"), bodyFile = join(root, "agent-body");
+  mkdirSync(join(box, "roam"), { recursive: true });
+  const identity = join(box, "roam", "machine.json"), cli = join(root, "old agent.mjs");
+  writeFileSync(identity, JSON.stringify({ machineId }));
+  // This older CLI knows only the existing --global-root roam agent --v0 form.
+  writeFileSync(cli, `import {writeFileSync} from 'node:fs';
+    if (JSON.stringify(process.argv.slice(2, 6)) !== JSON.stringify(['--global-root', ${JSON.stringify(box)}, 'roam', 'agent']) || process.argv.length !== 7) process.exit(9);
+    writeFileSync(${JSON.stringify(marker)}, 'started');
+    const chunks=[]; for await (const chunk of process.stdin) chunks.push(chunk);
+    writeFileSync(${JSON.stringify(bodyFile)}, Buffer.concat(chunks));
+    const outcome={code:0,operationId:'op-1',value:{ok:true}};
+    console.log(JSON.stringify(process.argv[6] === '--v0' ? {ok:true,value:{version:1,outcome}} : outcome));`);
+  const peer: Peer = { machineId, alias: "remote.fixture.invalid", node: process.execPath, pi: process.execPath,
+    cli, core: "/fixture/hc", globalRoot: box };
+  let dropped = false, dropAfterCall = false, beforeCall: (() => void) | undefined;
+  const commands: string[][] = [];
+  vi.spyOn(liveness, "requireCoreAvailable").mockResolvedValue(undefined);
+  vi.spyOn(hc, "invokeCli").mockImplementation(async (_binary, args) => {
+    if (args[0] === "server") return { core: { id: "local-core" }, version: "0.1.16" };
+    if (args[0] === "machine") return { machines: dropped ? [] : [{ name: peer.alias, id: "remote-core", state: "connected" }] };
+    throw new Error("unexpected local command");
+  });
+  vi.spyOn(bytesClient, "invokeBytes").mockImplementation(async (_binary, args, _env, options) => {
+    const command = args.slice(args.indexOf("--") + 1);
+    commands.push([...command]);
+    beforeCall?.();
+    const result = await new Promise<{ code: number | null; out: Buffer; err: string }>((done, reject) => {
+      const child = spawn(command[0], command.slice(1), { stdio: ["pipe", "pipe", "pipe"] });
+      const stdout: Buffer[] = [], stderr: Buffer[] = [];
+      child.stdout.on("data", chunk => stdout.push(Buffer.from(chunk)));
+      child.stderr.on("data", chunk => stderr.push(Buffer.from(chunk)));
+      child.on("error", reject);
+      child.stdin.on("error", error => { if ((error as NodeJS.ErrnoException).code !== "EPIPE") reject(error); });
+      child.on("close", code => done({ code, out: Buffer.concat(stdout), err: Buffer.concat(stderr).toString("utf8") }));
+      child.stdin.end(options.stdin);
+    });
+    if (dropAfterCall) dropped = true;
+    if (result.code !== 0) {
+      let code = "cli-exit";
+      try { code = JSON.parse(result.err).error.kind; } catch { /* same fallback as hc */ }
+      throw new HerdrError(code, "remote command failed");
+    }
+    if (result.out.length > options.maxBytes) throw new HerdrError("reply-too-large", "reply exceeds cap");
+    return result.out;
+  });
+  const raw = createTransport({ binary: peer.core, env: { HC_SOCKET: join(root, "hc.sock") }, enrolled: [peer] });
+  const transport = createV0SyncTransport(raw) as RequestTransport;
+  const operation = { id: "op-1", machineId, expectedEpoch: null, kind: "stores", args: {} };
+  const request = async () => {
+    const argv = ["roam", "agent", JSON.stringify(operation)], options = { timeoutMs: 10_000, maxBytes: 4096 };
+    if (transport.request) return transport.request(peer, argv, options);
+    return transport.exec(await transport.resolve(peer), argv, options);
+  };
+  const requestBody = (stdin: Buffer) => raw.request!(peer, ["roam", "agent", "--v0"], { timeoutMs: 10_000, maxBytes: 4096, stdin });
+  const legacyRequest = () => raw.request!(peer, ["roam", "agent", JSON.stringify(operation)], { timeoutMs: 10_000, maxBytes: 4096 });
+  return { request, requestBody, legacyRequest, raw, peer, identity, cli, marker, bodyFile, commands,
+    dropAfterCall: () => { dropAfterCall = true; }, beforeCall: (fn: () => void) => { beforeCall = fn; } };
+}
+
+it("runs one remote command with an older CLI and the unchanged request body", async () => {
+  const f = fixture();
+  const response = await f.request();
+  expect(JSON.parse(response.toString())).toMatchObject({ code: 0, operationId: "op-1", value: { ok: true } });
+  expect(f.commands).toHaveLength(1);
+  expect(existsSync(f.marker)).toBe(true);
+  expect(JSON.parse(readFileSync(f.bodyFile, "utf8"))).toEqual({ version: 1, kind: "data", operation: {
+    id: "op-1", machineId, expectedEpoch: null, kind: "stores", args: {},
+  } });
+});
+
+it("keeps legacy agent requests working with one checked command", async () => {
+  const f = fixture();
+  expect(JSON.parse((await f.legacyRequest()).toString())).toMatchObject({ code: 0, operationId: "op-1" });
+  expect(f.commands).toHaveLength(1);
+  expect(existsSync(f.marker)).toBe(true);
+});
+
+it.each([
+  ["wrong ID", "wrong", "machine-mismatch"],
+  ["missing ID", "missing-id", "machine-mismatch"],
+  ["unreadable ID", "unreadable", "cli-exit"],
+  ["missing file", "missing-file", "cli-exit"],
+] as const)("refuses %s before starting the agent or using the body", async (_label, change, code) => {
+  const f = fixture();
+  if (change === "wrong") writeFileSync(f.identity, JSON.stringify({ machineId: otherId }));
+  if (change === "missing-id") writeFileSync(f.identity, "{}");
+  if (change === "unreadable") chmodSync(f.identity, 0);
+  if (change === "missing-file") rmSync(f.identity);
+  await expect(f.request()).rejects.toMatchObject({ code });
+  expect(f.commands).toHaveLength(1);
+  expect(f.commands[0]).toContain("--v0");
+  expect(existsSync(f.marker)).toBe(false);
+  expect(existsSync(f.bodyFile)).toBe(false);
+});
+
+it("rejects an unenrolled identity without contacting the box", async () => {
+  const f = fixture();
+  await expect(f.raw.request!({ ...f.peer, machineId: otherId }, ["roam", "agent", "--v0"], { timeoutMs: 10_000, maxBytes: 4096 }))
+    .rejects.toMatchObject({ code: "machine-not-enrolled" });
+  expect(f.commands).toHaveLength(0);
+  expect(existsSync(f.marker)).toBe(false);
+});
+
+it("refuses a replacement reached after the first route check", async () => {
+  const f = fixture();
+  f.beforeCall(() => writeFileSync(f.identity, JSON.stringify({ machineId: otherId })));
+  await expect(f.request()).rejects.toMatchObject({ code: "machine-mismatch" });
+  expect(f.commands).toHaveLength(1);
+  expect(existsSync(f.marker)).toBe(false);
+  expect(existsSync(f.bodyFile)).toBe(false);
+});
+
+it("refuses a large body with the identity error without starting the agent", async () => {
+  const f = fixture();
+  writeFileSync(f.identity, JSON.stringify({ machineId: otherId }));
+  await expect(f.requestBody(Buffer.alloc(1024 * 1024, 97))).rejects.toMatchObject({ code: "machine-mismatch" });
+  expect(f.commands).toHaveLength(1);
+  expect(existsSync(f.marker)).toBe(false);
+  expect(existsSync(f.bodyFile)).toBe(false);
+});
+
+it("uses the atomic request for sync data operations", async () => {
+  const f = network();
+  onTestFinished(() => f.close());
+  f.peers[0].alias = "remote.fixture.invalid";
+  const resolvePeer = f.transport.resolve.bind(f.transport), exec = f.transport.exec.bind(f.transport);
+  let requests = 0;
+  f.transport.request = async (peer, argv, options) => { requests++; return exec(await resolvePeer(peer), argv, options); };
+  const sync = createSync({ config: f.config, globalDb: f.global.db, transport: f.transport, journal: f.journal, clock: f.clock, stores: f.stores });
+  const result = await sync.sync(BOX);
+  expect(result.every(row => row.code === 0)).toBe(true);
+  expect(requests).toBeGreaterThan(0);
+  expect(requests).toBe(f.calls.length);
+});
+
+it("discards a reply when the box disappears before the post-call route check", async () => {
+  const f = fixture();
+  f.dropAfterCall();
+  await expect(f.request()).rejects.toMatchObject({ code: "machine-not-found" });
+  expect(f.commands).toHaveLength(1);
+  expect(existsSync(f.marker)).toBe(true);
+});

@@ -254,18 +254,18 @@ export function createSync(ports: SyncPorts): SyncAdapter {
     let decoded: unknown;
     let wire = "";
     try {
-      const handle = await timePhase("transport", () => transport.resolve(peer, remaining ? { timeoutMs: Math.min(config.limits.fileMs, remaining()) } : undefined));
-      if (handle.machineId !== peer.machineId) throw new SyncFailure(1, "Enrolled machine identity does not match");
+      const handle = transport.request ? undefined : await timePhase("transport", () => transport.resolve(peer, remaining ? { timeoutMs: Math.min(config.limits.fileMs, remaining()) } : undefined));
+      if (handle && handle.machineId !== peer.machineId) throw new SyncFailure(1, "Enrolled machine identity does not match");
       assertNotRevoked(peer);
       if (kind === "ledger-proof") checkProofPeer(peer);
       const { controlMs, exportMs, importMs, transferMs } = config.limits;
       // Bulk export also compresses and stages the snapshot before replying.
       const timeoutMs = kind === "export" ? (bulkOffer(args.bulkStoreV1) !== undefined ? Math.max(exportMs, Math.min(importMs, transferMs)) : exportMs)
         : kind === "import" ? importMs : controlMs;
-      const bytes = await timePhase("transport", () => transport.exec(handle, ["roam", "agent", JSON.stringify(operation)], {
-        timeoutMs: remaining ? Math.min(timeoutMs, remaining()) : timeoutMs,
-        maxBytes: config.limits.replyBytes, ...(move && { move }),
-      }));
+      const argv = ["roam", "agent", JSON.stringify(operation)];
+      const call = { timeoutMs: remaining ? Math.min(timeoutMs, remaining()) : timeoutMs,
+        maxBytes: config.limits.replyBytes, ...(move && { move }) };
+      const bytes = await timePhase("transport", () => transport.request ? transport.request(peer, argv, call) : transport.exec(handle!, argv, call));
       // A late mutation reply can reconcile work that already finished. A late read cannot prove a cut.
       if (readOnly) remaining?.();
       if (!Buffer.isBuffer(bytes) || bytes.length > config.limits.replyBytes) throw new Error("Invalid reply");

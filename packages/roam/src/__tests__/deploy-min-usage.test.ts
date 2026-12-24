@@ -1,6 +1,7 @@
 import { spawn, spawnSync } from 'node:child_process';
+import nodeChild from 'node:child_process';
 import { once } from 'node:events';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import nodeFs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
@@ -12,6 +13,7 @@ import { USAGE_MIGRATIONS } from '../../../host/src/usage/migrate';
 import { HUB, nativeInput } from '../../../db-core/src/__tests__/fixtures/upgrade-plan';
 import { usageProcessIdentity } from '../../../host/src/usage/server-runtime';
 import * as siteModule from '../deploy-min-site';
+import { deployFleet } from '../deploy-min';
 import { backupStores, collectStores, convertStores } from '../deploy-min-data';
 import * as usageModule from '../deploy-min-usage';
 import * as ownerModule from '../deploy-min-owner';
@@ -52,7 +54,7 @@ function contents(file: string) {
 }
 function warning(dir: string) { try { return readFileSync(join(dir, 'usage-warnings.json'), 'utf8'); } catch { return ''; } }
 function image(file: string) { return ['', '-wal', '-shm'].map(s => existsSync(file + s) ? readFileSync(file + s) : null); }
-function fsSpy<T extends keyof typeof nodeFs>(name: T, replacement: typeof nodeFs[T]) {
+function fsSpy(name: 'existsSync' | 'statSync' | 'statfsSync' | 'copyFileSync', replacement: unknown) {
   const spy = vi.spyOn(nodeFs, name).mockImplementation(replacement as never);
   syncBuiltinESMExports();
   onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
@@ -85,21 +87,45 @@ it('backs up WAL-only rows during conversion and restores them on repeated rollb
   expect(contents(f.backup)).toEqual({ version: 7, rows: oldRows });
 });
 
+it('converts and restores the real target of a usage symlink', () => {
+  const f = fixture(), target = join(f.root, 'actual.db'); moduleFor(f.pkg, upgrade);
+  for (const suffix of ['', '-wal', '-shm']) if (existsSync(f.file + suffix)) renameSync(f.file + suffix, target + suffix);
+  symlinkSync(target, f.file);
+  operation('convertUsage', f.site); expect(contents(target).version).toBe(10);
+  operation('restoreUsage', f.site);
+  expect(lstatSync(f.file).isSymbolicLink()).toBe(true);
+  expect(contents(target)).toEqual({ version: 7, rows: oldRows });
+});
+
 it('does not make a backup for a current file', () => {
   const f = fixture(); moduleFor(f.pkg, upgrade);
   const db = openDb(f.file); try { db.pragma('user_version=10'); } finally { db.close(); }
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {}); onTestFinished(() => log.mockRestore());
   operation('convertUsage', f.site);
   expect(existsSync(join(f.dir, 'backup/usage'))).toBe(false);
-  expect(warning(f.dir)).toBe('');
+  expect(warning(f.dir)).toBe(''); expect(log).toHaveBeenCalledTimes(1);
 });
 
 it('leaves a missing file missing, and a trial untouched', () => {
   const f = fixture(true); moduleFor(f.pkg, upgrade);
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {}); onTestFinished(() => log.mockRestore());
   const before = image(f.file); operation('convertUsage', f.site);
-  expect(image(f.file)).toEqual(before); expect(existsSync(f.backup)).toBe(false);
+  expect(image(f.file)).toEqual(before); expect(existsSync(f.backup)).toBe(false); expect(log).toHaveBeenCalledTimes(1);
   for (const s of ['', '-wal', '-shm']) rmSync(f.file + s, { force: true });
-  operation('convertUsage', { ...f.site, trial: false });
-  expect(existsSync(f.file)).toBe(false); expect(existsSync(f.backup)).toBe(false);
+  log.mockClear(); operation('convertUsage', { ...f.site, trial: false });
+  expect(existsSync(f.file)).toBe(false); expect(existsSync(f.backup)).toBe(false); expect(log).toHaveBeenCalledTimes(1);
+});
+
+it('warns if the live file is inaccessible instead of treating it as missing', () => {
+  const f = fixture(); moduleFor(f.pkg, upgrade);
+  const exists = nodeFs.existsSync, original = nodeFs.statSync;
+  fsSpy('existsSync', (path: Parameters<typeof nodeFs.existsSync>[0]) => String(path) === f.file ? false : exists(path));
+  fsSpy('statSync', ((path: Parameters<typeof original>[0], options?: Parameters<typeof original>[1]) => {
+    if (String(path) === f.file) throw Object.assign(Error('permission denied'), { code: 'EACCES' });
+    return original(path, options as never);
+  }) as typeof original);
+  operation('convertUsage', f.site);
+  expect(warning(f.dir)).toContain('EACCES'); expect(existsSync(f.backup)).toBe(false);
 });
 
 it('warns and skips a held file', () => {
@@ -113,10 +139,10 @@ it('warns and skips a held file', () => {
 
 it('warns when lsof is missing and does not back up or convert', () => {
   const f = fixture(); moduleFor(f.pkg, upgrade); const original = nodeFs.existsSync;
-  fsSpy('existsSync', path => ['/usr/sbin/lsof', '/usr/bin/lsof'].includes(String(path)) ? false : original(path));
+  fsSpy('existsSync', (path: Parameters<typeof nodeFs.existsSync>[0]) => ['/usr/sbin/lsof', '/usr/bin/lsof'].includes(String(path)) ? false : original(path));
   operation('convertUsage', f.site);
   expect(contents(f.file).version).toBe(7); expect(existsSync(f.backup)).toBe(false);
-  expect(warning(f.dir)).toMatch(/open-check-unavailable/);
+  expect(warning(f.dir)).toMatch(/open-check-unavailable/); expect(warning(f.dir)).toContain('install lsof');
 });
 
 it('skips conversion if space cannot cover the backup and upgrade', () => {
@@ -127,6 +153,65 @@ it('skips conversion if space cannot cover the backup and upgrade', () => {
   operation('convertUsage', f.site);
   expect(contents(f.file).version).toBe(7); expect(existsSync(f.backup)).toBe(false);
   expect(warning(f.dir)).toMatch(/space/i);
+});
+
+it('clones usage backups on macOS and copies normally elsewhere', () => {
+  const f = fixture(); moduleFor(f.pkg, upgrade);
+  const original = nodeChild.spawnSync, calls: string[][] = [];
+  const spy = vi.spyOn(nodeChild, 'spawnSync').mockImplementation(((command: string, args: string[], options: object) => {
+    if (command === '/bin/cp') calls.push(args);
+    return Reflect.apply(original, nodeChild, [command, args, options]);
+  }) as unknown as typeof original);
+  syncBuiltinESMExports(); onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
+  operation('convertUsage', f.site);
+  expect(contents(f.backup)).toEqual({ version: 7, rows: oldRows });
+  if (process.platform === 'darwin') expect(calls.some(args => args[0] === '-c' && args[1] === f.file)).toBe(true);
+  else expect(calls).toEqual([]);
+});
+
+it('does not publish a backup if a reader arrives during the copy', () => {
+  const f = fixture(); moduleFor(f.pkg, upgrade);
+  const originalChild = nodeChild.spawnSync, originalCopy = nodeFs.copyFileSync;
+  let reader: ReturnType<typeof openDbReadOnly>;
+  const child = vi.spyOn(nodeChild, 'spawnSync').mockImplementation(((command: string, args: string[], options: object) => {
+    const result = Reflect.apply(originalChild, nodeChild, [command, args, options]);
+    if (command === '/bin/cp' && args[1] === f.file) reader = openDbReadOnly(f.file);
+    return result;
+  }) as unknown as typeof originalChild);
+  const copy = vi.spyOn(nodeFs, 'copyFileSync').mockImplementation(((from, to, flags) => {
+    const result = originalCopy(from, to, flags);
+    if (String(from) === f.file) reader = openDbReadOnly(f.file);
+    return result;
+  }) as typeof originalCopy);
+  syncBuiltinESMExports();
+  onTestFinished(() => { reader?.close(); child.mockRestore(); copy.mockRestore(); syncBuiltinESMExports(); });
+  operation('convertUsage', f.site);
+  expect(reader?.pragma('user_version')).toBe(7); expect(existsSync(f.backup)).toBe(false);
+  expect(warning(f.dir)).toContain(String(process.pid));
+});
+
+it('does not publish an incomplete backup and can retry after a copy error', () => {
+  const f = fixture(); moduleFor(f.pkg, upgrade);
+  const originalChild = nodeChild.spawnSync, originalCopy = nodeFs.copyFileSync;
+  const child = vi.spyOn(nodeChild, 'spawnSync').mockImplementation(((command: string, args: string[], options: object) => {
+    const result = Reflect.apply(originalChild, nodeChild, [command, args, options]);
+    if (command === '/bin/cp') throw Object.assign(Error('disk full'), { code: 'ENOSPC' });
+    return result;
+  }) as unknown as typeof originalChild);
+  const copy = vi.spyOn(nodeFs, 'copyFileSync').mockImplementation(((from, to, flags) => {
+    const result = originalCopy(from, to, flags);
+    if (String(from) === f.file) throw Object.assign(Error('disk full'), { code: 'ENOSPC' });
+    return result;
+  }) as typeof originalCopy);
+  syncBuiltinESMExports();
+  onTestFinished(() => { child.mockRestore(); copy.mockRestore(); syncBuiltinESMExports(); });
+  operation('convertUsage', f.site);
+  expect(contents(f.file)).toEqual({ version: 7, rows: oldRows }); expect(existsSync(f.backup)).toBe(false);
+  expect(warning(f.dir)).toContain('ENOSPC');
+  child.mockRestore(); copy.mockRestore(); syncBuiltinESMExports();
+  operation('convertUsage', f.site);
+  expect(contents(f.file)).toEqual({ version: 10, rows: oldRows });
+  expect(contents(f.backup)).toEqual({ version: 7, rows: oldRows });
 });
 
 it.each([
@@ -154,7 +239,7 @@ it('kills a timed-out converter with SIGKILL and does not restore', () => {
 it('leaves an older package without an upgrade function usable', () => {
   const f = fixture(); moduleFor(f.pkg, 'export const older = true;');
   expect(() => operation('convertUsage', f.site)).not.toThrow();
-  expect(contents(f.file).version).toBe(7);
+  expect(contents(f.file).version).toBe(7); expect(warning(f.dir)).toContain('unavailable');
 });
 
 it('warns on a held rollback, retains the backup, and can retry', () => {
@@ -163,6 +248,7 @@ it('warns on a held rollback, retains the backup, and can retry', () => {
   try { expect(() => operation('restoreUsage', f.site)).not.toThrow(); expect(reader.pragma('user_version')).toBe(10); }
   finally { reader.close(); }
   expect(warning(f.dir)).toContain(String(process.pid)); expect(warning(f.dir)).toContain(f.backup);
+  expect(warning(f.dir)).toContain('ls -l');
   operation('restoreUsage', f.site);
   expect(contents(f.file)).toEqual({ version: 7, rows: oldRows });
 });
@@ -177,6 +263,19 @@ it('does not lose the live file if rollback runs out of space', () => {
   expect(() => operation('restoreUsage', f.site)).not.toThrow();
   expect(contents(f.file).version).toBe(10); expect(contents(f.backup).version).toBe(7);
   expect(warning(f.dir)).toContain('ENOSPC'); expect(warning(f.dir)).toContain(f.backup);
+});
+
+it('warns if the finished backup cannot be inspected on rollback', () => {
+  const f = fixture(); moduleFor(f.pkg, upgrade); operation('convertUsage', f.site);
+  const exists = nodeFs.existsSync, original = nodeFs.statSync;
+  fsSpy('existsSync', (path: Parameters<typeof nodeFs.existsSync>[0]) => String(path) === f.backup ? false : exists(path));
+  fsSpy('statSync', ((path: Parameters<typeof original>[0], options?: Parameters<typeof original>[1]) => {
+    if (String(path) === f.backup) throw Object.assign(Error('permission denied'), { code: 'EACCES' });
+    return original(path, options as never);
+  }) as typeof original);
+  expect(() => operation('restoreUsage', f.site)).not.toThrow();
+  expect(contents(f.file).version).toBe(10);
+  expect(warning(f.dir)).toContain('EACCES'); expect(warning(f.dir)).toContain(f.backup);
 });
 
 it('warns and leaves a read-only live file on rollback', () => {
@@ -209,6 +308,15 @@ it('ignores stale dashboard records', async () => {
   expect(contents(f.file).version).toBe(10); expect(warning(f.dir)).toBe('');
 });
 
+it('ignores a dead dashboard from a release without process identity', async () => {
+  const f = fixture(), server = await dashboard(f.root); moduleFor(f.pkg, upgrade);
+  const exited = once(server.child, 'exit'); server.child.kill('SIGKILL'); await exited;
+  const { processIdentity: _, ...record } = JSON.parse(readFileSync(server.lock, 'utf8'));
+  writeFileSync(server.lock, JSON.stringify(record));
+  await operation('stopUsageDashboard', f.site); operation('convertUsage', f.site);
+  expect(contents(f.file).version).toBe(10); expect(warning(f.dir)).toBe('');
+});
+
 it('warns rather than killing a dashboard that does not exit', async () => {
   const f = fixture(), server = await dashboard(f.root, true);
   await operation('stopUsageDashboard', f.site, 300);
@@ -233,6 +341,15 @@ it('repeats all site usage warnings next to the Complete line', () => {
   expect(lines).toEqual(['site-a: usage locked', 'site-b: usage timeout', 'Complete run-1 Stopped children: {}']);
 });
 
+it('repeats usage warnings at the end without claiming success after rollback', () => {
+  const lines: string[] = [];
+  const warn = vi.spyOn(console, 'warn').mockImplementation((...args) => { lines.push(args.join(' ')); });
+  const log = vi.spyOn(console, 'log').mockImplementation((...args) => { lines.push(args.join(' ')); });
+  onTestFinished(() => { warn.mockRestore(); log.mockRestore(); });
+  (ownerModule.completeDeploy as (...args: unknown[]) => void)('run-1', {}, ['site-a: usage timeout'], false);
+  expect(lines).toEqual(['site-a: usage timeout']);
+});
+
 async function deployFixture() {
   vi.stubEnv('GIT_CEILING_DIRECTORIES', process.env.SPIDER_GLOBAL_ROOT!);
   onTestFinished(() => { vi.unstubAllEnvs(); });
@@ -253,6 +370,50 @@ async function deployFixture() {
   writeFileSync(join(site.dir, 'parts.gz'), siteModule.encode([part]));
   return { ...f, site, file: join(site.root, 'usage.db'), backup: join(site.dir, 'backup/usage/usage.db') };
 }
+
+it.each(['disk full', 'read only'])('continues fleet recovery after a usage restore is %s', async mode => {
+  const f = await deployFixture(); moduleFor(f.pkg, upgrade);
+  const original = nodeFs.copyFileSync;
+  if (mode === 'disk full') fsSpy('copyFileSync', ((from, to, flags) => {
+    if (String(from) === f.backup) throw Object.assign(Error('disk full'), { code: 'ENOSPC' });
+    return original(from, to, flags);
+  }) as typeof original);
+  onTestFinished(() => { if (existsSync(f.file)) chmodSync(f.file, 0o600); });
+  const steps: string[] = [];
+  await expect(deployFleet([f.site], false, async (site, step) => {
+    steps.push(step);
+    if (step === 'convert') await siteModule.runDeploySite(site, step);
+    if (step === 'repos') { if (mode === 'read only') chmodSync(f.file, 0o444); throw Error('repository failed'); }
+    if (step === 'restore') await siteModule.runDeploySite(site, step);
+  })).rejects.toThrow('repository failed');
+  expect(steps).toEqual(['stop', 'sync', 'quiet', 'backup', 'install', 'collect', 'convert', 'repos', 'restore', 'revert', 'services', 'restart', 'controller']);
+  expect(contents(f.file).version).toBe(10); expect(contents(f.backup).version).toBe(7);
+  expect(warning(f.site.dir)).toContain(f.backup);
+});
+
+it('does not open usage if its parent dies during the package import', async () => {
+  const f = await deployFixture(), marker = join(f.root, 'opened');
+  const server = createServer(); let socket: Socket | undefined, converterPid = 0;
+  const ready = new Promise<void>(resolve => server.once('connection', connection => {
+    socket = connection;
+    connection.once('data', data => { converterPid = Number(String(data)); resolve(); });
+  }));
+  onTestFinished(() => { if (converterPid) try { process.kill(converterPid, 'SIGKILL'); } catch { /* Already exited. */ } socket?.destroy(); server.close(); });
+  await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
+  const address = server.address(); if (!address || typeof address === 'string') throw Error('Missing fixture address');
+  moduleFor(f.pkg, `import {createConnection} from 'node:net'; import {once} from 'node:events'; import {writeFileSync} from 'node:fs';
+    const socket = createConnection(${address.port}, '127.0.0.1'); await once(socket, 'connect'); socket.write(String(process.pid));
+    await once(socket, 'data'); socket.unref();
+    export function upgradeUsage(file) { writeFileSync(${JSON.stringify(marker)}, 'opened'); const db=new Database(file); db.pragma('user_version=10'); db.close(); return {status:'upgraded'}; }`);
+  const parent = spawn(process.execPath, [fileURLToPath(new URL('./fixtures/usage-deploy-step-child.mjs', import.meta.url)), JSON.stringify(f.site)],
+    { stdio: ['ignore', 'ignore', 'pipe'] });
+  const exited = once(parent, 'exit');
+  onTestFinished(async () => { if (parent.exitCode === null && parent.signalCode === null) parent.kill('SIGKILL'); await exited; });
+  await Promise.race([ready, exited.then(([code, signal]) => { throw Error(`Step exited early: ${code ?? signal}`); })]);
+  const closed = once(socket!, 'close'); parent.kill('SIGKILL'); expect((await exited)[1]).toBe('SIGKILL');
+  socket!.write('continue'); await closed; converterPid = 0;
+  expect(existsSync(marker)).toBe(false); expect(contents(f.file)).toEqual({ version: 7, rows: oldRows });
+});
 
 // The first child pauses at a real upgrade boundary; retries run the real upgrade unpaused.
 async function interruptConversion(f: Awaited<ReturnType<typeof deployFixture>>, stage: 'before' | 'during' | 'after', killParent = true) {
@@ -387,6 +548,18 @@ it.each(['before-backup', 'after-backup'])('retries conversion after SIGKILL at 
   await siteModule.runDeploySite(f.site, 'convert', 'retry');
   expect(contents(f.file)).toEqual({ version: 10, rows: oldRows });
   expect(contents(f.backup)).toEqual({ version: 7, rows: oldRows });
+});
+
+it.each(['before-live-checkpoint', 'before-sidecars', 'after-wal', 'after-sidecars'])('keeps WAL-only rows if rollback dies at %s', async point => {
+  const f = await deployFixture();
+  moduleFor(f.pkg, `export function upgradeUsage(file) { const db=new Database(file); db.pragma('user_version=10'); process.kill(process.pid, 'SIGKILL'); }`);
+  await siteModule.runDeploySite(f.site, 'convert');
+  expect(readFileSync(f.file).readUInt32BE(60)).toBe(7);
+  expect(readFileSync(f.file + '-wal').length).toBeGreaterThan(0);
+  await killAt(f, 'restore', point);
+  expect(contents(f.file)).toEqual({ version: 10, rows: oldRows });
+  await siteModule.runDeploySite(f.site, 'restore', 'retry');
+  expect(contents(f.file)).toEqual({ version: 7, rows: oldRows });
 });
 
 it.each(['after-copy', 'after-sidecars', 'after-swap'])('retries rollback after SIGKILL at %s', async point => {

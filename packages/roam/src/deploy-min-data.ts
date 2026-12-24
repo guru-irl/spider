@@ -1,4 +1,4 @@
-import { constants, copyFileSync, existsSync, mkdirSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { ensureQueryIndexes, migrate, prepareLegacyDeploy, openDb, openDbReadOnly, resolveProjectReadOnlyIn, SCHEMA_VERSION, type Db } from '@spider/db-core';
 import { evidenceDigest } from '@spider/db-core/roam/upgrade-evidence';
@@ -26,7 +26,7 @@ export function copy(from: string, to: string, restore = false, copied: () => vo
   for (let attempt = 0; ; attempt++) {
     const before = stamp(from);
     for (const suffix of suffixes) {
-      if (!suffix || existsSync(from + suffix)) copyFileSync(from + suffix, to + suffix, process.platform === 'darwin' ? constants.COPYFILE_FICLONE : 0);
+      if (!suffix || existsSync(from + suffix)) copyFileSync(from + suffix, to + suffix);
       else if (existsSync(to + suffix)) unlinkSync(to + suffix);
     }
     copied();

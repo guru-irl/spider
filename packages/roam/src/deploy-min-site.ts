@@ -6,7 +6,7 @@ import { extensionShim } from '../../../scripts/extension-shim.mjs';
 import { gzipSync, gunzipSync } from 'node:zlib';
 import { agents } from './deploy-min-agents';
 import { backupStores, collectStores, convertStores, restoreStores } from './deploy-min-data';
-import { backupUsage, convertUsage, restoreUsage, stopUsageDashboard } from './deploy-min-usage';
+import { convertUsage, restoreUsage, stopUsageDashboard } from './deploy-min-usage';
 import { once, type Step } from './deploy-min';
 import type { Part } from './deploy-min-facts';
 import { requestV0Services, type V0SyncOutcome } from './relocate/service';
@@ -260,7 +260,7 @@ async function runStep(site: Site, step: Step): Promise<void> {
     case 'stop': await launch.stop(); return stopUsageDashboard(site);
     case 'sync': return syncDeploy(root);
     case 'quiet': return launch.quiet();
-    case 'backup': writeFileSync(stores, JSON.stringify(backupStores(root, dir, trial))); backupUsage(site); return;
+    case 'backup': writeFileSync(stores, JSON.stringify(backupStores(root, dir, trial))); return;
     case 'install': return switchPackage(site, false);
     case 'collect': output('part.gz', collectStores(root, dir, machine, readStores(), trial)); return;
     case 'convert': output('homes.gz', convertStores(read('parts.gz'), machine, run, null, readStores())); convertUsage(site); return;

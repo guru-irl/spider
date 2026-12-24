@@ -15,18 +15,15 @@ import type { Part } from './deploy-min-facts';
 import { warnForeignStore } from './deploy-min-data';
 import { routerTimerUnits, stoppedRouterTimers } from './deploy-min-agents';
 import { usageWarnings } from './deploy-min-usage';
-
 export function usageReplyWarnings(output: string): string[] {
-  try {
-    const line = output.split('\n').findLast(text => text.startsWith('SPIDER_USAGE_WARNINGS '));
+  try { const line = output.split('\n').findLast(text => text.startsWith('SPIDER_USAGE_WARNINGS '));
     const rows: unknown = JSON.parse(line?.slice('SPIDER_USAGE_WARNINGS '.length) ?? '[]');
     return Array.isArray(rows) ? rows.filter((row): row is string => typeof row === 'string') : [];
   } catch { return []; }
 }
-
-export function completeDeploy(run: string, stopped: Record<string, unknown>, warnings: Iterable<string>): void {
+export function completeDeploy(run: string, stopped: Record<string, unknown>, warnings: Iterable<string>, succeeded = true): void {
   for (const warning of warnings) console.warn(warning);
-  console.log('Complete', run, 'Stopped children:', JSON.stringify(stopped));
+  if (succeeded) console.log('Complete', run, 'Stopped children:', JSON.stringify(stopped));
 }
 
 const config = (root: string) => loadConfig(join(root, 'roam/config.json'));
@@ -153,7 +150,8 @@ async function ownOnce(hub: Site): Promise<void> {
   }
   let parts: Promise<Buffer> | undefined, homes: Promise<Buffer> | undefined;
   const stopped: Record<string, unknown> = {}, usage = new Set<string>();
-  await deployFleet(sites, hub.trial, async (site, step, committed, hubSyncSuppressed) => {
+  let succeeded = false;
+  try { await deployFleet(sites, hub.trial, async (site, step, committed, hubSyncSuppressed) => {
     console.log(new Date().toISOString(), site.alias, step);
     try {
       if (step === 'convert') await site.put('parts.gz', await (parts ??= gatherParts()));
@@ -190,6 +188,6 @@ async function ownOnce(hub: Site): Promise<void> {
         } catch { /* A missing warning file cannot mask the restart result. */ }
       }
     }
-  }, site => site.alias);
-  completeDeploy(hub.run, stopped, usage);
+  }, site => site.alias); succeeded = true;
+  } finally { completeDeploy(hub.run, stopped, usage, succeeded); }
 }

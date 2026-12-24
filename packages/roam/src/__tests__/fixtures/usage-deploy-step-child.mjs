@@ -6,7 +6,7 @@ import { createServer } from 'vite';
 const site = JSON.parse(process.argv[2]), point = process.env.USAGE_TEST_KILL;
 const die = () => process.kill(process.pid, 'SIGKILL');
 if (point) {
-  const rename = fs.renameSync, copy = fs.copyFileSync, rm = fs.rmSync;
+  const rename = fs.renameSync, copy = fs.copyFileSync, rm = fs.rmSync, access = fs.accessSync;
   fs.renameSync = (from, to) => {
     if (point === 'before-backup' && String(to) === join(site.dir, 'backup/usage')) die();
     const result = rename(from, to);
@@ -19,9 +19,16 @@ if (point) {
     if (point === 'after-copy' && String(from) === join(site.dir, 'backup/usage/usage.db')) die();
     return result;
   };
+  fs.accessSync = (path, mode) => {
+    const result = access(path, mode);
+    if (point === 'before-live-checkpoint' && String(path) === join(site.root, 'usage.db')) die();
+    return result;
+  };
   fs.rmSync = (path, options) => {
+    if (point === 'before-sidecars' && String(path) === join(site.root, 'usage.db-wal')) die();
     const result = rm(path, options);
-    if (point === 'after-sidecars' && String(path) === join(site.root, 'usage.db-shm')) die();
+    if (point === 'after-wal' && String(path) === join(site.root, 'usage.db-wal') ||
+        point === 'after-sidecars' && String(path) === join(site.root, 'usage.db-shm')) die();
     return result;
   };
   syncBuiltinESMExports();

@@ -25,7 +25,7 @@ import { createStorePort } from "../stores";
 import { parseLegacyPlacement, parsePlacement, readLocalArrival, object, text, readInstalledPlacement, recordStartupSpawn, errorDiagnostic, type Diagnostic } from "./journal";
 import { homedir } from "node:os";
 import { setImmediate as yieldTurn, setTimeout as delay } from "node:timers/promises";
-import { inspectIdLock, claimIdLock, bootIdChanged, localBootId, type IdLockObservation } from "@spider/herdr/sessions/id-lock";
+import { inspectIdLock, removeStaleIdLock, bootIdChanged, localBootId, type IdLockObservation } from "@spider/herdr/sessions/id-lock";
 import { createSessionLeases } from "@spider/herdr/sessions/lease";
 import { withProcessLock } from "@spider/herdr/sessions/registry";
 import { processStartIdentity } from "@spider/herdr/jobs/handoff";
@@ -67,7 +67,7 @@ type StopCheckDiagnostic = Diagnostic & StopTrace & { substep: string; at: numbe
 export interface LocalIO {
   inspect(sessionId: string): Promise<IdLockObservation | null>;
   probe(pid: number, readStartedAt?: boolean): Promise<{kind:"absent"}|{kind:"unknown"}|{kind:"live";startIdentity:string;pi:boolean;startedAt?:number}>;
-  claimFree(sessionId: string): Promise<void>;
+  removeStaleLock(sessionId: string): Promise<void>;
   cleanup?(sessionId: string, replacement: string, terminalPid: number): Promise<void>;
   tree(pid: number, stop?: StopTreeCheck): Promise<SessionProcessTree>;
   groupBlockers(groups: readonly number[]): Promise<readonly string[]>;
@@ -190,12 +190,7 @@ export function createLocalIO(options: RelocateAdapterOptions, shellInspection: 
       const stores = known?.stores ?? (row ? parseLocationStores(JSON.parse(row.stores_json)) : []);
       return [...await piWriters(checkout, known?.file ?? row?.file), ...await localWriterBlockers(id,checkout,stores,options)];
     },
-    async claimFree(id) {
-      const startIdentity = processStartIdentity(process.pid);
-      if (!startIdentity) throw new Error("Local process identity unavailable");
-      const held = await claimIdLock(lockRoot,id,{pid:process.pid,startIdentity},probeLocalProcess,{bootId:localBootId});
-      await held.release();
-    },
+    removeStaleLock: id => removeStaleIdLock(lockRoot, id, probeLocalProcess),
     async signal(pid, signal) { process.kill(pid,signal); },
     async shutdown(operation, timeoutMs = options.limits.controlMs) {
       try {
@@ -313,7 +308,9 @@ export function createLocalIO(options: RelocateAdapterOptions, shellInspection: 
 
 type StopRetryCommand = "relocate" | "set-home --force";
 function busy<T>(blockers: readonly string[], retry: StopRetryCommand = "relocate", scope: "session" | "checkout" = "session"): V0Result<T> {
-  const list = [...new Set(blockers)], shown = list.slice(0,12);
+  const unique = new Set(blockers);
+  const list = [...unique].filter(item => !item.endsWith(" (pi)") || !unique.has(`${item.slice(0,-1)}; this session)`));
+  const shown = list.slice(0,12);
   const more = list.length > shown.length ? `, and ${list.length-shown.length} more` : "";
   const note = scope === "checkout" ? " Close or /reload each listed pi." : "";
   return refusal("session-busy",`Local processes or jobs are still present: ${shown.join(", ")}${more}.${note}`,`Close these, then rerun ${retry}.`);
@@ -359,10 +356,11 @@ export async function stopLocalSession(sessionId: SessionId, moving: MovingHome 
     let observed = await io.inspect(sessionId);
     target = observed?.identity ?? null;
     substep = "probe-owner";
+    const holder = observed && await io.probe(observed.identity.pid);
     if (observed && (bootIdChanged(observed.bootId, await (io.bootId ? io.bootId() : localBootId())) ||
-        (await io.probe(observed.identity.pid)).kind === "absent")) {
+        holder?.kind === "absent" || holder?.kind === "live" && holder.startIdentity !== observed.identity.startIdentity)) {
       substep = "claim-stale";
-      await io.claimFree(sessionId);
+      await io.removeStaleLock(sessionId);
       substep = "inspect-lock";
       observed = await io.inspect(sessionId);
       target = observed?.identity ?? null;
@@ -517,15 +515,12 @@ export async function stopLocalSession(sessionId: SessionId, moving: MovingHome 
       }
       exiting = terminal;
     }
-    // An empty stop check must not publish ownership of the session ID:
-    // an incoming install may need to claim it while the home is moving.
-    // Use the existing claim/release only to clear a remaining record.
     substep = "inspect-lock";
     const residual = await io.inspect(sessionId);
     if (residual) {
       target = residual.identity;
       substep = "claim-stale";
-      await io.claimFree(sessionId);
+      await io.removeStaleLock(sessionId);
     }
     substep = "wait-terminal";
     for (;;) {
@@ -817,7 +812,7 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
           }
           return {owner:{kind:"live",pid:lock.identity.pid,terminal:terminal?.terminal ?? null}};
         }
-        await io.claimFree(id);
+        await io.removeStaleLock(id);
       }
       for (const terminal of live) {
         if (await terminalMayOwnSession(id, terminal, io)) return {owner:{kind:"unknown"}};

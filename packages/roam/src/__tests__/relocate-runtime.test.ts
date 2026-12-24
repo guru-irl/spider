@@ -64,7 +64,7 @@ function runtimeFixture(machine = box) {
  let now = 0;
  const journal = openJournal(join(db.root,"journal.db"));
  const run: RelocateAdapterOptions["git"]["run"] = async()=>{throw new Error("unexpected git");};
- const io: LocalIO = {inspect:async()=>lock,probe:async()=>probe,claimFree:async()=>{},bootId:async()=>"boot",signal:async pid=>{signalled.push(pid);},shutdown:async()=>({ delivered: false }),pause:async()=>{now+=10;},terminals:async()=>terminals,tree:async()=>({descendants:[],groups:[]}),groupBlockers:async()=>[],writerBlockers:async()=>[],launch:async (request,_before,_remaining,admit)=>{const spawn=async()=>{launches.push(request);return {terminal:"core:t"};};return admit ? admit(spawn) : spawn();}};
+ const io: LocalIO = {inspect:async()=>lock,probe:async()=>probe,removeStaleLock:async()=>{},bootId:async()=>"boot",signal:async pid=>{signalled.push(pid);},shutdown:async()=>({ delivered: false }),pause:async()=>{now+=10;},terminals:async()=>terminals,tree:async()=>({descendants:[],groups:[]}),groupBlockers:async()=>[],writerBlockers:async()=>[],launch:async (request,_before,_remaining,admit)=>{const spawn=async()=>{launches.push(request);return {terminal:"core:t"};};return admit ? admit(spawn) : spawn();}};
  const options: RelocateAdapterOptions = {root:db.root,globalDb:db.db,homes:{read:async()=>current,list:async()=>current?[current]:[],initialize:async()=>home,compareAndSwap:async()=>({kind:"conflict",home:current})},journal,config:{enabled:false,role:machine === hub ? "hub" : "box",machineId:machine,hubMachineId:hub,peers:[],discoveryRoots:[],coreUnit:"core",syncMs:10000,limits:{...DEFAULT_LIMITS,readyMs:30},intercom:disabledIntercom()},sync:{start(){},stop(){},sync:async()=>[],barriers:async()=>true},transport:{resolve:async p=>p,bootstrapProbe:async()=>{throw new Error("unused");},exec:async()=>{throw new Error("unexpected remote");},run:async()=>({terminal:"t"}),read:async()=>Buffer.alloc(0),write:async()=>{}},clock:{now:()=>now,later:(_ms,_fn)=>()=>{}},git:{run,journal,limits:DEFAULT_LIMITS,scratch:join(db.root,"git"),worktreeCommand:null},workspaceImport:{run,journal,limits:DEFAULT_LIMITS,scratch:join(db.root,"git"),worktreeCommand:null,resolveCommonRepository:async()=>null,lastExportedSnapshot:async()=>null,verifiedArtifactPath:async()=>null},limits:{...DEFAULT_LIMITS,readyMs:30}};
  return {options,io,home,placement,launches,signalled,setHome:(v:typeof current)=>current=v,setLock:(v:typeof lock)=>lock=v,setProbe:(v:typeof probe)=>probe=v,setTerminals:(v:typeof terminals)=>terminals=v};
 }
@@ -291,14 +291,14 @@ describe("v0 local runtime",()=>{
   const f=runtimeFixture(), local=createLocalRuntime(f.options,f.io);
   claimFixtureLock(f);
   f.setProbe({kind:"live",startIdentity:"reused",pi:false});
-  f.io.claimFree=async()=>{f.setLock(null);};
+  f.io.removeStaleLock=async()=>{f.setLock(null);};
   expect(await local.owner(id)).toEqual({kind:"free"});
  });
- it("reclaims a reused PID through the native ownership claim", async()=>{
+ it("clears a stale lock after PID reuse without claiming ownership", async()=>{
   const f=runtimeFixture(), native=createLocalIO(f.options);
   const boot=await localBootId(); expect(boot).not.toBe("");
   await claimIdLock(join(f.options.root,"herdr"),id,{pid:process.pid,startIdentity:"previous-process"},async()=>({kind:"absent"}),{bootId:async()=>boot});
-  f.io.inspect=native.inspect; f.io.probe=native.probe; f.io.claimFree=native.claimFree; f.io.bootId=async()=>boot;
+  f.io.inspect=native.inspect; f.io.probe=native.probe; f.io.removeStaleLock=native.removeStaleLock; f.io.bootId=async()=>boot;
   expect(await createLocalRuntime(f.options,f.io).owner(id)).toEqual({kind:"free"});
   expect(await native.inspect(id)).toBeNull();
  });
@@ -307,7 +307,7 @@ describe("v0 local runtime",()=>{
   const boot=await localBootId(); expect(boot).not.toBe("");
   const old=await claimIdLock(join(f.options.root,"herdr"),id,{pid:process.pid,startIdentity:"previous-process"},async()=>({kind:"absent"}),{bootId:async()=>boot});
   await old.prepareHandoff("pending-operation");
-  f.io.inspect=native.inspect; f.io.probe=native.probe; f.io.claimFree=native.claimFree; f.io.bootId=async()=>boot;
+  f.io.inspect=native.inspect; f.io.probe=native.probe; f.io.removeStaleLock=native.removeStaleLock; f.io.bootId=async()=>boot;
   expect(await createLocalRuntime(f.options,f.io).owner(id)).toEqual({kind:"unknown"});
   expect((await native.inspect(id))?.pendingOperationId).toBe("pending-operation");
  });
@@ -835,17 +835,25 @@ describe("v0 local runtime",()=>{
    await otherLock?.release();
   }
  });
- it("does not report a session stopped while its subagent run is active", async () => {
-  const f = runtimeFixture(), {moving, file} = localCheckout(f);
+ it("blocks departure and launch while the ordinary store has a live subagent run", async () => {
+  const f = runtimeFixture(), {moving, file, placement} = localCheckout(f);
   const runs = createReplica("worktree", box); fixtures.push(runs);
   f.options.globalDb.prepare("INSERT INTO roam_workspace_maps (repo_key,workspace_id,path) VALUES ('fixture-repo','fixture-workspace',?)").run(f.options.root);
   writeLocal(f.options.globalDb, "mapping-redirect", runs.storeKey, runs.db.raw.name);
   recordLocation(f.options.globalDb, {sessionId: id, stores: ["global", runs.storeKey], home: moving, file, cwd: f.options.root});
-  vi.spyOn(localProcesses,"locklessPiInCheckout").mockResolvedValue([]);
+  const scan = vi.spyOn(localProcesses,"locklessPiInCheckout").mockResolvedValue([]);
   vi.spyOn(handoff,"processStartIdentity").mockImplementation(pid => pid === 4242 ? "run-birth" : null);
   runs.db.prepare("INSERT INTO runs (id,session_id,agent,status,pid,pid_start_time) VALUES ('run-a',?,'worker','running',4242,'run-birth')").run(id);
   const local = createLocalRuntime(f.options);
-  expect(await local.stop(id, moving)).toMatchObject({ok: false, refusal: {code: "session-busy", message: expect.stringContaining("PID 4242 (pi)"), nextStep: "Close these, then rerun relocate."}});
+  const busy = {ok: false, refusal: {code: "session-busy", message: expect.stringContaining("PID 4242 (pi; this session)"), nextStep: "Close these, then rerun relocate."}};
+  expect(await local.stop(id, moving)).toMatchObject(busy);
+  f.options.homes.read = async () => f.home;
+  expect(await local.start(f.home, {...placement, stores: ["global", runs.storeKey]})).toMatchObject(busy);
+  scan.mockResolvedValueOnce(["PID 4242 (pi)"]);
+  const overlapping = await local.start(f.home, {...placement, stores: ["global", runs.storeKey]});
+  expect(overlapping).toMatchObject(busy);
+  if (!overlapping.ok) expect(overlapping.refusal.message.match(/PID 4242\b/g)).toHaveLength(1);
+  f.options.homes.read = async () => moving;
   runs.db.prepare("UPDATE runs SET status='done' WHERE id='run-a'").run();
   expect(await local.stop(id, moving)).toEqual({ok: true, value: undefined});
  });

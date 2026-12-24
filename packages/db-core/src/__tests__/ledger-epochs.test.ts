@@ -22,6 +22,7 @@ import { readScopedStoreIdentity } from "../roam/scoped-prefix";
 import { readScopedReceipt } from "../roam/scoped-receipts";
 import type { ScopedIntent } from "../roam/scoped-types";
 import type { RecordChange, ReplicationHome } from "../roam/types";
+import { replica } from "./roam-apply-fixture";
 
 const probe = vi.hoisted(() => vi.fn(() => { throw new Error("Unexpected Git discovery"); }));
 vi.mock("node:child_process", () => ({ execFileSync: probe }));
@@ -216,6 +217,54 @@ it("does not let the former peer send unseen history to the hub", async () => {
   expect(() => applyBatch(target, page, { ...at(settled), hubMachine: destination })).toThrow(/Ledger/);
   expect(target.prepare("SELECT * FROM roam_cursors").all()).toEqual([]);
 });
+
+it.each(["stayed", "left", "returned", "missing transition", "stopped epoch"] as const)(
+  "checks the hub's home history for unseen Ledger work: %s", async scenario => {
+    const { target, pull, rows } = capture();
+    const page = scenario === "stopped epoch" ? await pageOf(rows.map(row => ({ ...row, writerEpoch: 8 }))) : await pull();
+    const { db: global } = replica("global", destination);
+    global.exec("UPDATE roam_meta SET capture_enabled=1");
+    const save = global.prepare(`INSERT INTO session_homes (session_id,machine_id,epoch,move_id,updated_at,state,destination)
+      VALUES (?,?,?,?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET machine_id=excluded.machine_id, epoch=excluded.epoch,
+      move_id=excluded.move_id, updated_at=excluded.updated_at, state=excluded.state, destination=excluded.destination`);
+    const write = (epoch: number, state: string, owner: string, move: string | null, towards: string | null = null) =>
+      save.run(session, owner, epoch, move, epoch, state, towards);
+    write(1, "running", destination, null);
+    write(2, "moving", destination, moveId, machine);
+    write(3, "running", machine, moveId);
+    write(4, "stopped", machine, moveId);
+    write(5, "running", machine, moveId);
+    write(6, "stopped", machine, moveId);
+    write(7, "running", machine, moveId);
+    let owner = machine, lastMove = moveId;
+    if (scenario === "left" || scenario === "returned") {
+      lastMove = `v0-${receiverStream}`;
+      write(8, "moving", machine, lastMove, destination);
+      write(9, "running", destination, lastMove);
+      owner = destination;
+    } else {
+      write(8, "stopped", machine, moveId);
+      write(9, "running", machine, moveId);
+    }
+    if (scenario === "returned") {
+      lastMove = "v0-00000000-0000-4000-8000-000000000005";
+      write(10, "moving", destination, lastMove, machine);
+      owner = machine;
+    } else write(10, "stopped", owner, lastMove);
+    write(11, "running", owner, lastMove);
+    if (scenario === "missing transition")
+      global.prepare("DELETE FROM roam_changes WHERE entity='session_homes' AND json_extract(body_json,'$.epoch')=8").run();
+    const current = { ...home, machineId: owner, epoch: 11, moveId: lastMove, state: "running", destination: null, updatedAt: 11 };
+    const settings = { ...at(current), hubMachine: destination, homeHistoryDb: () => global };
+    if (scenario === "stayed") {
+      expect(applyBatch(target, page, settings).through).toBe(2);
+      expect(target.prepare("SELECT revision FROM ledger_owners").pluck().get()).toBe(2);
+    } else {
+      expect(() => applyBatch(target, page, settings)).toThrow(/Ledger|history/);
+      expect(target.prepare("SELECT * FROM roam_cursors").all()).toEqual([]);
+      expect(target.prepare("SELECT * FROM ledger_owners").all()).toEqual([]);
+    }
+  });
 
 it("receipts an exact peer replay already imported before the move settled", async () => {
   const { target, rows, pull } = capture();

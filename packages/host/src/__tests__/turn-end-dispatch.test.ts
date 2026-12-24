@@ -24,7 +24,7 @@ it("runs subscribers in registration order with the original event and context",
   f.shared.on("turn_end", () => { seen.push("compaction"); return result as never; });
   f.shared.on("turn_end", () => { seen.push("last"); });
   expect(f.handlers).toHaveLength(1);
-  expect(await f.handlers[0]!(f.event, f.ctx)).toBe(result);
+  expect(await f.handlers[0]!(f.event, f.ctx)).toEqual(result);
   expect(seen).toEqual(["first", "compaction", "last"]);
 });
 
@@ -47,7 +47,7 @@ it("keeps the result and shows the first subscriber error", async () => {
   f.shared.on("turn_end", () => { seen.push("first"); throw Error("broken"); });
   f.shared.on("turn_end", () => { seen.push("compaction"); return result as never; });
   f.shared.on("turn_end", () => { seen.push("last"); });
-  expect(await f.handlers[0]!(f.event, f.ctx)).toBe(result);
+  expect(await f.handlers[0]!(f.event, f.ctx)).toEqual(result);
   expect(seen).toEqual(["first", "compaction", "last"]);
   expect(f.notify).toHaveBeenCalledWith("Spider turn_end: broken", "error");
 });
@@ -60,7 +60,7 @@ it("keeps a compaction result when a later subscriber or notification fails", as
   try {
     f.shared.on("turn_end", () => result);
     f.shared.on("turn_end", () => { throw Error("late failure"); });
-    expect(await f.handlers[0]!(f.event, f.ctx)).toBe(result);
+    expect(await f.handlers[0]!(f.event, f.ctx)).toEqual(result);
     expect(f.notify).toHaveBeenCalledWith("Spider turn_end: late failure", "error");
     expect(stderr).toHaveBeenCalledWith("Spider turn_end: late failure\n");
   } finally { stderr.mockRestore(); }
@@ -100,7 +100,15 @@ it("writes a headless error when a result must be kept", async () => {
     f.shared.on("turn_end", () => { throw "broken"; });
     const result = { entries: [] };
     f.shared.on("turn_end", () => result);
-    expect(await f.handlers[0]!(f.event, f.ctx)).toBe(result);
+    expect(await f.handlers[0]!(f.event, f.ctx)).toEqual(result);
     expect(stderr).toHaveBeenCalledWith("Spider turn_end: broken\n");
   } finally { stderr.mockRestore(); }
+});
+
+it("combines results the way Pi does for separate handlers", async () => {
+  const f = fixture();
+  f.shared.on("turn_end", event => ({ entries: [...event.entries, "first"] }) as never);
+  f.shared.on("turn_end", event => ({ entries: [...event.entries, "second"] }) as never);
+  f.shared.on("turn_end", () => ({ continue: true }));
+  expect(await f.handlers[0]!(f.event, f.ctx)).toEqual({ entries: ["first", "second"], continue: true });
 });

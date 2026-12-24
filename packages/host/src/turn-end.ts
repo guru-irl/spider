@@ -11,10 +11,14 @@ export function shareTurnEnd<T extends ExtensionAPI>(pi: T): T {
       if (name !== "turn_end") return Reflect.apply(target.on, target, [name, handler]);
       const item = { handler }; handlers.push(item);
       stop ??= target.on("turn_end", async (event, ctx) => {
-        let result: TurnEndEventResult | void = undefined;
+        let result: TurnEndEventResult | undefined;
         let failure: { error: unknown } | undefined;
         for (const { handler } of [...handlers]) {
-          try { const next = await handler(event, ctx); if (next !== undefined) result = next; }
+          try {
+            // Like Pi: each handler sees what earlier ones returned, and later fields win.
+            const next = await handler(result ? { ...event, ...result } : event, ctx);
+            if (next) result = { ...result, ...next };
+          }
           catch (error) { failure ??= { error }; }
         }
         if (failure) {

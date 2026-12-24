@@ -470,7 +470,6 @@ export function registerAutoReload(
     pendingBash.push(pending); movePendingBash.push(pending);
     (reloadHost[bashProbeKey] ??= new WeakMap()).set(manager, bashMayRun);
   });
-  pi.on("turn_end", activity);
   pi.on("agent_start", activity);
   pi.on("agent_end", activity);
   pi.on("input", activity);

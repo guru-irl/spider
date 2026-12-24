@@ -109,6 +109,7 @@ import { homedir } from "node:os";
 import { spawn, spawnSync } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
 import { pathToFileURL } from "node:url";
+import { gunzipSync } from "node:zlib";
 
 type Request = Record<string, any>;
 const requestFile = process.argv[1] ?? null;
@@ -974,7 +975,8 @@ async function run(): Promise<unknown> {
       mkdirSync(temporary, { mode: 0o700 });
       // npm writes this file last, so an interrupted install does not have it.
       if (exists(join(installPrefix, "node_modules", ".package-lock.json"))) {
-        const unpacked = spawnSync("tar", ["-xzf", archive, "-C", temporary], { env, stdio: "ignore", timeout });
+        const unpacked = spawnSync("tar", ["-xf", "-", "-C", temporary],
+          { env, input: gunzipSync(bytes), stdio: ["pipe", "ignore", "ignore"], timeout });
         if (unpacked.status !== 0) bad("release-install-failed");
         if (!sameShipped(join(temporary, "package"), release)) bad("release-differs");
       } else {

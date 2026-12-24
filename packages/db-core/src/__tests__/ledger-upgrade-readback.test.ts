@@ -3,6 +3,7 @@ import { expect, it, vi } from "vitest";
 import type { Db } from "../db";
 import { acknowledgeStore, describeSeed, verifySeedHistory } from "../roam/upgrade-readback";
 import { applyBatch, applyBulkBatch } from "../roam/apply";
+import { LEDGER_ENTITIES } from "../roam/ledger-descriptors";
 import type { Change, LedgerChange } from "../roam/types";
 import { readScopedStoreIdentity } from "../roam/scoped-prefix";
 import type { Completion, HomeCut, Sha, StoreAck } from "../roam/upgrade-contracts";
@@ -262,6 +263,24 @@ it("reports invalid winners in version row order", async () => {
     INSERT INTO roam_versions
     SELECT entity,'extra-owner',change_id,hlc_ms,hlc_count,origin_machine,origin_stream,2
     FROM roam_versions WHERE entity='ledger_owners';`);
+  expect(acknowledgeStore(destination.db, [result], identity).entries).toEqual([
+    { root: "root", result: result.result, kind: "held", reason: "Unproved Ledger winning envelope" },
+  ]);
+});
+
+it.each(LEDGER_ENTITIES)("holds a %s winner that points at another kind of change", async entity => {
+  const home = fixture();
+  const changes = addWork(home);
+  const result = completion(home, changes);
+  const destination = receiver();
+  await install(destination, home, changes);
+  const identity = pin(destination, result);
+  destination.db.exec(`INSERT INTO roam_changes(change_id,entity,row_key,op,hlc_ms,hlc_count,origin_machine,origin_stream,
+      writer_session,writer_epoch,schema_version,body_json)
+    SELECT 'other','run_events','extra','put',0,0,origin_machine,origin_stream,'root',1,15,'{}'
+    FROM roam_changes WHERE entity='ledger_work'`);
+  destination.db.prepare(`INSERT INTO roam_versions
+    SELECT ?,row_key,change_id,hlc_ms,hlc_count,origin_machine,origin_stream,0 FROM roam_changes WHERE change_id='other'`).run(entity);
   expect(acknowledgeStore(destination.db, [result], identity).entries).toEqual([
     { root: "root", result: result.result, kind: "held", reason: "Unproved Ledger winning envelope" },
   ]);

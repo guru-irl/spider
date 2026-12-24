@@ -73,7 +73,7 @@ function parseSupervisorCorePin(value: unknown): SupervisorCorePin {
   for (const field of [pin.binary, pin.socket, pin.stateHome, pin.configHome]) {
     if (typeof field !== "string" || field.length > 4096 || !enrollPath.isAbsolute(field) || enrollPath.resolve(field) !== field || /[\u0000-\u001f\u007f]/.test(field)) return supervisorPinError("core-pin-invalid");
   }
-  if (typeof pin.coreId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$/.test(pin.coreId) || typeof pin.sessionNamespace !== "string" ||
+  if (typeof pin.coreId !== "string" || !pin.coreId || pin.coreId.length > 4096 || /[\u0000-\u001f\u007f]/.test(pin.coreId) || typeof pin.sessionNamespace !== "string" ||
       !/^[A-Za-z0-9_.-]{1,128}$/.test(pin.sessionNamespace) || [".", ".."].includes(pin.sessionNamespace)) return supervisorPinError("core-pin-invalid");
   return { binary: pin.binary, coreId: pin.coreId, socket: pin.socket, sessionNamespace: pin.sessionNamespace, stateHome: pin.stateHome, configHome: pin.configHome };
 }

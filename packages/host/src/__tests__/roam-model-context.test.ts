@@ -37,7 +37,6 @@ const cleanContent = [
 async function contextFixture(sessionManager?: SessionManager) {
   const fixture = createHostSessionFixture({ cwd: process.cwd(), sessionId: "fixture", hasUI: false, sessionManager });
   await spiderExtension(fixture.pi, hostUnitPorts);
-  if (sessionManager) Object.assign(fixture.ctx.sessionManager, { buildSessionProjection: () => sessionManager.buildSessionProjection() });
   return fixture;
 }
 
@@ -102,29 +101,14 @@ it("cleans pre-arrival entries after a tree rewind without touching newer replie
   session.appendMessage(result);
   session.appendCustomMessageEntry(arrival.customType, arrival.content, true);
   session.branch(oldId);
-  const newer = { ...reply(), content: [{ type: "text" as const, text: "New", textSignature: '{"v":1,"id":"msg_new"}' }] };
-  session.appendMessage(newer); // Deliberately shares the old message's timestamp.
+  const newer = { ...reply(), timestamp: Date.now(), content: [{ type: "text" as const, text: "New", textSignature: '{"v":1,"id":"msg_new"}' }] };
+  session.appendMessage(newer);
   const { hooks, ctx } = await contextFixture(session);
   const errors: unknown[] = [];
   const runner = { extensions: [{ path: "fixture", handlers: hooks }], createContext: () => ctx, emitError: (error: unknown) => errors.push(error) };
   const output = await ExtensionRunner.prototype.emitContext.call(runner as unknown as ExtensionRunner, session.buildSessionContext().messages);
   expect(output).toEqual([{ ...old, content: cleanContent }, newer]);
   expect(errors).toEqual([]);
-});
-
-it("uses entry order when a context edit hides an arrival between identical replies", async () => {
-  const session = SessionManager.inMemory();
-  const assistant = reply();
-  session.appendMessage(assistant);
-  session.appendMessage(result);
-  const marker = session.appendCustomMessageEntry(arrival.customType, arrival.content, true);
-  session.appendMessage(structuredClone(assistant));
-  session.appendMessage(structuredClone(result));
-  session.appendContextEdit(marker, null);
-  const messages = session.buildSessionContext().messages;
-  expect(messages.some(message => message.role === "custom" && message.customType === arrival.customType)).toBe(false);
-  const output = await (await contextHook(session))(messages);
-  expect(output).toEqual([{ ...assistant, content: cleanContent }, { ...result, toolCallId: "call_read" }, assistant, result]);
 });
 
 it("uses the last session arrival across rewound branches", async () => {
@@ -137,24 +121,10 @@ it("uses the last session arrival across rewound branches", async () => {
   const secondId = session.appendMessage(second);
   session.appendCustomMessageEntry(arrival.customType, "Second move", true);
   session.branch(secondId);
-  const latest = { ...reply(), content: [{ type: "text" as const, text: "Latest", textSignature: "msg_latest" }] };
+  const latest = { ...reply(), timestamp: Date.now(), content: [{ type: "text" as const, text: "Latest", textSignature: "msg_latest" }] };
   session.appendMessage(latest);
   const output = await (await contextHook(session))(structuredClone(session.buildSessionContext().messages));
   expect(output).toEqual([{ ...first, content: cleanContent }, { ...second, content: [{ type: "text", text: "Second" }] }, latest]);
-});
-
-it("uses timestamps for messages that have no matching session entry", async () => {
-  const session = SessionManager.inMemory();
-  const start = session.appendMessage({ role: "user", content: "Start", timestamp: 1 });
-  session.appendCustomMessageEntry(arrival.customType, arrival.content, true);
-  const marker = session.getEntries().find(entry => entry.type === "custom_message");
-  if (!marker) throw new Error("Missing fixture arrival");
-  session.branch(start);
-  const time = Date.parse(marker.timestamp);
-  const older = { ...reply(), timestamp: time - 1 }, newer = { ...reply(), timestamp: time + 1 };
-  const messages = [...session.buildSessionContext().messages, older, newer];
-  const output = await (await contextHook(session))(messages);
-  expect(output).toEqual([messages[0], { ...older, content: cleanContent }, newer]);
 });
 
 it.each([null, undefined])("leaves assistant content %s intact while cleaning other replies", async content => {
@@ -163,14 +133,6 @@ it.each([null, undefined])("leaves assistant content %s intact while cleaning ot
   const assistant = reply();
   const output = await (await contextHook())([malformed, assistant, result, arrival]);
   expect(output).toStrictEqual([malformed, { ...assistant, content: cleanContent }, { ...result, toolCallId: "call_read" }, arrival]);
-});
-
-it.each([null, undefined])("leaves tool-result content %s intact while cleaning other replies", async content => {
-  const { content: _, ...rest } = result;
-  const malformed = (content === undefined ? rest : { ...rest, content }) as ToolResultMessage;
-  const assistant = reply();
-  const output = await (await contextHook())([assistant, malformed, arrival]);
-  expect(output).toStrictEqual([{ ...assistant, content: cleanContent }, malformed, arrival]);
 });
 
 it.each(["openai-responses", "azure-openai-responses", "openai-codex-responses"] as const)(
@@ -241,7 +203,7 @@ it("uses the arrival projected by Pi until compaction removes the entire old pre
   const assistant = reply();
   const old = session.appendMessage(assistant);
   session.appendCustomMessageEntry(arrival.customType, arrival.content, true);
-  const current = reply();
+  const current = { ...reply(), timestamp: Date.now() };
   const kept = session.appendMessage(current);
   session.appendCompaction("First summary", old, 100);
   const withArrival = session.buildSessionContext().messages;

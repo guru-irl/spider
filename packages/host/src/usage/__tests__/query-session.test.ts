@@ -4,7 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { DashboardQueryError, type ApiEnvelope, type DashboardQueryContext, type DashboardReader } from "../dashboard-contract.js";
 import { RESPONSE_CAPS_V4, type SessionData } from "../dashboard-v4-contract.js";
 import { openDashboardReader } from "../dashboard-reader.js";
-import { calibrationFallback } from "../calibration.js";
+import { withChargeFactor } from "./fixtures/query-correction.js";
 import type { CallRow, RunMeta, SessionMeta } from "../ledger.js";
 import { querySession as querySessionRange, sessionPeriod, sessionRoute } from "../query-session.js";
 import { sumValues, UNATTRIBUTED_SESSION_ID } from "../query-redesign-shared.js";
@@ -122,7 +122,7 @@ it("isolated threshold fixture returns only 5 minutes plus 1 ms and 30 minutes p
 
 it("next canonical own-call cache write uses its total's daily correction, without clipping the last day", () => {
   seed([call("a", S + D - 400000, 10), call("b", S + D + 1, 20), call("c", S + D + 400002, 30)]);
-  ctx.calibration.atMany = ends => ends.map(end => ({ ...calibrationFallback(), status: "calibrated", factor: end < S + D ? 0.5 : end < S + 2 * D ? 0.25 : 1, windowEnd: end }));
+  ctx = withChargeFactor(ctx, end => end < S + D ? 0.5 : end < S + 2 * D ? 0.25 : 1);
   const data = querySession(ctx, H, "UTC");
   expect(data.total.credits).toBe(17.5);
   expect(sumValues(data.ownCallBins.map(b => b.value)).credits).toBe(17.5);
@@ -291,6 +291,14 @@ it("dictionary-only child ownership is resolved in bounded batches rather than p
   const evidence = executed.filter(row => row.sql.includes("SELECT value AS id,EXISTS"));
   expect(evidence.length).toBeLessThanOrEqual(3);
   for (const row of evidence) expect(JSON.parse(row.bindings[0] as string).length).toBeLessThanOrEqual(200);
+});
+
+it("recording a call looks up history by entry rather than walking its whole session", () => {
+  // Explain the installed trigger body with the new row supplied as bindings.
+  const { sql } = f.db.prepare("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='history_calls_INSERT'").get() as { sql: string };
+  const body = sql.slice(sql.indexOf("BEGIN") + 5, sql.lastIndexOf("END")).replaceAll("NEW.", "@");
+  const plan = f.db.prepare(`EXPLAIN QUERY PLAN ${body}`).all({ id: "next", session_id: H, entry_id: "entry" }) as { detail: string }[];
+  expect(plan.map(row => row.detail)).toContainEqual(expect.stringMatching(/SEARCH calls .*\(session_id=\? AND entry_id=\?\)/));
 });
 
 it("six month payload bins 50000 own calls and compactly returns 10000+ gaps and 300 runs under the cap", async () => {

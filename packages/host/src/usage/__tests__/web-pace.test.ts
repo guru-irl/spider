@@ -65,6 +65,33 @@ describe("month pace", () => {
     const s = setup({ period: { start: Date.UTC(2026, 9, 15), end: Date.UTC(2026, 10, 15) } });
     expect(s.byClass("pace-month-label").textContent).toBe("to 14 NOV"); disposePace(s.root);
   });
+  it("dates a balance and marks an old balance on the bar and in its details", () => {
+    const at = Date.UTC(2030, 3, 14, 12);
+    const s = setup({ counterRead: { at, old: true }, allowanceRead: { at, old: true } });
+    expect(s.byClass("pace-used").textContent).toContain("old");
+    expect(s.trigger.getAttribute("aria-label")).toContain("old");
+    expect(s.popover.textContent).toContain("Balance read");
+    expect(s.popover.textContent).toContain("14 APR 12:00 (old)");
+    expect(s.popover.textContent).not.toContain("Allowance read");
+    disposePace(s.root);
+  });
+  it("separately dates an allowance from an older reading", () => {
+    const s = setup({ counterRead: { at: Date.UTC(2030, 3, 15), old: false },
+      allowanceRead: { at: Date.UTC(2030, 3, 14, 12), old: true } });
+    expect(s.byClass("pace-used").textContent).not.toContain("old");
+    expect(s.popover.textContent).toContain("Balance read");
+    expect(s.popover.textContent).toContain("Allowance read");
+    expect(s.popover.textContent).toContain("14 APR 12:00 (old)");
+    disposePace(s.root);
+  });
+  it("formats the balance time in the selected time zone", () => {
+    const doc = new PlainDocument();
+    const pace = { ...overviewFixture().pace, counterRead: { at: Date.UTC(2030, 3, 14, 12), old: false } };
+    const root = renderPace(doc.asDocument(), pace, now, false, true, false, "America/Los_Angeles");
+    expect(root.textContent).toContain("14 APR 05:00");
+    expect(root.textContent).not.toContain("14 APR 12:00");
+    disposePace(root);
+  });
   it("keeps unavailable used honest rather than showing zero", () => {
     const s = setup({ used: null, projected: null, scale: null, counterAvailable: false });
     expect(s.byClass("pace-used").textContent).toBe("unavailable"); expect(s.popover.textContent).toContain("unavailable"); disposePace(s.root);

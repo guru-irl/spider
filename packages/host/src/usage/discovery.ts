@@ -13,6 +13,8 @@ export type UsageRoots = { registryDb: string; sessionsDir: string; ledgerFile: 
 /** Registry metadata can be absent in legacy databases. */
 export type SourceInfo = Omit<ParserSource, "run"> & {
   run: RunMeta | null;
+  /** Only explicit, matching source metadata, never the legacy routing default. */
+  localRunOrigin?: string;
   roaming?: { localMachine: string; originMachine: string | null };
 };
 export type RunState = { dbPath: string; id: string; status: string | null; childMode: string | null };
@@ -63,7 +65,7 @@ export async function discoverUsageSources(roots: UsageRoots, dependencies: Disc
   const runDbs: string[] = [];
   const runDbIdentities: Record<string, string> = {};
   async function canonical(path: string): Promise<string> { try { return await realpath(path); } catch { return resolve(path); } }
-  async function add(path: string, project: string | null, repo: string | null, run: RunMeta | null, roaming?: SourceInfo["roaming"]) {
+  async function add(path: string, project: string | null, repo: string | null, run: RunMeta | null, roaming?: SourceInfo["roaming"], localRunOrigin?: string) {
     const key = await canonical(path);
     try {
       const info = await stat(key);
@@ -72,7 +74,7 @@ export async function discoverUsageSources(roots: UsageRoots, dependencies: Disc
     }
     catch (error) { errors.push({ path: key, code: code(error) === "ENOENT" ? "missing-source" : code(error) }); return false; }
     // Native run ownership is more specific than an incidental parent listing.
-    if (!sources.has(key) || run && !sources.get(key)!.run) sources.set(key, { path: key, project, repo, run, ...(roaming ? { roaming } : {}) });
+    if (!sources.has(key) || run && !sources.get(key)!.run) sources.set(key, { path: key, project, repo, run, ...(roaming ? { roaming } : {}), ...(localRunOrigin ? { localRunOrigin } : {}) });
     return true;
   }
   const sessions = await canonical(roots.sessionsDir);
@@ -203,6 +205,7 @@ export async function discoverUsageSources(roots: UsageRoots, dependencies: Disc
         for (const r of [...sameRepo, ...uniqueRoots.values()]) {
           if (!rootsToCheck.has(r.scratch)) rootsToCheck.set(r.scratch, r);
         }
+        const localRunOrigin = localMachine && originMachine === localMachine ? localMachine : undefined;
         const roaming = run.sessionId && participants.has(run.sessionId)
           ? { localMachine: localMachine ?? "", originMachine: originMachine || localMachine } : undefined;
         const checkedPaths: string[] = [];
@@ -220,7 +223,7 @@ export async function discoverUsageSources(roots: UsageRoots, dependencies: Disc
           rememberPath(path);
           if (!scratchIndex.get(scratch)?.has(id)) continue;
           const errorStart = errors.length;
-          if (await add(path, candidate.project, candidate.repo, run, roaming)) { found = true; break; }
+          if (await add(path, candidate.project, candidate.repo, run, roaming, localRunOrigin)) { found = true; break; }
           // Keep actionable IO errors, but emit a single missing-source diagnostic below.
           const attempted = errors.splice(errorStart);
           errors.push(...attempted.filter(e => e.code !== "missing-source"));
@@ -236,7 +239,7 @@ export async function discoverUsageSources(roots: UsageRoots, dependencies: Disc
               let matches = false;
               try { matches = (await sessionHeader(handle))?.sessionId === id; }
               finally { await handle.close(); }
-              if (matches && await add(forkPath, candidate.project, candidate.repo, run, roaming)) { found = true; break; }
+              if (matches && await add(forkPath, candidate.project, candidate.repo, run, roaming, localRunOrigin)) { found = true; break; }
             }
           } catch (error) { if (code(error) !== "ENOENT") errors.push({ path: directory, code: code(error) }); }
           if (found) break;

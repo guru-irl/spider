@@ -51,6 +51,8 @@ export interface SyncPorts {
   onPeerSync?(peer: Peer, results: readonly Outcome<ApplyReceipt>[]): void | Promise<void>;
   /** Hub-local work runs once per periodic or manual cycle, even if there are no peers. */
   onHubCycle?(): Promise<void>;
+  /** Reads from other machines. Its own slot, so a slow machine never delays onHubCycle. */
+  onHubPull?(active: () => boolean): Promise<void>;
   /** Return true after making progress when another conversation page is due. */
   onBackgroundFeed?(peer: Peer): Promise<boolean>;
 }
@@ -199,7 +201,8 @@ export function createSync(ports: SyncPorts): SyncAdapter {
   const feedTimers = new Map<string, () => void>();
   const feedWork = new Map<string, Promise<void>>();
   const feedSlots = { active: 0, capacity: 1 };
-  let hubWork: Promise<void> | undefined;
+  const hubWork = new Map<"onHubCycle" | "onHubPull", Promise<void>>();
+  let hubEpoch = 0;
   let cancelHubCycle: (() => void) | undefined;
   const requested = new Set<string>();
   const backgroundSlots = { active: 0, capacity: config.limits.peerConcurrency };
@@ -902,13 +905,18 @@ export function createSync(ports: SyncPorts): SyncAdapter {
     }));
   }
   function queueHubCycle(): void {
-    const work = ports.onHubCycle;
-    if (!work || hubWork || !config.enabled || config.role !== "hub") return;
-    hubWork = Promise.resolve().then(work).catch(() => { /* Index work is not store sync. */ })
-      .finally(() => { hubWork = undefined; });
+    if (!config.enabled || config.role !== "hub") return;
+    const epoch = hubEpoch;
+    for (const slot of ["onHubCycle", "onHubPull"] as const) {
+      const work = ports[slot];
+      if (!work || hubWork.has(slot)) continue;
+      hubWork.set(slot, Promise.resolve().then(() => work(() => running && epoch === hubEpoch))
+        .catch(() => { /* Hub background work is not store sync. */ })
+        .finally(() => { hubWork.delete(slot); }));
+    }
   }
   function scheduleHubCycle(ms: number): void {
-    if (!ports.onHubCycle || cancelHubCycle) return;
+    if (!(ports.onHubCycle || ports.onHubPull) || cancelHubCycle) return;
     cancelHubCycle = clock.later(ms, () => {
       cancelHubCycle = undefined;
       if (!running || !config.enabled) return;
@@ -1183,13 +1191,14 @@ export function createSync(ports: SyncPorts): SyncAdapter {
     },
     stop() {
       running = false;
+      hubEpoch++;
       for (const queue of [timers, feedTimers]) { for (const cancel of queue.values()) cancel(); queue.clear(); }
       cancelHubCycle?.(); cancelHubCycle = undefined;
       requested.clear();
     },
     async drain() {
-      while (inFlight.size || scopedInFlight.size || feedWork.size || hubWork)
-        await Promise.allSettled([...inFlight.values(), ...scopedInFlight, ...feedWork.values(), hubWork]);
+      while (inFlight.size || scopedInFlight.size || feedWork.size || hubWork.size)
+        await Promise.allSettled([...inFlight.values(), ...scopedInFlight, ...feedWork.values(), ...hubWork.values()]);
     },
     async syncBackground(machine, reportTiming) {
       queueHubCycle();

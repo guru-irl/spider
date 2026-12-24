@@ -30,9 +30,9 @@ test("replacement billing-range oracle kills index and widened-bound mutants", (
   closers.push(() => reader.close());
   const request = planRequests(seed.periods[0]!, seed.sessionId, seed.runId).find(r => r.name === "overview")!;
   const captured = reader.snapshot(ctx => captureQueries(ctx, () => executePlanRequest(ctx, request)));
-  const query = captured.queries.find(q => !q.calibration && /calls c INDEXED BY calls_period_read/.test(q.sql) && /c.ts>=\?/.test(q.sql))!;
+  const query = captured.queries.find(q => !q.calibration && /calls c INDEXED BY calls_period_read/.test(q.sql) && /c\.ts>=p\.start/.test(q.sql))!;
   expect(query).toBeDefined();
-  for (const sql of [query.sql.replace("INDEXED BY calls_period_read", "NOT INDEXED"), query.sql.replace("c.ts>=?", "(c.ts>=? OR 1)")]) {
+  for (const sql of [query.sql.replace("INDEXED BY calls_period_read", "NOT INDEXED"), query.sql.replace("c.ts>=p.start", "(c.ts>=p.start OR 1)")]) {
     expect(sql).not.toBe(query.sql);
     const mutant = { ...query, sql };
     const queries = captured.queries.map(q => q === query ? mutant : q);

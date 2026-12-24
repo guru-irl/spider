@@ -122,6 +122,8 @@ it.each([2, 3])("replacement selects canonical rows on unmigrated v%s", version 
 });
 it.each(["published", "calibrated", "back-applied"])("replacement keeps %s credit precision in all slices", basis => {
   migrateUsageLedger(db); insert("a");
+  db.exec(`INSERT INTO counter_snapshots(ts,account_login,credits_used,reset_date,raw)
+    VALUES(999,'fixture-account',1,'1970-02-01','{}')`);
   const reader = openDashboardReader(file, { instanceId: "rounding", serverBuild: "fixture", now: () => 1000, calibrationMode: () => "auto" })!;
   try {
     reader.snapshot(ctx => {

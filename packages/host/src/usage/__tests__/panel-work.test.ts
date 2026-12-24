@@ -10,12 +10,13 @@ import { bootUsageWorker, type UsageWorkerDependencies } from '../worker-entry.j
 import { UsageRuntime, type UsageWorker } from '../runtime.js';
 import { createPanelUsageReader } from '../panel-usage.js';
 import { openUsageLedger, type UsageLedger } from '../ledger.js';
-import { USAGE_MIGRATIONS } from '../migrate.js';
-import { USAGE_LEASE_SCHEMA } from '../schema.js';
+import { USAGE_MIGRATIONS, upgradeUsage } from '../migrate.js';
+import { USAGE_LEASE_SCHEMA, USAGE_SCHEMA_VERSION } from '../schema.js';
 import { acquireUsageLease, type Lease } from '../lease.js';
 import type { UsageWorkerCommand, UsageWorkerEvent } from '../protocol.js';
 import { createDashboardFixture, dashboardBatch, dashboardCall, DASHBOARD_DAY as DAY, DASHBOARD_MONTH as START, type DashboardFixture } from './fixtures/dashboard-ledger.js';
 import { assertCallPlans, callPassQueries, captureQueries, explainQueries } from './fixtures/dashboard-plan.js';
+import { correctionCases, seedCorrectionCase } from './fixtures/single-account-cases.js';
 
 // The message handler is exercised inline; only its thread-identity guard is replaced.
 vi.mock('node:worker_threads', async original => ({ ...await original<typeof import('node:worker_threads')>(), isMainThread: false }));
@@ -44,7 +45,8 @@ vi.mock('../dashboard-reader.js', async original => {
       if (work.failRead) throw new Error('injected read failure');
       return reader.snapshot(ctx => {
         if (work.tinyTempCache) { ctx.db.pragma('temp_store=FILE'); ctx.db.pragma('temp.cache_size=5'); }
-        const captured = captureQueries(ctx, () => read(ctx));
+        const measured = { ...ctx };
+        const captured = captureQueries(measured, () => read(measured));
         // MAX(rowid) seeks the last row without walking the ledger.
         const plans = explainQueries(ctx.db, captured.queries.filter(query => query.sql !== 'SELECT COALESCE(MAX(rowid),0) AS id FROM calls'));
         assertCallPlans(plans);
@@ -66,7 +68,8 @@ class Port extends EventEmitter {
 }
 let f: DashboardFixture, p: Port, lease: Lease, clock: number;
 const runtimes: UsageRuntime[] = [];
-const now = START + 4.5 * DAY;
+// Keep the single-login fixture inside the local counter freshness window.
+const now = START + 3 * DAY + 360_000;
 beforeEach(() => {
   vi.useFakeTimers();
   Object.assign(work, { totals: 0, fits: 0, opened: 0, closed: 0, panelOpened: 0, ownership: 0, inspections: 0, historyPasses: 0, failRead: false, failClose: false, tinyTempCache: false, deltaPlans: [], writable: undefined, readers: [] });
@@ -102,6 +105,106 @@ function panel(at = now, sessionId = 'human', budget = 5000) {
   if (response?.type !== 'panel-usage' || response.requestId !== requestId) throw new Error('missing panel response');
   return response.data;
 }
+it.each(correctionCases)('keeps main\'s panel correction for $name', scenario => {
+  seedCorrectionCase(f, scenario);
+  const reader = createPanelUsageReader(f.file);
+  try { expect(reader.read(scenario.now, 'parent-session', 5000, 'auto')?.monthCost.credits).toBe(scenario.month); }
+  finally { reader.close(); }
+});
+
+it('drops a cached panel correction when a second login appears', () => {
+  const scenario = correctionCases[0]!; seedCorrectionCase(f, scenario);
+  const reader = createPanelUsageReader(f.file);
+  try {
+    expect(reader.read(scenario.now, 'parent-session', 5000, 'auto')?.monthCost.credits).toBe(300);
+    f.ledger.insertCounter({ ts: scenario.now, creditsUsed: 2, accountLogin: 'synthetic-b', resetDate: '2026-11-01', raw: {} });
+    expect(reader.read(scenario.now, 'parent-session', 5000, 'auto')?.monthCost.credits).toBe(600);
+  } finally { reader.close(); }
+});
+
+it('drops the prior fit, allowance and budget on equal-time login and reset changes', async () => {
+  await boot();
+  expect(panel()).toMatchObject({ monthCost: { credits: 5 }, pace: { budget: 5000, used: 1300 } });
+  const reading = { ts: START + 3 * DAY, creditsUsed: 9, accountLogin: 'second.invalid', resetDate: '2026-11-01', raw: {} };
+  f.ledger.insertCounter({ ...reading, entitlement: 90 });
+  const switched = panel();
+  expect(switched).toMatchObject({ monthCost: { credits: 10 }, pace: { used: 9, budget: null, scale: 90, ratePerDay: null } });
+  expect(JSON.stringify(switched)).not.toContain('second.invalid');
+  expect(p.events.filter(event => event.type === 'snapshot').at(-1)?.counter.latest?.creditsUsed).toBe(9);
+  f.ledger.insertCounter({ ...reading, resetDate: '2026-10-28', creditsUsed: 2 });
+  expect(panel()).toMatchObject({ monthCost: { credits: 10 }, pace: { used: 2, budget: null, scale: null,
+    period: { end: Date.parse('2026-10-28') } } });
+  f.ledger.insertCounter({ ...reading, accountLogin: 'fixture-account', creditsUsed: 1300 });
+  expect(panel()).toMatchObject({ monthCost: { credits: 10 }, pace: { used: 1300, budget: null, scale: null } });
+});
+
+it('shows an anonymous reading without binding a budget, but rejects stale or out-of-order readings', async () => {
+  await boot();
+  expect(panel(now + 3600000)).toMatchObject({ monthCost: { credits: 5 }, pace: { used: null, budget: null }, updatedAt: null });
+  f.ledger.insertCounter({ ts: now, creditsUsed: 12, entitlement: 99, resetDate: '2026-11-01', raw: {} });
+  expect(panel()).toMatchObject({ pace: { used: 12, allowance: 99, budget: null, ratePerDay: null } });
+  f.ledger.insertCounter({ ts: now - 1, creditsUsed: 1301, accountLogin: 'fixture-account', resetDate: '2026-11-01', raw: {} });
+  expect(panel()).toMatchObject({ pace: { used: null, budget: null } });
+});
+
+it('keeps the last good balance while a poll is pending or failed', async () => {
+  f.db.exec(`INSERT INTO poll_attempts(attempt_id,source_sequence,state,finished_at,sampled_at,login,credits_used,reset_date)
+    SELECT 'success-'||rowid,rowid,'ok',ts,ts,account_login,credits_used,reset_date FROM counter_snapshots`);
+  await boot();
+  const expected = { pace: { used: 1300, budget: 5000, ratePerDay: 150 }, updatedAt: START + 3 * DAY };
+  expect(panel()).toMatchObject(expected);
+  f.db.prepare("INSERT INTO poll_attempts(attempt_id,source_sequence,state,started_at) VALUES('next',4,'pending',?)").run(now);
+  expect(panel()).toMatchObject(expected);
+  f.db.prepare("UPDATE poll_attempts SET state='failed',finished_at=?,failure_code='unavailable' WHERE attempt_id='next'").run(now);
+  expect(panel()).toMatchObject(expected);
+  expect(panel(now + 3600000)).toMatchObject({ pace: { used: null, budget: null }, updatedAt: null });
+  f.db.prepare(`INSERT INTO poll_attempts(attempt_id,source_sequence,state,finished_at,sampled_at,login,credits_used,reset_date)
+    VALUES('different',5,'ok',?,?,'other-synthetic',1,'2026-11-01')`).run(now, now);
+  expect(panel()).toMatchObject({ pace: { used: null, budget: null }, updatedAt: null });
+});
+
+it('keeps the panel correction across billing periods and after a new poll', async () => {
+  f.db.exec('DELETE FROM counter_snapshots');
+  f.ledger.insertCounter({ ts: START - 5 * DAY, creditsUsed: 20, accountLogin: 'fixture-account', resetDate: '2026-10-01', raw: {} });
+  for (let day = 1; day <= 3; day++) f.ledger.insertCounter({ ts: START + day * DAY,
+    creditsUsed: 1000 + (day - 1) * 150, accountLogin: 'fixture-account', resetDate: '2026-11-01', raw: {} });
+  await boot();
+  expect(panel()).toMatchObject({ monthCost: { credits: 5 }, pace: { used: 1300, ratePerDay: 150, budget: 5000 } });
+  f.db.exec(`INSERT INTO poll_attempts(attempt_id,source_sequence,state,finished_at,sampled_at,login,credits_used,reset_date)
+    SELECT 'success-'||rowid,rowid,'ok',ts,ts,account_login,credits_used,reset_date FROM counter_snapshots`);
+  expect(panel()).toMatchObject({ monthCost: { credits: 5 }, pace: { used: 1300, ratePerDay: 150, budget: 5000 } });
+});
+
+it('does not reuse a fit after an equal-time correction changes the login in place', async () => {
+  await boot();
+  expect(panel()?.monthCost.credits).toBe(5);
+  f.db.exec(`UPDATE counter_snapshots SET account_login='replacement.invalid',
+    credits_used=1000 + (credits_used-1000)*2`);
+  expect(panel()).toMatchObject({ monthCost: { credits: 10 }, pace: { budget: null } });
+});
+
+it('ignores imported counters and withholds a global correction once a peer contributes', async () => {
+  await boot();
+  expect(panel()?.monthCost.credits).toBe(5);
+  f.db.exec(`INSERT INTO usage_import_peer(peer,source,generation,enrollment,request_id,request,stage,active,through,highest,last_success)
+      VALUES ('peer.invalid','foreign','first','enrolled','request','{}','next','image',1,1,1);
+    INSERT INTO usage_import_head(image,kind,key,latest) VALUES ('image','reading','remote',1)`);
+  f.db.prepare(`INSERT INTO usage_import_version(source,generation,revision,kind,key,fact)
+    VALUES ('foreign','first',1,'reading','remote',?)`).run(JSON.stringify({ login: 'foreign.invalid', sampledAt: now, creditsUsed: 99, entitlement: 900, remaining: 801, resetDate: '2026-11-01' }));
+  expect(panel()).toMatchObject({ monthCost: { credits: 10 }, pace: { used: 1300, budget: 5000 }, updatedAt: START + 3 * DAY });
+  f.db.exec('DELETE FROM counter_snapshots');
+  expect(panel()).toMatchObject({ monthCost: { credits: 10 }, pace: { used: null, budget: null }, updatedAt: null });
+});
+
+it('does not inherit a previous reset allowance at the same timestamp', async () => {
+  await boot();
+  const reading = { ts: START + 3 * DAY, creditsUsed: 1300, accountLogin: 'fixture-account', raw: {} };
+  f.ledger.insertCounter({ ...reading, entitlement: 4000, resetDate: '2026-11-01' });
+  expect(panel()?.pace.allowance).toBe(4000);
+  f.ledger.insertCounter({ ...reading, creditsUsed: 8, resetDate: '2026-10-28' });
+  expect(panel()).toMatchObject({ monthCost: { credits: 10 }, pace: { used: 8, allowance: null, ratePerDay: null } });
+});
+
 it('does not aggregate whole-account fallback totals when counter history supplies cost and rate', async () => {
   // Reintroducing unconditional month/window projections reads unrelated calls twice per request.
   await boot();
@@ -522,7 +625,7 @@ it('reads only a trailing fallback when the counter supplies usage but not a rat
   const value = panel();
   expect(value?.monthCost.credits).toBe(10);
   expect(value?.pace).toMatchObject({ used: 1300, usedSource: 'counter', rateSource: 'pi' });
-  expect(value?.pace.ratePerDay).toBeCloseTo(135.55555555555554);
+  expect(value?.pace.ratePerDay).toBeCloseTo(610 / (3 + 1 / 240));
   expect(work.totals).toBe(1);
 });
 it('keeps both corrected fallbacks when there is no counter history', async () => {
@@ -531,7 +634,7 @@ it('keeps both corrected fallbacks when there is no counter history', async () =
   const value = panel();
   expect(value?.monthCost.credits).toBe(10);
   expect(value?.pace).toMatchObject({ used: 610, usedSource: 'pi', rateSource: 'pi' });
-  expect(value?.pace.ratePerDay).toBeCloseTo(135.55555555555554);
+  expect(value?.pace.ratePerDay).toBeCloseTo(610 / (3 + 1 / 240));
   expect(work.totals).toBe(2);
 });
 it('refreshes cached fits for counter-only appends without a call revision change', async () => {
@@ -540,11 +643,12 @@ it('refreshes cached fits for counter-only appends without a call revision chang
   const fits = work.fits;
   const revision = () => f.db.prepare("SELECT value FROM ledger_metadata WHERE key='call-selection-revision'").get();
   const before = revision();
-  f.ledger.insertCounter({ ts: START + 3.5 * DAY, creditsUsed: 1450, accountLogin: 'fixture-account', resetDate: '2026-11-01', raw: {} });
+  f.ledger.insertCounter({ ts: now - 1, creditsUsed: 1450, accountLogin: 'fixture-account', resetDate: '2026-11-01', raw: {} });
   expect(revision()).toEqual(before);
   const value = panel();
   expect(value?.monthCost.credits).toBeCloseTo(7.377049180327869);
-  expect(value?.pace).toMatchObject({ used: 1450, ratePerDay: 180 });
+  expect(value?.pace.used).toBe(1450);
+  expect(value?.pace.ratePerDay).toBeCloseTo(450 / (2 + 359_999 / DAY));
   expect(work.fits).toBeGreaterThan(fits);
 });
 it('adds a new call immediately and refreshes cached fits at the next rebuild', async () => {
@@ -601,7 +705,7 @@ it('closes a failed connection and retries the next panel request', async () => 
   expect(panel()?.monthCost.credits).toBe(5);
   expect(work.opened).toBe(2);
 });
-it('replaces its retained connection and cached identity after a schema upgrade', () => {
+it('recovers its panel reading after an explicit schema upgrade', () => {
   const file = join(f.root, 'upgraded.db'), db = openDb(file);
   try {
     for (const migration of USAGE_MIGRATIONS.filter(migration => migration.version <= 6)) {
@@ -612,7 +716,8 @@ it('replaces its retained connection and cached identity after a schema upgrade'
   } finally { db.close(); }
   const reader = createPanelUsageReader(file);
   try {
-    expect(reader.read(now, 'new-session', undefined, 'off')?.monthCost.credits).toBe(0);
+    expect(reader.read(now, 'new-session', undefined, 'off')).toBeNull();
+    expect(upgradeUsage(file)).toMatchObject({ status: 'upgraded', from: 6, to: USAGE_SCHEMA_VERSION });
     const ledger = openUsageLedger(file);
     try { ledger.apply(dashboardBatch([dashboardCall('upgraded-first', { sessionId: 'new-session', ts: START + 3 * DAY + 2 })])); }
     finally { ledger.close(); }

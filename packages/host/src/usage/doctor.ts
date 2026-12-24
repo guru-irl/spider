@@ -10,6 +10,7 @@ import type { SourceErrorRow } from "./dashboard-contract.js";
 import { sourceErrorCode, sourceErrorLabel } from "./source-error-diagnostics.js";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { loadDashboardAssets, DashboardAssetsError } from "./dashboard-assets.js";
+import { USAGE_UPGRADE_MESSAGE } from "./web/upgrade-instructions.js";
 export async function dashboardAssetsStatus(bundleUrl: string | URL): Promise<"ready" | "usage-dashboard-missing" | "usage-dashboard-invalid"> {
   try {
     const url = bundleUrl instanceof URL ? bundleUrl : /^[a-z][a-z\d+.-]*:/i.test(bundleUrl) ? new URL(bundleUrl) : pathToFileURL(bundleUrl);
@@ -51,6 +52,7 @@ function relativeFailureTime(ageMs: number): string {
 /** A pure diagnosis: snapshot is the worker's last published view, not a DB query. */
 export function usageDoctorLines(snapshot: ReturnType<UsageRuntime["snapshot"]>, config: UsageConfig, diagnostics?: UsageDoctorDiagnostics,
   registry?: Parameters<typeof modelName>[0]): { ok: boolean; lines: readonly string[] } {
+  if (snapshot.errorCode === "usage-upgrade-required") return { ok: false, lines: [`- ${USAGE_UPGRADE_MESSAGE}`] };
   const { health, counter, reconciliation, progress } = snapshot;
   const lines = [`- usage: footer=${config.footer ? "enabled" : "disabled"} poll=${config.counterPoll ? "enabled" : "disabled"}; alerts not implemented`,
     `- usage backfill=${snapshot.backfill}${progress ? ` progress=${progress.sourcesCompleted}/${progress.sourcesTotal} sources${progress.sourcesUnavailable !== undefined ? ` unavailable=${progress.sourcesUnavailable}` : ""}` : " progress=unavailable"}`];

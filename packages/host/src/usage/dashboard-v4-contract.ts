@@ -8,6 +8,14 @@ export type { DashboardClient } from "./web/client.js";
  * Public strings are redacted, never database/source/config paths, account identities,
  * lease owners/tokens or prompt bodies. Correction basis belongs only in Calibration.
  */
+/** Picker labels may carry a configured display name, but never a counter login. */
+export type AccountOption = Readonly<{ id: string; label: string; local?: boolean }>;
+/** The local All overview may show safe stored login names. */
+export type AccountBalances = {
+  rows: readonly { label: string; used: number | null; allowance: number | null; readAt: number | null;
+    availability: "available" | "stale" | "unavailable" }[];
+  total: number | null; complete: boolean; asOf: number | null;
+};
 export type Unit = "credits" | "tokens";
 export type RangePreset = "24h" | "7d" | "30d" | "month" | "custom";
 export type RangeQuery = {
@@ -37,6 +45,7 @@ export type Pace = {
   projected: number | null; daysLeft: number; ratePerDay: number | null;
   usedSource: "counter" | "pi" | "unavailable"; rateSource: "counter" | "pi" | "unavailable";
   counterAvailable: boolean; overPace: boolean; overBudget: boolean; overAtPace: number | null;
+  counterRead?: { at: number; old: boolean }; allowanceRead?: { at: number; old: boolean };
 };
 export type SessionRow = {
   id: string | null; name: string; project: string | null; lastActive: number;
@@ -47,7 +56,7 @@ export type SessionsData = {
   summary: { runs: number; top3Share: number };
 };
 export type OverviewDataV4 = {
-  range: RangeQuery; bucketSize: "hour" | "day"; pace: Pace; total: Value;
+  range: RangeQuery; bucketSize: "hour" | "day"; pace: Pace; total: Value; showBudgetHint?: boolean; showUnknownAccountHint?: boolean; balances?: AccountBalances;
   buckets: readonly Bucket[]; selectedTotal: Value; models: readonly ModelRow[];
   unpriced: readonly { reason: string; calls: number }[]; sessions: SessionsData; flow: FlowData;
 };
@@ -103,6 +112,7 @@ export type CalibrationData = {
 
 /** Shared byte limits for query sizing and authenticated HTTP transport. */
 export const RESPONSE_CAPS_V4: Readonly<Record<keyof DashboardApiResponsesV4, number>> = Object.freeze({
+  "/api/accounts": 16 * 1024,
   "/api/status": 8 * 1024,
   "/api/overview": 1024 * 1024,
   "/api/sessions": 512 * 1024,
@@ -111,6 +121,7 @@ export const RESPONSE_CAPS_V4: Readonly<Record<keyof DashboardApiResponsesV4, nu
 });
 /** Success bodies, plus the Session route's HTTP 404. Other failures retain ApiErrorBody. */
 export type DashboardApiResponsesV4 = {
+  "/api/accounts": ApiEnvelope<readonly AccountOption[]>;
   "/api/status": ApiEnvelope<StatusData>;
   "/api/overview": ApiEnvelope<OverviewDataV4>;
   "/api/sessions": ApiEnvelope<SessionsData>;

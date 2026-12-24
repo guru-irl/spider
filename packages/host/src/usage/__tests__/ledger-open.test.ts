@@ -92,7 +92,11 @@ describe("usage ledger opening", () => {
   // Catches the WAL journal-mode switch failing before the migration busy handler.
   it.each([false, true])("retries opening and migrating until a short competing lock is released (existing WAL: %s)", async (existingWal) => {
     const file = join(root, "usage.db");
-    if (existingWal) openUsageLedger(file).close();
+    openUsageLedger(file).close();
+    if (!existingWal) {
+      const existing = new Database(file);
+      try { existing.pragma("journal_mode = DELETE"); } finally { existing.close(); }
+    }
     const holder = opener(file, "holder");
     await holder.ready;
     holder.child.send("go");
@@ -105,6 +109,27 @@ describe("usage ledger opening", () => {
   });
 
   // Catches first-install races: every process must see the same committed v1 schema.
+  it("finishes a first start that left an empty file behind", () => {
+    const file = join(root, "cut-short.db");
+    const empty = new Database(file); empty.pragma("journal_mode = WAL"); empty.close();
+    openUsageLedger(file).close();
+    const reader = new Database(file, { readonly: true });
+    try { expect(reader.pragma("user_version", { simple: true })).toBe(USAGE_SCHEMA_VERSION); } finally { reader.close(); }
+  });
+
+  it("accepts a first start that another process finishes between two checks", () => {
+    const file = join(root, "finished-between.db");
+    const empty = new Database(file); empty.pragma("journal_mode = WAL"); empty.close();
+    const prepare = Database.prototype.prepare;
+    let finished = false;
+    const spy = vi.spyOn(Database.prototype, "prepare").mockImplementation(function (this: Database.Database, sql: string) {
+      if (!finished && sql.includes("type='table' LIMIT 1")) { finished = true; openUsageLedger(file).close(); }
+      return prepare.call(this, sql);
+    });
+    try { openUsageLedger(file).close(); } finally { spy.mockRestore(); }
+    expect(finished).toBe(true);
+  });
+
   it("opens the same fresh file concurrently in six node processes", async () => {
     for (let trial = 0; trial < 2; trial++) {
       const dir = join(root, String(trial));

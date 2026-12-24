@@ -13,7 +13,7 @@ import { RESPONSE_CAPS_V4, type SessionData } from "../dashboard-v4-contract.js"
 import type { ApiEnvelope, DashboardRoute, HttpOptions } from "../dashboard-contract.js";
 import type { CallRow, RunMeta, SessionMeta } from "../ledger.js";
 import { USAGE_LEASE_SCHEMA } from "../schema.js";
-import { USAGE_MIGRATIONS, migrateUsageLedger } from "../migrate.js";
+import { USAGE_MIGRATIONS, upgradeUsage } from "../migrate.js";
 import { createFixtureDashboard, cleanupFixtureDashboards } from "./fixtures/dashboard-assets.js";
 import { createDashboardFixture, dashboardBatch, dashboardCall, DASHBOARD_NOW as NOW, DASHBOARD_MONTH as S, DASHBOARD_DAY as D, type DashboardFixture } from "./fixtures/dashboard-ledger.js";
 
@@ -142,12 +142,18 @@ it("two opener cookies on one server classify the live collector independently a
   expect((await reply(server.port, "/local/bootstrap-nonce", { "X-Spider-Opener-Session": viewer })).status).toBe(401);
 });
 
-it("budget callback is evaluated live for the next Overview response", async () => {
+it("evaluates the budget live for the only local account, also under All", async () => {
   seed(); let budget: number | undefined;
+  f.ledger.insertCounter({ ts: NOW - 1000, accountLogin: "fixture", resetDate: "2026-11-01", creditsUsed: 5, raw: {} });
   const server = await start({}, () => budget), Cookie = await server.cookie();
-  expect(data(await reply(server.port, "/api/overview", { Cookie })).data.pace.budget).toBeNull();
-  budget = 250; expect(data(await reply(server.port, "/api/overview", { Cookie })).data.pace.budget).toBe(250);
-  budget = undefined; expect(data(await reply(server.port, "/api/overview", { Cookie })).data.pace.budget).toBeNull();
+  const [account] = data(await reply(server.port, "/api/accounts", { Cookie })).data;
+  const path = `/api/overview?account=${account.id}`;
+  expect(data(await reply(server.port, path, { Cookie })).data.pace.budget).toBeNull();
+  budget = 250;
+  expect(data(await reply(server.port, path, { Cookie })).data.pace.budget).toBe(250);
+  expect(data(await reply(server.port, "/api/overview", { Cookie })).data.pace.budget).toBe(250);
+  budget = undefined;
+  expect(data(await reply(server.port, path, { Cookie })).data.pace.budget).toBeNull();
 });
 
 it("status is complete without a ledger and invalid queries still fail", async () => {
@@ -178,21 +184,26 @@ it.each(Object.entries(RESPONSE_CAPS_V4))("enforces UTF-8 envelope cap for %s in
   expect(JSON.parse(response.body)).toEqual({ apiVersion: 1, error: { code: "response-limit", message: "Response limit" } });
 });
 
-it.each([1, 2, 3])("reopens a read-only v%s reader after another connection upgrades and serves sessions without restart", async version => {
-  const file = join(f.root, `v${version}.db`), db = openDb(file); closers.push(() => db.close());
+it.each([1, 2, 3])("serves sessions after explicit v%s upgrade without restarting the server", async version => {
+  const file = join(f.root, `v${version}.db`), db = openDb(file); closers.push(() => { if (db.raw.open) db.close(); });
   for (const migration of USAGE_MIGRATIONS.filter(m => m.version <= version)) db.exec(migration.sql);
   db.pragma(`user_version=${version}`);
   db.exec(USAGE_LEASE_SCHEMA);
   db.prepare("INSERT OR IGNORE INTO ledger_metadata(key,value) VALUES ('call-selection-revision','0')").run();
-  const server = await start({}, undefined, file), Cookie = await server.cookie();
-  const oldDb = server.reader!.snapshot(ctx => ctx.db);
+  let now = NOW;
+  const options = { instanceId: "fixture", now: () => now, serverBuild: "fixture", calibrationMode: () => "auto" as const };
+  const server = await start({ reader: undefined, now: () => now, retryOpenReader: () => openDashboardReader(file, options) }), Cookie = await server.cookie();
+  expect((await reply(server.port, "/api/session/upgraded", { Cookie })).status).toBe(503);
   expect(db.pragma("user_version")).toBe(version);
-  migrateUsageLedger(db);
-  db.prepare("INSERT INTO sessions(id,owner_session_id,name,name_source,project,first_activity,last_activity,name_order) VALUES ('upgraded',NULL,'Upgraded','name',NULL,NULL,NULL,1)").run();
-  expect(data(await reply(server.port, "/api/session/upgraded", { Cookie })).data.name).toBe("Upgraded");
-  expect(server.reader!.snapshot(ctx => ctx.db)).not.toBe(oldDb);
-  expect(oldDb.raw.open).toBe(false);
-  expect(server.reader!.snapshot(ctx => ctx.db.pragma("query_only"))).toBe(1);
+  db.close();
+  expect(upgradeUsage(file)).toMatchObject({ status: "upgraded", from: version, to: 10 });
+  const writer = openDb(file);
+  try { writer.prepare("INSERT INTO sessions(id,owner_session_id,name,name_source,project,first_activity,last_activity,name_order) VALUES ('upgraded',NULL,'Upgraded','name',NULL,NULL,NULL,1)").run(); }
+  finally { writer.close(); }
+  now += 5001;
+  const response = await reply(server.port, "/api/session/upgraded", { Cookie });
+  expect(response.status).toBe(200);
+  expect(JSON.parse(response.body).data.name).toBe("Upgraded");
 });
 
 it("six-month whole-session envelope retains 50000 own calls, 300 runs and all compact gaps through the production matcher", async () => {
@@ -233,20 +244,26 @@ it("percent-decoded colon session ids reach the real whole-session route", async
   }
 });
 
-it.each([1, 2, 3])("pre-v%s missing redesign tables are unavailable, not internal or migrated by the reader", async version => {
-  const file = join(f.root, `waiting-v${version}.db`), db = openDb(file); closers.push(() => db.close());
+it.each([1, 2, 3])("pre-v%s dashboard reports an upgrade before opening the ledger", async version => {
+  const file = join(f.root, `waiting-v${version}.db`), db = openDb(file); closers.push(() => { if (db.raw.open) db.close(); });
   for (const migration of USAGE_MIGRATIONS.filter(m => m.version <= version)) db.exec(migration.sql);
   db.pragma(`user_version=${version}`);
   db.exec(USAGE_LEASE_SCHEMA);
   db.prepare("INSERT OR IGNORE INTO ledger_metadata(key,value) VALUES ('call-selection-revision','0')").run();
-  const server = await start({}, undefined, file), Cookie = await server.cookie();
+  let now = NOW;
+  const options = { instanceId: "fixture", now: () => now, serverBuild: "fixture", calibrationMode: () => "auto" as const };
+  const server = await start({ reader: undefined, now: () => now, retryOpenReader: () => openDashboardReader(file, options) }), Cookie = await server.cookie();
   expect(data(await reply(server.port, "/api/status", { Cookie })).data.collector).toBe("none");
   for (const path of ["/api/overview", "/api/sessions", "/api/session/pending"]) {
     const response = await reply(server.port, path, { Cookie });
     expect(response.status, response.body).toBe(503);
-    expect(JSON.parse(response.body)).toEqual({ apiVersion: 1, error: { code: "ledger-unavailable", message: "Ledger unavailable" } });
+    expect(JSON.parse(response.body)).toMatchObject({ apiVersion: 1, error: { code: "upgrade-required", message: expect.stringContaining("usage-upgrade.mjs") } });
   }
   expect(db.pragma("user_version")).toBe(version);
-  migrateUsageLedger(db);
-  expect(data(await reply(server.port, "/api/overview", { Cookie })).data.sessions.total).toBe(0);
+  db.close();
+  expect(upgradeUsage(file)).toMatchObject({ status: "upgraded", from: version, to: 10 });
+  now += 5001;
+  const response = await reply(server.port, "/api/overview", { Cookie });
+  expect(response.status).toBe(200);
+  expect(JSON.parse(response.body).data.sessions.total).toBe(0);
 });

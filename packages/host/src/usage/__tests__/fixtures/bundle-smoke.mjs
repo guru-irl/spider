@@ -186,11 +186,21 @@ try {
     assert.equal(db.prepare("SELECT COUNT(*) AS n FROM leases WHERE name='counter'").get().n, 0);
   } finally { db.close(); }
   const owner = workers.findIndex(w => readers.has(w)), follower = 1 - owner;
+  const invalidAt = Date.now();
+  const missingReset = new Database(roots.ledgerFile);
+  try { missingReset.prepare("INSERT INTO counter_snapshots(ts,account_login,credits_used,raw) VALUES (?,?,?,?)").run(invalidAt, "fixture-account", 3, "{}"); }
+  finally { missingReset.close(); }
+  const invalidReady = wait(follower, s => s.counter?.role === "follower" && s.counter?.lastSuccessAt === invalidAt);
+  runtimes[follower].configure(true);
+  const invalidState = await invalidReady;
+  assert.equal(invalidState.counter.availability, "unavailable");
+  assert.equal(invalidState.counter.latest, null);
   const writer = new Database(roots.ledgerFile);
-  try { writer.prepare("INSERT INTO counter_snapshots(ts,account_login,credits_used,raw) VALUES (?,?,?,?)").run(Date.now(), "fixture-account", 4, JSON.stringify({ secret: "fixture-private" })); }
+  const resetDate = new Date(Date.now() + 14 * 86400000).toISOString().slice(0, 10);
+  try { writer.prepare("INSERT INTO counter_snapshots(ts,account_login,credits_used,reset_date,raw) VALUES (?,?,?,?,?)").run(Date.now(), "fixture-account", 4, resetDate, JSON.stringify({ secret: "fixture-private" })); }
   finally { writer.close(); }
   const counterReady = wait(follower, s => s.counter?.availability === "available" && s.counter?.latest?.creditsUsed === 4);
-  runtimes[follower].configure(true);
+  runtimes[follower].refresh();
   const counterState = await counterReady;
   assert.equal(counterState.counter.role, "follower");
   assert.deepEqual(counterState.counter.latest.raw, {});
@@ -218,7 +228,7 @@ try {
   assert.equal(readers.size, 2, "follower takes over after ingest owner stops");
   await Promise.all(runtimes.map(r => r.stop()));
   assert(workers.every(w => w.threadId === -1), "no live fixture workers after shutdown");
-  console.log(JSON.stringify({ mode, workers: workers.length, calls: 40, liveCalls: 42, ownerBackfills: 1, readOnlyCounter: true, takeover: true, inertImport: true, stopped: true }));
+  console.log(JSON.stringify({ mode, workers: workers.length, calls: 40, liveCalls: 42, ownerBackfills: 1, missingReset: true, readOnlyCounter: true, takeover: true, inertImport: true, stopped: true }));
 } finally {
   releaseLock();
   phase("shutdown-start");

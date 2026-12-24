@@ -1,6 +1,7 @@
 import { supportedDetailId } from "./detail-id.js";
 import type { ApiEnvelope, ApiErrorCode } from "../dashboard-contract.js";
 import type { SessionQuery } from "../dashboard-v4-contract.js";
+import { USAGE_UPGRADE_MESSAGE } from "./upgrade-instructions.js";
 export function sessionRequestParams(query: SessionQuery): URLSearchParams {
   const params = new URLSearchParams({ tz: query.tz });
   if (query.range) { params.set("from", String(query.range.from)); params.set("to", String(query.range.to)); }
@@ -13,19 +14,19 @@ export class DashboardClientError extends Error {
   constructor(readonly code: ApiErrorCode | "server-unavailable" | "timeout") { super(code); }
 }
 export function canRetry(error: unknown): boolean {
-  return !(error instanceof DashboardClientError && ["invalid-query", "ledger-changed", "not-found"].includes(error.code));
+  return !(error instanceof DashboardClientError && ["invalid-query", "ledger-changed", "not-found", "upgrade-required"].includes(error.code));
 }
 /** Stop automatic refresh independently of the displayed recovery copy. */
 export function shouldStopPolling(error: unknown): boolean {
   return !canRetry(error) || (error instanceof DashboardClientError && ["server-unavailable", "unauthorized"].includes(error.code));
 }
-const paths = new Set(["/api/status", "/api/overview", "/api/sessions", "/api/calibration"]);
+const paths = new Set(["/api/accounts", "/api/status", "/api/overview", "/api/sessions", "/api/calibration"]);
 function allowed(path: string): boolean {
   if (paths.has(path)) return true;
   if (!path.startsWith("/api/session/")) return false;
   try { return supportedDetailId(decodeURIComponent(path.slice(13))); } catch { return false; }
 }
-const codes = new Set<ApiErrorCode>(["invalid-query", "ledger-changed", "not-found", "ledger-unavailable", "unsupported-schema", "busy", "unauthorized", "forbidden", "method-not-allowed", "response-limit", "rate-limited", "internal"]);
+const codes = new Set<ApiErrorCode>(["invalid-query", "ledger-changed", "not-found", "ledger-unavailable", "upgrade-required", "unsupported-schema", "busy", "unauthorized", "forbidden", "method-not-allowed", "response-limit", "rate-limited", "internal"]);
 export function errorCopy(error: unknown): string {
   const code = error instanceof DashboardClientError ? error.code : "internal";
   if (code === "not-found") return "Session not found";
@@ -33,6 +34,7 @@ export function errorCopy(error: unknown): string {
   if (code === "invalid-query") return "Invalid usage query. Refresh to continue.";
   if (code === "ledger-changed") return "Usage changed. Refresh to continue.";
   if (code === "ledger-unavailable") return "Usage ledger unavailable. Retry after ingestion starts.";
+  if (code === "upgrade-required") return USAGE_UPGRADE_MESSAGE;
   if (code === "unsupported-schema") return "Usage ledger needs a supported schema. Run /doctor.";
   if (code === "busy" || code === "rate-limited" || code === "timeout") return "Usage is temporarily unavailable. Retry.";
   return "Could not load usage. Retry.";

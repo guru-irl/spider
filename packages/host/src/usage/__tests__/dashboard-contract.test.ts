@@ -10,7 +10,7 @@ let fixture: ReturnType<typeof createDashboardFixture> | undefined;
 afterEach(() => { fixture?.close(); fixture = undefined; });
 
 it("wire errors expose all fixed codes and the versioned body", () => {
-  expectTypeOf<ApiErrorCode>().toEqualTypeOf<"invalid-query" | "ledger-changed" | "ledger-unavailable" | "unsupported-schema" | "busy" | "not-found"
+  expectTypeOf<ApiErrorCode>().toEqualTypeOf<"invalid-query" | "ledger-changed" | "ledger-unavailable" | "upgrade-required" | "unsupported-schema" | "busy" | "not-found"
     | "unauthorized" | "forbidden" | "method-not-allowed" | "response-limit" | "rate-limited" | "internal">();
   expectTypeOf<ApiErrorBody>().toEqualTypeOf<{ apiVersion: 1; error: { code: ApiErrorCode; message: string } }>();
 });

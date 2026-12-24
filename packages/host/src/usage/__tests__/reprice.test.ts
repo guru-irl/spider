@@ -126,8 +126,9 @@ describe("ledger repricing", () => {
   it("repricing invalidates cached calibration, corrected totals, reader revisions and published snapshots", () => {
     ledger.apply(dashboardBatch([historical("fit", { usage: { input: 5000000, output: 0, cacheRead: 0, cacheWrite: 0 } })]));
     // Long-context input: 5M * $4/M * 100 = 2000 credits, counter factor = 0.5.
-    ledger.insertCounter({ ts: at - 2 * day, creditsUsed: 0, raw: {} });
-    ledger.insertCounter({ ts: at, creditsUsed: 1000, raw: {} });
+    const account = { accountLogin: "fixture-account", resetDate: "2026-10-01", raw: {} };
+    ledger.insertCounter({ ...account, ts: at - 2 * day, creditsUsed: 0 });
+    ledger.insertCounter({ ...account, ts: at, creditsUsed: 1000 });
     const reader = openDashboardReader(file, { instanceId: "fixture", serverBuild: "fixture", now: () => at, calibrationMode: () => "auto" })!;
     try {
       ledger.apply(dashboardBatch([], { publishedSnapshot: {

@@ -1,6 +1,6 @@
 import { USAGE_SCHEMA_VERSION } from "../schema.js";
 import { createHash } from "node:crypto";
-import { withV6Metadata, withV7Metadata } from "./fixtures/usage-v6-expectations.js";
+import { legacyUsageFacts, withV6Metadata, withV7Metadata } from "./fixtures/usage-v6-expectations.js";
 import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
@@ -136,7 +136,9 @@ it("historical pricing rejects mixed, foreign, absent and other-session evidence
 // Mutants: suppress summary updates/revision or retain worker-snapshot after pricing.
 it("recomputes calibration, month totals, Compaction credits and doctor unpriced diagnostics", () => {
   ledger.apply(dashboardBatch([dashboardCall("evidence", { ts: at - 3 * day, sessionId: "summary-session", provider: "github-copilot", price: { status: "priced", aic: 0, components: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, rateVersion: "fixture", tier: "fixture", confidence: "estimated" } }), legacy("summary", { piCost: 10 })]));
-  ledger.insertCounter({ ts: at - 2 * day, creditsUsed: 0, raw: {} }); ledger.insertCounter({ ts: at, creditsUsed: 500, raw: {} });
+  const reading = { accountLogin: "fixture", resetDate: "2026-11-01", raw: {} };
+  ledger.insertCounter({ ...reading, ts: at - 2 * day, creditsUsed: 0 });
+  ledger.insertCounter({ ...reading, ts: at, creditsUsed: 500 });
   const reader = openDashboardReader(file, { instanceId: "fixture", serverBuild: "fixture", now: () => at, calibrationMode: () => "auto" })!;
   const overview = () => reader.snapshot(ctx => queryOverviewV4(ctx, { range: "month", from: at - 15 * day, to: at, tz: "UTC", unit: "credits", buckets: [] }));
   try {
@@ -186,7 +188,7 @@ it("projects plugin summaryModel into ingested rows without retaining other deta
 });
 
 // Mutants: drop a column, rowid, index, trigger or metadata during the v4 rebuild.
-it("upgrades a v4 fixture preserving every earlier row, rowid, index and metadata key", () => {
+it("upgrades a v4 fixture preserving rows, index keys and metadata", () => {
   const old = openDb(join(root, "v4.db"));
   try {
     old.exec(readFileSync(new URL("./fixtures/usage-v3.sql", import.meta.url), "utf8")); old.exec(USAGE_SCHEMA_V4); old.pragma("user_version=4");
@@ -198,11 +200,21 @@ it("upgrades a v4 fixture preserving every earlier row, rowid, index and metadat
       .map(({ name }) => [name, old.prepare(`SELECT * FROM "${name}"`).all()]));
     const before = allRows(), rowids = old.prepare("SELECT rowid,id FROM calls ORDER BY rowid").all();
     const objects = old.prepare("SELECT type,name,sql FROM sqlite_master WHERE type IN ('index','trigger','view') ORDER BY type,name").all();
+    const widened = ["calls_period_read", "calls_provider_model_ts"];
+    const keys = (name: string) => (old.prepare(`PRAGMA index_xinfo('${name}')`).all() as { key: number }[]).filter(row => row.key === 1);
+    const indexFlags = (name: string) => old.prepare("SELECT name,\"unique\",origin,partial FROM pragma_index_list('calls') WHERE name=?").get(name);
+    const oldKeys = widened.map(keys), oldFlags = widened.map(indexFlags);
     migrateUsageLedger(old);
-    expect(old.pragma("user_version")).toBe(USAGE_SCHEMA_VERSION); expect(allRows()).toEqual({ ...withV7Metadata(withV6Metadata(before)), response_metadata_import: [] });
+    expect(old.pragma("user_version")).toBe(USAGE_SCHEMA_VERSION); expect(allRows()).toEqual({ ...withV7Metadata(withV6Metadata(before)), response_metadata_import: [],
+    ...legacyUsageFacts(old) });
     expect(old.prepare("SELECT rowid,id FROM calls ORDER BY rowid").all()).toEqual(rowids);
     const afterObjects = old.prepare("SELECT type,name,sql FROM sqlite_master WHERE type IN ('index','trigger','view') ORDER BY type,name").all() as { name: string }[];
-    expect(afterObjects.filter(row => (objects as { name: string }[]).some(old => old.name === row.name))).toEqual(objects);
+    expect(afterObjects.filter(row => !widened.includes(row.name) && (objects as { name: string }[]).some(old => old.name === row.name)))
+      .toEqual((objects as { name: string }[]).filter(row => !widened.includes(row.name)));
+    widened.forEach((name, i) => {
+      expect(indexFlags(name)).toEqual(oldFlags[i]);
+      expect(keys(name).slice(0, oldKeys[i]!.length)).toEqual(oldKeys[i]);
+    });
     expect(() => assertUsageSchemaVersion(old)).not.toThrow();
     old.prepare(`UPDATE calls SET provider='github-copilot',aic=10,price_status='priced',unpriced_reason=NULL,rate_version='pi-reported-cost-v1',tier='reported-cost',confidence='estimated' WHERE id='summary'`).run();
     expect(old.prepare("SELECT aic,aic_input,aic_output,aic_cache_read,aic_cache_write FROM calls WHERE id='summary'").get()).toEqual({ aic: 10, aic_input: null, aic_output: null, aic_cache_read: null, aic_cache_write: null });

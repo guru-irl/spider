@@ -28,8 +28,8 @@ it("R4 sparse/gapped snapshots: no dropped intervals, no double counting", () =>
   counter(A - 10 * DAY, 0); counter(A - 6 * DAY, 100); counter(A - 5 * DAY, 200); counter(A - DAY, 150); counter(A, 450); counter(A + DAY, 500);
   counter(B - 8 * DAY, 1000); counter(B - 2 * DAY, 1100); counter(B, 1400);
   const exp = {
-    a: { status: "calibrated", coveredHours: 48, counterDelta: 400, computedAic: 500, factor: 0.8 },
-    ad: { status: "calibrated", coveredHours: 72, counterDelta: 450, computedAic: 600, factor: 0.75 },
+    a: { status: "uncalibrated", coveredHours: 24, counterDelta: 100, computedAic: 100, factor: null },
+    ad: { status: "uncalibrated", coveredHours: 48, counterDelta: 150, computedAic: 200, factor: null },
     b: { status: "calibrated", coveredHours: 48, counterDelta: 300, computedAic: 600, factor: 0.5 },
   };
   const spy = vi.spyOn(ctx.db, "prepare");

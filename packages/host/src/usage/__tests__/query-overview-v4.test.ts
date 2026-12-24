@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { openDashboardReader } from "../dashboard-reader.js";
-import { calibrationFallback } from "../calibration.js";
+import { withChargeFactor } from "./fixtures/query-correction.js";
 import type { DashboardQueryContext, DashboardReader } from "../dashboard-contract.js";
 import type { OverviewDataV4, RangeQuery } from "../dashboard-v4-contract.js";
 import type { RunMeta, SessionMeta } from "../ledger.js";
@@ -31,8 +31,6 @@ function refresh() {
   reader = openDashboardReader(f.file, { instanceId: "synthetic", serverBuild: "fixture",
     now: () => now, calibrationMode: () => "auto", monthlyBudget: () => 200 })!;
   ctx = reader.snapshot(c => c);
-  // Reader propagation is owned by Task 10. Task 7 consumes the context hook.
-  ctx.monthlyBudget = () => 200;
 }
 function route(params = ""): OverviewDataV4 {
   return OVERVIEW_V4_ROUTES.find(r => r.path === "/api/overview")!.handle(ctx, new URLSearchParams(params)) as OverviewDataV4;
@@ -71,7 +69,7 @@ it("noncontiguous selection changes only downstream measures", () => {
 it("corrected totals reconcile range bars models sessions and flow across UTC days", () => {
   f.ledger.apply(dashboardBatch([call("a", S + 23 * H, 10), call("b", S + D + H, 20)], { sessions: [human()] }));
   refresh();
-  ctx.calibration.atMany = ends => ends.map(end => ({ ...calibrationFallback(), status: "calibrated", factor: end < S + D ? 0.5 : 1, windowEnd: end }));
+  ctx = withChargeFactor(ctx, end => end < S + D ? 0.5 : 1);
   const data = queryOverviewV4(ctx, q({ tz: "Asia/Kathmandu" }));
   expect(data.total.credits).toBe(25);
   for (const values of [data.buckets.map(b => b.total), data.models.map(m => m.value), data.sessions.rows.map(s => s.value), data.flow.edges.map(e => e.value)])
@@ -288,11 +286,9 @@ it("uses bounded indexed canonical reads for the range and unpriced reasons", ()
   expect(plans.length).toBeGreaterThanOrEqual(4);
   for (const plan of plans) {
     const steps = original(`EXPLAIN QUERY PLAN ${plan.sql}`).all(...plan.args) as { id: number; parent: number; detail: string }[];
-    const window = steps.find(step => step.detail === "MATERIALIZE window")!;
-    expect(window).toBeDefined();
-    // Other c aliases scan bounded materialized CTEs, not the raw calls table.
-    const rawReads = steps.filter(step => step.parent === window.id && /(?:SCAN|SEARCH) c\b/.test(step.detail));
+    const rawReads = steps.filter(step => /SEARCH c USING (?:COVERING )?INDEX calls_period_read/.test(step.detail));
     expect(rawReads).toHaveLength(1);
-    expect(rawReads[0]!.detail).toMatch(/SEARCH c USING INDEX calls_period_read.*ts>\?.*ts<\?/);
+    expect(rawReads[0]!.detail).toMatch(/ts>\?.*ts<\?/);
+    if (plan.sql.includes("c.unpriced_reason")) expect(steps.some(step => step.detail === "MATERIALIZE window")).toBe(false);
   }
 });

@@ -4,6 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { openDb, openDbReadOnly, type Db } from "@spider/db-core";
 import { ingestOnce } from "../ingest.js";
 import { openUsageLedger, type RunMeta, type UsageLedger } from "../ledger.js";
+import { USAGE_MIGRATIONS } from "../migrate.js";
 import { COPILOT_RATE_VERSIONS } from "../rates.js";
 
 const A = "00000000-0000-4000-8000-00000000000a";
@@ -280,12 +281,17 @@ it("reingest preserves historical selection when a response repeats", async () =
   await scan(item, [old]);
   const oldRowsBefore = rows(item.file), referenceFile = join(root, "repeated-response", "reference-v6.db");
   expect(oldRowsBefore).toHaveLength(2);
-  const initial = openDb(item.file);
-  try { initial.raw.prepare("VACUUM INTO ?").run(referenceFile); } finally { initial.close(); }
   const reference = openDb(referenceFile);
   const totals = (db: Db) => db.prepare("SELECT COUNT(*) AS calls,COALESCE(SUM(aic),0) AS aic FROM counted_calls WHERE session_id=?").get("session") as { calls: number; aic: number };
   try {
-    reference.exec("DROP INDEX idx_calls_managed_entry; ALTER TABLE calls DROP COLUMN managed_entry_key; ALTER TABLE calls DROP COLUMN execution_machine; PRAGMA user_version=6");
+    for (const migration of USAGE_MIGRATIONS.filter(m => m.version <= 6)) {
+      reference.exec(migration.sql);
+      migration.apply?.(reference.raw);
+    }
+    reference.pragma("user_version=6");
+    const oldColumns = (reference.prepare("PRAGMA table_info(calls)").all() as { name: string }[]).map(column => column.name);
+    const insertOld = reference.prepare(`INSERT INTO calls (rowid,${oldColumns.map(name => `"${name}"`).join(",")}) VALUES (${["rowid", ...oldColumns].map(() => "?").join(",")})`);
+    for (const row of oldRowsBefore) insertOld.run(row.rowid, ...oldColumns.map(column => row[column] as string | number | null));
     expect(reference.pragma("user_version")).toBe(6);
     const beforeTotals = totals(reference);
     expect(beforeTotals.calls).toBe(2);

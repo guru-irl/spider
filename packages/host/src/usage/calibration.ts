@@ -2,6 +2,7 @@ import type { Db } from "@spider/db-core";
 import type { CalibrationResult, CalibrationService, Period } from "./dashboard-contract.js";
 import { storedSelection, countedUsageSql, selectionCtes, selectedPredicate } from "./schema.js";
 import { DAY_MS as DAY, safeTimestamp, invalidQuery, validatePage, encodeCursor, decodeCursor } from "./dashboard-selection.js";
+import { createCounterEdgeAcceptor, COUNTER_PERIOD_CONTEXT_MS } from "./counter-sequence.js";
 
 const MAX_TS = 8_640_000_000_000_000;
 /** Internal fan-out only. Public callers retain the 200-endpoint cap. Shared history fits are read-only. */
@@ -27,10 +28,6 @@ function validSnapshot(row: Snapshot): boolean {
   if (row.valid !== undefined) return row.valid;
   return safeTimestamp(row.ts) && nonnegative(row.credits) && (row.entitlement === null || nonnegative(row.entitlement))
     && (row.remaining === null || nonnegative(row.remaining));
-}
-function acceptedPair(earlier: Snapshot, later: Snapshot): boolean {
-  return validSnapshot(earlier) && validSnapshot(later) && earlier.account === later.account
-    && earlier.reset === later.reset && later.credits >= earlier.credits && later.ts > earlier.ts && later.id > earlier.id;
 }
 function resultFor(anchor: number, evidence: Evidence): CalibrationResult {
   const result: CalibrationResult = { status: "uncalibrated", factor: null, windowStart: Math.max(0, anchor - 7 * DAY), windowEnd: anchor,
@@ -72,6 +69,7 @@ export function createCalibrationService(db: Db, options: { revision: () => stri
   function batch(ends: readonly number[], mode: "auto" | "off", frozen?: number): { results: CalibrationResult[]; highwater: number } {
     if (ends.length > 200 || ends.some(end => !safeTimestamp(end)) || (ends.length > 1 && Math.max(...ends) - Math.min(...ends) > 366 * DAY)) invalidQuery();
     if (mode === "off" || !ends.length) return { results: ends.map(() => calibrationFallback(mode)), highwater: 0 };
+    // Include the monthly period containing the start of each seven-day window.
     // Indexed anchor probes plus one bounded snapshot range. No raw payload is read.
     const rows = db.prepare(`WITH cap AS MATERIALIZED (SELECT COALESCE(?,MAX(rowid),0) AS highwater FROM counter_snapshots),
       anchors AS MATERIALIZED (SELECT (SELECT ts FROM counter_snapshots INDEXED BY counter_snapshots_ts
@@ -84,7 +82,7 @@ export function createCalibrationService(db: Db, options: { revision: () => stri
         s.reset_date AS reset,s.entitlement,s.remaining FROM (SELECT DISTINCT ts FROM anchors) a
         CROSS JOIN counter_snapshots s INDEXED BY counter_snapshots_ts CROSS JOIN cap
         WHERE s.ts>=a.ts-? AND s.ts<=a.ts AND s.rowid<=cap.highwater)
-      SELECT s.*,cap.highwater FROM cap LEFT JOIN evidence s ON 1 ORDER BY s.ts,s.id`).all(frozen ?? null, JSON.stringify(ends), 7 * DAY) as (Snapshot & { highwater: number })[];
+      SELECT s.*,cap.highwater FROM cap LEFT JOIN evidence s ON 1 ORDER BY s.ts,s.id`).all(frozen ?? null, JSON.stringify(ends), 7 * DAY + COUNTER_PERIOD_CONTEXT_MS) as (Snapshot & { highwater: number })[];
     return resolve(ends, rows);
   }
   function resolve(inputEnds: readonly number[], rows: Iterable<(Snapshot & { highwater: number }) | SnapshotTuple>, copyResults = true, historyStart?: number):
@@ -166,9 +164,11 @@ export function createCalibrationService(db: Db, options: { revision: () => stri
         FROM calibration_intervals`).raw();
       const aics = new Float64Array(length), unpriced = new Float64Array(length);
       const spans = new Float64Array(length), deltas = new Float64Array(length);
-      for (let i = 1; i < length; i++) {
-        if (valid[i - 1] && valid[i] && accounts[i - 1] === accounts[i] && resets[i - 1] === resets[i]
-          && credits[i]! >= credits[i - 1]! && times[i]! > times[i - 1]! && ids[i]! > ids[i - 1]!) {
+      const accept = createCounterEdgeAcceptor();
+      for (let i = 0; i < length; i++) {
+        const edge = accept({ ts: times[i]!, creditsUsed: credits[i]!, accountLogin: accounts[i] ?? undefined,
+          resetDate: resets[i] ?? undefined }, !!valid[i]);
+        if (i > 0 && edge && ids[i]! > ids[i - 1]!) {
           spans[i] = times[i]! - times[i - 1]!; deltas[i] = credits[i]! - credits[i - 1]!;
         }
       }
@@ -254,13 +254,16 @@ export function createCalibrationService(db: Db, options: { revision: () => stri
         // in JS, and no calls after the first fitting page are aggregated.
         let calls: ReturnType<Db["prepare"]> | undefined;
         const window: { snapshot: Snapshot; evidence: Evidence }[] = [];
+        const accept = createCounterEdgeAcceptor();
         const sums: Evidence = { span: 0, aic: 0, delta: 0, unpriced: 0 };
         let pending: Snapshot | undefined, cursor: Snapshot | undefined;
         const consume = (snapshots: Snapshot[]) => {
           const intervals: Evidence[] = [], ranges: [number, number, number][] = [];
           let previous = window.at(-1)?.snapshot;
           for (const [i, later] of snapshots.entries()) {
-            const accepted = previous && acceptedPair(previous, later) && later.ts - previous.ts <= 7 * DAY;
+            const edge = accept({ ts: later.ts, creditsUsed: later.credits, accountLogin: later.account ?? undefined,
+              resetDate: later.reset ?? undefined }, validSnapshot(later));
+            const accepted = previous && edge && later.id > previous.id;
             intervals.push({ span: accepted ? later.ts - previous!.ts : 0,
               delta: accepted ? later.credits - previous!.credits : 0, aic: 0, unpriced: 0 });
             if (accepted) ranges.push([i, previous!.ts, later.ts]);
@@ -340,7 +343,7 @@ export function createCalibrationService(db: Db, options: { revision: () => stri
         ORDER BY ts,id`);
       // Native named-row objects have large per-row overhead. Stream tuples into
       // static-shape objects: memory is bounded by observations, not call count.
-      const tuples = statement.raw().iterate({ 1: period.start, 2: 7 * DAY, 3: period.end }) as
+      const tuples = statement.raw().iterate({ 1: period.start, 2: 7 * DAY + COUNTER_PERIOD_CONTEXT_MS, 3: period.end }) as
         IterableIterator<[number, number, number, string | null, string | null, number, number]>;
       const { results, points } = resolve([], tuples, false, period.start);
       return points.map((from, i) => ({ from, calibration: results[i]! }));

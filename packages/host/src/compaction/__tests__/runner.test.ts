@@ -25,7 +25,11 @@ for (const child of [false, true]) test(`host mounts compaction in ${child ? 'ch
   const api: any = { on: (name: string, fn: any) => ext.handlers.set(name, [...(ext.handlers.get(name) ?? []), fn]),
     registerTool: () => {}, registerCommand: () => {}, getThinkingLevel: () => 'low' };
   spiderExtension(withPiEvents(api), hostUnitPorts);
-  if (child) { expect(ext.handlers.get('turn_end') ?? []).toHaveLength(1); expect(summaryCalls).toHaveLength(0); }
+  if (child) {
+    expect(ext.handlers.get('turn_start') ?? []).toHaveLength(0);
+    expect(ext.handlers.get('turn_end') ?? []).toHaveLength(1);
+    expect(summaryCalls).toHaveLength(0);
+  }
   else {
     const handlers = ext.handlers.get('session_before_compact'); expect(handlers).toHaveLength(6);
     // Configure the isolated project, not the user's real config.

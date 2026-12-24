@@ -2,16 +2,15 @@ import { isMainThread } from 'node:worker_threads';
 import { DashboardQueryError, type DashboardQueryContext } from './dashboard-contract.js';
 import { openDashboardReader } from './dashboard-reader.js';
 import { billingPeriod, computePace } from './billing-pace.js';
-import { latestValidCounter } from './latest-valid-counter.js';
+import { createTerminalObserver, terminalBinding, terminalHistory, type TerminalBinding } from './terminal-binding.js';
 import { PanelCreditRange } from './panel-credits.js';
 import { scopeFor } from './query-session.js';
-import { readPaceHistoryFromDb } from './pace-history.js';
 import { formatCompact } from './web/format.js';
 import { DAY_MS } from './dashboard-selection.js';
-import type { PanelUsage } from './protocol.js';
+import type { WorkerPanelUsage } from './protocol.js';
 
 export type PanelUsageReader = {
-  read(now: number, sessionId: string, budget: number | undefined, calibrationMode: 'auto' | 'off'): PanelUsage | null;
+  read(now: number, sessionId: string, budget: number | undefined, calibrationMode: 'auto' | 'off'): WorkerPanelUsage | null;
   close(): void;
 };
 
@@ -20,7 +19,8 @@ const MAX_IDENTITY_BYTES = 512 * 1024;
 
 /** Each request reads current counters and new calls in a fresh snapshot.
  * Historical credit corrections are refreshed by the bounded range caches. */
-export function createPanelUsageReader(file: string): PanelUsageReader {
+export function createPanelUsageReader(file: string, observer: ReturnType<typeof createTerminalObserver> = createTerminalObserver()): PanelUsageReader {
+  let bindingKey: string | undefined;
   let reader: ReturnType<typeof openDashboardReader>;
   let identity: { revision: string; sessionId: string; scope?: Scope | null } | undefined;
   let sessionMonth = new PanelCreditRange(), accountMonth = new PanelCreditRange(), accountWeek = new PanelCreditRange();
@@ -32,22 +32,36 @@ export function createPanelUsageReader(file: string): PanelUsageReader {
   let now = 0, calibrationMode: 'auto' | 'off' = 'auto';
   function close(): void {
     clearTimeout(idle); idle = undefined;
-    const previous = reader; reader = undefined; dropCache();
+    const previous = reader; reader = undefined; bindingKey = undefined; dropCache();
     previous?.close();
   }
-  function snapshot<T>(at: number, mode: 'auto' | 'off', query: (ctx: DashboardQueryContext) => T): T | null {
+  function snapshot<T>(at: number, mode: 'auto' | 'off', query: (ctx: DashboardQueryContext, binding: TerminalBinding) => T): T | null {
     if (isMainThread) throw new Error('usage-panel-query-requires-worker');
     now = at; calibrationMode = mode;
     try {
-      reader ??= openDashboardReader(file, { instanceId: 'herdr-panel', serverBuild: 'worker', now: () => now, calibrationMode: () => calibrationMode });
-      return reader?.snapshot(query) ?? null;
+      for (;;) {
+        reader ??= openDashboardReader(file, { instanceId: 'herdr-panel', serverBuild: 'worker', now: () => now, calibrationMode: () => calibrationMode });
+        if (!reader) return null;
+        const value = reader.snapshot(ctx => {
+          const binding = terminalBinding(ctx.db, now);
+          const key = binding.price.eligible ? binding.revision : binding.key;
+          if (bindingKey !== undefined && bindingKey !== key) return undefined;
+          bindingKey = key;
+          return { result: query(ctx, binding) };
+        });
+        if (value) return value.result;
+        close();
+      }
     } catch { close(); return null; }
   }
   return {
     close,
     read(at, sessionId, budget, mode) {
-      const value = snapshot(at, mode, ctx => {
-        const period = billingPeriod(now, latestValidCounter(ctx.db, now));
+      const value = snapshot(at, mode, (source, binding) => {
+        const { terminalEpoch, budgetBound } = observer.observe(binding);
+        const ctx = source;
+        const period = billingPeriod(now, binding.latest);
+        if (!budgetBound) budget = undefined;
         if (identity?.sessionId !== sessionId) sessionMonth = new PanelCreditRange();
         if (identity?.revision !== ctx.revision || identity.sessionId !== sessionId) identity = { revision: ctx.revision, sessionId };
         const owner = identity;
@@ -65,14 +79,15 @@ export function createPanelUsageReader(file: string): PanelUsageReader {
           }
         } });
         const credits = value.calls ? value.credits : 0;
-        const snapshots = readPaceHistoryFromDb(ctx.db, now);
+        // Never search another login or reset for an allowance or rate.
+        const { snapshots, fallback } = terminalHistory(ctx.db, binding, now, period.start);
         const counterPace = computePace({ now, snapshots, budget, correctedMonth: null, correctedWindow: null });
         // Counter-backed pace does not consume either corrected total. A missing
         // rate alone needs only the trailing window, not a second month pass.
-        const correctedMonth = counterPace.used === null ? accountMonth.read(ctx, { start: period.start, end: now }, period.start).credits : null;
-        const correctedWindow = counterPace.ratePerDay === null
+        const correctedMonth = fallback && counterPace.used === null ? accountMonth.read(ctx, { start: period.start, end: now }, period.start).credits : null;
+        const correctedWindow = fallback && counterPace.ratePerDay === null
           ? accountWeek.read(ctx, { start: Math.max(period.start, now - 7 * DAY_MS), end: now }, period.start).credits : null;
-        return { monthCost: { credits, label: formatCompact(credits !== null && Number.isFinite(credits) ? credits : null) },
+        return { terminalEpoch, monthCost: { credits, label: formatCompact(credits !== null && Number.isFinite(credits) ? credits : null) },
           pace: counterPace.used !== null && counterPace.ratePerDay !== null ? counterPace
             : computePace({ now, snapshots, budget, correctedMonth, correctedWindow }), updatedAt: snapshots.at(-1)?.ts ?? null };
       });

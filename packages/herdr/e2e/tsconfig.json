@@ -4,6 +4,6 @@
     "isolatedDeclarations": true,
     "noEmit": true
   },
-  "files": ["../../intercom/src/build-meta.d.ts"],
+  "files": ["../../intercom/src/build-meta.d.ts", "../../host/src/usage/web/browser.d.ts"],
   "include": ["**/*.ts"]
 }

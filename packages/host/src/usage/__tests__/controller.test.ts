@@ -74,6 +74,33 @@ it("pauses the usage producer and restores exactly one worker on resume", async 
   expect(workers.instances).toHaveLength(2);
 });
 
+it("warns once per session when the worker needs an upgrade", async () => {
+  registration = registerUsage(pi, "file:///fixture/extension.js");
+  await emit("session_start"); await vi.advanceTimersByTimeAsync(1);
+  const failure = { type: "error", code: "usage-upgrade-required" };
+  workers.instances[0].emit("message", failure);
+  workers.instances[0].emit("message", failure);
+  await registration.pause(); await registration.resume(); await vi.advanceTimersByTimeAsync(1);
+  workers.instances[1].emit("message", failure);
+  const warning = readFileSync(join(root, "logs", "warnings", "fixture.log"), "utf8").trimEnd().split("\n");
+  expect(warning).toHaveLength(1);
+  expect(warning[0]).toMatch(/usage data needs an upgrade.*\/doctor/i);
+  vi.spyOn(ctx.sessionManager, "getSessionId").mockReturnValue("second");
+  await emit("session_start"); await vi.advanceTimersByTimeAsync(1);
+  workers.instances[2].emit("message", failure);
+  expect(readFileSync(join(root, "logs", "warnings", "second.log"), "utf8")).toMatch(/usage data needs an upgrade/i);
+});
+
+it("shows the upgrade warning inline when the footer is disabled", async () => {
+  controlConfig("set", root, "usage.footer", false, "global");
+  registration = registerUsage(pi, "file:///fixture/extension.js");
+  await emit("session_start"); await vi.advanceTimersByTimeAsync(1);
+  workers.instances[0].emit("message", { type: "error", code: "usage-upgrade-required" });
+  workers.instances[0].emit("message", { type: "error", code: "usage-upgrade-required" });
+  expect(ctx.ui.notify).toHaveBeenCalledOnce();
+  expect(ctx.ui.notify).toHaveBeenCalledWith(expect.stringMatching(/usage data needs an upgrade.*\/doctor/i), "warning");
+});
+
 it("published worker snapshot supplies ledger diagnostics without main-thread opens", async () => {
   registration = registerUsage(pi, "file:///fixture/extension.js"); expect((await registration.doctor()).lines.join("\n")).toMatch(/not published/);
   await emit("session_start"); await vi.advanceTimersByTimeAsync(1);

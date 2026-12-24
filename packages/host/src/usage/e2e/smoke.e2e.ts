@@ -1,6 +1,32 @@
 import { test, expect } from "@playwright/test";
 import { installFixtureRoutes, expectNoBrowserErrors } from "./fixtures.js";
 import { statusFixture, envelope } from "../__tests__/fixtures/redesign-contract.js";
+for (const width of [1024, 1600]) {
+  test(`account picker keeps its selection and scopes requests at ${width}px`, async ({ page }) => {
+    const errors = expectNoBrowserErrors(page), fixtures = await installFixtureRoutes(page);
+    await page.setViewportSize({ width, height: 900 });
+    await page.goto("/#/");
+    const picker = page.getByRole("combobox", { name: "Account", exact: true });
+    await expect(picker).toHaveValue("all");
+    await expect(picker.locator("option")).toHaveCount(4);
+    await expect(picker).toBeInViewport({ ratio: 1 });
+    await picker.focus();
+    const id = "b".repeat(64);
+    const scoped = (path: string) => page.waitForRequest(request => {
+      const url = new URL(request.url());
+      return url.pathname === path && url.searchParams.get("account") === id;
+    });
+    await Promise.all([scoped("/api/overview"), scoped("/api/status"), picker.press("End")]);
+    await expect(picker).toHaveValue(`id:${id}`);
+    await expect(picker).toBeFocused();
+    await Promise.all([scoped("/api/calibration"), page.getByRole("button", { name: "Calibration & data", exact: true }).click()]);
+    await expect(picker).toHaveValue(`id:${id}`);
+    expect(page.url()).not.toContain(id);
+    expect(fixtures.unexpected).toEqual([]);
+    expect(errors()).toEqual([]);
+  });
+}
+
 test("shell smoke refreshes fixture status", async ({ page }) => {
   const errors = expectNoBrowserErrors(page), fixtures = await installFixtureRoutes(page);
   await page.goto("/#/");

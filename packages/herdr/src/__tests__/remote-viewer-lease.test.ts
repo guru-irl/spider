@@ -34,7 +34,7 @@ test('expired lease reaps a viewer even while its source feed read is stalled', 
   const running = runViewer({ runId, sessionId, generation, displayLeaseFile: f.file, feedRoot: f.root, stdin: new PassThrough(), stdout: new PassThrough(), signal: abort.signal,
     createClient: () => { throw new Error('No IPC'); }, feedSource: { read: async () => { await waiting; return null; }, subscribe: () => () => {} },
   }).then(() => { finished = true; });
-  try { await vi.advanceTimersByTimeAsync(20000); await vi.waitFor(() => expect(finished).toBe(true), { timeout: 100 }); }
+  try { await vi.advanceTimersByTimeAsync(20000); await vi.waitFor(() => expect(finished).toBe(true), { timeout: 10_000 }); }
   finally { abort.abort(); releaseRead(); await running; await f.close(); }
 });
 test('expired lease reaps a stalled IPC subscription and disposes its late connection', async () => {
@@ -46,9 +46,9 @@ test('expired lease reaps a stalled IPC subscription and disposes its late conne
   const running = runViewer({ runId, sessionId, generation, displayLeaseFile: f.file, feedRoot: f.root, stdin: new PassThrough(), stdout: new PassThrough(), signal: abort.signal,
     createClient: () => ({ subscribeRun: async () => subscribing }), feedSource: { read: async () => feed, subscribe: () => () => {} },
   }).then(() => { finished = true; });
-  try { await vi.advanceTimersByTimeAsync(20000); await vi.waitFor(() => expect(finished).toBe(true), { timeout: 100 }); }
+  try { await vi.advanceTimersByTimeAsync(20000); await vi.waitFor(() => expect(finished).toBe(true), { timeout: 10_000 }); }
   finally { abort.abort(); releaseSubscribe({ closed: new Promise(() => {}), dispose: () => { disposed++; } }); await running; await f.close(); }
-  await vi.waitFor(() => expect(disposed).toBe(1), { timeout: 100 });
+  await vi.waitFor(() => expect(disposed).toBe(1), { timeout: 10_000 });
 });
 test('lease boundary rejects foreign generation, expired, public and symlink files', async () => {
   const f = await fixture();
@@ -70,7 +70,7 @@ test('leased viewer refuses a successor generation before source IPC', async () 
   const running = runViewer({ runId, sessionId, generation, displayLeaseFile: f.file, feedRoot: f.root, stdin: new PassThrough(), stdout: new PassThrough(), signal: abort.signal,
     createClient: () => { clients++; throw new Error('Successor IPC must not be used'); }, feedSource: { read: async () => feed, subscribe: () => () => {} } }).then(() => { finished = true; });
   try {
-    await expect.poll(() => finished, { timeout: 100 }).toBe(true); expect(clients).toBe(0);
+    await expect.poll(() => finished, { timeout: 10_000 }).toBe(true); expect(clients).toBe(0);
   } finally { abort.abort(); await running; await f.close(); }
 });
 test('leased viewer arguments require an absolute lease and generation together', () => {

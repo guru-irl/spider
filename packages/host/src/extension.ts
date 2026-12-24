@@ -22,6 +22,7 @@ import { isUsageServerMain, runUsageServerEntry } from "./usage/server-entry.js"
 import { startUsageServerIngest } from "./usage/server-ingest.js";
 export { runUsageServerEntry } from "./usage/server-entry.js";
 export { UsageRuntime } from "./usage/runtime.js";
+export { upgradeUsage, type UsageUpgradeResult } from "./usage/migrate.js";
 import { mountHerdr, effectiveHerdrConfigPath, standardHerdrConfigPath, type HerdrMount } from "./herdr/mount.js";
 import { fileToolError, isFileTool } from "./herdr/file-tools.js";
 import type { HostDataSourceOptions } from "./herdr/data-source.js";

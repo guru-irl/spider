@@ -392,6 +392,149 @@ function pair() {
   return { ...base, other };
 }
 
+function independent() {
+  const base = fixture([BOX, BOX2, BOX3], true);
+  const { f, globalDb } = base;
+  const ids = [BOX, BOX2, BOX3];
+  const remotes = ids.map(id => f.remotes.get(id)!);
+  const hubs = remotes.map(remote => f.stores.openStore(remote.worktree.storeKey).db);
+  install(globalDb, pin(globalDb));
+  for (const remote of remotes) install(remote.global.db, pin(globalDb));
+  hubs.forEach(db => { globals.set(db, globalDb); install(db, pin(db)); });
+  remotes.forEach((remote, i) => { globals.set(remote.worktree.db, globalDb); install(remote.worktree.db, pin(hubs[i])); });
+  const holders = [pin(globalDb), ...remotes.map(remote => pin(remote.global.db)), ...hubs.map(pin),
+    ...remotes.map(remote => pin(remote.worktree.db))]
+    .sort((a, b) => canonicalScopedJson([a.key, a.machine]).localeCompare(canonicalScopedJson([b.key, b.machine])));
+  globalDb.raw.transaction(() => putPlan(globalDb, { hub: HUB, digest: generation, holders })).immediate();
+  return { ...base, remotes, hubs, keys: remotes.map(remote => remote.worktree.storeKey) };
+}
+
+it.each(["global pull", "global push", "planned proof"] as const)("overlaps %s up to the peer limit", async stage => {
+  for (const limit of [1, 2, 3]) {
+    const { f, sync } = independent();
+    f.config.limits.peerConcurrency = limit;
+    const service = sync();
+    onTestFinished(() => service.stop());
+    const selected = new Set<string>(), seen = new Set<string>(), activePeers = new Map<string, number>();
+    let peak = 0, peerPeak = 0;
+    f.hook((peer, op) => {
+      const active = (activePeers.get(peer.machineId) ?? 0) + 1;
+      activePeers.set(peer.machineId, active); peerPeak = Math.max(peerPeak, active);
+      const candidate = stage === "global pull" ? op.kind === "inventory" && op.args.storeKey === "global"
+        : stage === "global push" ? op.kind === "cursor" && op.args.storeKey === "global"
+        : op.kind === "inventory" && op.args.storeKey !== "global";
+      if (candidate && !seen.has(peer.machineId)) {
+        seen.add(peer.machineId); selected.add(op.id); peak = Math.max(peak, selected.size);
+      }
+    });
+    f.replyHook((peer, op, bytes) => {
+      activePeers.set(peer.machineId, activePeers.get(peer.machineId)! - 1);
+      selected.delete(op.id);
+      return bytes;
+    });
+    expect((await service.sync()).filter(row => row.code)).toEqual([]);
+    expect(seen.size).toBe(3);
+    expect(peak).toBe(limit);
+    expect(peerPeak).toBe(1);
+    expect([...activePeers.values()]).toEqual([0, 0, 0]);
+    expect(selected.size).toBe(0);
+  }
+});
+
+it("waits for a blocked sibling when a holder loses its verify reply", async () => {
+  const { f, globalDb, remotes, hubs, keys, sync } = independent();
+  const service = sync();
+  let release!: () => void, entered!: () => void, lostReply!: () => void;
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  const reached = new Promise<void>(resolve => { entered = resolve; });
+  const replyLost = new Promise<void>(resolve => { lostReply = resolve; });
+  onTestFinished(async () => { release(); await service.drain(); service.stop(); });
+  const value = completion(pin(remotes[0].worktree.db), "failed-home");
+  home(remotes[0].worktree.db, value); waiting(hubs[0], value);
+  let lost = false;
+  f.replyHook((peer, op, bytes) => {
+    if (peer.machineId === BOX && op.args.storeKey === keys[0] && proof(op)?.kind === "verify") {
+      lost = true; lostReply(); return Buffer.from("lost");
+    }
+    return bytes;
+  });
+  f.hook((peer, op) => {
+    if (peer.machineId === BOX2 && op.args.storeKey === keys[1] && proof(op)?.kind === "verify") {
+      entered(); return blocked;
+    }
+  });
+  let settled = false;
+  const full = service.sync().then(result => { settled = true; return result; });
+  await Promise.all([reached, replyLost]);
+  const target = service.sync(BOX);
+  expect(settled).toBe(false);
+  release();
+  const [results, affected] = await Promise.all([full, target]);
+  expect(lost).toBe(true);
+  expect(results.filter(row => row.code)).toHaveLength(1);
+  expect(affected.some(row => row.code !== 0)).toBe(true);
+  expect(readRelease(globalDb, keys[0], value.root)).toBeUndefined();
+  expect(f.calls.some(call => call.operation.args.storeKey === keys[0] && proof(call.operation)?.kind === "release")).toBe(false);
+  expect(readAck(globalDb, keys[1], BOX2)).toMatchObject({ manifest, generation });
+});
+
+it("refuses a changed holder stream while its work is queued", async () => {
+  const { f, remotes, globalDb, keys, sync } = independent();
+  f.config.limits.peerConcurrency = 1;
+  const service = sync();
+  let release!: () => void, entered!: () => void;
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  const reached = new Promise<void>(resolve => { entered = resolve; });
+  onTestFinished(async () => { release(); await service.drain(); service.stop(); });
+  let held = false;
+  f.hook((peer, op) => {
+    if (!held && peer.machineId === BOX && op.args.storeKey === keys[0] && op.kind === "inventory") {
+      held = true; entered(); return blocked;
+    }
+  });
+  const running = service.sync();
+  await reached;
+  remotes[1].worktree.db.prepare("UPDATE roam_meta SET stream_id=?").run("00000000-0000-4000-8000-000000000099");
+  release();
+  const results = await running;
+  expect(results.some(row => row.code !== 0 && row.storeKey === keys[1])).toBe(true);
+  expect(readAck(globalDb, keys[1], BOX2)).toBeUndefined();
+  expect(readAck(globalDb, keys[2], BOX3)).toMatchObject({ manifest, generation });
+});
+
+it("lets a queued move run before the next planned exchange and drains both", async () => {
+  const { f, keys, sync } = independent();
+  const service = sync();
+  let release!: () => void, entered!: () => void;
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  const reached = new Promise<void>(resolve => { entered = resolve; });
+  onTestFinished(async () => { release(); await service.drain(); service.stop(); });
+  const order: string[] = [];
+  let held = false;
+  f.hook((peer, op) => {
+    if (peer.machineId !== BOX) return;
+    if (!held && op.args.storeKey === keys[0] && op.kind === "inventory") {
+      held = true; order.push("active"); entered(); return blocked;
+    }
+    if (held && op.args.storeKey === "global" && op.kind === "inventory") order.push("move");
+    if (held && op.args.storeKey === keys[0] && op.kind === "cursor") order.push("next");
+  });
+  const running = service.sync();
+  await reached;
+  const move = service.syncGlobal(f.peers[0]);
+  let drained = false;
+  const drain = service.drain().then(() => { drained = true; });
+  await Promise.resolve();
+  expect(drained).toBe(false);
+  release();
+  await move;
+  expect((await running).filter(row => row.code)).toEqual([]);
+  await drain;
+  expect(order.indexOf("active")).toBeLessThan(order.indexOf("move"));
+  expect(order.indexOf("move")).toBeLessThan(order.indexOf("next"));
+  expect(drained).toBe(true);
+});
+
 it("discovers a final row after a caller joins an unfinished quiet round", async () => {
   const { f, key, project, sync } = pair();
   const service = sync();

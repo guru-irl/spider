@@ -202,7 +202,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
   let hubWork: Promise<void> | undefined;
   let cancelHubCycle: (() => void) | undefined;
   const requested = new Set<string>();
-  const backgroundSlots = { active: 0, capacity: Math.min(2, config.limits.peerConcurrency) };
+  const backgroundSlots = { active: 0, capacity: config.limits.peerConcurrency };
   // The trace follows the actual shared peer job, not the caller that joined it.
   const activeTiming = new AsyncLocalStorage<PeerSyncTiming>();
   function timePhase<T>(phase: "transport" | "apply", work: () => Promise<T>): Promise<T> {
@@ -939,11 +939,12 @@ export function createSync(ports: SyncPorts): SyncAdapter {
         throw new SyncFailure(1, holderUnavailable);
       return peer;
     }
-    function transfer(holder: Pin, direction: "pull" | "push", pushed?: Set<Pin>) {
+    async function transfer(holder: Pin, direction: "pull" | "push", pushed?: Set<Pin>) {
       let peer: Peer;
       try { peer = peerFor(holder); } catch (error) { throw new AttributedFailure(error, direction, holder.key); }
       const state = results.get(holder.machine)!;
       return queuePeer(timings.peer(peer.machineId), async () => {
+        peer = peerFor(holder);
         const key = holder.key;
         if (direction === "pull") {
           await pull(peer, key, state.results, undefined, holder);
@@ -959,52 +960,59 @@ export function createSync(ports: SyncPorts): SyncAdapter {
     const globals = plan.holders.filter(p => p.key === "global" && p.machine !== plan.hub);
     for (const holder of globals) results.set(holder.machine, { results: [], gathered: new Set(), cursors: new Map(), globalPushed: false });
     for (const direction of ["pull", "push"] as const) {
-      for (const holder of globals) {
-        if (direction === "push" && !ready.has(holder.machine)) continue;
-        try { await transfer(holder, direction); ready.add(holder.machine); }
-        catch (error) { ready.delete(holder.machine); results.get(holder.machine)!.results.push(failure(error, holder.machine)); }
-      }
+      const holders = globals.filter(holder => direction === "pull" || ready.has(holder.machine));
+      const settled = await Promise.allSettled(holders.map(holder => transfer(holder, direction)));
+      settled.forEach((result, i) => {
+        const holder = holders[i];
+        if (result.status === "fulfilled") ready.add(holder.machine);
+        else { ready.delete(holder.machine); results.get(holder.machine)!.results.push(failure(result.reason, holder.machine)); }
+      });
     }
-    for (const key of new Set(plan.holders.map(p => p.key))) {
+    const keys = [...new Set(plan.holders.map(p => p.key))];
+    async function proveKey(key: StoreKey): Promise<void> {
       const holders = plan.holders.filter(p => p.key === key && p.machine !== plan.hub);
       // Global transfers already ran in pull-all, push-all order above.
-      // A failed transfer has its own outcome and cannot earn an ack.
-      if (key === "global" && holders.some(p => !ready.has(p.machine))) continue;
-      try {
-        // A sole native hub has no roaming cut to acknowledge. Reopen its
-        // admission after inventory; remote holders still require proof.
-        if (key === "global" && !holders.length && readUpgrade(globalDb).kind === "native" &&
-            isDeepStrictEqual(upgradePlan(globalDb), plan)) continue;
-        for (const holder of holders) peerFor(holder);
-        const pushed = new Set<Pin>();
-        await proveStore({ globalDb, open: k => (stores as StoreAdapter).openStore(k).db,
-          async transfer(holder, direction) {
-            if (key !== "global") return transfer(holder, direction, pushed);
-            const state = results.get(holder.machine);
-            if (!state?.gathered.has(key) || !state.globalPushed) throw new SyncFailure(1, holderUnavailable);
-          },
-          exchange(step) {
-            const send = () => exchangeSeed(peerFor(step.receiver), key, step);
-            const timing = timings.peer(step.receiver.machine);
-            return key === "global" ? queuePeer(timing, send, step.receiver.machine) : activeTiming.run(timing, send);
-          } }, plan, key);
-        for (const holder of pushed) await transfer(holder, "pull");
-      } catch (error) {
-        if (key === "global" && error instanceof GlobalProofFailures) {
-          for (const [machine, cause] of error.failures)
-            results.get(machine)!.results.push(failure(cause, machine, "gather", key));
-          continue;
-        }
-        for (const holder of holders) {
-          const peer = results.get(holder.machine);
-          if (peer) {
-            const result = failure(error, holder.machine, "gather", key);
-            peer.results.push(result); peerStoreFailures.add(result);
-          }
-        }
-        const result = failure(error, "", "gather", key);
-        failures.push({ ...result, reason: `${result.reason} (${syncStoreLabel(key)})` });
+      if (key === "global" && holders.some(p => !ready.has(p.machine))) return;
+      // A sole native hub has no roaming cut to acknowledge.
+      if (key === "global" && !holders.length && readUpgrade(globalDb).kind === "native" &&
+          isDeepStrictEqual(upgradePlan(globalDb), plan)) return;
+      for (const holder of holders) peerFor(holder);
+      const pushed = new Set<Pin>();
+      await proveStore({ globalDb, open: k => (stores as StoreAdapter).openStore(k).db,
+        async transfer(holder, direction) {
+          if (key !== "global") return transfer(holder, direction, pushed);
+          const state = results.get(holder.machine);
+          if (!state?.gathered.has(key) || !state.globalPushed) throw new SyncFailure(1, holderUnavailable);
+        },
+        exchange(step) {
+          const send = () => exchangeSeed(peerFor(step.receiver), key, step);
+          return queuePeer(timings.peer(step.receiver.machine), send, step.receiver.machine);
+        } }, plan, key);
+      for (const holder of pushed) await transfer(holder, "pull");
+    }
+    const settled = new Map<StoreKey, PromiseSettledResult<void>>();
+    if (keys.includes("global")) settled.set("global", (await Promise.allSettled([proveKey("global")]))[0]);
+    const others = keys.filter(key => key !== "global");
+    const completed = await Promise.allSettled(others.map(proveKey));
+    others.forEach((key, i) => settled.set(key, completed[i]));
+    for (const key of keys) {
+      const result = settled.get(key)!;
+      if (result.status === "fulfilled") continue;
+      const error = result.reason;
+      if (key === "global" && error instanceof GlobalProofFailures) {
+        for (const [machine, cause] of error.failures)
+          results.get(machine)!.results.push(failure(cause, machine, "gather", key));
+        continue;
       }
+      for (const holder of plan.holders.filter(p => p.key === key && p.machine !== plan.hub)) {
+        const peer = results.get(holder.machine);
+        if (peer) {
+          const failureResult = failure(error, holder.machine, "gather", key);
+          peer.results.push(failureResult); peerStoreFailures.add(failureResult);
+        }
+      }
+      const failureResult = failure(error, "", "gather", key);
+      failures.push({ ...failureResult, reason: `${failureResult.reason} (${syncStoreLabel(key)})` });
     }
     return { peers: results, failures, peerStoreFailures };
   }

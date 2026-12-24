@@ -1,5 +1,8 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { copyFileSync, cpSync, existsSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, existsSync, lstatSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { setTimeout as delay } from 'node:timers/promises';
+import { processStartIdentity } from '@spider/herdr/jobs/handoff';
+import { privateDirectory } from '@spider/herdr/sessions/registry';
 import { join } from 'node:path';
 // @ts-expect-error The shim is an executable JavaScript build helper.
 import { extensionShim } from '../../../scripts/extension-shim.mjs';
@@ -17,6 +20,29 @@ import { parseSyncTiming, type PeerSyncTiming } from './sync-timing';
 export type Site = { machine: string; root: string; alias: string; agentDir: string; dir: string; pkg: string;
   trial: boolean; controller: string; run: string; committed?: boolean; hubSyncSuppressed?: boolean };
 
+async function stopPaneService({ root, pkg }: Site): Promise<void> {
+  const panes = join(root, 'herdr/panes'), socket = join(panes, 'service.sock');
+  const suffix = ` ${join(pkg, 'dist/herdr/cli.mjs')} panes serve`, options = { encoding: 'utf8', timeout: 1000 } as const;
+  let owner = '';
+  const owners = () => spawnSync(existsSync('/usr/sbin/lsof') ? '/usr/sbin/lsof' : '/usr/bin/lsof', ['-nP', '-a', '-U', '-t', '+w', '--', socket], options);
+  try {
+    await privateDirectory(panes, false);
+    const info = lstatSync(socket, { throwIfNoEntry: false }); if (!info) return;
+    if (!info.isSocket() || info.uid !== process.getuid?.() || info.mode & 0o077) throw Error('unsafe socket');
+    const found = owners(); owner = found.stdout?.trim() ?? '';
+    if (found.status === 1 && !owner && !found.stderr) return;
+    if (found.status !== 0 || !/^[1-9]\d{0,9}$/.test(owner) || Number(owner) > 0x7fffffff) throw Error('socket owner unknown');
+    const pid = Number(owner), start = processStartIdentity(pid);
+    if (start === null) return;
+    const command = execFileSync('/bin/ps', ['-ww', '-p', owner, '-o', 'command='], options).trim(), confirmed = owners();
+    if (!command.endsWith(suffix) || !/^\/\S*\/node$/.test(command.slice(0, -suffix.length)) || confirmed.status !== 0 || confirmed.stdout.trim() !== owner || processStartIdentity(pid) !== start) throw Error('socket owner changed or is not the pane service');
+    process.kill(pid, 'SIGTERM');
+    for (const end = performance.now() + 10_000; performance.now() < end; await delay(Math.max(0, Math.min(100, end - performance.now()))))
+      if (processStartIdentity(pid) !== start) return;
+  } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ESRCH') return; }
+  const pid = /^[1-9]\d{0,9}$/.test(owner) ? owner : 'unknown';
+  console.warn(`Pane service PID ${pid} was not confirmed stopped, so it may still run the previous version. If ps -ww -p ${pid} -o command= still shows panes serve, run kill -TERM ${pid}.`);
+}
 // Preserve the paths already referenced by the CLI, service and extension. The
 // previous package stays next to its replacement, including its native modules.
 // Registered stores can live inside the package directory (the Mac's
@@ -35,6 +61,7 @@ export async function switchPackage(site: Site, revert: boolean): Promise<void> 
       }
       renameSync(old, pkg);
       copyFileSync(saved, shim);
+      if (!site.trial) await stopPaneService(site);
     }
     if (carried.some(name => existsSync(join(next, name)) && !existsSync(join(dir, 'package', name))))
       throw Error(`State directory left in ${next}; not removing it`);
@@ -53,6 +80,7 @@ export async function switchPackage(site: Site, revert: boolean): Promise<void> 
   }
   renameSync(next, pkg);
   writeFileSync(shim, contents, { mode: 0o600 });
+  if (!site.trial) await stopPaneService(site);
 }
 
 // Only names created in this private run directory, never paths from stores.json.

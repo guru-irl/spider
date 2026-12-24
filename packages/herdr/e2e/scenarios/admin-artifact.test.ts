@@ -27,6 +27,8 @@ async function call(suite: Suite, env: Record<string, string>, args: string[], i
     proc.child.once('error', reject);
     proc.child.once('close', (code, signal) => resolveClose({ code, signal }));
   });
+  // A refused command can exit before it reads its input. Its exit code and output are the result.
+  proc.child.stdin!.on('error', error => { if ((error as NodeJS.ErrnoException).code !== 'EPIPE') proc.child.emit('error', error); });
   proc.child.stdin!.end(input);
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {

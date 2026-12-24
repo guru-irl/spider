@@ -70,7 +70,28 @@ export interface SearchCtx {
   repoDb: Db;      // memory, repo vector_map
 }
 
+const RUN_EVENT_SCAN_LIMIT = 1000;
+
+function hasRunEventTimeIndex(db: Db): boolean {
+  const indexes = db.prepare("PRAGMA index_list(run_events)").all() as Array<{ name: string; partial: number }>;
+  if (!indexes.some(index => index.name === "idx_run_events_session_time" && index.partial === 0)) return false;
+  const columns = db.prepare("PRAGMA index_xinfo(idx_run_events_session_time)").all() as Array<{ name: string | null; desc: number; key: number; coll: string }>;
+  return columns.filter(column => column.key).map(column => `${column.name}:${column.desc}:${column.coll}`).join(",") ===
+    "session_id:0:BINARY,ts:1:BINARY,id:1:BINARY";
+}
+
+/** Probe at most one bounded window when an old store has no session index. */
+export function runEventPresence(db: Db, sessionId: string): "present" | "absent" | "unknown" {
+  if (hasRunEventTimeIndex(db)) return db.prepare("SELECT 1 FROM run_events INDEXED BY idx_run_events_session_time WHERE session_id = ? LIMIT 1").get(sessionId) ? "present" : "absent";
+  const rows = db.prepare("SELECT session_id FROM run_events ORDER BY id DESC LIMIT ?").all(RUN_EVENT_SCAN_LIMIT + 1) as Array<{ session_id: string }>;
+  return rows.some(row => row.session_id === sessionId) ? "present" : rows.length > RUN_EVENT_SCAN_LIMIT ? "unknown" : "absent";
+}
+
 export function searchSession(db: Db, sessionId: string, opts: { query: string; limit?: number; kinds?: RankedKind[]; localMachineId?: string }): SearchResultRow[] {
+  return searchSessionWithNotice(db, sessionId, opts);
+}
+
+export function searchSessionWithNotice(db: Db, sessionId: string, opts: { query: string; limit?: number; kinds?: RankedKind[]; localMachineId?: string }, onRunNotice?: (notice: string) => void): SearchResultRow[] {
   const query = sanitizeQuery(opts.query, "OR");
   const terms = [...query.matchAll(/"([^"]+)"/g)].map(match => match[1]);
   if (!terms.length) return [];
@@ -107,10 +128,26 @@ export function searchSession(db: Db, sessionId: string, opts: { query: string; 
       FROM runs WHERE session_id = ?
     ) WHERE ${condition} ORDER BY started_at DESC, rowid DESC LIMIT ?`).all(sessionId, ...terms, limit) as Array<{ id: string; agent: string; name: string | null; task: string | null; result: string | null; started_at: number | null }>;
     const eventId = hasColumn("run_events", "uuid") ? "uuid" : "CAST(id AS TEXT) AS uuid";
-    const events = db.prepare(`SELECT uuid,type,summary,payload,ts FROM (
-      SELECT id,${eventId},type,summary,payload,ts,coalesce(type,'') || ' ' || coalesce(tool,'') || ' ' || coalesce(summary,'') || ' ' || coalesce(payload,'') AS search_text
-      FROM run_events WHERE session_id = ?
-    ) WHERE ${condition} ORDER BY ts DESC, id DESC LIMIT ?`).all(sessionId, ...terms, limit) as Array<{ uuid: string; type: string; summary: string | null; payload: string | null; ts: number }>;
+    // This transaction is read-only. Snapshot Db wrappers intentionally do not
+    // expose write transactions, but their raw connection supports read snapshots.
+    const events = db.raw.transaction(() => {
+      const indexed = hasRunEventTimeIndex(db);
+      // Older read-only stores may lack the index. Search them only when their
+      // entire event table fits in the same bound, without a migration.
+      const smallLegacy = !indexed && (db.prepare("SELECT id FROM run_events ORDER BY id DESC LIMIT ?")
+        .all(RUN_EVENT_SCAN_LIMIT + 1).length <= RUN_EVENT_SCAN_LIMIT);
+      if (!indexed && !smallLegacy) {
+        onRunNotice?.("Run events unavailable: the search index is missing. Open the store for indexing.");
+        return [];
+      }
+      if (indexed && db.prepare("SELECT 1 FROM run_events INDEXED BY idx_run_events_session_time WHERE session_id = ? ORDER BY ts DESC, id DESC LIMIT 1 OFFSET ?")
+        .get(sessionId, RUN_EVENT_SCAN_LIMIT)) onRunNotice?.("Older run events were not searched.");
+      const source = indexed ? "run_events INDEXED BY idx_run_events_session_time" : "run_events";
+      return db.prepare(`SELECT uuid,type,summary,payload,ts FROM (
+        SELECT id,${eventId},type,summary,payload,ts,coalesce(type,'') || ' ' || coalesce(tool,'') || ' ' || coalesce(summary,'') || ' ' || coalesce(payload,'') AS search_text
+        FROM ${source} WHERE session_id = ? ORDER BY ts DESC, id DESC LIMIT ?
+      ) WHERE ${condition} ORDER BY ts DESC, id DESC LIMIT ?`).all(sessionId, RUN_EVENT_SCAN_LIMIT, ...terms, limit) as Array<{ uuid: string; type: string; summary: string | null; payload: string | null; ts: number }>;
+    }).deferred();
     const hits: { ts: number; hit: SearchResultRow }[] = [
       ...runs.map(row => ({ ts: row.started_at ?? Number.MIN_SAFE_INTEGER, hit: {
         key: `run:${row.id}`, kind: "run" as const, id: row.id, title: row.name ?? row.agent, snippet: [row.task, row.result].filter(Boolean).join("\n").slice(0, 300),

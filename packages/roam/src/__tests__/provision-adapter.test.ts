@@ -219,6 +219,16 @@ function releaseNpm(f: ReturnType<typeof fixture>, requireCpu = false, output?: 
 it("reuses a release for a new operation without rewriting any files", async () => {
   const f = fixture(), log = releaseNpm(f);
   await create!(f.options).installRelease(f.peer, f.input);
+  publishExecutable(f.peer.pi, `#!${process.execPath}\nimport { openSync } from 'node:fs';
+if (process.argv[2] === '--version') console.log('1.2.0');
+else { openSync(${JSON.stringify(join(f.releaseRoot, "dist/extension.js"))}, 'r'); console.log('ready'); process.stdin.resume(); }\n`);
+  const runningPi = spawn(f.peer.pi, [], { cwd: f.releaseRoot, env: { ...process.env, PI_CODING_AGENT_DIR: f.agentDir }, stdio: ["pipe", "pipe", "ignore"] });
+  const closed = new Promise<void>(resolve => runningPi.once("close", () => resolve()));
+  onTestFinished(async () => { if (runningPi.exitCode === null && runningPi.signalCode === null) runningPi.kill(); await closed; });
+  await new Promise<void>((resolve, reject) => {
+    runningPi.stdout.once("data", () => resolve()); runningPi.once("error", reject);
+    runningPi.once("exit", () => reject(new Error("Pi fixture exited before reuse")));
+  });
   const extra = join(f.releaseRoot, ".spider/state.json"); mkdirSync(dirname(extra), { recursive: true, mode: 0o700 }); writeFileSync(extra, "keep");
   const install = join(f.npmPrefix, "spider-releases", f.input.sha256);
   const snapshot = (root: string): Array<[string, number, number, number, number, string | null]> => {
@@ -230,6 +240,7 @@ it("reuses a release for a new operation without rewriting any files", async () 
   await expect(create!({ ...f.options, operationId: "op-2" }).installRelease(f.peer, f.input))
     .resolves.toMatchObject({ pi: f.peer.pi, cli: f.peer.cli });
   expect(snapshot(install)).toEqual(before);
+  expect(runningPi.exitCode).toBeNull();
   expect(readFileSync(log, "utf8")).toBe(calls);
 }, 10_000);
 

@@ -6,7 +6,6 @@ import { PassThrough } from "node:stream";
 import { promisify } from "node:util";
 import { join } from "node:path";
 import * as runtime from "../server-runtime.js";
-import { USAGE_PROCESS_CHECK_TIMEOUT_MS } from "../server-lifecycle.js";
 import * as lock from "../server-lock.js";
 vi.mock("node:child_process", async original => ({ ...await original<typeof import("node:child_process")>() }));
 let fixtures: any;
@@ -20,6 +19,16 @@ afterEach(async () => { vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllEn
 afterAll(async () => { await fixtures?.dispose(); });
 function isolate(f: any) {
   for (const key of ["HOME", "SPIDER_GLOBAL_ROOT", "PI_CODING_AGENT_DIR", "SPIDER_FIXTURE_OBSERVED"]) vi.stubEnv(key, f.env[key]);
+}
+// A real probe child can outlast the launch budget on a busy runner. Answer only that child.
+function answerProbe() {
+  const spawn = cp.spawn;
+  vi.spyOn(cp, "spawn").mockImplementation((file, args, options) => {
+    if (args?.[0] !== "--input-type=commonjs") return spawn(file, args!, options as any) as any;
+    const probe = new cp.ChildProcess(); probe.stdout = new PassThrough();
+    setImmediate(() => { probe.stdout!.emit("data", Buffer.from("spider-node")); probe.emit("close", 0); });
+    return probe;
+  });
 }
 async function launched(f: any, overrides?: any) {
   const result = await f.start("launch", overrides).exited;
@@ -188,11 +197,12 @@ it.skipIf(process.platform === "linux").each(["timeout", "legacy"])("a live newe
 
 it("a stalled identity-matched owner fails busy without starting a second server", async () => {
   const { f } = await setup(); const first = await launched(f);
+  isolate(f); answerProbe();
   process.kill(first.pid, "SIGSTOP");
   try {
-    const result = await f.start("launch", { launchDeadlineMs: TEST_LAUNCH_DEADLINE_MS }).exited;
-    expect(result.code).toBe(1); expect(result.stderr).toContain("usage-server-busy");
-    const elapsed = Number(/fixtureLaunchElapsedMs=(\d+)/.exec(result.stderr)?.[1]);
+    const started = performance.now();
+    await expect(runtime.ensureUsageServer(f.options, { deadlineMs: TEST_LAUNCH_DEADLINE_MS })).rejects.toThrow(/^usage-server-busy$/);
+    const elapsed = performance.now() - started;
     expect(elapsed).toBeGreaterThanOrEqual(TEST_LAUNCH_DEADLINE_MS - 100);
     expect(elapsed).toBeLessThan(TEST_LAUNCH_DEADLINE_MS + 3000);
     expect(JSON.parse(await readFile(f.options.lockFile, "utf8")).pid).toBe(first.pid);
@@ -235,8 +245,7 @@ it("lock build must match the authenticated self-reported build", async () => {
   const record = JSON.parse(await readFile(f.options.lockFile, "utf8"));
   await writeFile(f.options.lockFile, JSON.stringify({ ...record, serverBuild: h.NEW_BUILD }), { mode: 0o600 });
   isolate(f);
-  // Warm the same runtime that checks the mismatched lock in the timed launch.
-  expect(await runtime.usableUsageNode(Date.now() + USAGE_PROCESS_CHECK_TIMEOUT_MS)).toBe(true);
+  answerProbe();
   await expect(runtime.ensureUsageServer(f.options, { deadlineMs: TEST_LAUNCH_DEADLINE_MS })).rejects.toThrow(/^usage-server-busy$/);
   expect(JSON.parse(await readFile(f.options.lockFile, "utf8")).pid).toBe(first.pid);
 });

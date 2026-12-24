@@ -8,7 +8,7 @@ import { SESSION_ROW_ENTITIES, SESSION_ROW_KEY_COLUMN, sessionRowKeyColumn, sess
 import { loadMachineIdentity } from "./roam/machine";
 import { indexPresent, validateRoamLayout } from "./roam/layout";
 import { GENERATED_TRIGGERS } from "./roam/generated";
-import { addRoamSchema, addRoamSchemaV15 } from "./roam/schema";
+import { addRoamSchema, addRoamSchemaV15, LEDGER_WRITER_INDEX, LEDGER_WRITER_INDEX_ON } from "./roam/schema";
 import { migrateHomeV0 } from "./roam/home-v0-migration";
 import { checkedConversationGeneration, confirmNativeReadback, resumeNativeReadback, installCheckedProof, saveBinding, assertCheckedTransaction, assertConvertibleInput, beginCheckedProof, assertStartupUpgradeSafe, installInitialUpgrade, readBinding, readUpgrade } from "./roam/upgrade-state";
 import type { CheckedFile, Sha } from "./roam/upgrade-contracts";
@@ -178,7 +178,10 @@ const reportedIndexFailures = new Set<string>();
 
 function ensureQueryIndexes(db: Db, scope: "global" | "repo" | "worktree", abortOnBusy = false): void {
   const indexes = [
-    ...(scope === "worktree" ? [{ label: "run events index", sql: "CREATE INDEX IF NOT EXISTS idx_run_events_run_id ON run_events(run_id, id)" }] : []),
+    ...(scope === "worktree" ? [
+      { label: "run events index", sql: "CREATE INDEX IF NOT EXISTS idx_run_events_run_id ON run_events(run_id, id)" },
+      { label: "Ledger writer index", sql: `CREATE INDEX IF NOT EXISTS ${LEDGER_WRITER_INDEX} ${LEDGER_WRITER_INDEX_ON}` },
+    ] : []),
     ...(scope !== "global" ? [{ label: "embedding owner indexes", sql: `
       CREATE INDEX IF NOT EXISTS idx_vector_map_owner ON vector_map(owner_kind, owner_id);
       CREATE INDEX IF NOT EXISTS idx_embed_queue_owner ON embed_queue(owner_kind, owner_id)` }] : []),
@@ -352,7 +355,8 @@ export function migrate(
       const layout = validateRoamLayout(db, actualScope, "inspect");
       return {
         needsWrite: layout.needsWrite || needsDecisions() || needsConversations(),
-        missingIndex: actualScope === "worktree" && !indexPresent(db, "run_events", "idx_run_events_run_id") ||
+        missingIndex: actualScope === "worktree" && (!indexPresent(db, "run_events", "idx_run_events_run_id") ||
+          !indexPresent(db, "roam_changes", LEDGER_WRITER_INDEX)) ||
           actualScope !== "global" && (!indexPresent(db, "vector_map", "idx_vector_map_owner") || !indexPresent(db, "embed_queue", "idx_embed_queue_owner")),
       };
     }).deferred());

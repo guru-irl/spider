@@ -1009,7 +1009,10 @@ export function createSync(ports: SyncPorts): SyncAdapter {
           const send = () => exchangeSeed(peerFor(step.receiver), key, step);
           return queuePeer(timings.peer(step.receiver.machine), send, step.receiver.machine);
         } }, plan, key);
-      for (const holder of pushed) await transfer(holder, "pull");
+      for (const holder of pushed) {
+        try { await transfer(holder, "pull"); }
+        catch (error) { results.get(holder.machine)!.results.push(failure(error, holder.machine)); }
+      }
     }
     const settled = new Map<StoreKey, PromiseSettledResult<void>>();
     if (keys.includes("global")) settled.set("global", (await Promise.allSettled([proveKey("global")]))[0]);

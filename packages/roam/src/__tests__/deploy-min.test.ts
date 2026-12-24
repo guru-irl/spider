@@ -66,7 +66,7 @@ it.each(['install', 'convert'] as const)('restores all sites after a partial %s'
   expect(starts.at(-1)).toBe(-1);
 });
 
-it.each(['local', 'remote'] as const)('restarts an already-stopped site after a %s stop refusal and names the site and agent', async transport => {
+it.each(['local', 'remote', 'detached remote'] as const)('restarts an already-stopped site after a %s stop refusal and names the site and agent', async transport => {
   const sites = [
     { alias: 'site-1', agents: new Set(['first-agent', 'first-controller']) },
     { alias: 'site-2', agents: new Set(['second-agent']) },
@@ -81,9 +81,10 @@ it.each(['local', 'remote'] as const)('restarts an already-stopped site after a 
       await stopped;
       events.push('site-2:refused');
       if (transport === 'local') throw Error('Cannot verify Pi second-agent (PID 42)');
-      throw Object.assign(Error('CLI exited with 1'), { code: 'cli-exit', details: {
-        stderr: 'Error: Cannot verify Pi second-agent (PID 42)\n    at stop (fixture)',
-      } });
+      const stderr = transport === 'detached remote'
+        ? 'Error: Step failed: Error: Cannot verify Pi second-agent (PID 42)\n    at stop (fixture)'
+        : 'Error: Cannot verify Pi second-agent (PID 42)\n    at stop (fixture)';
+      throw Object.assign(Error('CLI exited with 1'), { code: 'cli-exit', details: { stderr } });
     }
     if (site.alias === 'site-1' && step === 'restart') site.agents.add('first-agent');
     if (site.alias === 'site-1' && step === 'controller') site.agents.add('first-controller');

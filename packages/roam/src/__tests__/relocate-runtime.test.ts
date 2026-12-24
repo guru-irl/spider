@@ -64,7 +64,7 @@ function runtimeFixture(machine = box) {
  let now = 0;
  const journal = openJournal(join(db.root,"journal.db"));
  const run: RelocateAdapterOptions["git"]["run"] = async()=>{throw new Error("unexpected git");};
- const io: LocalIO = {inspect:async()=>lock,probe:async()=>probe,claimFree:async()=>{},bootId:async()=>"boot",signal:async pid=>{signalled.push(pid);},shutdown:async()=>({ delivered: false }),pause:async()=>{now+=10;},terminals:async()=>terminals,tree:async()=>({descendants:[],groups:[]}),groupBlockers:async()=>[],writerBlockers:async()=>[],launch:async (request,_before,_remaining,admit)=>{const spawn=async()=>{launches.push(request);return {terminal:"core:t"};};return admit ? admit(spawn) : spawn();}};
+ const io: LocalIO = {inspect:async()=>lock,probe:async()=>probe,removeStaleLock:async()=>{},bootId:async()=>"boot",signal:async pid=>{signalled.push(pid);},shutdown:async()=>({ delivered: false }),pause:async()=>{now+=10;},terminals:async()=>terminals,tree:async()=>({descendants:[],groups:[]}),groupBlockers:async()=>[],writerBlockers:async()=>[],launch:async (request,_before,_remaining,admit)=>{const spawn=async()=>{launches.push(request);return {terminal:"core:t"};};return admit ? admit(spawn) : spawn();}};
  const options: RelocateAdapterOptions = {root:db.root,globalDb:db.db,homes:{read:async()=>current,list:async()=>current?[current]:[],initialize:async()=>home,compareAndSwap:async()=>({kind:"conflict",home:current})},journal,config:{enabled:false,role:machine === hub ? "hub" : "box",machineId:machine,hubMachineId:hub,peers:[],discoveryRoots:[],coreUnit:"core",syncMs:10000,limits:{...DEFAULT_LIMITS,readyMs:30},intercom:disabledIntercom()},sync:{start(){},stop(){},sync:async()=>[],barriers:async()=>true},transport:{resolve:async p=>p,bootstrapProbe:async()=>{throw new Error("unused");},exec:async()=>{throw new Error("unexpected remote");},run:async()=>({terminal:"t"}),read:async()=>Buffer.alloc(0),write:async()=>{}},clock:{now:()=>now,later:(_ms,_fn)=>()=>{}},git:{run,journal,limits:DEFAULT_LIMITS,scratch:join(db.root,"git"),worktreeCommand:null},workspaceImport:{run,journal,limits:DEFAULT_LIMITS,scratch:join(db.root,"git"),worktreeCommand:null,resolveCommonRepository:async()=>null,lastExportedSnapshot:async()=>null,verifiedArtifactPath:async()=>null},limits:{...DEFAULT_LIMITS,readyMs:30}};
  return {options,io,home,placement,launches,signalled,setHome:(v:typeof current)=>current=v,setLock:(v:typeof lock)=>lock=v,setProbe:(v:typeof probe)=>probe=v,setTerminals:(v:typeof terminals)=>terminals=v};
 }
@@ -291,14 +291,14 @@ describe("v0 local runtime",()=>{
   const f=runtimeFixture(), local=createLocalRuntime(f.options,f.io);
   claimFixtureLock(f);
   f.setProbe({kind:"live",startIdentity:"reused",pi:false});
-  f.io.claimFree=async()=>{f.setLock(null);};
+  f.io.removeStaleLock=async()=>{f.setLock(null);};
   expect(await local.owner(id)).toEqual({kind:"free"});
  });
- it("reclaims a reused PID through the native ownership claim", async()=>{
+ it("clears a stale lock after PID reuse without claiming ownership", async()=>{
   const f=runtimeFixture(), native=createLocalIO(f.options);
   const boot=await localBootId(); expect(boot).not.toBe("");
   await claimIdLock(join(f.options.root,"herdr"),id,{pid:process.pid,startIdentity:"previous-process"},async()=>({kind:"absent"}),{bootId:async()=>boot});
-  f.io.inspect=native.inspect; f.io.probe=native.probe; f.io.claimFree=native.claimFree; f.io.bootId=async()=>boot;
+  f.io.inspect=native.inspect; f.io.probe=native.probe; f.io.removeStaleLock=native.removeStaleLock; f.io.bootId=async()=>boot;
   expect(await createLocalRuntime(f.options,f.io).owner(id)).toEqual({kind:"free"});
   expect(await native.inspect(id)).toBeNull();
  });
@@ -307,7 +307,7 @@ describe("v0 local runtime",()=>{
   const boot=await localBootId(); expect(boot).not.toBe("");
   const old=await claimIdLock(join(f.options.root,"herdr"),id,{pid:process.pid,startIdentity:"previous-process"},async()=>({kind:"absent"}),{bootId:async()=>boot});
   await old.prepareHandoff("pending-operation");
-  f.io.inspect=native.inspect; f.io.probe=native.probe; f.io.claimFree=native.claimFree; f.io.bootId=async()=>boot;
+  f.io.inspect=native.inspect; f.io.probe=native.probe; f.io.removeStaleLock=native.removeStaleLock; f.io.bootId=async()=>boot;
   expect(await createLocalRuntime(f.options,f.io).owner(id)).toEqual({kind:"unknown"});
   expect((await native.inspect(id))?.pendingOperationId).toBe("pending-operation");
  });

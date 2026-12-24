@@ -384,7 +384,7 @@ it.each(["its own", "another"] as const)("waits without launching until the link
     return () => clearTimeout(timer);
   } } };
   const io: local.LocalIO = {
-    inspect: async () => null, probe: async () => ({ kind: "absent" }), claimFree: async () => {},
+    inspect: async () => null, probe: async () => ({ kind: "absent" }), removeStaleLock: async () => {},
     tree: async () => ({ descendants: [], groups: [] }), groupBlockers: async () => [], writerBlockers: async () => [],
     signal: async () => {}, shutdown: async () => ({ delivered: false }), pause: async () => {},
     terminals: async () => [], fileLease: async () => null,

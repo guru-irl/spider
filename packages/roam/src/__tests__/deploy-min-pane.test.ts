@@ -25,7 +25,7 @@ server.listen(socket, () => { chmodSync(socket, 0o600); process.send('ready'); }
 function fixture(trial = false) {
   const root = mkdtempSync(join(process.env.SPIDER_TEST_FIXTURE_CHECKOUT!, '.spider/scratch/pn-'));
   const site: Site = { root, dir: join(root, 'run'), pkg: join(root, 'active package'), agentDir: join(root, 'agent'),
-    trial, run: 'test', alias: 'site', controller: '', machine: 'site' };
+    trial, run: 'test', alias: 'site', controller: '', machine: 'fixture.invalid' };
   const panes = join(root, 'herdr/panes'), socket = join(panes, 'service.sock');
   const marker = join(site.pkg, 'version'), signals = join(root, 'signals');
   const entry = join(site.pkg, 'dist/herdr/cli.mjs');

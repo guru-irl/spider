@@ -332,8 +332,11 @@ export function openUsageLedger(file: string): UsageLedger {
         try {
           // Version 0 is a first start in progress or cut short. The write
           // transaction below creates it once, whoever gets the lock first.
-          if (snapshot.pragma("user_version") === 0) assertUsageSchemaVersion(snapshot);
-          else assertUsageCurrent(snapshot);
+          // One read transaction, so version and tables belong together.
+          snapshot.raw.transaction(() => {
+            if (snapshot.pragma("user_version") === 0) assertUsageSchemaVersion(snapshot);
+            else assertUsageCurrent(snapshot);
+          })();
         } finally { snapshot.close(); }
       }
       const parentExisted = existsSync(dirname(file));

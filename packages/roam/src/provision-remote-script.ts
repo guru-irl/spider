@@ -964,7 +964,10 @@ async function run(): Promise<unknown> {
       // Pi may be running from the final folder. Never write inside it.
       ensurePrivate(home, dirname(installPrefix), false, true, npmPrefix);
       for (const name of readdirSync(dirname(installPrefix)))
-        if (/^[a-f0-9]{64}\.tmp-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(name)) rmSync(join(dirname(installPrefix), name), { recursive: true, force: true });
+        if (/^[a-f0-9]{64}\.tmp-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(name)) {
+          try { rmSync(join(dirname(installPrefix), name), { recursive: true, force: true }); }
+          catch { /* The next installation tries again. */ }
+        }
       temporary = installPrefix + ".tmp-" + randomUUID();
       mkdirSync(temporary, { mode: 0o700 });
       // npm writes this file last, so an interrupted install does not have it.

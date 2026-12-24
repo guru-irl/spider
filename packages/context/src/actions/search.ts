@@ -3,7 +3,7 @@ import { parseLocationStores } from "@spider/db-core/roam/catalog";
 import { openRoamStoreReadOnly } from "@spider/db-core/roam/reads";
 import { StoreProofError } from "@spider/db-core/roam/store-links";
 import { conversationFeedPosition } from "@spider/db-core/roam/conversation-feed";
-import { runEventPresence, searchSessionWithNotice, unifiedSearch, type LedgerSearchPort, type LedgerSearchRequest, type SearchResultRow } from "../search";
+import { searchSession, unifiedSearch, type LedgerSearchPort, type LedgerSearchRequest, type SearchResultRow } from "../search";
 import { conversationHits, DEFAULT_CONVERSATION_HITS, readAround } from "../conversations/search";
 
 export interface SearchActionCtx {
@@ -206,16 +206,9 @@ function ordinarySessionSearch(args: any, globalDb: Db | undefined, worktreeDb?:
     const repo = !kinds || kinds.includes("conversation") ? (typeof repoDb === "function" ? repoDb() : repoDb) : undefined;
     const feedNotice = conversationNotice(repo, sessionId);
     const conversations = repo ? conversationHits(repo, { query: String(args.query ?? ""), limit: kinds ? limit : DEFAULT_CONVERSATION_HITS, sessionId }) : [];
-    let found = !!db && (!!replica || !!db.prepare(`SELECT 1 FROM sessions WHERE id=?
-      UNION ALL SELECT 1 FROM runs WHERE session_id=? LIMIT 1`).get(sessionId, sessionId));
-    if (db && !found) {
-      const presence = runEventPresence(db, sessionId);
-      if (presence === "unknown") {
-        const notice = "Run events unavailable: the search index is missing. Open the store for indexing.";
-        return { ...withNotice(withNotice(renderRows(conversations), feedNotice), notice), notice };
-      }
-      found = presence === "present";
-    }
+    const found = db && (replica || db.prepare(`SELECT 1 FROM sessions WHERE id=?
+      UNION ALL SELECT 1 FROM runs WHERE session_id=?
+      UNION ALL SELECT 1 FROM run_events WHERE session_id=? LIMIT 1`).get(sessionId, sessionId, sessionId));
     if (!db || !found) {
       if (conversations.length) return withNotice(renderRows(conversations), feedNotice);
       return feedNotice ? { text: feedNotice, details: [], incomplete: true } : { text: "session not found", details: [] };
@@ -223,16 +216,14 @@ function ordinarySessionSearch(args: any, globalDb: Db | undefined, worktreeDb?:
     const machineDb = replica ? globalDb! : db;
     const localMachineId = hasTable(machineDb, "roam_meta")
       ? (machineDb.prepare("SELECT machine_id FROM roam_meta WHERE id=1").get() as { machine_id: string } | undefined)?.machine_id : undefined;
-    const runNotices: string[] = [];
-    const hits = searchSessionWithNotice(db, sessionId, { query: String(args.query ?? ""), limit: args.limit, kinds: args.kinds, localMachineId },
-      message => runNotices.push(message));
-    const runNotice = [...runNotices, ...(notice ? [notice] : [])].join("\n") || undefined;
-    const result = withNotice(withNotice(renderRows([...hits, ...conversations]), feedNotice), runNotice);
-    return runNotice ? { ...result, notice: runNotice } : result;
+    const hits = searchSession(db, sessionId, { query: String(args.query ?? ""), limit: args.limit, kinds: args.kinds, localMachineId,
+      onLimit: text => { notice = notice ? `${notice}\n${text}` : text; } });
+    const result = withNotice(renderRows([...hits, ...conversations]), feedNotice);
+    return notice ? { ...withNotice(result, notice), notice } : result;
   } finally { replica?.close(); }
 }
 
-async function ordinaryRepoSearch(args: any, ctx: SearchActionCtx): Promise<SessionSearchResult> {
+async function ordinaryRepoSearch(args: any, ctx: SearchActionCtx): Promise<SearchResult> {
   const runScope = callerRunScope(args);
   const callerRuns = runScope ? ctx.callerRuns : undefined;
   if (runScope && !callerRuns) throw new Error("Caller run search requires host-provided history");
@@ -247,8 +238,7 @@ async function ordinaryRepoSearch(args: any, ctx: SearchActionCtx): Promise<Sess
   const result = withNotice(renderRows(await unifiedSearch({ worktreeDb: ctx.db, repoDb: ctx.repoDb }, {
     query: String(args.query ?? ""), limit: args.limit, kinds: args.kinds, conversations: ctx.conversations, callerRuns: callerRuns?.details,
   })), feedNotice);
-  const notice = callerRuns?.unavailable ? callerRuns.text : callerRuns?.notice;
-  return notice ? { ...withNotice(result, notice), notice } : result;
+  return withNotice(result, callerRuns?.unavailable ? callerRuns.text : callerRuns?.notice);
 }
 
 export function registerSearchAction(

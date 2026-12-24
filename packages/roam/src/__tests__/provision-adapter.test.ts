@@ -2714,3 +2714,10 @@ it.each([
   else await expect(switched).rejects.toMatchObject({ code: "invalid-provision-reply" });
   expect(events).toEqual(["switchover", "setup"]);
 });
+
+it("installs although an abandoned temporary folder cannot be removed", async () => {
+  const f = fixture(), stale = join(f.npmPrefix, "spider-releases", "a".repeat(64) + ".tmp-00000000-0000-4000-8000-000000000000", "locked");
+  releaseNpm(f); mkdirSync(stale, { recursive: true, mode: 0o700 }); writeFileSync(join(stale, "file"), "x"); chmodSync(stale, 0o500);
+  try { await expect(create!(f.options).installRelease(f.peer, f.input)).resolves.toMatchObject({ cli: f.peer.cli }); }
+  finally { chmodSync(stale, 0o700); }
+});

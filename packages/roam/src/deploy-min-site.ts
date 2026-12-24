@@ -164,9 +164,9 @@ const iso = (ms: number) => new Date(ms).toISOString();
 const phase = (timing: PeerSyncTiming['queue']) => timing ? `${iso(timing.start)}/${iso(timing.end)}/${Math.round(timing.ms)}ms` : '-';
 
 // A dropped link fails one round, but its transfers stay pending and the next
-// round finishes them. Give a flaky link a few more rounds before rolling back,
-// but do not hold every agent stopped while a box stays unreachable.
-const LINK_RETRIES = 5, LINK_PAUSE_MS = 30_000, LINK_LIMIT_MS = 15 * 60_000;
+// round finishes them. Count rounds, not minutes: a round over a slow relay can
+// take ten minutes, and rolling back near the end stops every agent again.
+const LINK_RETRIES = 20, LINK_PAUSE_MS = 30_000, ROUND_TIMEOUT_MS = 30 * 60_000;
 const linkFailure = /^Peer command failed \((?:unavailable|unreachable|connection-closed|connection-refused)\)/;
 /** The hub adds the store name to a failure that stopped one planned store. */
 const withoutStore = (reason: string): string => isPeerFailureReason(reason) ? reason : String(reason).replace(/ \([^()]*\)$/, '');
@@ -179,8 +179,7 @@ function linkDropped(result: V0SyncOutcome): boolean {
 async function syncDeploy(root: string): Promise<void> {
   // Use the staged deploy's client with the already-installed hub. The same
   // request works against older hubs; they just return no peer timestamps.
-  const hub = requestV0Services(root, 600_000);
-  const began = performance.now();
+  const hub = requestV0Services(root, ROUND_TIMEOUT_MS);
   for (let round = 1, complete = 0, dropped = 0; complete < 3; round++) {
     const prefix = `sync round=${round}`, start = Date.now(), started = performance.now();
     console.log(`${prefix} start=${iso(start)}`);
@@ -221,7 +220,7 @@ async function syncDeploy(root: string): Promise<void> {
       }))].slice(0, 16);
       console.log(`${prefix} Synchronization needs attention code=${safe.code}${failure ? `. ${failure}` : ''}${causes.length ? `. Causes: ${causes.join(', ')}` : ''}${operations.length ? `. Operations: ${operations.join(', ')}` : ''}`);
     }
-    if (result?.code && linkDropped(result) && dropped < LINK_RETRIES && performance.now() - began < LINK_LIMIT_MS) {
+    if (result?.code && linkDropped(result) && dropped < LINK_RETRIES) {
       console.log(`${prefix} incomplete; retry ${++dropped} of ${LINK_RETRIES}`);
       await new Promise(done => setTimeout(done, LINK_PAUSE_MS));
       continue;

@@ -18,7 +18,7 @@ import { openDb, openDbReadOnly, type Db } from "@spider/db-core";
 import { canonicalModelId, COPILOT_RATE_VERSIONS } from "./rates.js";
 import type { Actor, PriceResult, UsageTokens } from "./types.js";
 import { storedSelection, countedUsageSql, selectionCtes, selectedPredicate } from "./schema.js";
-import { assertUsageCurrent, migrateUsageLedger, UsageUpgradeRequiredError } from "./migrate.js";
+import { assertUsageCurrent, migrateUsageLedger } from "./migrate.js";
 import { createUsageLeaseStore, type UsageLeaseStore } from "./lease.js";
 
 /**
@@ -330,10 +330,9 @@ export function openUsageLedger(file: string): UsageLedger {
       const snapshot = openDbReadOnly(file, { busyTimeoutMs: timeout() });
       if (snapshot) {
         try {
-          // A concurrent first opener may have created the file but not yet
-          // committed its schema. Never open this version for writes here.
-          if (snapshot.pragma("user_version") === 0) throw Object.assign(new Error("usage-initializing"), { code: "SQLITE_BUSY", initializing: true });
-          assertUsageCurrent(snapshot);
+          // Version 0 is a first start in progress or cut short. The write
+          // transaction below creates it once, whoever gets the lock first.
+          if (snapshot.pragma("user_version") !== 0) assertUsageCurrent(snapshot);
         } finally { snapshot.close(); }
       }
       const parentExisted = existsSync(dirname(file));
@@ -359,11 +358,11 @@ export function openUsageLedger(file: string): UsageLedger {
       const code = (error as { code?: unknown } | null)?.code;
       if (typeof code !== "string" || !code.startsWith("SQLITE_BUSY")) throw error;
       const remaining = deadline - performance.now();
-      if (remaining <= 0) throw (error as { initializing?: boolean }).initializing ? new UsageUpgradeRequiredError() : error;
+      if (remaining <= 0) throw error;
       const delay = Math.min(remaining, (8 + Math.random() * 8) * 2 ** Math.min(attempt, 3));
       // No spin loop; capped jitter avoids fresh-install openers retrying in lockstep.
       Atomics.wait(BACKOFF_WAIT, 0, 0, delay);
-      if (performance.now() >= deadline) throw (error as { initializing?: boolean }).initializing ? new UsageUpgradeRequiredError() : error;
+      if (performance.now() >= deadline) throw error;
     }
   }
 }

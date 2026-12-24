@@ -109,6 +109,14 @@ describe("usage ledger opening", () => {
   });
 
   // Catches first-install races: every process must see the same committed v1 schema.
+  it("finishes a first start that left an empty file behind", () => {
+    const file = join(root, "cut-short.db");
+    const empty = new Database(file); empty.pragma("journal_mode = WAL"); empty.close();
+    openUsageLedger(file).close();
+    const reader = new Database(file, { readonly: true });
+    try { expect(reader.pragma("user_version", { simple: true })).toBe(USAGE_SCHEMA_VERSION); } finally { reader.close(); }
+  });
+
   it("opens the same fresh file concurrently in six node processes", async () => {
     for (let trial = 0; trial < 2; trial++) {
       const dir = join(root, String(trial));

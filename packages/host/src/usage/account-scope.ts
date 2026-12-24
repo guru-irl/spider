@@ -43,7 +43,8 @@ function accountId(stream: Stream, login: string): string {
 
 /** The history view already rejects invalidated or superseded generations.
  * The global coverage graph must never be built from a payer's subset. */
-function makeSources(db: Db, version: number, scope: AccountScope, stream?: Stream, loginSql?: string, projected = false): DashboardSources {
+function makeSources(db: Db, version: number, scope: AccountScope, stream?: Stream, loginSql?: string, projected = false,
+  materialize?: (condition: string) => string | undefined): DashboardSources {
   const stored = version >= 3, scoped = scope.kind !== "all";
   const history = projected ? "usage_projected_account_history" : "account_history";
   const noAssignments = !projected && (version < 8 || !db.prepare("SELECT 1 FROM account_assignments LIMIT 1").get());
@@ -62,27 +63,28 @@ function makeSources(db: Db, version: number, scope: AccountScope, stream?: Stre
     if (allCalls) return "1";
     if (emptyCalls || !stream) return "0";
     if (scope.kind === "account" && !loginSql) return "0";
-    // One list for the whole query. Looking up each call's payer separately read all history once per call.
     // Row numbers keep the period and session indexes covering; call ids would read every row.
     const paid = `SELECT call_id FROM ${history} GROUP BY call_id
       HAVING count(*)=1 AND kind='inferred' AND ${scope.kind === "unknown" ? "account<>''" : `account=${loginSql}`}`;
     const listed = scope.kind === "unknown" ? "NOT IN" : "IN";
-    return projected ? `${alias}.id ${listed} (${paid})` : `${alias}.rowid ${listed} (SELECT rowid FROM calls WHERE id IN (${paid}))`;
+    const condition = scope.kind === "unknown" ? "a.account<>''" : `a.account=${loginSql}`;
+    const rows = projected ? paid : materialize?.(condition) ?? `SELECT rowid FROM calls WHERE id IN (${paid})`;
+    return `${alias}.${projected ? "id" : "rowid"} ${listed} (${rows})`;
   };
-  const calls = projected ? `(SELECT c.* FROM usage_projected_calls c WHERE ${callPredicate("c")})`
+  const calls = () => projected ? `(SELECT c.* FROM usage_projected_calls c WHERE ${callPredicate("c")})`
     : `(WITH RECURSIVE ${selectionCtes} SELECT c.* FROM calls c
       WHERE ${selectedPredicate("c", stored)} AND ${callPredicate("c")})`;
   // Unknown account holds nearly every older call, so it shares All's sessions and runs instead of reading all calls for them.
   const allOwners = allCalls || scope.kind === "unknown";
-  const metadata = `WITH RECURSIVE visible AS MATERIALIZED (SELECT session_id,run_id FROM ${calls}),
+  const metadata = () => `WITH RECURSIVE visible AS MATERIALIZED (SELECT session_id,run_id FROM ${calls()}),
     ancestry(id) AS (SELECT run_id FROM visible WHERE run_id IS NOT NULL
       UNION SELECT r.parent_run_id FROM ${runTable} r JOIN ancestry a ON a.id=r.id WHERE r.parent_run_id IS NOT NULL)`;
-  const sessions = allOwners ? sessionTable : emptyCalls ? `(SELECT * FROM ${sessionTable} WHERE 0)` : `(${metadata},
+  const sessions = () => allOwners ? sessionTable : emptyCalls ? `(SELECT * FROM ${sessionTable} WHERE 0)` : `(${metadata()},
     owners(id) AS (SELECT session_id FROM visible UNION SELECT session_id FROM ${runTable} WHERE id IN ancestry
       UNION SELECT s.owner_session_id FROM ${sessionTable} s JOIN owners o ON o.id=s.id WHERE s.owner_session_id IS NOT NULL)
     SELECT * FROM ${sessionTable} WHERE id IN owners)`;
-  const runs = allOwners ? runTable : emptyCalls ? `(SELECT * FROM ${runTable} WHERE 0)` : `(SELECT * FROM ${runTable} WHERE id IN (SELECT run_id FROM ${calls}))`;
-  const ownerRuns = allOwners ? runTable : emptyCalls ? `(SELECT * FROM ${runTable} WHERE 0)` : `(${metadata}
+  const runs = () => allOwners ? runTable : emptyCalls ? `(SELECT * FROM ${runTable} WHERE 0)` : `(SELECT * FROM ${runTable} WHERE id IN (SELECT run_id FROM ${calls()}))`;
+  const ownerRuns = () => allOwners ? runTable : emptyCalls ? `(SELECT * FROM ${runTable} WHERE 0)` : `(${metadata()}
     SELECT id,session_id,parent_run_id,role,agent FROM ${runTable} WHERE id IN ancestry)`;
   const filter = (column: "account_login" | "login") => !scoped ? "1" : scope.kind === "unknown"
     ? `nullif(trim(${column}),'') IS NULL` : loginSql ? `lower(trim(${column}))=${loginSql}` : "0";
@@ -95,7 +97,11 @@ function makeSources(db: Db, version: number, scope: AccountScope, stream?: Stre
         NULL AS entitlement,NULL AS remaining,NULL AS reset_date WHERE 0)`;
   let mixed: boolean | undefined;
   const sources: DashboardSources = {
-    scope, projected, emptyCalls, calls, sessions, runs, ownerRuns, counters, attempts, callPredicate,
+    scope, projected, emptyCalls, counters, attempts, callPredicate,
+    get calls() { return calls(); },
+    get sessions() { return sessions(); },
+    get runs() { return runs(); },
+    get ownerRuns() { return ownerRuns(); },
     get multipleAccounts() {
       if (scoped) return false;
       // An older account can still have an overlapping billing period, but
@@ -123,14 +129,14 @@ function makeSources(db: Db, version: number, scope: AccountScope, stream?: Stre
       // Global selection and coverage precede this filter. Reapplying the
       // local report graph here would lose descendants from another source.
       if (projected) return `SELECT ${projection}${projection === "c.*" ? "" : ",c.possible_overlap,c.possible_undercount"}
-        FROM ${calls} c WHERE ${predicate}`;
+        FROM ${calls()} c WHERE ${predicate}`;
       return countedUsageSql(scoped ? `(${predicate}) AND ${callPredicate("c")}` : predicate, projection, index, stored);
     },
     chargeKeys(ids) {
       const keys = new Map<string, ChargeKey>();
       if (!stream || scope.kind === "unknown" || !ids.length) return keys;
       const lookup = db.prepare(projected ? `SELECT c.id,h.account,h.reset_date AS first,h.reset_date AS last
-        FROM ${calls} c JOIN usage_projected_account_history h ON h.call_id=c.id
+        FROM ${calls()} c JOIN usage_projected_account_history h ON h.call_id=c.id
         WHERE c.id IN (SELECT value FROM json_each(?)) AND h.kind='inferred' AND h.reset_date IS NOT NULL`
         : `WITH RECURSIVE ${selectionCtes}
         SELECT c.id,h.account,l.reset_date AS first,r.reset_date AS last FROM calls c
@@ -247,7 +253,8 @@ function directory(db: Db, stream: Stream, aliases?: ReadonlyMap<string, string>
 type AccountSnapshot = Required<Pick<DashboardQueryContext, "scope" | "sources" | "revision" | "accountOptions" | "accountBalanceOptions" | "accountBalancesComplete">>;
 
 /** Called after the reader has pinned the SQLite snapshot with a revision read. */
-export function resolveAccount(db: Db, version: number, revision: string, account?: string, aliases?: ReadonlyMap<string, string>, projected = false, localLogin?: () => string | undefined): AccountSnapshot {
+export function resolveAccount(db: Db, version: number, revision: string, account?: string, aliases?: ReadonlyMap<string, string>, projected = false,
+  localLogin?: () => string | undefined, materialize?: (condition: string) => string | undefined): AccountSnapshot {
   const stream = version >= 8 ? db.prepare("SELECT collector,generation,history_revision FROM usage_source WHERE id=1").get() as Stream | undefined : undefined;
   if (version >= 8 && !stream) throw new DashboardQueryError("ledger-unavailable");
   let entries: ReturnType<typeof directory> | undefined;
@@ -261,7 +268,7 @@ export function resolveAccount(db: Db, version: number, revision: string, accoun
   const scopedRevision = scope.kind === "all" ? revision : createHash("sha256").update(JSON.stringify([
     revision, scope, projected ? null : stream?.history_revision,
   ])).digest("hex");
-  return { scope, sources: makeSources(db, version, scope, stream, chosen?.loginSql, projected), revision: scopedRevision,
+  return { scope, sources: makeSources(db, version, scope, stream, chosen?.loginSql, projected, materialize), revision: scopedRevision,
     accountOptions: () => {
       const list = options()?.list() ?? [], login = list.length && localLogin ? normalizedLogin(localLogin() ?? null) : undefined;
       const local = login && stream ? accountId(stream, login) : undefined;

@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { openDb } from "@spider/db-core";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { DASHBOARD_ROUTES } from "../api-routes.js";
 import { sourcesFor } from "../account-scope.js";
 import type { DashboardQueryContext, DashboardReader, ReaderOptions } from "../dashboard-contract.js";
@@ -91,6 +91,83 @@ it("selects canonical calls before payer, not whole sessions or copies", () => {
   });
   expect(observed.sql).not.toContain("seat-a");
   expect(() => reader.snapshot(ctx => sourcesFor(ctx).callPredicate("not an alias"), a)).toThrow("internal");
+});
+
+it("builds the assigned call list once per scoped overview", () => {
+  const { reader, a } = seed();
+  for (const account of [a, "unknown"]) {
+    const statements = reader.snapshot(ctx => {
+      const prepare = ctx.db.prepare.bind(ctx.db), statements: string[] = [];
+      const spy = vi.spyOn(ctx.db, "prepare").mockImplementation(sql => {
+        statements.push(sql);
+        return prepare(sql);
+      });
+      try {
+        DASHBOARD_ROUTES.find(route => route.path === "/api/overview")!.handle(ctx, new URLSearchParams("range=7d"));
+      } finally { spy.mockRestore(); }
+      return statements;
+    }, account);
+    expect(statements.filter(sql => /GROUP BY\s+(?:call_id|c\.rowid)\b/i.test(sql) && /account_history|account_assignments/i.test(sql))).toHaveLength(1);
+  }
+});
+
+it("looks up each assigned call only once when building the scoped list", () => {
+  const { reader, a } = seed();
+  const plan = reader.snapshot(ctx => {
+    const prepare = ctx.db.prepare.bind(ctx.db), statements: string[] = [];
+    const spy = vi.spyOn(ctx.db, "prepare").mockImplementation(sql => { statements.push(sql); return prepare(sql); });
+    try { ids(ctx); } finally { spy.mockRestore(); }
+    const build = statements.find(sql => /INSERT INTO temp\.usage_account_calls_/i.test(sql));
+    if (!build) throw new Error("missing list build");
+    return ctx.db.prepare(`EXPLAIN QUERY PLAN ${build}`).all() as { detail: string }[];
+  }, a);
+  expect(plan.filter(row => /SEARCH (?:c|calls) USING (?:COVERING )?INDEX sqlite_autoindex_calls_1 \(id=\?\)/i.test(row.detail))).toHaveLength(1);
+});
+
+it("isolates repeated, nested and changed account snapshots, including ambiguous history", () => {
+  const { f, reader, a, b } = seed();
+  const expected = new Map<string | undefined, string[]>([
+    [a, ["one"]], [b, ["original", "three", "two"]], ["unknown", ["four"]],
+    [undefined, ["four", "one", "original", "three", "two"]],
+  ]);
+  const order = [a, b, "unknown", undefined];
+  for (const account of [...order, ...order.slice().reverse()]) expect(reader.snapshot(ids, account)).toEqual(expected.get(account));
+  reader.snapshot(ctx => {
+    expect(ids(ctx)).toEqual(["one"]);
+    expect(reader.snapshot(ids, b)).toEqual(["original", "three", "two"]);
+    expect(ids(ctx)).toEqual(["one"]);
+  }, a);
+  const columns = (f.db.prepare("PRAGMA table_info(call_occurrences)").all() as { name: string }[]).map(row => row.name);
+  f.db.exec(`INSERT INTO call_occurrences (${columns.join(",")}) SELECT ${columns.map(name => name === "occurrence" ? "'duplicate'" : name).join(",")}
+    FROM call_occurrences WHERE call_id='one' LIMIT 1;
+    DELETE FROM history_dirty;
+    INSERT INTO account_assignments(occurrence,at,revision,kind,account,left_id,right_id)
+      SELECT occurrence,at,1,'inferred','seat-a','left','right' FROM call_occurrences WHERE occurrence='duplicate';
+    INSERT INTO account_assignments(occurrence,at,revision,kind,account,left_id,right_id)
+      SELECT occurrence,at,1,'inferred','seat-b','other','other' FROM call_occurrences WHERE call_id='four';`);
+  expect(reader.snapshot(ids, a)).toEqual([]);
+  expect(reader.snapshot(ids, b)).toEqual(["four", "original", "three", "two"]);
+  expect(reader.snapshot(ids, "unknown")).toEqual(["one"]);
+  expect(reader.snapshot(ids)).toEqual(expected.get(undefined));
+});
+
+it("cleans up scoped lists after errors and keeps detached sources readable", () => {
+  const { reader, a, b } = seed();
+  const detached = reader.snapshot(ctx => {
+    expect(ids(ctx)).toEqual(["one"]);
+    expect(ctx.db.pragma("query_only")).toBe(1);
+    expect(() => ctx.db.prepare("DELETE FROM calls").run()).toThrow();
+    return ctx;
+  }, a);
+  expect(reader.snapshot(ids, b)).toEqual(["original", "three", "two"]);
+  expect(ids(detached)).toEqual(["one"]);
+  expect(() => reader.snapshot(ctx => { ids(ctx); throw new Error("fixture failure"); }, a)).toThrow();
+  const state = reader.snapshot(ctx => ({
+    readonly: ctx.db.pragma("query_only"),
+    tables: ctx.db.prepare("SELECT name FROM sqlite_temp_master WHERE name LIKE 'usage_account_calls_%'").all(),
+    ids: ids(ctx),
+  }), b);
+  expect(state).toEqual({ readonly: 1, tables: [], ids: ["original", "three", "two"] });
 });
 
 it("never picks one account's balance or monthly budget to represent two accounts", () => {

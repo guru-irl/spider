@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
-import { mkdtemp, rm } from 'node:fs/promises';
-import { join } from 'node:path';
+import { access, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import { expect, it } from 'vitest';
 import manifest from '../../../../package.json';
 import { assertHostedLaunches, observedHostedOwner, parseV0SupervisorUnit, stageOfflineNpm } from './roam-hosting.js';
@@ -18,6 +18,25 @@ it('installs the root pi pin in the offline npm stub and reports that version', 
     expect(installed.status, installed.stderr).toBe(0);
     expect(spawnSync(join(prefix, 'bin', 'pi'), ['--version'], { encoding: 'utf8' }).stdout.trim()).toBe(pin);
     expect(install('0.0.0').stderr).toContain('unexpected offline npm command');
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+it('installs a release into its temporary or final folder and refuses any other', async () => {
+  const root = await mkdtemp(join(process.cwd(), '.spider/scratch/offline-npm-'));
+  try {
+    const prefix = join(root, 'prefix'), npm = join(root, 'npm'), final = join(prefix, 'spider-releases', 'a'.repeat(64));
+    await stageOfflineNpm({ pi: { launcher: join(root, 'unused') } } as Suite, root, root, prefix, 'a'.repeat(64), 'fixture');
+    const staged = join(root, 'package'), archive = join(root, 'roam/provision/fixture-install/release-release.tgz');
+    await mkdir(staged); await writeFile(join(staged, 'package.json'), '{}'); await mkdir(dirname(archive), { recursive: true });
+    expect(spawnSync('/usr/bin/tar', ['-czf', archive, '-C', root, 'package']).status).toBe(0);
+    const install = (target: string) => spawnSync(npm, ['install', '--prefix', target, '--no-audit', '--no-fund', archive], { encoding: 'utf8' });
+    for (const target of [`${final}.tmp-11111111-1111-4111-8111-111111111111`, final]) {
+      const installed = install(target);
+      expect(installed.status, installed.stderr).toBe(0);
+      await access(join(target, 'node_modules/@guru-irl/spider/package.json'));
+      await access(join(target, 'node_modules/.package-lock.json'));
+    }
+    expect(install(`${final}.other`).stderr).toContain('unexpected offline npm command');
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 

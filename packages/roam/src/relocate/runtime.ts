@@ -1,4 +1,5 @@
 import type { SyncTiming } from "../sync-timing";
+import { assertPeerAdmitted } from "../ledger-upgrade-sync";
 import { withPeerPolicy } from "../local-identity";
 import { readPauseGeneration } from "../maintenance";
 import { admitDeploy } from "../deploy-admission";
@@ -19,7 +20,7 @@ import { createTransport } from "../transport";
 import { createSync } from "../sync";
 import { createConversationSender } from "../conversation-feed-send";
 import { createStoppedReturnIndexer } from "../conversation-return";
-import type { Clock, GitPorts, Transport } from "../contracts";
+import type { Clock, GitPorts, Peer, RoamConfig, Transport } from "../contracts";
 import { openOutgoingStaging } from "../staging";
 import { createHomeStore, readManagedHome, type HubHomeStore } from "./home";
 import { moveMachineLabel } from "./move-progress";
@@ -53,6 +54,7 @@ export interface V0RuntimeOverrides {
   clock?: Clock;
   gitRun?: GitPorts["run"];
   liveHub?: boolean;
+  pullUsage?(config: RoamConfig, transport: Transport, admitted: (peer: Peer) => boolean): Promise<void>;
   startIntercomLinks?: typeof startManagedIntercomLinks;
   localRecovery?: true;
 }
@@ -154,6 +156,14 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
       ...(liveHub && {
         onPeerSync(peer) { reconciler?.afterPeerSync(peer.machineId); },
         async onHubCycle() { await catchUpReturns?.(); },
+        async onHubPull(active) {
+          if (!active()) return;
+          await overrides.pullUsage?.(config, raw, peer => {
+            if (!active() || !config.enabled || !dispatchPeers(config).some(p => isDeepStrictEqual(p, peer))) return false;
+            try { assertPeerAdmitted(core.db, peer.machineId); return true; }
+            catch { return false; }
+          });
+        },
         async onBackgroundFeed(peer) { return await syncConversation?.(peer) ?? false; },
       }),
     });

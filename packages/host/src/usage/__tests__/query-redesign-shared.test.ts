@@ -1,3 +1,4 @@
+import { legacyCalibration, withChargeFactor } from "./fixtures/query-correction.js";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { openDashboardReader } from "../dashboard-reader.js";
 import { calibrationFallback } from "../calibration.js";
@@ -18,7 +19,7 @@ beforeEach(()=>{f=createDashboardFixture(false);refresh();});
 afterEach(()=>{vi.restoreAllMocks();reader.close();f.close();});
 it("daily correction reconciles every slice including a local day crossing UTC",()=>{
  f.ledger.apply(dashboardBatch([call("a",S+23*3600000,10),call("b",S+D+3600000,20)],{sessions:[human()]}));refresh();
- ctx.calibration.atMany=ends=>ends.map(e=>({...calibrationFallback(),status:"calibrated",factor:e<S+D ? .5:1,windowEnd:e}));
+ ctx = withChargeFactor(ctx, end => end < S+D ? .5 : 1);
  for(const tz of ["UTC","America/New_York","Asia/Kathmandu"]){
  const cube=readUsageCube(ctx,q(S,S+2*D,tz));
  expect(cube.total.credits).toBeCloseTo(25,10);
@@ -29,7 +30,7 @@ it("daily correction reconciles every slice including a local day crossing UTC",
 });
 it("hourly buckets share the range-independent UTC day fit",()=>{
  f.ledger.apply(dashboardBatch([call("early",S+1,10),call("late",S+23*3600000,20)]));refresh();
- ctx.calibration.atMany=ends=>ends.map(e=>({...calibrationFallback(),status:"calibrated",factor:e<S+12*3600000 ? .5:1,windowEnd:e}));
+ ctx = withChargeFactor(ctx, end => end < S+12*3600000 ? .5 : 1);
  expect(readUsageCube(ctx,q(S,S+D)).total.credits).toBe(30);
  expect(readUsageCube(ctx,q(S,S+8*3600000)).total.credits).toBe(10);
 });
@@ -97,6 +98,7 @@ it("styles do not rerank on scope selection unit or same-day revisions",()=>{
 });
 it("two years and components have bounded calibration batches and indexed ranges",()=>{
  f.ledger.apply(dashboardBatch(Array.from({length:730},(_,i)=>call(`c${i}`,S+i*D+1,1))));refresh();
+ ctx = legacyCalibration(ctx);
  const many=vi.spyOn(ctx.calibration,"atMany");const prepare=vi.spyOn(ctx.db,"prepare");
  modelStyles(ctx);expect(many).not.toHaveBeenCalled();
  const reference=readUsageCube(ctx,q(S,S+730*D),{sessionId:"parent-session"});
@@ -109,7 +111,7 @@ it("two years and components have bounded calibration batches and indexed ranges
  for(const [ends] of many.mock.calls){expect(ends.length).toBeLessThanOrEqual(200);expect(Math.max(...ends)-Math.min(...ends)).toBeLessThanOrEqual(366*D);}
  const sql=prepare.mock.calls.map(([s])=>s).find(s=>s.includes("calls_period_read") && s.includes("json_each"))!;
  expect(sql).toBeTruthy();
- const plan=ctx.db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(S,S+93*D,JSON.stringify([{key:S,start:S,end:S+D,endpoint:S+D-1}]));
+ const plan=ctx.db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(JSON.stringify([{key:S,start:S,end:S+D,endpoint:S+D-1}]));
  expect(JSON.stringify(plan)).toMatch(/calls_period_read.*ts>.*ts</);
  for(const [statement] of prepare.mock.calls.filter(([s])=>s.includes("calls_session_read") && s.includes("json_each(?)"))) {
    const bindings=statement.includes("json_each(?)")?[JSON.stringify(["parent-session"])]:[];
@@ -119,6 +121,7 @@ it("two years and components have bounded calibration batches and indexed ranges
 });
 it("last accepted factor persists for unavailable counters without changing the engine",()=>{
  f.ledger.apply(dashboardBatch([call("old",S+1,10),call("new",S+10*D,20)]));refresh();
+ ctx = legacyCalibration(ctx);
  ctx.calibration.earliest=()=>({...calibrationFallback(),status:"calibrated",factor:.5,windowEnd:S+D});
  ctx.calibration.atMany=ends=>ends.map(()=>calibrationFallback());
  expect(readUsageCube(ctx,q(S,S+11*D)).total.credits).toBe(15);
@@ -131,7 +134,7 @@ it("known runs with unresolved evidence cannot borrow the call's human session",
 
 it("total-only corrected aggregation reconciles days without resolving ownership",()=>{
  f.ledger.apply(dashboardBatch([call("total-a",S+23*3600000,10),call("total-b",S+D+3600000,20)]));refresh();
- ctx.calibration.atMany=ends=>ends.map(e=>({...calibrationFallback(),status:"calibrated",factor:e<S+D ? .5:1,windowEnd:e}));
+ ctx = withChargeFactor(ctx, end => end < S+D ? .5 : 1);
  const prepare=ctx.db.prepare.bind(ctx.db);
  vi.spyOn(ctx.db,"prepare").mockImplementation(sql=>{
   if(/FROM (sessions|runs_meta)/i.test(sql))throw new Error("total aggregate must not resolve owners");

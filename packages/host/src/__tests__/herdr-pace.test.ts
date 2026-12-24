@@ -70,12 +70,12 @@ else console.log('{"spaces":[]}');\n`);
     vi.restoreAllMocks(); vi.unstubAllEnvs(); vi.resetModules();
   }, 120_000);
 
-  test('two ledger readings a day apart project usage without producing retired budget notices', async () => {
+  test('fresh and historical ledger readings project usage without retired budget notices', async () => {
     globalConfigForTest(h.directories.global).set('herdr.enabled', true);
     const { openUsageLedger } = await import('../usage/ledger.js');
     const file = join(h.directories.global, 'usage.db');
     const ledger = openUsageLedger(file);
-    const now = Date.parse('2026-11-15T12:00:00Z'), day = 86400000;
+    const now = Date.now() - 1000, day = 86400000;
     vi.spyOn(Date, 'now').mockReturnValue(now);
     const resetDate = new Date(now + 14 * day).toISOString().slice(0, 10);
     const counter = (ts: number, creditsUsed: number) => ({ ts, creditsUsed, accountLogin: 'fixture', entitlement: 1000, resetDate, raw: {} });
@@ -100,12 +100,14 @@ else console.log('{"spaces":[]}');\n`);
       }
     };
     try {
-      ledger.insertCounter(counter(now - 5 * day, 50));
+      ledger.insertCounter(counter(now, 50));
       const one = await capture();
       expect(one.pace.used).toBe(50);
       expect(one.pace.projected).toBeNull();
       expect(one.notifications.some((n: any) => n.kind === 'budget' && n.id.endsWith(':projected'))).toBe(false);
       ledger.insertCounter(counter(now - 6 * day, 40));
+      // The last local row must be the current reading after history is seeded.
+      ledger.insertCounter(counter(now, 50));
       const two = await capture();
       expect(two.pace.used).toBe(50);
       expect(two.pace.projected).not.toBeNull();

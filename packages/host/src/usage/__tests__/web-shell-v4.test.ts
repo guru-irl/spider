@@ -53,7 +53,7 @@ it("freshness is fresh at five minutes, stale after and refresh retains focus", 
 });
 it("out of order status is fenced, hidden tabs pause and disposal aborts", async () => {
   vi.useFakeTimers(); const doc = new PlainDocument(); const pending: { resolve: (v: never) => void; signal: AbortSignal }[] = [];
-  const app = startDashboard({ document: doc.asDocument(), now: () => now, mounts: {}, client: { get: (_p, _q, signal) => new Promise(resolve => pending.push({ resolve, signal })) } });
+  const app = startDashboard({ document: doc.asDocument(), now: () => now, mounts: {}, client: { get: (path, _q, signal) => path === "/api/accounts" ? Promise.resolve(envelope([]) as never) : new Promise(resolve => pending.push({ resolve, signal })) } });
   try {
     const refresh = app.refresh(); pending[1]!.resolve(envelope(statusFixture({ lastIngestAt: now })) as never); await refresh;
     pending[0]!.resolve(envelope(statusFixture({ lastIngestAt: 0 })) as never); await settle();
@@ -66,7 +66,7 @@ it("out of order status is fenced, hidden tabs pause and disposal aborts", async
 it("invalid session renders Back only without a page mount or data request", async () => {
   const doc = new PlainDocument(), mount = vi.fn(); const paths: string[] = [];
   const app = startDashboard({ document: doc.asDocument(), initialRoute: { page: "session", id: "", unit: "credits", tz: "UTC" }, client: { get: async path => { paths.push(path); return envelope(statusFixture()) as never; } }, mounts: { session: mount } });
-  try { await settle(); expect(doc.body.textContent).toContain("Session not found"); expect(button(doc.body, "Back")).toBeDefined(); expect(mount).not.toHaveBeenCalled(); expect(paths).toEqual([]); expect(descendants(doc.body).some(n => n.textContent === "Retry")).toBe(false); } finally { app.dispose(); }
+  try { await settle(); expect(doc.body.textContent).toContain("Session not found"); expect(button(doc.body, "Back")).toBeDefined(); expect(mount).not.toHaveBeenCalled(); expect(paths).toEqual(["/api/accounts"]); expect(descendants(doc.body).some(n => n.textContent === "Retry")).toBe(false); } finally { app.dispose(); }
 });
 it("typed not-found mount failure settles with Back and no Retry", () => {
   const doc = new PlainDocument(); const app = startDashboard({ document: doc.asDocument(), initialRoute: { page: "session", id: "synthetic", unit: "credits", tz: "UTC" }, client: { get: async () => envelope(statusFixture()) as never }, mounts: { session: () => { throw new DashboardClientError("not-found"); } } });
@@ -75,7 +75,7 @@ it("typed not-found mount failure settles with Back and no Retry", () => {
 it("starts hidden without mounting and mounts once on show", async () => {
   const doc = new PlainDocument(); doc.visibilityState = "hidden"; const mount = vi.fn(() => ({ refresh: async () => {}, dispose() {} })), get = vi.fn(async () => envelope(statusFixture()) as never);
   const app = startDashboard({ document: doc.asDocument(), client: { get }, mounts: { overview: mount } });
-  try { await settle(); expect(mount).not.toHaveBeenCalled(); expect(get).not.toHaveBeenCalled(); doc.visibilityState = "visible"; doc.dispatchEvent(new Event("visibilitychange")); await settle(); expect(mount).toHaveBeenCalledOnce(); expect(get).toHaveBeenCalledOnce(); } finally { app.dispose(); }
+  try { await settle(); expect(mount).not.toHaveBeenCalled(); expect(get).not.toHaveBeenCalled(); doc.visibilityState = "visible"; doc.dispatchEvent(new Event("visibilitychange")); await settle(); expect(mount).toHaveBeenCalledOnce(); expect(get).toHaveBeenCalledTimes(2); } finally { app.dispose(); }
 });
 it("client allows exactly v4 paths and not-found is not retryable", async () => {
   const fetcher = vi.fn(async () => new Response(JSON.stringify(envelope(statusFixture())))); const client = createDashboardClient(fetcher), signal = new AbortController().signal;
@@ -87,7 +87,7 @@ it("client allows exactly v4 paths and not-found is not retryable", async () => 
 it("Back from a local invalid Session starts status immediately and restores content focus", async () => {
   const doc = new PlainDocument(), paths: string[] = [];
   const app = startDashboard({ document: doc.asDocument(), initialRoute: { page: "session", id: "", unit: "credits", tz: "UTC" }, mounts: {}, client: { get: async path => { paths.push(path); return envelope(statusFixture()) as never; } } });
-  try { const indicator = descendants(doc.body).find(n => n.className === "freshness-indicator")!; expect(indicator.getAttribute("aria-label")).toBe("Last update unavailable"); await settle(); expect(paths).toEqual([]); const back = button(doc.body, "Back"); back.focus(); back.click(); await settle(); expect(paths).toEqual(["/api/status"]); expect(doc.activeElement).toBe(button(doc.body, "Overview")); expect(descendants(doc.body).find(n => n.className === "freshness")!.getAttribute("data-state")).not.toBe("loading"); } finally { app.dispose(); }
+  try { const indicator = descendants(doc.body).find(n => n.className === "freshness-indicator")!; expect(indicator.getAttribute("aria-label")).toBe("Last update unavailable"); await settle(); expect(paths).toEqual(["/api/accounts"]); const back = button(doc.body, "Back"); back.focus(); back.click(); await settle(); expect(paths).toEqual(["/api/accounts", "/api/status"]); expect(doc.activeElement).toBe(button(doc.body, "Overview")); expect(descendants(doc.body).find(n => n.className === "freshness")!.getAttribute("data-state")).not.toBe("loading"); } finally { app.dispose(); }
 });
 it("a Session unit change carries into the remembered Overview", () => {
   const doc = new PlainDocument(), contexts: DashboardPageContext[] = [];
@@ -96,9 +96,9 @@ it("a Session unit change carries into the remembered Overview", () => {
   try { contexts[0]!.navigate({ page: "session", id: "synthetic", unit: "credits", tz: "UTC" }); contexts[1]!.navigate({ page: "session", id: "synthetic", unit: "tokens", tz: "UTC" }, { replace: true }); contexts[1]!.back(); expect(contexts.at(-1)!.route).toEqual({ page: "overview", query: { range: "7d", from: now - 604800000, to: now, tz: "UTC", unit: "tokens", buckets: [] } }); } finally { app.dispose(); }
 });
 it("idle polling pauses page refresh after five minutes and activity resumes exactly once", async () => {
-  vi.useFakeTimers(); const doc = new PlainDocument(), refresh = vi.fn(async () => {}), get = vi.fn(async () => envelope(statusFixture()) as never); const epoch = Date.now();
+  vi.useFakeTimers(); const doc = new PlainDocument(), refresh = vi.fn(async () => {}), get = vi.fn(async (path: string) => envelope(path === "/api/accounts" ? [] : statusFixture()) as never); const epoch = Date.now();
   const app = startDashboard({ document: doc.asDocument(), now: () => now + Date.now() - epoch, client: { get }, mounts: { overview: () => ({ refresh, dispose() {} }) } });
-  try { await vi.advanceTimersByTimeAsync(300000); expect(refresh).toHaveBeenCalledTimes(5); await vi.advanceTimersByTimeAsync(120000); expect(refresh).toHaveBeenCalledTimes(5); expect(get).toHaveBeenCalledTimes(8); doc.dispatchEvent(new Event("pointerdown")); await settle(); expect(refresh).toHaveBeenCalledTimes(6); doc.dispatchEvent(new Event("pointerdown")); await settle(); expect(refresh).toHaveBeenCalledTimes(6); await vi.advanceTimersByTimeAsync(60000); expect(refresh).toHaveBeenCalledTimes(7); app.dispose(); doc.dispatchEvent(new Event("pointerdown")); expect(refresh).toHaveBeenCalledTimes(7); for (const kind of ["keydown", "pointerdown", "pointermove", "wheel", "input"]) { expect(doc.listeners.get(kind)?.size).toBe(0); expect(doc.listenerOptions.get(kind)).toEqual({ passive: true, capture: true }); } } finally { app.dispose(); vi.useRealTimers(); }
+  try { await vi.advanceTimersByTimeAsync(300000); expect(refresh).toHaveBeenCalledTimes(5); await vi.advanceTimersByTimeAsync(120000); expect(refresh).toHaveBeenCalledTimes(5); expect(get.mock.calls.filter(([path]) => path === "/api/status")).toHaveLength(8); doc.dispatchEvent(new Event("pointerdown")); await settle(); expect(refresh).toHaveBeenCalledTimes(6); doc.dispatchEvent(new Event("pointerdown")); await settle(); expect(refresh).toHaveBeenCalledTimes(6); await vi.advanceTimersByTimeAsync(60000); expect(refresh).toHaveBeenCalledTimes(7); app.dispose(); doc.dispatchEvent(new Event("pointerdown")); expect(refresh).toHaveBeenCalledTimes(7); for (const kind of ["keydown", "pointerdown", "pointermove", "wheel", "input"]) { expect(doc.listeners.get(kind)?.size).toBe(0); expect(doc.listenerOptions.get(kind)).toEqual({ passive: true, capture: true }); } } finally { app.dispose(); vi.useRealTimers(); }
 });
 it("Retry remount transfers removed content focus to the current nav pill", () => {
   const doc = new PlainDocument(); let attempts = 0;

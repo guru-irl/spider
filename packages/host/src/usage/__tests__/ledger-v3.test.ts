@@ -49,8 +49,10 @@ it("v3 backfills shipped v2 facts additively and repeated migration is inert", (
     const object = row as { name: string; sql: string };
     return object.name === "runs_meta" ? { ...object, sql: object.sql.replace(/, status TEXT\s+CHECK \(status IN \('queued','running','paused','done','failed','cancelled'\)\)/, "") } : object;
   };
-  expect(after.filter(row => (row as { name: string }).name !== "calls" && objects.some(old => (old as { name: string }).name === (row as { name: string }).name)).map(stripStatus))
-    .toEqual(objects.filter(row => (row as { name: string }).name !== "calls"));
+  // v10 rebuilds calls and widens two read indexes (checked key by key in compaction-price.test.ts).
+  const rebuilt = ["calls", "calls_period_read", "calls_provider_model_ts"];
+  expect(after.filter(row => !rebuilt.includes((row as { name: string }).name) && objects.some(old => (old as { name: string }).name === (row as { name: string }).name)).map(stripStatus))
+    .toEqual(objects.filter(row => !rebuilt.includes((row as { name: string }).name)));
   const revision = db.prepare("SELECT value FROM ledger_metadata WHERE key='call-selection-revision'").get();
   migrateUsageLedger(db);
   expect(decisions()).toEqual([{ id: "copy", shadowed: 1, undercount: 0 }, { id: "native", shadowed: 0, undercount: 1 }]);

@@ -1,12 +1,12 @@
 import { USAGE_SCHEMA_VERSION } from "../schema.js";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { USAGE_SCHEMA_V4 } from "../schema-v4.js";
-import { withV6Metadata, withV7Metadata } from "./fixtures/usage-v6-expectations.js";
+import { legacyUsageFacts, withV6Metadata, withV7Metadata } from "./fixtures/usage-v6-expectations.js";
 import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { openDb, type Db } from "@spider/db-core";
-import { assertUsageSchemaVersion, migrateUsageLedger, USAGE_MIGRATIONS } from "../migrate.js";
+import { assertUsageSchemaVersion, migrateUsageLedger, upgradeUsage, USAGE_MIGRATIONS } from "../migrate.js";
 import { USAGE_LEASE_SCHEMA } from "../schema.js";
 import { openUsageLedger, openUsageLedgerReadOnly, type ImportBatch, type MetadataCheckpoint,
   type RunMeta, type SessionMeta, type UsageLedger } from "../ledger.js";
@@ -88,10 +88,14 @@ it("v3 upgrades once without changing selected calls or shipped SQL", () => {
   migrateUsageLedger(db);
   expect(db.pragma("user_version")).toBe(USAGE_SCHEMA_VERSION);
   expect(selected(db)).toEqual(selectedBefore);
-  expect(allFacts(db)).toEqual({ ...withV7Metadata(withV6Metadata(facts)), sessions: [], session_metadata_import: [], response_metadata_import: [] });
+  expect(allFacts(db)).toEqual({ ...withV7Metadata(withV6Metadata(facts)), sessions: [], session_metadata_import: [], response_metadata_import: [],
+    ...legacyUsageFacts(db) });
   expect(db.prepare("SELECT status FROM runs_meta").get()).toEqual({ status: null });
-  expect(layout(db).filter(row => (row as { name: string }).name !== "runs_meta" && (row as { name: string }).name !== "calls" && before.some(old => (old as { name: string }).name === (row as { name: string }).name)))
-    .toEqual(before.filter(row => !["runs_meta", "calls"].includes((row as { name: string }).name)));
+  // v10 rebuilds runs_meta and calls, and widens two read indexes (checked key by key in compaction-price.test.ts).
+  const rebuilt = ["runs_meta", "calls", "calls_period_read", "calls_provider_model_ts"];
+  const named = (row: unknown) => (row as { name: string }).name;
+  const shipped = new Set(before.map(named).filter(name => !rebuilt.includes(name)));
+  expect(layout(db).filter(row => shipped.has(named(row)))).toEqual(before.filter(row => shipped.has(named(row))));
   expect(revision(db)).toBe(beforeRevision);
   const upgraded = layout(db);
   migrateUsageLedger(db);
@@ -107,7 +111,7 @@ it("v3 upgrades once without changing selected calls or shipped SQL", () => {
 
 // Moving DDL outside migrateUsageLedger's transaction must lose this rollback guard.
 it("an upgrade interrupted after v4 SQL rolls back all rows and upgrades on next open", () => {
-  const db = fixture();
+  let db = fixture();
   const beforeLayout = layout(db);
   const beforeFacts = allFacts(db);
   const exec = db.exec.bind(db);
@@ -122,9 +126,13 @@ it("an upgrade interrupted after v4 SQL rolls back all rows and upgrades on next
   expect(layout(db)).toEqual(beforeLayout);
   expect(allFacts(db)).toEqual(beforeFacts);
   expect(() => assertUsageSchemaVersion(db)).not.toThrow();
+  handles.splice(handles.indexOf(db), 1); db.close();
+  expect(upgradeUsage(file)).toMatchObject({ status: "upgraded", from: 3, to: USAGE_SCHEMA_VERSION });
+  db = database();
   const reopened = track(openUsageLedger(file));
   expect(reopened.health().schemaVersion).toBe(USAGE_SCHEMA_VERSION);
-  expect(allFacts(db)).toEqual({ ...withV7Metadata(withV6Metadata(beforeFacts)), sessions: [], session_metadata_import: [], response_metadata_import: [] });
+  expect(allFacts(db)).toEqual({ ...withV7Metadata(withV6Metadata(beforeFacts)), sessions: [], session_metadata_import: [], response_metadata_import: [],
+    ...legacyUsageFacts(db) });
 });
 
 it("frozen v3 fixture matches the shipped migration path", () => {
@@ -137,19 +145,22 @@ it("frozen v3 fixture matches the shipped migration path", () => {
   expect(() => assertUsageSchemaVersion(frozen)).not.toThrow();
 });
 
-// New prepared statements must not prevent a follower from opening v1-v3.
-it.each([1, 2, 3])("read-only v%s follower does not migrate or require v4 objects", version => {
+// A follower must not silently migrate an older durable ledger.
+it.each([1, 2, 3])("read-only v%s follower waits for explicit upgrade", version => {
   const db = database();
   for (const m of USAGE_MIGRATIONS.filter(m => m.version <= version)) db.exec(m.sql);
   db.exec(USAGE_LEASE_SCHEMA);
   db.pragma(`user_version=${version}`);
   const before = layout(db);
-  const reader = track(openUsageLedgerReadOnly(file)!);
-  expect(reader.health().schemaVersion).toBe(version);
-  expect(reader.getSessions()).toEqual([]);
-  expect(reader.getMetadataCheckpoint("missing.jsonl")).toBeUndefined();
+  expect(() => openUsageLedgerReadOnly(file)).toThrow(/usage data needs an upgrade/i);
   expect(layout(db)).toEqual(before);
   expect(db.pragma("user_version")).toBe(version);
+  handles.splice(handles.indexOf(db), 1); db.close();
+  expect(upgradeUsage(file)).toMatchObject({ status: "upgraded", from: version, to: USAGE_SCHEMA_VERSION });
+  const reader = track(openUsageLedgerReadOnly(file)!);
+  expect(reader.health().schemaVersion).toBe(USAGE_SCHEMA_VERSION);
+  expect(reader.getSessions()).toEqual([]);
+  expect(reader.getMetadataCheckpoint("missing.jsonl")).toBeUndefined();
 });
 
 it("status only update invalidates revision but identical status does not", () => {

@@ -1,4 +1,6 @@
 import { seedCalibrationEvidence } from "./fixtures/calibration-evidence.js";
+import { readLayer } from "../../control.js";
+import { readUsageConfig } from "../config.js";
 import { DASHBOARD_NOW } from "./fixtures/dashboard-ledger.js";
 import { USAGE_REPLACEMENT_GRACE_MS, USAGE_LAUNCH_DEADLINE_MS } from "../server-lifecycle.js";
 import { afterAll, afterEach, expect, it, vi } from "vitest";
@@ -43,7 +45,7 @@ it("crash inspection never creates a directory", async () => {
 });
 
 it("caller calibration reload reaches initial and retry readers", async () => {
-  // Hardcoding the mode, omitting the reader callback, or omitting it on retry would keep auto/off stale.
+  // The single-account fixture has an independently known factor of one half.
   const { h } = await helpers();
   for (const initiallyMissing of [false, true]) {
     // Pin both reader paths and evidence to a month with days before the first fit.
@@ -61,9 +63,11 @@ it("caller calibration reload reaches initial and retry readers", async () => {
       seedCalibrationEvidence(f.options.roots.ledgerFile, DASHBOARD_NOW);
     }
     const off = await h.waitFor(async () => { const r = await h.reply(running.port, "/api/calibration", headers); return r.status === 200 ? r : undefined; });
+    expect(readUsageConfig(readLayer(configFile).config, {}).value.calibration).toBe("off");
     expect(JSON.parse(off.body).data.correction).toMatchObject({ status: "published-only", factor: null });
     for (const contents of ["{}", '{"usage.calibration":"invalid"}', "broken", null]) {
       if (contents === null) await rm(configFile); else await writeFile(configFile, contents);
+      expect(readUsageConfig(readLayer(configFile).config, {}).value.calibration).toBe("auto");
       const auto = await h.reply(running.port, "/api/calibration", headers);
       expect(auto.status).toBe(200); expect(JSON.parse(auto.body).data.correction, contents ?? "missing").toMatchObject({ status: "back-applied", factor: 0.5 });
     }
@@ -73,27 +77,35 @@ it("caller calibration reload reaches initial and retry readers", async () => {
 it("global budget reload reaches initial and retry readers without ledger writes", async () => {
   const { h } = await helpers();
   const { openUsageLedger } = await import("../ledger.js");
+  const seed = (file: string) => {
+    const ledger = openUsageLedger(file);
+    try { ledger.insertCounter({ ts: DASHBOARD_NOW - 1000, creditsUsed: 7, accountLogin: "fixture-seat", resetDate: "2026-11-01", raw: {} }); }
+    finally { ledger.close(); }
+  };
   for (const initiallyMissing of [false, true]) {
-    const f = await fixtures.fixture(), configFile = join(f.root, "config.json");
+    const f = await fixtures.fixture({ SPIDER_FIXTURE_DASHBOARD_NOW: String(DASHBOARD_NOW) }), configFile = join(f.root, "config.json");
     f.options.calibrationConfigFile = configFile;
     await writeFile(configFile, JSON.stringify({ "usage.monthlyBudget": 250 }));
     await writeFile(join(f.root, "launcher-options.json"), JSON.stringify(f.options));
-    if (!initiallyMissing) openUsageLedger(f.options.roots.ledgerFile).close();
+    if (!initiallyMissing) seed(f.options.roots.ledgerFile);
     const launched = await f.start("launch").exited; expect(launched.code, launched.stderr).toBe(0);
     const running = JSON.parse(launched.stdout); f.pids.add(running.pid);
     const bootstrap = await h.reply(running.port, new URL(running.bootstrapUrl).pathname + new URL(running.bootstrapUrl).search);
     const headers = { Cookie: bootstrap.headers["set-cookie"][0].split(";")[0] };
     if (initiallyMissing) {
       expect((await h.reply(running.port, "/api/overview", headers)).status).toBe(503);
-      openUsageLedger(f.options.roots.ledgerFile).close();
+      seed(f.options.roots.ledgerFile);
     }
-    const first = await h.waitFor(async () => { const r = await h.reply(running.port, "/api/overview", headers); return r.status === 200 ? r : undefined; });
-    expect(JSON.parse(first.body).data.pace.budget).toBe(250);
+    const options = await h.waitFor(async () => { const r = await h.reply(running.port, "/api/accounts", headers); return r.status === 200 ? JSON.parse(r.body).data : undefined; });
+    const path = `/api/overview?account=${options[0].id}`;
+    const first = await h.reply(running.port, path, headers);
+    expect(first.status).toBe(200); expect(JSON.parse(first.body).data.pace.budget).toBe(250);
+    expect(JSON.parse((await h.reply(running.port, "/api/overview", headers)).body).data.pace.budget).toBe(250);
     await writeFile(configFile, JSON.stringify({ "usage.monthlyBudget": 500 }));
-    expect(JSON.parse((await h.reply(running.port, "/api/overview", headers)).body).data.pace.budget).toBe(500);
+    expect(JSON.parse((await h.reply(running.port, path, headers)).body).data.pace.budget).toBe(500);
     for (const contents of ["{}", '{"usage.monthlyBudget":0}', "broken", null]) {
       if (contents === null) await rm(configFile); else await writeFile(configFile, contents);
-      const response = await h.reply(running.port, "/api/overview", headers);
+      const response = await h.reply(running.port, path, headers);
       expect(response.status).toBe(200); expect(JSON.parse(response.body).data.pace.budget).toBeNull();
     }
   }

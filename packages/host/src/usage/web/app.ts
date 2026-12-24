@@ -10,7 +10,6 @@ import { loadFonts } from "./fonts.js";
 import { formatLocalTime } from "./format.js";
 import { defaultOverview, hashRoute, routeHash } from "./navigation.js";
 import { clearRepresentation } from "./representation.js";
-const productionMounts = { overview: mountOverview, session: mountSession, calibration: mountCalibration } satisfies Record<DashboardRouteV4["page"], DashboardPageMount>;
 export type DashboardOptions = { document?: Document; root?: HTMLElement; client?: DashboardClient; now?: () => number; history?: boolean; initialRoute?: DashboardRouteV4; mounts?: Partial<Record<DashboardRouteV4["page"], DashboardPageMount>> };
 export function startDashboard(options: DashboardOptions = {}): DashboardPage {
   const document = options.document ?? globalThis.document;
@@ -19,8 +18,14 @@ export function startDashboard(options: DashboardOptions = {}): DashboardPage {
   const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
   let route = options.initialRoute ?? hashRoute(window?.location.hash ?? "", now(), tz);
   let overview: RangeQuery = route.page === "overview" ? route.query : { ...defaultOverview(now(), tz), unit: route.page === "session" ? route.unit : "credits" };
+  let sessionAutoRange = route.page === "session" && (typeof window?.history.state?.usageSessionAutoRange === "boolean" ? window.history.state.usageSessionAutoRange : !route.range);
   let disposed = false, page: DashboardPage | undefined, pageController: AbortController | undefined;
-  const lifetime = new AbortController(); let statusController: AbortController | undefined, statusGeneration = 0;
+  const lifetime = new AbortController(); let statusController: AbortController | undefined, statusGeneration = 0, statusPending = true;
+  type Account = { id: string; label: string; local?: boolean };
+  let account: string | null = null, accountGeneration = 0, accountOptions: Account[] = [], retainedAccount: Account | undefined;
+  const overviewMount: DashboardPageMount = ctx => mountOverview(ctx, account !== null && account !== "unknown");
+  const productionMounts = { overview: overviewMount, session: mountSession, calibration: mountCalibration } satisfies Record<DashboardRouteV4["page"], DashboardPageMount>;
+  let accountsController: AbortController | undefined, accountsGeneration = 0, accountsStarted = false, accountsPending = false;
   let timer: ReturnType<typeof setInterval> | undefined, mountPending = false, lastActivity = now();
   const activityKinds = ["keydown", "pointerdown", "pointermove", "wheel", "input"] as const;
   let currentHash = window?.location.hash ?? "", historyIndex = 0;
@@ -37,7 +42,11 @@ export function startDashboard(options: DashboardOptions = {}): DashboardPage {
   const indicator = element(document, "span", undefined, "freshness-indicator"), dot = element(document, "span", undefined, "status-dot"), updated = element(document, "span", "Last update unavailable", "freshness-tooltip");
   indicator.setAttribute("aria-label", "Last update unavailable"); indicator.setAttribute("tabindex", "0"); dot.setAttribute("aria-hidden", "true"); updated.setAttribute("role", "tooltip"); indicator.append(dot, updated);
   const refreshButton = action(document, "", () => { void refresh(); }); refreshButton.className = "refresh"; refreshButton.setAttribute("aria-busy", "false"); refreshButton.append(svg("M20 10a8 8 0 1 0-2 8M20 4v6h-6", "0 0 24 24", "refresh-icon"), element(document, "span", "Refresh", "sr-only"));
-  freshness.append(indicator, refreshButton); header.append(brand, nav, freshness);
+  const accountSelect = element(document, "select", undefined, "account-picker"); accountSelect.setAttribute("aria-label", "Account");
+  const accountGroup = element(document, "div", undefined, "account-picker-group");
+  const accountEstimate = element(document, "span", "Account split is an estimate.", "account-estimate");
+  accountGroup.append(accountSelect, accountEstimate);
+  freshness.append(indicator, refreshButton); header.append(brand, nav, accountGroup, freshness);
   const content = element(document, "main", undefined, "usage-main"); shell.append(header, content); root.replaceChildren(shell);
   function readDepth(): number { const depth: unknown = window?.history.state?.usageDashboardDepth; return typeof depth === "number" && Number.isSafeInteger(depth) && depth >= 0 ? depth : 0; }
   historyIndex = readDepth();
@@ -46,50 +55,119 @@ export function startDashboard(options: DashboardOptions = {}): DashboardPage {
     const hash = routeHash(route);
     if (replace || hash !== window.location.hash) {
       if (!replace) ++historyIndex;
-      window.history[replace ? "replaceState" : "pushState"]({ usageDashboardDepth: historyIndex }, "", hash);
+      window.history[replace ? "replaceState" : "pushState"]({ usageDashboardDepth: historyIndex, usageSessionAutoRange: sessionAutoRange }, "", hash);
+    } else if (window.history.state?.usageSessionAutoRange !== sessionAutoRange) {
+      window.history.replaceState({ usageDashboardDepth: historyIndex, usageSessionAutoRange: sessionAutoRange }, "", hash);
     }
     currentHash = hash;
   }
   function back(): void { if (window && historyIndex > 0) window.history.back(); else navigate({ page: "overview", query: overview }); }
+  function scopedClient(scope: string | null, generation: number): DashboardClient {
+    return { async get<T>(path: string, params: URLSearchParams, signal: AbortSignal) {
+      const stale = () => disposed || generation !== accountGeneration || signal.aborted;
+      if (stale()) throw new DOMException("Aborted", "AbortError");
+      const query = new URLSearchParams(params); query.delete("account"); if (scope !== null && path !== "/api/accounts") query.set("account", scope);
+      try {
+        const reply = await client.get<T>(path, query, signal);
+        if (stale()) throw new DOMException("Aborted", "AbortError");
+        return reply;
+      } catch (error) { if (stale()) throw new DOMException("Aborted", "AbortError"); throw error; }
+    } };
+  }
+  const accountValue = () => account === null ? "all" : account === "unknown" ? "unattributed" : `id:${account}`;
+  function paintAccounts(): void {
+    const option = (label: string, value: string) => { const node = element(document, "option", label); node.value = value; return node; };
+    const choices = [...accountOptions];
+    if (account !== null && account !== "unknown" && !choices.some(item => item.id === account) && retainedAccount?.id === account) choices.push(retainedAccount);
+    accountSelect.replaceChildren(option("All accounts", "all"), option("Unknown account", "unattributed"), ...choices.map(item => option(`${item.label}${item.local ? " (this machine)" : ""}`, `id:${item.id}`)));
+    accountSelect.value = accountValue();
+    accountEstimate.hidden = account === null || account === "unknown";
+  }
+  async function loadAccounts(): Promise<void> {
+    if (disposed || document.visibilityState !== "visible") return;
+    accountsStarted = true; accountsPending = true; const generation = ++accountsGeneration, scopeGeneration = accountGeneration;
+    accountsController?.abort(); const controller = new AbortController(); accountsController = controller;
+    try {
+      const reply = await client.get<readonly Account[]>("/api/accounts", new URLSearchParams(), controller.signal);
+      if (disposed || controller.signal.aborted || generation !== accountsGeneration || scopeGeneration !== accountGeneration) return;
+      if (!Array.isArray(reply.data)) return;
+      const seen = new Set<string>();
+      for (const item of reply.data) {
+        if (!item || typeof item.id !== "string" || !item.id.trim() || item.id === "unknown" || typeof item.label !== "string" || (item.local !== undefined && typeof item.local !== "boolean") || seen.has(item.id)) return;
+        seen.add(item.id);
+      }
+      const unchanged = reply.data.length === accountOptions.length && reply.data.every((item, index) => item.id === accountOptions[index]!.id && item.label === accountOptions[index]!.label && item.local === accountOptions[index]!.local);
+      accountOptions = [...reply.data];
+      retainedAccount = accountOptions.find(item => item.id === account) ?? retainedAccount;
+      if (!unchanged) paintAccounts();
+    } catch { /* Keep the current selection and last available options on failure. */ }
+    finally { if (generation === accountsGeneration) accountsPending = false; }
+  }
+  function resetFreshness(): void {
+    freshness.setAttribute("data-state", "loading"); indicator.setAttribute("aria-label", "Last update unavailable"); indicator.setAttribute("title", "Last update unavailable"); updated.textContent = "Last update unavailable";
+  }
+  accountSelect.addEventListener("change", () => {
+    if (disposed) return;
+    const value = accountSelect.value;
+    const chosen = value.startsWith("id:") ? [...accountOptions, ...(retainedAccount ? [retainedAccount] : [])].find(item => `id:${item.id}` === value) : undefined;
+    if (value !== "all" && value !== "unattributed" && !chosen) { accountSelect.value = accountValue(); return; }
+    const next = value === "all" ? null : value === "unattributed" ? "unknown" : chosen!.id;
+    if (next === account) return;
+    account = next; retainedAccount = chosen; ++accountGeneration; ++statusGeneration; statusController?.abort(); statusPending = true;
+    ++refreshGeneration; refreshButton.setAttribute("aria-busy", "false"); resetFreshness(); clearRepresentation(document);
+    if (accountsPending) { ++accountsGeneration; accountsController?.abort(); accountsPending = false; accountsStarted = false; }
+    if (route.page === "session" && sessionAutoRange && route.range) { const { range: _range, ...withoutRange } = route; route = withoutRange; writeHash(true); }
+    paintAccounts(); mountPage();
+  });
+  paintAccounts();
   function mountPage(): void {
     const restoreFocus = content.contains(document.activeElement);
     pageController?.abort(); page?.dispose(); page = undefined; pageController = new AbortController(); content.replaceChildren();
     overviewButton.removeAttribute("aria-current"); calibrationButton.removeAttribute("aria-current");
     (route.page === "calibration" ? calibrationButton : overviewButton).setAttribute("aria-current", "page");
     if (restoreFocus) (route.page === "calibration" ? calibrationButton : overviewButton).focus();
+    if (document.visibilityState === "visible" && !accountsStarted) void loadAccounts();
     if (route.page === "session" && !route.id) { sectionState(content, "empty", "Session not found"); content.append(action(document, "Back", back)); return; }
     if (document.visibilityState !== "visible") { mountPending = true; return; }
     mountPending = false;
-    if (statusGeneration === 0) void status();
+    if (statusPending) { statusPending = false; void status(); }
     const mount = (options.mounts ?? productionMounts)[route.page];
     if (!mount) { sectionState(content, "empty", "This section is not included in this build."); return; }
-    try { page = mount({ document, root: content, client, route, signal: pageController.signal, navigate, get overview() { return overview; }, now, back }); }
+    const signal = pageController.signal, generation = accountGeneration, pageClient = scopedClient(account, generation);
+    const current = () => !disposed && !signal.aborted && generation === accountGeneration;
+    try { page = mount({ document, root: content, client: pageClient, route, signal, navigate: (next, opts) => { if (current()) navigate(next, opts); }, get overview() { return overview; }, now, back: () => { if (current()) back(); } }); }
     catch (error) { sectionState(content, "error", errorCopy(error), canRetry(error) ? mountPage : undefined); if (route.page === "session" && error instanceof DashboardClientError && error.code === "not-found") content.append(action(document, "Back", back)); }
   }
   function navigate(next: DashboardRouteV4, opts?: { replace?: boolean }): void {
     if (disposed) return;
+    if (next.page === "session") {
+      if (route.page !== "session" || route.id !== next.id) sessionAutoRange = !next.range;
+      else if (!opts?.replace) sessionAutoRange = false;
+    } else sessionAutoRange = false;
     route = next; if (next.page === "overview") overview = next.query; else if (next.page === "session") overview = { ...overview, unit: next.unit };
     writeHash(!!opts?.replace);
     // Reconciliation from a page changes only its URL and remembered state.
     if (!opts?.replace) mountPage();
   }
-  function restore(): void { if (disposed || !window || window.location.hash === currentHash) return; currentHash = window.location.hash; historyIndex = readDepth(); route = hashRoute(currentHash, now(), tz); if (route.page === "overview") overview = route.query; else if (route.page === "session") overview = { ...overview, unit: route.unit }; mountPage(); }
+  function restore(): void { if (disposed || !window || window.location.hash === currentHash) return; currentHash = window.location.hash; historyIndex = readDepth(); route = hashRoute(currentHash, now(), tz); sessionAutoRange = route.page === "session" && (typeof window.history.state?.usageSessionAutoRange === "boolean" ? window.history.state.usageSessionAutoRange : !route.range); if (route.page === "overview") overview = route.query; else if (route.page === "session") overview = { ...overview, unit: route.unit }; mountPage(); }
   async function status(): Promise<void> {
-    const gen = ++statusGeneration; statusController?.abort(); statusController = new AbortController();
+    const gen = ++statusGeneration; statusController?.abort(); const controller = new AbortController(); statusController = controller;
+    const statusClient = scopedClient(account, accountGeneration);
     try {
-      const reply = await client.get<StatusData>("/api/status", new URLSearchParams(), statusController.signal);
-      if (disposed || gen !== statusGeneration || statusController.signal.aborted) return;
+      const reply = await statusClient.get<StatusData>("/api/status", new URLSearchParams(), controller.signal);
+      if (disposed || gen !== statusGeneration || controller.signal.aborted) return;
       const at = reply.data.lastIngestAt;
       const fresh = at !== null && Number.isFinite(at) && now() - at <= 300000;
       freshness.setAttribute("data-state", fresh ? "fresh" : "stale");
       const label = at === null || !Number.isFinite(at) ? "Last update unavailable" : `Last update ${formatLocalTime(at, tz)}${fresh ? "" : ". Older than five minutes"}`;
       indicator.setAttribute("aria-label", label); indicator.setAttribute("title", label); updated.textContent = label;
-    } catch { if (!disposed && gen === statusGeneration) { freshness.setAttribute("data-state", "stale"); indicator.setAttribute("aria-label", "Last update unavailable"); indicator.setAttribute("title", "Last update unavailable"); updated.textContent = "Last update unavailable"; } }
+    } catch { if (!disposed && !controller.signal.aborted && gen === statusGeneration) { freshness.setAttribute("data-state", "stale"); indicator.setAttribute("aria-label", "Last update unavailable"); indicator.setAttribute("title", "Last update unavailable"); updated.textContent = "Last update unavailable"; } }
   }
   let refreshGeneration = 0;
   async function refresh(): Promise<void> {
     if (disposed || route.page === "session" && !route.id) return;
     const gen = ++refreshGeneration; refreshButton.setAttribute("aria-busy", "true");
+    void loadAccounts(); statusPending = false;
     try { await Promise.all([status(), page?.refresh().catch(() => {})]); } finally { if (!disposed && gen === refreshGeneration) refreshButton.setAttribute("aria-busy", "false"); }
   }
   function activity(): void {
@@ -99,6 +177,7 @@ export function startDashboard(options: DashboardOptions = {}): DashboardPage {
   function visibility(): void {
     clearInterval(timer); timer = undefined;
     if (!disposed && document.visibilityState === "visible") {
+      if (!accountsStarted) void loadAccounts();
       if (mountPending) mountPage();
       timer = setInterval(() => {
         if (document.visibilityState !== "visible" || route.page === "session" && !route.id) return;
@@ -109,7 +188,7 @@ export function startDashboard(options: DashboardOptions = {}): DashboardPage {
   for (const kind of activityKinds) document.addEventListener(kind, activity, { passive: true, capture: true });
   document.addEventListener("visibilitychange", visibility); window?.addEventListener("hashchange", restore); window?.addEventListener("popstate", restore);
   void loadFonts(document, lifetime.signal); writeHash(true); mountPage(); visibility();
-  return { refresh, dispose() { if (disposed) return; disposed = true; ++statusGeneration; clearInterval(timer); lifetime.abort(); statusController?.abort(); pageController?.abort(); page?.dispose(); for (const kind of activityKinds) document.removeEventListener(kind, activity, true); document.removeEventListener("visibilitychange", visibility); window?.removeEventListener("hashchange", restore); window?.removeEventListener("popstate", restore); clearRepresentation(document); } };
+  return { refresh, dispose() { if (disposed) return; disposed = true; ++statusGeneration; ++accountsGeneration; clearInterval(timer); lifetime.abort(); accountsController?.abort(); statusController?.abort(); pageController?.abort(); page?.dispose(); for (const kind of activityKinds) document.removeEventListener(kind, activity, true); document.removeEventListener("visibilitychange", visibility); window?.removeEventListener("hashchange", restore); window?.removeEventListener("popstate", restore); clearRepresentation(document); } };
 }
 if (typeof document !== "undefined") {
   const start = () => { const root = document.getElementById("usage-app"); if (root) startDashboard({ root }); };

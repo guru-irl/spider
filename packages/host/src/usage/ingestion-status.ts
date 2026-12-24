@@ -2,7 +2,7 @@ import type { DashboardQueryContext } from "./dashboard-contract.js";
 import type { CalibrationData, Collector, StatusData } from "./dashboard-v4-contract.js";
 import { DAY_MS, safeTimestamp } from "./dashboard-selection.js";
 import { createUsageLeaseStore } from "./lease.js";
-import { countedUsageSql, storedSelection } from "./schema.js";
+import { sourcesFor } from "./account-scope.js";
 import { dashboardLabel } from "./dashboard-identities.js";
 
 function collector(ctx: DashboardQueryContext): Collector {
@@ -25,6 +25,7 @@ function collector(ctx: DashboardQueryContext): Collector {
     ? "this-session" : "another-session";
 }
 function lastIngestAt(ctx: DashboardQueryContext): number | null {
+  if (ctx.collectionThrough !== undefined) return ctx.collectionThrough;
   const row = ctx.db.prepare("SELECT MAX(last_ingest_at) AS at FROM import_state").get() as { at: number | null };
   const times = [row.at, ctx.status().ingest.lastIngestAt].filter((at): at is number => at !== null && safeTimestamp(at));
   return times.length ? Math.max(...times) : null;
@@ -33,8 +34,8 @@ export function readIngestionStatus(ctx: DashboardQueryContext): CalibrationData
   const now = ctx.now(), start = Math.floor(now / DAY_MS) * DAY_MS;
   const totals = ctx.db.prepare(`SELECT COUNT(inode) AS filesTracked,COALESCE(SUM(parse_errors),0)+COUNT(source_error_code) AS errors FROM import_state`)
     .get() as { filesTracked: number; errors: number };
-  const today = ctx.db.prepare(`SELECT COUNT(*) AS calls FROM (${countedUsageSql("c.ts>=? AND c.ts<?",
-    "c.run_id,c.is_report,c.source_file", "calls_period_read", storedSelection(ctx.db))})`).get(start, Math.min(now + 1, start + DAY_MS)) as { calls: number };
+  const selected = sourcesFor(ctx).countedUsageSql("c.ts>=? AND c.ts<?", "c.run_id,c.is_report,c.source_file", "calls_period_read");
+  const today = ctx.db.prepare(`SELECT COUNT(*) AS calls FROM (${selected})`).get(start, Math.min(now + 1, start + DAY_MS)) as { calls: number };
   return { collector: collector(ctx), lastIngestAt: lastIngestAt(ctx), ...totals, callsToday: today.calls };
 }
 export function queryStatusV4(ctx: DashboardQueryContext): StatusData {

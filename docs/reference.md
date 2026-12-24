@@ -283,9 +283,9 @@ pi.events.on("spider:dock-sync", () => {
 
 ### Dashboard
 
-The local dashboard has three pages, Overview, Session, and Calibration & data. It shows credits by default. A switch changes the view to Tokens.
+The dashboard opens on All accounts. Select one account or Unattributed to filter Overview, Session, and Calibration & data. The picker filters calls, not whole sessions, and does not change your sign-in. The dashboard shows credits by default. A switch changes the view to Tokens.
 
-To set a positive monthly credit budget, run `/spider config set usage.monthlyBudget <credits> --global`. To remove it, run `/spider config unset usage.monthlyBudget --global`. The footer's month field uses the budget when set, or the account allowance otherwise. It omits the field if neither is available. See [Usage dashboard](guide/usage.md) for controls, correction, and recovery.
+To set a positive monthly credit budget, run `/spider config set usage.monthlyBudget <credits> --global`. To remove it, run `/spider config unset usage.monthlyBudget --global`. The footer's month field uses the budget only when Spider can tie it to the current local account. Otherwise it uses that account's allowance. It omits the field if neither is available. See [Usage dashboard](guide/usage.md) for controls, correction, and recovery.
 
 ## Configuration
 

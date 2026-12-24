@@ -38,7 +38,7 @@ function resultFor(anchor: number, evidence: Evidence): CalibrationResult {
   return result;
 }
 
-/** Frozen pre-round-3 earliest scan for seeded differential comparisons. */
+/** Whole-history reference scan with the current counter-edge rule. */
 export function legacyEarliest(db: Db): CalibrationResult {
   const highwater = (db.prepare("SELECT COALESCE(MAX(rowid),0) AS n FROM counter_snapshots").get() as { n: number }).n;
   let earliestFit: CalibrationResult | undefined;
@@ -51,12 +51,20 @@ export function legacyEarliest(db: Db): CalibrationResult {
           if (!prior || validSnapshot(row) || !validSnapshot(prior)) byTime.set(row.ts, row);
         }
         const snapshots = [...byTime.values()];
+        const highs = new Map<string, number>(), acceptedPoints: boolean[] = [];
+        for (const row of snapshots) {
+          const reset = row.reset && /^\d{4}-\d{2}-\d{2}(?:T|$)/.test(row.reset) ? row.reset.slice(0, 10) : row.reset;
+          const key = JSON.stringify([row.account?.trim().toLowerCase() || null, reset]);
+          const high = highs.get(key), accepted = validSnapshot(row) && (high === undefined || row.credits >= high);
+          acceptedPoints.push(accepted);
+          if (accepted) highs.set(key, row.credits);
+        }
         const intervals: Evidence[] = [];
         const ranges: [number, number, number][] = [];
         for (let i = 1; i < snapshots.length; i++) {
           const earlier = snapshots[i - 1]!, later = snapshots[i]!;
           // A pair longer than seven days cannot be wholly inside any window.
-          const accepted = acceptedPair(earlier, later) && later.ts - earlier.ts <= 7 * DAY;
+          const accepted = acceptedPoints[i - 1] && acceptedPoints[i] && acceptedPair(earlier, later) && later.ts - earlier.ts <= 7 * DAY;
           intervals.push({ span: accepted ? later.ts - earlier.ts : 0, delta: accepted ? later.credits - earlier.credits : 0,
             aic: 0, unpriced: 0 });
           if (accepted) ranges.push([i - 1, earlier.ts, later.ts]);

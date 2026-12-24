@@ -205,7 +205,8 @@ export function planRequests(period: Period, sessionId: string, _runId: string):
     { name: "session", path: "/api/session/<id>", params: new URLSearchParams({ tz: "UTC", fixtureId: sessionId, from: "0", to: "8640000000000000" }), cap: 28, kib: 2048, budgetMs: 1500, access: "session" },
     { name: "calibration", path: "/api/calibration", params: new URLSearchParams(), cap: 22, kib: 1024, budgetMs: 1500, access: "period" },
   ];
-  assertRegisteredRoutes(DASHBOARD_ROUTES, entries.map(r => r.path));
+  // The picker is tested separately: it has no billing window or dense-month budget.
+  assertRegisteredRoutes(DASHBOARD_ROUTES, ["/api/accounts", ...entries.map(r => r.path)]);
   return entries;
 }
 export function executePlanRequest(ctx: DashboardQueryContext, request: PlanRequest): unknown {

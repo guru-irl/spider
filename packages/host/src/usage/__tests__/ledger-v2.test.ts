@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { openDb, openDbReadOnly, type Db } from "@spider/db-core";
 import * as migrations from "../migrate.js";
 import { withV6Metadata, withV7Metadata } from "./fixtures/usage-v6-expectations.js";
-import { assertUsageSchemaVersion, migrateUsageLedger, USAGE_MIGRATIONS } from "../migrate.js";
+import { assertUsageSchemaVersion, migrateUsageLedger, upgradeUsage, USAGE_MIGRATIONS } from "../migrate.js";
 import { USAGE_LEASE_SCHEMA } from "../schema.js";
 import { type CallRow, type ImportBatch, type ImportState, type RunMeta, openUsageLedger, openUsageLedgerReadOnly } from "../ledger.js";
 
@@ -46,8 +46,7 @@ it("v1 upgrades additively and twice is harmless", () => {
   const before = facts(db);
   const ddl = db.prepare("SELECT type,name,sql FROM sqlite_master ORDER BY type,name").all();
   const metadata = db.prepare("SELECT * FROM ledger_metadata ORDER BY key").all();
-  const follower = track(openUsageLedgerReadOnly(file)!);
-  expect(follower.health().schemaVersion).toBe(1);
+  expect(() => openUsageLedgerReadOnly(file)).toThrow(/usage data needs an upgrade/i);
   expect(db.pragma("user_version")).toBe(1);
   expect(revision(db)).toBe(-1);
   migrateUsageLedger(db);
@@ -60,10 +59,12 @@ it("v1 upgrades additively and twice is harmless", () => {
     const object = row as { name: string; sql: string };
     return object.name === "runs_meta" ? { ...object, sql: object.sql.replace(/, status TEXT\s+CHECK \(status IN \('queued','running','paused','done','failed','cancelled'\)\)/, "") } : object;
   };
+  // v10 rebuilds calls and widens two read indexes (checked key by key in compaction-price.test.ts).
+  const rebuilt = ["calls", "calls_period_read", "calls_provider_model_ts"];
   expect(afterDdl.filter(row => {
     const name = (row as { name: string }).name;
-    return name !== "calls" && ddl.some(old => (old as { name: string }).name === name);
-  }).map(stripStatus)).toEqual(ddl.filter(row => (row as { name: string }).name !== "calls"));
+    return !rebuilt.includes(name) && ddl.some(old => (old as { name: string }).name === name);
+  }).map(stripStatus)).toEqual(ddl.filter(row => !rebuilt.includes((row as { name: string }).name)));
   const callsSql = (afterDdl.find(row => (row as { name: string }).name === "calls") as { sql: string }).sql;
   const stripSelection = (sql: string) => sql.replace(/,\s*selection_(?:shadowed|undercount) INTEGER NOT NULL DEFAULT 0 CHECK \(selection_(?:shadowed|undercount) IN \(0,1\)\)/g, "");
   const stripReportedCost = (sql: string) => sql.replace('CREATE TABLE "calls"', "CREATE TABLE calls")
@@ -85,8 +86,11 @@ it("v1 upgrades additively and twice is harmless", () => {
   migrateUsageLedger(db);
   expect(revision(db)).toBe(17);
   file = join(root, "writable-v1.db");
-  const shipped = v1();
+  let shipped = v1();
   const shippedFacts = facts(shipped);
+  handles.splice(handles.indexOf(shipped), 1); shipped.close();
+  expect(upgradeUsage(file)).toMatchObject({ status: "upgraded", from: 1, to: USAGE_SCHEMA_VERSION });
+  shipped = track(openDb(file));
   const writer = track(openUsageLedger(file));
   expect(writer.health().schemaVersion).toBe(USAGE_SCHEMA_VERSION);
   expect(revision(shipped)).toBe(0);

@@ -399,6 +399,21 @@ export async function ingestOnce(ledger: UsageLedger, discovery: Discovery, at: 
     calls: [], runs: options.skipShared ? [] : discoveredRuns.filter(r => JSON.stringify(savedRuns.get(JSON.stringify([r.dbPath, r.id]))) !== JSON.stringify(r)),  states: [], resetSources: [], sourceErrors: sharedErrors,
     detailedRunIds: [], restoreAggregateRunIds: [], at, commitGuard: options.commitGuard
   };
+  // A later pass may first see the end of a previously active local run.
+  // Recheck the source identity; a registry update alone proves no origin.
+  const completions = new Map<string, RunMeta>();
+  for (const run of batch.runs) {
+    const key = JSON.stringify([run.dbPath, run.id]), prior = savedRuns.get(key);
+    if (prior?.endedAt === null && run.endedAt !== null && prior.startedAt === run.startedAt
+      && prior.sessionId === run.sessionId) completions.set(key, run);
+  }
+  const runCompletions = completions.size ? discovery.sources.flatMap(source => {
+    const { run, localRunOrigin } = source;
+    if (!run || !localRunOrigin) return [];
+    const match = completions.get(JSON.stringify([run.dbPath, run.id]));
+    return match && match.endedAt === run.endedAt && match.startedAt === run.startedAt && match.sessionId === run.sessionId
+      ? [{ path: source.path, machine: localRunOrigin, run: match }] : [];
+  }) : [];
   const calls: CallRow[] = [], states: ImportState[] = [], resets: {
     path: string;
     generation: number;
@@ -496,6 +511,7 @@ export async function ingestOnce(ledger: UsageLedger, discovery: Discovery, at: 
     }
     const tailGroups = new Set<string>();
     const scannedPaths = new Set<string>();
+    const duplicateCandidates: { call: CallRow; existing: string }[] = [];
     const managedInBatch = new Map<string, string>();
     const selectedPaths = options.sourcePaths ? new Set(options.sourcePaths) : undefined;
     for (const source of discovery.sources) {
@@ -541,20 +557,38 @@ export async function ingestOnce(ledger: UsageLedger, discovery: Discovery, at: 
           const entry = entries.get(call.entryId), message = object(entry?.message);
           const copied = inherited && call.ts < headerTime;
           const item = row(call, scan.state.generation, copied, text(message.responseId));
+          // A child may have been routed locally only for backwards compatibility.
+          // A fork with no usable boundary cannot establish native execution.
+          const knownBoundary = !scan.parsed.parentSession || call.ts > headerTime;
+          if (knownBoundary && entry?.type === "message" && message.role === "assistant" && text(entry.id)) {
+            item.assistantEntry = true;
+            const { timestamp, durationMs } = message;
+            // Pi stamps the request at start and the entry when persisted.
+            // A monotonic duration must fit that interval (plus ms rounding).
+            if (typeof timestamp === "number" && Number.isSafeInteger(timestamp) && timestamp >= 0 && timestamp <= call.ts
+              && (durationMs === undefined || (typeof durationMs === "number" && durationMs >= 0
+                && durationMs <= call.ts - timestamp + 1))) item.requestStartedAt = timestamp;
+          }
+          if (knownBoundary && source.run && source.localRunOrigin && item.actor === "subagent") {
+            item.executionProof = { proof: "run-origin", machine: source.localRunOrigin };
+            item.localRun = source.run;
+          }
           if (source.roaming) {
             if (scan.executionMachines.get(call.entryId) !== source.roaming.localMachine) continue;
             const transcriptId = text(scan.header?.id);
             if (!transcriptId) throw Object.assign(new Error("missing transcript identity"), { code: "invalid-roam-header" });
             const key = JSON.stringify([source.roaming.localMachine, transcriptId, call.entryId]);
+            item.executionMachine = source.roaming.localMachine;
+            item.managedEntryKey = key;
+            if (knownBoundary && !source.run) item.executionProof = { proof: "segment", machine: source.roaming.localMachine };
             const paths = [...headers].filter(([, header]) => text(header?.id) === transcriptId).map(([path]) => path);
             const existing = managedInBatch.get(key) ?? ledger.findLocalCall(paths, call.entryId, source.roaming.localMachine);
             if (existing) {
+              duplicateCandidates.push({ call: item, existing });
               if (existing !== source.path) errors.push({ path: source.path, code: "duplicate-managed-entry" });
               continue;
             }
             managedInBatch.set(key, source.path);
-            item.executionMachine = source.roaming.localMachine;
-            item.managedEntryKey = key;
           }
           if (item.sourceKind !== "report") {
             const owning = copied ? origin(source, call.ts)?.run : source.run;
@@ -712,7 +746,7 @@ export async function ingestOnce(ledger: UsageLedger, discovery: Discovery, at: 
       return health();
     try {
       const committed = ledger.apply({
-        ...batch, calls, states, sessions, resetSources: resets, sourceErrors: errors,
+        ...batch, calls, runCompletions, duplicateCandidates, states, sessions, resetSources: resets, sourceErrors: errors,
         coverageEdges: proof.edges, sourceContexts, pendingReports: pendingUpdates,
         removePendingReports: removePending, incompleteReports: incomplete, completeReports: complete
       });

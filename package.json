@@ -36,6 +36,7 @@
   "files": [
     "dist",
     "scripts/postinstall.mjs",
+    "scripts/usage-upgrade.mjs",
     "scripts/link.mjs",
     "scripts/dev-link.mjs",
     "scripts/link-roam.mjs",

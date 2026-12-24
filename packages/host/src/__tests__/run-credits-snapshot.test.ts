@@ -6,8 +6,8 @@ import { UsageRuntime } from "../usage/runtime";
 import { calibrationFallback } from "../usage/calibration";
 vi.mock("../control", () => ({ controlConfig: () => ({}) }));
 vi.mock("../usage/ledger", () => ({ openUsageLedger: () => { throw new Error("ledger reads forbidden"); } }));
-// Break: the controller omits access, freezes a startup factor, or exposes a stopped runtime.
-it("exposes only the current footer runtime snapshot and clears it on shutdown", async () => {
+// Run costs have no payer partition. Only diagnostic readers may see the global fit.
+it("keeps a changing account fit out of agent costs and clears the snapshot on shutdown", async () => {
   const ceiling = process.env.SPIDER_GLOBAL_ROOT!;
   const cwd = mkdtempSync(join(ceiling, "run-credits-"));
   vi.stubEnv("GIT_CEILING_DIRECTORIES", ceiling);
@@ -16,7 +16,7 @@ it("exposes only the current footer runtime snapshot and clears it on shutdown",
   const start = vi.spyOn(UsageRuntime.prototype, "start").mockImplementation(() => {});
   let factor = 2;
   const snapshot = vi.spyOn(UsageRuntime.prototype, "snapshot").mockImplementation(() => ({
-    health: null, counter: null, backfill: "pending", reconciliation: null, errorCode: null,
+    health: null, counter: null, backfill: factor === 2 ? "pending" : "complete", reconciliation: null, errorCode: null,
     calibration: { ...calibrationFallback(), status: "calibrated", factor },
   }));
   const pi = { on: (name: string, callback: Function) => { callbacks.set(name, callback); } };
@@ -25,9 +25,11 @@ it("exposes only the current footer runtime snapshot and clears it on shutdown",
   try {
     expect(controller.snapshot?.()).toBeUndefined();
     await callbacks.get("session_start")!({}, ctx);
-    expect(controller.snapshot?.()?.calibration?.factor).toBe(2);
+    expect(controller.snapshot?.()?.backfill).toBe("pending");
+    expect(controller.snapshot?.()?.calibration?.factor).toBeNull();
     factor = 3;
-    expect(controller.snapshot?.()?.calibration?.factor).toBe(3);
+    expect(controller.snapshot?.()?.backfill).toBe("complete");
+    expect(controller.snapshot?.()?.calibration?.factor).toBeNull();
     await callbacks.get("session_shutdown")!();
     expect(controller.snapshot?.()).toBeUndefined();
   } finally { await callbacks.get("session_shutdown")!(); start.mockRestore(); snapshot.mockRestore(); }

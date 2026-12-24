@@ -48,11 +48,31 @@ it.each([
 ])("sparse identity reset decrease or long-gap evidence falls back to pi %#",(...snapshots)=>{
  const pace=computePace({...base,snapshots});expect(pace.rateSource).toBe("pi");expect(pace.ratePerDay).toBe(2);expect(pace.projected).toBe(snapshots.at(-1)?.resetDate===undefined ? 44:104);
 });
+it("drops a window-leading false zero using the preceding same-period reading",()=>{
+ const window={start:ts("2026-10-23"),end:ts("2026-10-30")};
+ const prior=snap("2026-10-22T23:50:00Z",100);
+ const zero=snap("2026-10-23",0), recovered=snap("2026-10-23T00:10:00Z",101);
+ const last=snap("2026-10-30",171);
+ expect(counterRate([prior,zero,recovered,last],window)).toBeCloseTo(70/((last.ts-recovered.ts)/D),10);
+ expect(counterRate([{...prior,accountLogin:"other"},zero,recovered,last],window)).toBeCloseTo(171/7,10);
+ expect(counterRate([{...prior,resetDate:"2026-10-01"},zero,recovered,last],window)).toBeCloseTo(171/7,10);
+});
 it("invalid observations inside the chain are honest gaps",()=>{
  expect(counterRate([snap("2026-10-23",30),snap("2026-10-26",NaN),snap("2026-10-30",100)],{start:ts("2026-10-23"),end:base.now})).toBeNull();
 });
 it("stale in-period observation supplies used while unbracketed rate falls back",()=>{
  expect(computePace({...base,snapshots:[snap("2026-10-03",48)]})).toMatchObject({used:48,usedSource:"counter",rateSource:"pi"});
+});
+it("dates the actual used and allowance readings with the existing freshness limit",()=>{
+ const old=ts("2026-10-19T12:00:00Z"), fresh=base.now-600000;
+ const stale=computePace({...base,snapshots:[snap(new Date(old).toISOString(),48)]});
+ expect(stale.counterRead).toEqual({at:old,old:true});
+ expect(stale.allowanceRead).toEqual({at:old,old:true});
+ const mixed=computePace({...base,snapshots:[snap(new Date(old).toISOString(),48),snap(new Date(fresh).toISOString(),50,{entitlement:undefined})]});
+ expect(mixed.counterRead).toEqual({at:fresh,old:false});
+ expect(mixed.allowanceRead).toEqual({at:old,old:true});
+ const absent=computePace({...base,snapshots:[]});
+ expect(absent.counterRead).toBeUndefined(); expect(absent.allowanceRead).toBeUndefined();
 });
 it("no denominator and absent evidence remain null and finite",()=>{
  const pace=computePace({...base,budget:undefined,snapshots:[],correctedMonth:null,correctedWindow:null});

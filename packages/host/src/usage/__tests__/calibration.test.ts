@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { openDashboardReader } from "../dashboard-reader.js";
 import type { CalibrationService, DashboardReader } from "../dashboard-contract.js";
+import type { InternalCalibrationService } from "../calibration.js";
 import { createDashboardFixture, dashboardBatch, dashboardCall, DASHBOARD_DAY as DAY, DASHBOARD_MONTH as START, type DashboardFixture } from "./fixtures/dashboard-ledger.js";
 
 let f: DashboardFixture, reader: DashboardReader, service: CalibrationService;
@@ -31,12 +32,40 @@ it("calibration uses counted interval calls", () => {
 });
 
 it("calibration drops reset-spanning pairs", () => {
-  f.ledger.apply(dashboardBatch([call("first", START, 500), call("reset-gap", START + DAY, 9000), call("negative-gap", START + 2 * DAY, 9000), call("last", START + 3 * DAY, 500)]));
+  f.ledger.apply(dashboardBatch([call("first", START, 500), call("reset-gap", START + DAY, 9000), call("negative-gap", START + 2 * DAY, 9000), call("rebound", START + 3 * DAY, 500), call("last", START + 4 * DAY, 500)]));
   counter(START, 0); counter(START + DAY, 280);
   counter(START + 2 * DAY, 100, { resetDate: "new-reset" });
   counter(START + 3 * DAY, 0, { resetDate: "new-reset" });
   counter(START + 4 * DAY, 280, { resetDate: "new-reset" });
+  counter(START + 5 * DAY, 560, { resetDate: "new-reset" });
   expect(service.current("auto")).toMatchObject({ status: "calibrated", factor: 0.56, coveredHours: 48, computedAic: 1000, counterDelta: 560 });
+});
+
+it.each(["batch", "paged"] as const)("%s calibration retains the period high-water mark outside its evidence window", method => {
+  const resetDate = "2026-11-01";
+  // The paged scan must carry the high-water mark across its 512-row boundary.
+  for (let i = 0; i < (method === "paged" ? 511 : 1); i++) counter(START + DAY + i, 800, { resetDate });
+  counter(START + 10 * DAY, 0, { resetDate, entitlement: 1 });
+  counter(START + 11 * DAY, 810, { resetDate });
+  counter(START + 12 * DAY, 1110, { resetDate });
+  counter(START + 13 * DAY, 1410, { resetDate });
+  f.ledger.apply(dashboardBatch([call("rebound", START + 10 * DAY + 1, 600),
+    call("first-safe", START + 11 * DAY + 1, 600), call("second-safe", START + 12 * DAY + 1, 600)]));
+  const result = method === "batch" ? service.at(START + 13 * DAY, "auto") : service.earliest("auto");
+  expect(result).toMatchObject(method === "batch"
+    ? { status: "calibrated", factor: 0.5, counterDelta: 600, computedAic: 1200, coveredHours: 48, windowEnd: START + 13 * DAY }
+    : { status: "calibrated", factor: 0.5, counterDelta: 300, computedAic: 600, coveredHours: 24, windowEnd: START + 12 * DAY });
+});
+
+it("calibration windows retain period context before the requested range", () => {
+  const resetDate = "2026-11-01";
+  counter(START + DAY, 800, { resetDate });
+  counter(START + 10 * DAY, 0, { resetDate });
+  counter(START + 11 * DAY, 810, { resetDate });
+  counter(START + 12 * DAY, 1110, { resetDate });
+  f.ledger.apply(dashboardBatch([call("rebound", START + 10 * DAY + 1, 600), call("safe", START + 11 * DAY + 1, 600)]));
+  const windows = (service as InternalCalibrationService).windows({ start: START + 10 * DAY, end: START + 12 * DAY }, "auto");
+  expect(windows.at(-1)?.calibration).toMatchObject({ status: "calibrated", factor: 0.5, counterDelta: 300, computedAic: 600, coveredHours: 24 });
 });
 
 it("calibration requires covered span and priced evidence", () => {

@@ -1,7 +1,9 @@
+import { counterSnapshotIsFresh, POLL_MS } from "./counter-freshness.js";
 import { randomUUID } from "node:crypto";
+import { monotonicMs } from "./account-evidence.js";
 import type { CounterSnapshot, UsageLedger } from "./ledger.js";
 import { readCopilotOAuthToken } from "./credential.js";
-import { acquireUsageLease, inspectUsageLease, UsageLeaseError, type Lease, type UsageNotice } from "./lease.js";
+import { acquireUsageLease, inspectUsageLease, UsageLeaseError, type Lease, type PollClock, type UsageNotice } from "./lease.js";
 
 export type { CounterSnapshot } from "./ledger.js";
 export type CounterState = {
@@ -28,23 +30,27 @@ export type CounterPollerOptions = {
   onSaved?: () => void;
 };
 
-const POLL_MS = 600000;
 const TTL_MS = 120000;
 const RENEW_MS = TTL_MS / 3;
 const BUSY_RETRY_MS = 3000;
-// Honor shared cadence with grace, but never let failed saves extend freshness forever.
-const STALE_MS = 2 * POLL_MS + 120000;
-const HARD_STALE_MS = 3 * POLL_MS + 120000;
-/** Shared Task 5 freshness rule, including disabled-poll reconciliation. */
-export function counterSnapshotIsFresh(snapshot: CounterSnapshot | null | undefined, at: number, nextDueAt: number | null): boolean {
-  return !!snapshot && at >= snapshot.ts && at - snapshot.ts <= HARD_STALE_MS
-    && at <= Math.max(snapshot.ts + STALE_MS, (nextDueAt ?? 0) + 120000);
-}
 const RELEASE_MS = 2000;
 const DEADLINE_MS = 15000;
 const STOP_MS = 1000;
 const LEASE_NAME = "counter";
 const ENDPOINT = "https://api.github.com/copilot_internal/user";
+// Only the configured origin can supply a clock. Reject ambiguous dates,
+// cache evidence (even Age: 0) and redirects without losing a usable count.
+function providerDate(response: Response): number | undefined {
+  if (response.status !== 200 || response.redirected || response.url !== ENDPOINT) return;
+  const h = response.headers;
+  if (h.has("age") || h.has("warning") || h.has("via")) return;
+  for (const name of h.keys()) if (name !== "cache-control" && /(^|-)cache($|-)/.test(name)) return;
+  const date = h.get("date");
+  if (!date || !/^[A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(date)) return;
+  const ms = Date.parse(date);
+  return new Date(ms).toUTCString() === date ? ms : undefined;
+}
+
 const object = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
 const nonnegative = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value >= 0;
 class PayloadLimitError extends Error {}
@@ -119,7 +125,8 @@ export class CounterPoller {
   private leaseBusy = false;
   private busyBackoffMs = 1000;
   private pendingError: string | undefined;
-  private pendingSave: { lease: Lease; epoch: number; snapshot: CounterSnapshot } | undefined;
+  private pendingSave: { lease: Lease; epoch: number; snapshot: CounterSnapshot; clock?: PollClock; signInChanged: boolean } | undefined;
+  private lastSignIn: string | undefined;
   private current: CounterState;
 
   constructor(private readonly options: CounterPollerOptions) {
@@ -212,6 +219,7 @@ export class CounterPoller {
       // are still valid. Never overwrite a genuine poll failure with BUSY.
       if (this.lease && this.current.latest && this.lease.expiresAt > this.options.now()) return;
     }
+    const outcome = code;
     // A failed snapshot save remains a failure until a save actually commits.
     if (code !== "lease-lost" && (this.current.errorCode === "save-failed" || this.pendingError === "save-failed")) code = "save-failed";
     this.current.availability = "unavailable"; this.current.errorCode = code;
@@ -220,9 +228,9 @@ export class CounterPoller {
       this.epoch++; this.controller?.abort();
       return;
     }
-    if (this.lease && code !== "lease-busy" && code !== "lease-storage") {
-      this.pendingError = code;
-      try { if (this.lease.recordError(this.options.now, code)) this.pendingError = undefined; }
+    if (this.lease && outcome !== "lease-busy" && outcome !== "lease-storage") {
+      this.pendingError = outcome;
+      try { if (this.lease.recordError(this.options.now, outcome)) this.pendingError = undefined; }
       catch (error) {
         // Storage contention must not erase the actual poll result.
         if (error instanceof UsageLeaseError && error.code === "lease-busy") {
@@ -256,7 +264,7 @@ export class CounterPoller {
       if (this.lease && !this.lease.renew(this.options.now)) {
         // At expiry, reacquire atomically if nobody succeeded us. This is normal
         // after sleep, not a failure; preserve the cached snapshot and cadence.
-        this.epoch++; this.controller?.abort(); this.pendingSave = undefined;
+        this.epoch++; this.controller?.abort(); this.pendingSave = undefined; this.pendingError = undefined;
         this.lease = undefined; this.current.role = "follower";
       }
       if (!this.options.readOnly) this.lease ??= acquireUsageLease(this.options.ledger, LEASE_NAME, this.owner, this.options.now, TTL_MS);
@@ -277,7 +285,7 @@ export class CounterPoller {
           if (pending.lease !== lease || pending.epoch !== this.epoch) this.pendingSave = undefined;
           else {
             try {
-              if (lease.saveIfCurrent(this.options.now, pending.snapshot)) this.saved(pending.snapshot);
+              if (lease.saveIfCurrent(this.options.now, pending.snapshot, pending.clock, pending.signInChanged)) this.saved(pending.snapshot);
               else this.fail("lease-lost");
             } catch (error) {
               if (error instanceof UsageLeaseError && error.code === "lease-busy") this.fail("lease-busy");
@@ -324,15 +332,19 @@ export class CounterPoller {
     this.current.lastAttemptAt = at;
     const token = readCopilotOAuthToken(this.options.authPath);
     if (!token) { this.fail("missing-auth"); return; }
+    // Pi preserves refresh across access-token refreshes; a new sign-in changes it.
+    const signInChanged = this.lastSignIn !== undefined && this.lastSignIn !== token;
+    this.lastSignIn = token;
     const controller = new AbortController(); this.controller = controller;
     let timedOut = false;
     const deadline = setTimeout(() => { timedOut = true; controller.abort(); }, DEADLINE_MS); deadline.unref?.();
     const authorized = () => this.started && this.enabled && epoch === this.epoch && !controller.signal.aborted && lease.isCurrent(this.options.now);
     try {
       let response: Response;
+      const sent = this.options.now(), sentMono = monotonicMs();
       try {
         response = await abortable(this.options.fetch(ENDPOINT, {
-          method: "GET", redirect: "error", signal: controller.signal,
+          method: "GET", cache: "no-store", redirect: "error", signal: controller.signal,
           headers: {
             Authorization: `Bearer ${token}`, Accept: "application/json",
             "User-Agent": "GitHubCopilotChat/0.35.0", "Editor-Version": "vscode/1.107.0",
@@ -354,14 +366,16 @@ export class CounterPoller {
       catch { if (epoch === this.epoch) this.fail(timedOut ? "timeout" : "malformed-json"); return; }
       if (!authorized()) { if (epoch === this.epoch) this.fail("lease-lost"); return; }
       const snapshot = parsed(sanitized(body, [token]), this.options.now());
+      const sampledMono = monotonicMs(), date = providerDate(response);
+      const clock = date === undefined ? undefined : { date, sent, sentMono, sampledMono };
       if (!snapshot) { this.fail("missing-counter"); return; }
       if (!authorized()) { if (epoch === this.epoch) this.fail("lease-lost"); return; }
       try {
-        if (!lease.saveIfCurrent(this.options.now, snapshot)) { if (epoch === this.epoch) this.fail("lease-lost"); return; }
+        if (!lease.saveIfCurrent(this.options.now, snapshot, clock, signInChanged)) { if (epoch === this.epoch) this.fail("lease-lost"); return; }
       } catch (error) {
         if (epoch === this.epoch) {
           if (error instanceof UsageLeaseError && error.code === "lease-busy") {
-            this.pendingSave = { lease, epoch, snapshot }; this.fail("lease-busy");
+            this.pendingSave = { lease, epoch, snapshot, clock, signInChanged }; this.fail("lease-busy");
           }
           this.fail("save-failed");
         }

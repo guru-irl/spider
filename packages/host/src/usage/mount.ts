@@ -8,6 +8,7 @@ import { makeConfigReloader } from "../config-reload.js";
 import { readUsageConfig } from "./config.js";
 import { billingPeriod, computePace } from "./billing-pace.js";
 import { calibrationFallback } from "./calibration.js";
+import { counterSnapshotIsFresh } from "./counter-freshness.js";
 import { usageDoctorLines, dashboardAssetsStatus } from "./doctor.js";
 import { readUsageServerCrashDiagnostics } from "./server-runtime.js";
 import { homedir } from "node:os";
@@ -17,6 +18,7 @@ import { sessionHistory, type HistoryCursor } from "../session-history.js";
 import { FooterAccumulator } from "./footer-state.js";
 import { createUsageFooter, inHerdrPane, type FooterInput } from "./footer.js";
 import { UsageRuntime } from "./runtime.js";
+import { PANEL_USAGE_BINDING, type PanelUsage } from "./protocol.js";
 import type { UsageRoots } from "./discovery.js";
 import { modelNamesFile, writeModelNames } from "./model-names.js";
 import { backgroundWarning, isParentTui, onWarningsChanged, openWarnings, registerWarningFooter, unseenWarnings } from "../warnings/index.js";
@@ -146,9 +148,12 @@ export function mountUsage(pi: ExtensionAPI, ctx: ExtensionContext, runtime: Usa
       (current.modelRegistry.isUsingOAuth(model) && current.modelRegistry.getProvider(model.provider)?.auth?.oauth?.isSubscription === true));
     const runtimeSnapshot = runtime.snapshot();
     const snapshot = runtimeSnapshot.counter;
-    const now = Date.now(), period = billingPeriod(now, snapshot?.latest ?? undefined);
+    const now = Date.now();
+    const latest = snapshot && !runtimeSnapshot.errorCode && counterSnapshotIsFresh(snapshot.latest, now, snapshot.nextPollAt) ? snapshot.latest : null;
+    const period = billingPeriod(now, latest ?? undefined);
+    const budget = latest && snapshot && "budgetBound" in snapshot && snapshot.budgetBound === true ? settings.monthlyBudget : undefined;
     const sameMonth = runtimeSnapshot.monthPeriod?.start === period.start && runtimeSnapshot.monthPeriod.end === period.end;
-    const pace = computePace({ now, snapshots: snapshot?.latest ? [snapshot.latest] : [], budget: settings.monthlyBudget,
+    const pace = computePace({ now, snapshots: latest ? [latest] : [], budget,
       correctedMonth: sameMonth ? runtimeSnapshot.monthUsed ?? null : null, correctedWindow: null });
     if (appearance?.cwd !== current.cwd) appearance = {
       cwd: current.cwd,
@@ -160,9 +165,10 @@ export function mountUsage(pi: ExtensionAPI, ctx: ExtensionContext, runtime: Usa
       cwd: displayCwd(current.cwd), branch: null, statuses: new Map(), sessionName, inPane: appearance.inPane,
       modelId: model?.id ?? null, modelName: model?.name?.trim() || null, thinking: model?.reasoning ? (pi.getThinkingLevel?.() ?? current.thinkingLevel ?? "off") : "off",
       context: contextCache.value, historyUnavailable: unavailable,
-      subscription, totals: totals.snapshot(), monthlyBudget: settings.monthlyBudget, monthUsed: pace.used, monthPeriodStart: pace.period.start,
-      calibration: settings.calibration === "off" ? calibrationFallback("off") : runtimeSnapshot.calibration ?? calibrationFallback(),
-      counter: { availability: snapshot?.availability === "available" ? "available" : snapshot?.availability === "disabled" ? "disabled" : "unavailable", snapshot: snapshot?.latest ?? null },
+      // The physical transcript has no reliable payer or reset partition.
+      // A month calibration cannot be applied to its accumulated total.
+      subscription, totals: totals.snapshot(), monthlyBudget: budget, monthUsed: pace.used, monthPeriodStart: pace.period.start,
+      counter: { availability: snapshot?.availability === "disabled" ? "disabled" : latest ? "available" : "unavailable", snapshot: latest },
     };
     if (footerOwnership === "unclaimed") {
       if (workingSince === undefined && current.isIdle?.() === false) workingSince = now;
@@ -241,16 +247,18 @@ export function mountUsage(pi: ExtensionAPI, ctx: ExtensionContext, runtime: Usa
 export function registerUsage(pi: ExtensionAPI, bundleUrl: string | URL, admitted: () => boolean = () => true): {
   reload(): void; pause(): Promise<void>; resume(): Promise<void>;
   snapshot(): ReturnType<UsageRuntime["snapshot"]> | undefined;
-  readPanel: UsageRuntime["readPanel"];
+  readPanel(now: number, sessionId: string, budget?: number): Promise<PanelUsage | null>;
   doctor(): Promise<ReturnType<typeof usageDoctorLines>>;
 } {
   let current: ExtensionContext | undefined;
   let runtime: UsageRuntime | undefined;
   let mounted: ReturnType<typeof mountUsage> | undefined;
+  let storedTurn: number | undefined;
   let config = readUsageConfig({}, {}).value;
   let reloader: ReturnType<typeof makeConfigReloader> | undefined;
   let watchedFile: string | undefined;
   let paused = false, resumeNeeded = false;
+  let warningSession: string | null | undefined, upgradeWarned = false;
   let pausing: Promise<void> | undefined, resuming: Promise<void> | undefined;
   const reload = guarded(() => reloader?.reload(), "config reload", message => {
     if (current?.hasUI) backgroundWarning(current, message, "usage");
@@ -259,7 +267,7 @@ export function registerUsage(pi: ExtensionAPI, bundleUrl: string | URL, admitte
   async function stop(strict = false): Promise<void> {
     if (watchedFile) unwatchFile(watchedFile, reload);
     watchedFile = undefined; reloader = undefined;
-    mounted?.dispose(); mounted = undefined;
+    mounted?.dispose(); mounted = undefined; storedTurn = undefined;
     const previous = runtime; runtime = undefined;
     if (strict) await previous?.quiesce(); else await previous?.stop();
   }
@@ -269,7 +277,14 @@ export function registerUsage(pi: ExtensionAPI, bundleUrl: string | URL, admitte
       return sessionStateProject(ctx.cwd, ctx.sessionManager?.getSessionId?.() ?? "", resolved);
     };
     config = readUsageConfig(controlConfig("get", project()) as Record<string, unknown>, {}).value;
-    runtime = new UsageRuntime({ bundleUrl, child: false, admitted, sessionId: ctx.sessionManager?.getSessionId?.() ?? null, roots: resolveUsageRoots(), onSnapshot: () => { if (admitted()) mounted?.refresh(); } });
+    runtime = new UsageRuntime({ bundleUrl, child: false, admitted, sessionId: ctx.sessionManager?.getSessionId?.() ?? null, roots: resolveUsageRoots(), onSnapshot: snapshot => {
+      if (!admitted()) return;
+      if (!upgradeWarned && snapshot.errorCode === "usage-upgrade-required" && ctx.hasUI && isParentTui(ctx)) {
+        upgradeWarned = true;
+        backgroundWarning(ctx, "Usage data needs an upgrade. Run /doctor for safe steps.", "usage");
+      }
+      mounted?.refresh();
+    } });
     runtime.start(config.counterPoll, config.calibration);
     mounted = mountUsage(pi, ctx, runtime, config, admitted);
     reloader = makeConfigReloader(project, merged => {
@@ -287,9 +302,31 @@ export function registerUsage(pi: ExtensionAPI, bundleUrl: string | URL, admitte
   pi.on("session_start", async (_event, ctx) => {
     if (process.env.PI_SUBAGENT_CHILD === "1") return;
     await stop();
+    const id = ctx.sessionManager?.getSessionId?.() ?? null;
+    if (warningSession !== id) { warningSession = id; upgradeWarned = false; }
     current = ctx;
     if (!paused && admitted()) start(ctx);
   });
+  // The poller observes stored OAuth only. Check both boundaries without
+  // resolving credentials. A runtime override can disappear before turn_end.
+  function storedCopilot(ctx: ExtensionContext): boolean {
+    try {
+      if (ctx.model?.provider !== "github-copilot") return false;
+      const status = ctx.modelRegistry.getProviderAuthStatus(ctx.model.provider);
+      return status.configured && status.source === "stored" && ctx.modelRegistry.isUsingOAuth(ctx.model);
+    } catch { return false; }
+  }
+  if (process.env.PI_SUBAGENT_CHILD !== "1") {
+    pi.on("turn_start", (event, ctx) => {
+      storedTurn = runtime && storedCopilot(ctx) ? event.turnIndex : undefined;
+    });
+    pi.on("turn_end", (event, ctx) => {
+      const started = storedTurn; storedTurn = undefined;
+      if (started === undefined || started !== event.turnIndex || event.message?.role !== "assistant"
+        || event.message.provider !== "github-copilot" || typeof event.messageEntryId !== "string" || !storedCopilot(ctx)) return;
+      runtime?.liveEntry(ctx.sessionManager?.getSessionId?.() ?? "", event.messageEntryId);
+    });
+  }
   pi.on("session_shutdown", async () => { current = undefined; resumeNeeded = false; await stop(); });
   const pause = (): Promise<void> => {
     if (pausing) return pausing;
@@ -309,8 +346,31 @@ export function registerUsage(pi: ExtensionAPI, bundleUrl: string | URL, admitte
     resuming = task.finally(() => { resuming = undefined; });
     return resuming;
   };
-  return { reload, pause, resume, snapshot: () => runtime?.snapshot(),
-    readPanel: (now, sessionId, budget) => runtime?.readPanel(now, sessionId, budget) ?? Promise.resolve(null),
+  return { reload, pause, resume,
+    snapshot() {
+      const current = runtime?.snapshot();
+      // Callers cannot partition their accumulated costs by payer.
+      return current && { ...current, calibration: calibrationFallback(config.calibration) };
+    },
+    async readPanel(now, sessionId, budget) {
+      const origin = runtime;
+      if (!origin) return null;
+      const before = origin.snapshot().counter;
+      const value = await origin.readPanel(now, sessionId, before?.budgetBound === true ? budget : undefined);
+      if (!value || runtime !== origin) return null;
+      const { counter, errorCode } = origin.snapshot();
+      if (errorCode || counter?.terminalEpoch === undefined || counter.terminalEpoch !== value.terminalEpoch) return null;
+      const { terminalEpoch, ...panel } = value;
+      Object.defineProperty(panel, PANEL_USAGE_BINDING, { value: {
+        epoch: terminalEpoch,
+        current: () => {
+          if (runtime !== origin) return undefined;
+          const snapshot = origin.snapshot();
+          return snapshot.errorCode ? undefined : snapshot.counter?.terminalEpoch;
+        },
+      } });
+      return panel;
+    },
     doctor: async () => {
       const registry = current?.modelRegistry;
       if (process.env.PI_SUBAGENT_CHILD === "1") return { ok: true, lines: ["- usage worker: not started (child session)"] };

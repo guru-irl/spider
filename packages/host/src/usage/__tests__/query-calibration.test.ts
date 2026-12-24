@@ -1,3 +1,4 @@
+import { legacyCalibration } from "./fixtures/query-correction.js";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { openDashboardReader } from "../dashboard-reader.js";
 import type { DashboardQueryContext, DashboardReader, Period } from "../dashboard-contract.js";
@@ -13,7 +14,7 @@ const period: Period = { start: S, end: now };
 function context(rates?: readonly RateVersion[], clock = now): DashboardQueryContext {
   reader?.close();
   reader = openDashboardReader(f.file, { instanceId: "fixture", serverBuild: "fixture-build", now: () => clock, calibrationMode: () => "auto", rates })!;
-  return reader.snapshot(ctx => ctx);
+  return reader.snapshot(legacyCalibration);
 }
 function call(id: string, ts: number, aic: number, extra: Parameters<typeof dashboardCall>[1] = {}) {
   return dashboardCall(id, { ts, price: { status: "priced", aic, components: { input: aic, cacheRead: 0, cacheWrite: 0, output: 0 },
@@ -36,6 +37,51 @@ it("matched correction summary uses accepted spans rather than absolute used or 
     { start: S + D, end: S + 2 * D, publishedEstimate: 300, counterDelta: 150, ratio: 0.5 },
   ]);
   expect(JSON.stringify(data)).not.toMatch(/private-account|private-payload|accountLogin|raw/);
+});
+
+it("rejects a same-period fall and recovery even when the requested range starts at the fall", () => {
+  for (const [i, credits, allowance] of [[0, 100, 1000], [1, 0, 1], [2, 110, 1000], [3, 120, 1000]]) {
+    snapshot(S + D + i! * 3600000, credits!);
+    f.db.prepare("UPDATE counter_snapshots SET entitlement=? WHERE rowid=(SELECT MAX(rowid) FROM counter_snapshots)").run(allowance);
+  }
+  const ctx = context();
+  expect(readCounterIntervals(ctx, period).map(row => row.counterDelta)).toEqual([10]);
+  expect(readCounterIntervals(ctx, { start: S + D + 3600000, end: now }).map(row => row.counterDelta)).toEqual([10]);
+  expect(queryCalibration(ctx).correction.accountCounter).toBe(10);
+});
+
+it("never bridges an account switch", () => {
+  snapshot(S + D, 100, { accountLogin: "a" });
+  snapshot(S + D + 1000, 10, { accountLogin: "b" });
+  snapshot(S + D + 2000, 20, { accountLogin: "b" });
+  snapshot(S + D + 3000, 110, { accountLogin: "a" });
+  snapshot(S + D + 4000, 120, { accountLogin: "a" });
+  expect(readCounterIntervals(context(), period).map(row => row.counterDelta)).toEqual([10, 10]);
+  expect(reader.snapshot(ctx => readCounterIntervals(ctx, period))).toEqual([]);
+});
+
+it("retains an account's high-water mark across switches", () => {
+  snapshot(S + D, 100, { accountLogin: "a" });
+  snapshot(S + D + 1000, 10, { accountLogin: "b" });
+  snapshot(S + D + 2000, 0, { accountLogin: "a" });
+  snapshot(S + D + 3000, 110, { accountLogin: "a" });
+  snapshot(S + D + 4000, 115, { accountLogin: "a" });
+  expect(readCounterIntervals(context(), period).map(row => row.counterDelta)).toEqual([5]);
+});
+
+it("normalizes login spelling when rejecting a recovery", () => {
+  snapshot(S + D, 100, { accountLogin: "a" });
+  snapshot(S + D + 1000, 0, { accountLogin: " A " });
+  snapshot(S + D + 2000, 110, { accountLogin: "a" });
+  snapshot(S + D + 3000, 115, { accountLogin: " A " });
+  expect(readCounterIntervals(context(), period).map(row => row.counterDelta)).toEqual([5]);
+});
+
+it("accepts a new baseline after a valid billing reset", () => {
+  snapshot(S - 1000, 120, { accountLogin: "a", resetDate: "2026-10-01" });
+  snapshot(S, 0, { accountLogin: "a", resetDate: "2026-11-01" });
+  snapshot(S + 1000, 5, { accountLogin: "a", resetDate: "2026-11-01" });
+  expect(readCounterIntervals(context(), { start: S - 2000, end: now }).map(row => row.counterDelta)).toEqual([5]);
 });
 
 it("counter gaps remain null while an accepted zero delta stays numeric zero", () => {

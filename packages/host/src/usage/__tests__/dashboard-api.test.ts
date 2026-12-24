@@ -34,7 +34,7 @@ test("no-write guard detects a writer on another connection, including non-call 
 });
 
 const routes = [
-  ["status", "", 8], ["overview", "", 1024], ["sessions", "", 512],
+  ["accounts", "", 16], ["status", "", 8], ["overview", "", 1024], ["sessions", "", 512],
   ["session/parent-session", "", 2048], ["calibration", "", 1024],
 ] as const;
 
@@ -121,4 +121,87 @@ test("all routes preserve wire and read-only boundary", async () => {
   expect(unknown.status).toBe(404); expect(JSON.parse(unknown.body)).toEqual({ apiVersion: 1, error: { code: "not-found", message: "Not found" } });
   expect(() => reader.snapshot(ctx => ctx.db.prepare("DELETE FROM calls").run())).toThrow();
   expect(fingerprint()).toEqual(original);
+});
+
+test("authenticated account selection supplies one scope to the route, period and status", async () => {
+  const fixture = createDashboardFixture(false); closers.push(fixture.close);
+  fixture.db.exec(`INSERT INTO counter_snapshots VALUES
+    (10,'private-a',2,100,98,NULL,'{}'),(20,'private-b',3,100,97,NULL,'{}')`);
+  fixture.ledger.apply(dashboardBatch([
+    dashboardCall("before", { sessionId: "shared", ts: DASHBOARD_NOW - 3000 }),
+    dashboardCall("after", { sessionId: "shared", ts: DASHBOARD_NOW - 2000 }),
+    dashboardCall("elsewhere", { sessionId: "private-session", ts: DASHBOARD_NOW - 1000 }),
+    dashboardCall("uncertain", { sessionId: "other", ts: DASHBOARD_NOW - 500 }),
+  ]));
+  fixture.db.exec(`DELETE FROM history_dirty;
+    INSERT INTO account_assignments(occurrence,at,revision,kind,account)
+    SELECT occurrence,at,1,'inferred',CASE WHEN call_id='before' THEN 'private-a' ELSE 'private-b' END
+    FROM call_occurrences WHERE call_id!='uncertain'`);
+  const reader = openDashboardReader(fixture.file, { instanceId: "picker", serverBuild: "fixture", now: () => DASHBOARD_NOW,
+    calibrationMode: () => "off", accountAliases: new Map([["private-a", "Work"], ["unused", "Home"]]) })!;
+  const secret = randomBytes(32).toString("hex");
+  const server = await startUsageHttpServer({ instanceId: "picker", serverBuild: "fixture", secret, reader,
+    routes: [...DASHBOARD_ROUTES, { path: "/api/probe",
+      handle(ctx, query) { return { ts: ctx.status().counter.ts, query: query.toString(), frozen: Object.isFrozen(ctx.scope) }; },
+      responsePeriod(ctx) { return { start: ctx.status().counter.ts!, end: ctx.now() }; } }],
+    dashboardDir: createFixtureDashboard(), now: () => DASHBOARD_NOW });
+  closers.push(() => server.close());
+  expect((await get(server.port, "/api/accounts?account=&account=unknown")).status).toBe(401);
+  const nonce = JSON.parse((await get(server.port, "/local/bootstrap-nonce", { Authorization: `Bearer ${secret}` })).body).data.nonce;
+  const Cookie = (await get(server.port, `/bootstrap?nonce=${nonce}`)).headers["set-cookie"]![0]!.split(";")[0]!;
+  const read = (path: string) => get(server.port, `/api/${path}`, { Cookie });
+  const list = await read("accounts");
+  expect(list.body).not.toMatch(/private-|unused/);
+  const options = JSON.parse(list.body).data as { id: string; label: string }[];
+  expect(options).toHaveLength(3);
+  const id = options.find(option => option.label === "Work")!.id;
+  expect(JSON.parse((await read(`accounts?account=${id}`)).body).data).toEqual(options);
+  expect(JSON.parse((await read(`probe?x=1&account=${id}`)).body)).toMatchObject({
+    data: { ts: 10, query: "x=1", frozen: true }, period: { start: 10, end: DASHBOARD_NOW },
+  });
+  for (const [suffix, latestCounterAt] of [[`?account=${id}`, 10], ["?account=unknown", null], ["", null]] as const) {
+    const status = await read(`status${suffix}`);
+    expect(status.status).toBe(200);
+    expect(status.body).not.toMatch(/private-|Work|Home/);
+    expect(status.body).not.toContain(id);
+    expect(JSON.parse(status.body).data.latestCounterAt).toBe(latestCounterAt);
+  }
+  for (const path of ["overview", "sessions", "session/shared", "calibration"]) {
+    const reply = await read(`${path}?account=${id}`);
+    expect(reply.status, path).toBe(200);
+    expect(reply.body).not.toMatch(/private-session|private-a|private-b/);
+    const data = JSON.parse(reply.body).data;
+    if (path === "overview" || path === "session/shared") expect(data.total.calls).toBe(1);
+    if (path === "sessions") expect(data.rows).toMatchObject([{ id: "shared", value: { calls: 1 } }]);
+  }
+  expect((await read(`session/private-session?account=${id}`)).status).toBe(404);
+  expect(JSON.parse((await read("overview?account=unknown")).body).data.total.calls).toBe(1);
+  expect(JSON.parse((await read("overview")).body).data.total.calls).toBe(4);
+  for (const suffix of ["account", "account=", "account=%20", "account=all",  "account=private-a", `account=${id}&account=${id}`,
+    `account=${id}&%61ccount=unknown`, "account=unknown&bogus=1", `account=${"0".repeat(64)}`]) {
+    const result = await read(`status?${suffix}`);
+    expect(result.status, suffix).toBe(400);
+    expect(JSON.parse(result.body).error.code).toBe("invalid-query");
+  }
+});
+
+test("unavailable scoped status never borrows the local ingest reading", async () => {
+  const secret = randomBytes(32).toString("hex");
+  const server = await startUsageHttpServer({ instanceId: "missing", serverBuild: "fixture", secret, reader: undefined,
+    routes: DASHBOARD_ROUTES, dashboardDir: createFixtureDashboard(), now: () => DASHBOARD_NOW,
+    ingestStatus: () => ({ lastIngestAt: 123, role: "owner", backfill: "complete", errorCode: null }) });
+  closers.push(() => server.close());
+  const nonce = JSON.parse((await get(server.port, "/local/bootstrap-nonce", { Authorization: `Bearer ${secret}` })).body).data.nonce;
+  const Cookie = (await get(server.port, `/bootstrap?nonce=${nonce}`)).headers["set-cookie"]![0]!.split(";")[0]!;
+  const read = (path: string) => get(server.port, `/api/${path}`, { Cookie });
+  expect(JSON.parse((await read("status")).body).data.lastIngestAt).toBe(123);
+  for (const account of ["unknown", "0".repeat(64)]) {
+    const response = await read(`status?account=${account}`);
+    expect(response.status).toBe(200);
+    expect(JSON.parse(response.body).data).toMatchObject({ lastIngestAt: null, latestCounterAt: null, collector: "none" });
+  }
+  expect((await read("status?account=bogus")).status).toBe(400);
+  expect((await read("status?account=unknown&account=unknown")).status).toBe(400);
+  expect((await read("accounts")).status).toBe(503);
+  expect((await read("overview?account=unknown")).status).toBe(503);
 });

@@ -115,5 +115,5 @@ it.each(["direct", "shim", "oom", "contended"])("fresh single-file bundle throug
   expect(result.code, result.stderr).toBe(0);
   expect(JSON.parse(result.stdout)).toMatchObject(mode === "oom"
     ? { mode, parentSurvived: true, ledgerSurvived: true, errorCode: "usage-worker-oom" }
-    : { mode, workers: 2, calls: 40, liveCalls: 42, ownerBackfills: 1, readOnlyCounter: true, takeover: true, inertImport: true, stopped: true });
+    : { mode, workers: 2, calls: 40, liveCalls: 42, ownerBackfills: 1, missingReset: true, readOnlyCounter: true, takeover: true, inertImport: true, stopped: true });
 });

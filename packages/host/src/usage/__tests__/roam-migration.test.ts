@@ -7,9 +7,10 @@ import { openDb, openDbReadOnly, type Db } from "@spider/db-core";
 import Database from "better-sqlite3";
 import { openUsageLedger } from "../ledger.js";
 import { ingestOnce } from "../ingest.js";
-import { assertUsageSchemaVersion, migrateUsageLedger } from "../migrate.js";
+import { assertUsageSchemaVersion, migrateUsageLedger, upgradeUsage } from "../migrate.js";
 import { upgradeReportedCostSchema } from "../schema.js";
 import { USAGE_SCHEMA_V4 } from "../schema-v4.js";
+import { USAGE_SCHEMA_V7 } from "../schema-v7.js";
 import { USAGE_SCHEMA_V6 } from "../schema-v6.js";
 import { COPILOT_RATE_VERSIONS } from "../rates.js";
 
@@ -43,6 +44,16 @@ function duplicate(db: Db) {
   db.exec(`INSERT INTO calls (${columns.map(quote).join(",")}) SELECT ${columns.map(name =>
     name === "id" ? "'fixture-duplicate'" : name === "source_file" ? "'other.jsonl'" : quote(name)).join(",")} FROM calls LIMIT 1`);
 }
+
+it("uses compact rowid tables for exported and imported usage versions", () => {
+  const db = v6();
+  migrateUsageLedger(db);
+  expect(db.prepare(`SELECT name,wr FROM pragma_table_list
+    WHERE name IN ('usage_export_versions','usage_import_version') ORDER BY name`).all()).toEqual([
+    { name: "usage_export_versions", wr: 0 }, { name: "usage_import_version", wr: 0 },
+  ]);
+  expect(() => assertUsageSchemaVersion(db)).not.toThrow();
+});
 
 // A v7 migration must not change any old call, its price, or its coverage proof.
 it("migration seven preserves call IDs prices and proof", () => {
@@ -143,6 +154,7 @@ it("historical selection undercount matches v6 behavior after sliced reingest", 
   const totals = (db: Db) => db.prepare("SELECT COUNT(*) AS calls,COALESCE(SUM(aic),0) AS aic FROM counted_calls WHERE session_id=?").get("fixture-session") as { calls: number; aic: number };
   const beforeTotals = totals(reference);
   expect(beforeTotals).toEqual({ calls: 1, aic: 10 });
+  expect(upgradeUsage(file)).toMatchObject({ status: "upgraded", from: 6, to: USAGE_SCHEMA_VERSION });
   const ledger = openUsageLedger(file);
   appendFileSync(path, [
     { type: "custom", customType: "unknown", id: "unknown", data: "x".repeat(5000) },
@@ -214,7 +226,7 @@ it("failed v7 leaves version six and reopen never rewrites calls", () => {
   expect(oldRowsAfter).toEqual(oldRowsBefore);
 }, 5000);
 
-it("old usage opener refuses v7 without writes then new ingest catches up", async () => {
+it("the v7 usage opener refuses a newer ledger without writes then new ingest catches up", async () => {
   const file = join(root, "ledger.db"), transcript = join(root, "new.jsonl");
   const ledger = openUsageLedger(file); ledger.close();
   const a = "00000000-0000-4000-8000-00000000000a", b = "00000000-0000-4000-8000-00000000000b";
@@ -227,12 +239,12 @@ it("old usage opener refuses v7 without writes then new ingest catches up", asyn
   ].map(entry => JSON.stringify(entry)).join("\n") + "\n");
   const digest = () => createHash("sha256").update(readFileSync(file)).digest("hex");
   const oldOpenerDigestBefore = digest();
-  // The v6 opener used this same preflight with a schema ceiling of six.
+  // The v7 opener used this same preflight with a schema ceiling of seven.
   vi.resetModules();
-  vi.doMock("../schema.js", async original => ({ ...await original<typeof import("../schema.js")>(), USAGE_SCHEMA_VERSION: 6 }));
+  vi.doMock("../schema.js", async original => ({ ...await original<typeof import("../schema.js")>(), USAGE_SCHEMA_VERSION: 7 }));
   try {
     const old = await import("../ledger.js");
-    expect(() => old.openUsageLedger(file)).toThrow(/Unsupported future usage schema 7/);
+    expect(() => old.openUsageLedger(file)).toThrow(`Unsupported future usage schema ${USAGE_SCHEMA_VERSION}`);
     expect(digest()).toBe(oldOpenerDigestBefore);
   } finally { vi.doUnmock("../schema.js"); vi.resetModules(); }
   const current = openUsageLedger(file);
@@ -277,3 +289,52 @@ it("alias table change still refreshes historical rows after v7", () => {
     expect(reopened.prepare("SELECT value FROM ledger_metadata WHERE key='model-aliases'").get()).not.toEqual(oldDigest);
   } finally { aliases.splice(aliases.indexOf(alias), 1); }
 }, 5000);
+
+it("rolls back interrupted evidence capture and preserves all v7 facts on retry", () => {
+  const db = v6(); duplicate(db); db.exec(USAGE_SCHEMA_V7); db.pragma("user_version=7");
+  db.exec(`UPDATE calls SET execution_machine='fixture-a',managed_entry_key='fixture-key' WHERE id='v1-call';
+    INSERT INTO counter_snapshots(ts,credits_used,raw) VALUES (1000,8,'{}')`);
+  const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all() as { name: string }[];
+  const rawFacts = (reader: Db) => tables.map(({ name }) => reader.prepare(`SELECT * FROM "${name}"`).all());
+  const before = rawFacts(db), execute = db.exec.bind(db);
+  const fault = vi.spyOn(db, "exec").mockImplementation(sql => {
+    execute(sql);
+    if (sql.includes("poll_attempts")) throw new Error("interrupted evidence migration");
+  });
+  expect(() => migrateUsageLedger(db)).toThrow("interrupted evidence migration");
+  fault.mockRestore();
+  expect(db.pragma("user_version")).toBe(7);
+  expect(rawFacts(db)).toEqual(before);
+  db.close();
+  const next = openDb(join(root, "ledger.db")); handles.push(next);
+  migrateUsageLedger(next);
+  const source = next.prepare("SELECT * FROM usage_source").get() as { collector: string; generation: string };
+  expect(source).toMatchObject({ machine: null, collector: expect.stringMatching(/^[a-f0-9]{32}$/), generation: expect.stringMatching(/^[a-f0-9]{32}$/) });
+  expect(source.collector).not.toBe(source.generation);
+  migrateUsageLedger(next);
+  expect(next.prepare("SELECT * FROM usage_source").all()).toEqual([source]);
+  expect(rawFacts(next)).toEqual(before);
+  expect(next.prepare("SELECT COUNT(DISTINCT attempt_id) AS n FROM poll_attempts WHERE state='legacy' AND interval_ms IS NULL AND sampled_at=1000 AND source_sequence IS NULL").get()).toEqual({ n: 2 });
+  expect(next.prepare("SELECT * FROM call_evidence").all()).toEqual([]);
+  const future = USAGE_SCHEMA_VERSION + 1;
+  next.pragma(`user_version=${future}`);
+  expect(() => migrateUsageLedger(next)).toThrow(`Unsupported future usage schema ${future}`);
+  expect(rawFacts(next)).toEqual(before);
+});
+
+it("does not publish a partial usage import schema or lose local calls on interrupted upgrade", () => {
+  const db = v6();
+  db.exec(USAGE_SCHEMA_V7); db.pragma("user_version=7");
+  const before = snapshot(db), execute = db.exec.bind(db);
+  const fault = vi.spyOn(db, "exec").mockImplementation(sql => {
+    execute(sql);
+    if (sql.includes("CREATE TABLE usage_import_peer")) throw new Error("interrupted import migration");
+  });
+  try { expect(() => migrateUsageLedger(db)).toThrow("interrupted import migration"); }
+  finally { fault.mockRestore(); }
+  expect(db.pragma("user_version")).toBe(7);
+  expect(snapshot(db)).toEqual(before);
+  migrateUsageLedger(db);
+  expect(db.prepare("SELECT COUNT(*) AS n FROM usage_import_active").get()).toEqual({ n: 0 });
+  expect(snapshot(db)).toEqual(before);
+});

@@ -2,6 +2,7 @@ import type { Period } from "./dashboard-contract.js";
 import type { Pace } from "./dashboard-v4-contract.js";
 import type { CounterSnapshot } from "./ledger.js";
 import { DAY_MS, safeTimestamp, invalidQuery } from "./dashboard-selection.js";
+import { counterSnapshotIsFresh } from "./counter-freshness.js";
 
 const nonnegative = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value >= 0;
 const finite = (value: number): number | null => Number.isFinite(value) ? value : null;
@@ -40,7 +41,8 @@ function canonical(snapshots:readonly CounterSnapshot[]):CounterSnapshot[] {
  * Account switches, invalid observations and long gaps break the chain. */
 export function counterRate(snapshots: readonly CounterSnapshot[], window: Period): number | null {
   if (!safeTimestamp(window.start) || !safeTimestamp(window.end) || window.end <= window.start) return null;
-  let rows = canonical(snapshots).filter(s => s.ts >= window.start && s.ts <= window.end);
+  const ordered = canonical(snapshots), prior = ordered.findLast(s => s.ts < window.start);
+  let rows = ordered.filter(s => s.ts >= window.start && s.ts <= window.end);
   if (rows.length < 2) return null;
   const latest = rows.at(-1)!, period = resetPeriod(latest);
   if (!valid(latest) || !latest.accountLogin || !period || latest.ts < period.start || latest.ts >= period.end) return null;
@@ -56,6 +58,9 @@ export function counterRate(snapshots: readonly CounterSnapshot[], window: Perio
     if (resetAt === null || resetAt < window.start || !firstNew || firstNew.ts < resetAt) return null;
     coverageStart = resetAt;
     rows = rows.slice(previousReset + 1);
+  }
+  if (prior && valid(prior) && prior.ts >= period.start && prior.accountLogin === latest.accountLogin && resetInstant(prior.resetDate) === reset) {
+    while (rows.length && valid(rows[0]!) && rows[0]!.creditsUsed < prior.creditsUsed) rows.shift();
   }
   const first = rows[0];
   if (!first || rows.length < 2 || first.ts > coverageStart + DAY_MS) return null;
@@ -76,7 +81,9 @@ export function computePace(input:{now:number;snapshots:readonly CounterSnapshot
     (latest?.accountLogin===s.accountLogin) && (resetInstant(s.resetDate)===resetInstant(latest?.resetDate)));
   const used=observed?.creditsUsed ?? (nonnegative(input.correctedMonth)?input.correctedMonth:null);
   const usedSource=observed ? "counter":used===null ? "unavailable":"pi";
-  const allowance=[...rows].reverse().find(s=>valid(s) && nonnegative(s.entitlement) && s.accountLogin===latest?.accountLogin)?.entitlement ?? null;
+  const allowanceReading=[...rows].reverse().find(s=>valid(s) && nonnegative(s.entitlement) && s.accountLogin===latest?.accountLogin);
+  const allowance=allowanceReading?.entitlement ?? null;
+  const readInfo=(s:CounterSnapshot) => ({at:s.ts,old:!counterSnapshotIsFresh(s,input.now,null)});
   const budget=nonnegative(input.budget) && input.budget>0 ? input.budget:null;
   const scale=budget ?? (allowance!==null && allowance>0 ? allowance:null);
   const elapsed=Math.max(0,Math.min(input.now,period.end)-period.start), daysLeft=Math.max(0,(period.end-input.now)/DAY_MS);
@@ -87,6 +94,7 @@ export function computePace(input:{now:number;snapshots:readonly CounterSnapshot
   const projected=used!==null && ratePerDay!==null ? finite(used+ratePerDay*daysLeft):null;
   const evenPace=budget===null ? null:budget*(elapsed/(period.end-period.start));
   return {period,used,budget,allowance,scale,remaining:used===null || scale===null ? null:Math.max(0,scale-used),evenPace,projected,daysLeft,ratePerDay,
-    usedSource,rateSource,counterAvailable:!!observed,overPace:used!==null && evenPace!==null && used>evenPace,
+    usedSource,rateSource,counterAvailable:!!observed,...(observed ? {counterRead:readInfo(observed)} : {}),
+    ...(allowanceReading ? {allowanceRead:readInfo(allowanceReading)} : {}),overPace:used!==null && evenPace!==null && used>evenPace,
     overBudget:used!==null && scale!==null && used>scale,overAtPace:projected===null || scale===null || projected<=scale ? null:projected-scale};
 }

@@ -10,7 +10,7 @@ export function keepHerdrNames(dir: string, core: () => { binary: string; env: N
   const file = join(dir, 'herdr-names.json');
   let warned = false;
   const warn = () => {
-    if (!warned) console.warn('Warning: Could not preserve all Herdr names during deploy');
+    if (!warned) console.warn(`Warning: Could not keep all Herdr names. Saved names: ${file}`);
     warned = true;
   };
   return async (phase: 'save' | 'restore') => {
@@ -46,8 +46,11 @@ export function keepHerdrNames(dir: string, core: () => { binary: string; env: N
             const key = `${kind}:${id}`, name = saved?.[key];
             if (!saved) { if (typeof current === 'string') found.set(key, current); continue; }
             if (current !== '' || typeof name !== 'string' || name === '') continue;
-            const result = object(await appCli(app, ['do', `${kind}.rename`, JSON.stringify({ id, name })], env, undefined, undefined, { signal }));
-            if (result.error !== undefined) warn();
+            if (signal.aborted) break;
+            try {
+              const result = object(await appCli(app, ['do', `${kind}.rename`, JSON.stringify({ id, name })], env, undefined, undefined, { signal }));
+              if (result.error !== undefined) warn();
+            } catch { warn(); }
           }
         } catch { warn(); }
       }));

@@ -167,6 +167,22 @@ it('keeps healthy peers usable after a document failure and warns only once per 
   expect(warn).toHaveBeenCalledTimes(1);
 });
 
+it('gives the other names back when one rename fails', async () => {
+  const { names, file, hub, app, warn, renames } = fixture();
+  const keep = names();
+  await keep('save');
+  hub[0].name = hub[0].tabs[0].name = '';
+  const call = app.getMockImplementation()!;
+  app.mockImplementation(async (...args) => {
+    if (args[1][1] === 'space.rename') throw Error('Fixture rename refused');
+    return call(...args);
+  });
+  await keep('restore');
+  expect(renames).toEqual([['tab.rename', 'tb-one', '--notes']]);
+  expect(warn).toHaveBeenCalledTimes(1);
+  expect(warn.mock.calls[0].join(' ')).toContain(file);
+});
+
 it('gives names back on healthy machines while a peer hangs', async () => {
   const { names, core, hub, warn, renames } = fixture();
   const keep = names();

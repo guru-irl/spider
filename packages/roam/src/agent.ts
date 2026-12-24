@@ -1,5 +1,6 @@
 import { checkPrefixReady, HistoryRequired, proofFrameBytes, receiveProof, sealedThrough } from "./ledger-upgrade-sync";
 import { receiveUnplannedJoin } from "./unplanned-receive";
+import { RegisteredStoreRefusal } from "@spider/db-core/roam/upgrade-state";
 import { SCHEMA_VERSION, openDbReadOnly } from "@spider/db-core";
 import { BULK_REJECTED_CAUSE, causeCode } from "./cause-codes";
 import { InvalidBulkPayload } from "@spider/db-core/roam/bulk-codec";
@@ -641,6 +642,7 @@ async function dispatchAgentOperation(operation: Operation, ports: AgentPorts): 
     }
     request = parseRequest(operation, ports);
   } catch (error) {
+    if (error instanceof RegisteredStoreRefusal && operation?.kind === "join-unplanned") return outcome(1, "registered-store-unavailable", id);
     if (error instanceof HistoryRequired) return outcome(1, error.message, id);
     if (recoveryKind) return { ...outcome(1, "Agent operation failed", id), operationKind: recoveryKind, causeCode: causeCode(error, recoveryKind) };
     return outcome(2, error instanceof ReadinessParseError ? error.reason : "Invalid agent operation", id);

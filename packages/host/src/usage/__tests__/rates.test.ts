@@ -107,6 +107,17 @@ describe("public Copilot rates", () => {
     expect(priceCall(terra, small, NEW_RATES_FROM)).toMatchObject({ status: "priced", tier: "default", aic: 36.5, rateVersion: "copilot-public-2026-11-11" });
   });
 
+  it.each(["claude-opus-5.6", "claude-opus-5-6"])("prices %s at the published Opus 5.6 rates", id => {
+    const model = { provider: "github-copilot", id };
+    const tokens = { input: 1000000, cacheRead: 1000000, cacheWrite: 1000000, output: 1000000 };
+    const launch = Date.UTC(2026, 11, 21);
+    expect(priceCall(model, tokens, launch - 1)).toMatchObject({ status: "unpriced" });
+    expect(priceCall(model, tokens, launch)).toMatchObject({ status: "priced", aic: 2920, tier: "default",
+      rateVersion: "copilot-public-2026-12-21", components: { input: 400, cacheRead: 20, cacheWrite: 500, output: 2000 } });
+    expect(priceCall({ ...model, id: `${id}-preview` }, tokens, launch)).toMatchObject({ status: "unpriced" });
+    expect(priceCall(model, tokens, Date.UTC(2027, 4, 17))).toMatchObject({ status: "priced", aic: 2920, tier: "default" });
+  });
+
   it("preserves structural invariants for every version and model", () => {
     const canonicalAliases = new Map<string, string>();
     for (const version of COPILOT_RATE_VERSIONS) {

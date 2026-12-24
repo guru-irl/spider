@@ -86,6 +86,22 @@ describe("ledger repricing", () => {
     expect(rows()).toEqual(after);
   });
 
+  it("reprices saved Opus 5.6 calls when the rate fingerprint changes", () => {
+    const launch = Date.UTC(2026, 11, 21);
+    const oldFingerprint = "6a4824aa9a236c95c8a9a64bdad70ca7eeac6c617ee3fe9d5ce4fa2d0735b971";
+    db.prepare("INSERT INTO ledger_metadata(key,value) VALUES ('reprice-rate-fingerprint',?)").run(oldFingerprint);
+    const usage = { input: 10000, cacheRead: 10000, cacheWrite: 10000, output: 10000 };
+    ledger.apply(dashboardBatch([
+      historical("opus-alias", { ts: launch, model: "claude-opus-5-6", usage }),
+      historical("opus-id", { ts: launch, model: "claude-opus-5.6", usage }),
+    ]));
+    expect(rows()).toMatchObject(Array(2).fill({ price_status: "unpriced" }));
+    expect(pass()).toMatchObject({ state: "complete", processed: 2, repriced: 2, changed: 2 });
+    expect(rows()).toMatchObject(Array(2).fill({ price_status: "priced", unpriced_reason: null,
+      rate_version: "copilot-public-2026-12-21", tier: "default", aic: 29.2 }));
+    expect(pass()).toMatchObject({ state: "complete", changed: 0 });
+  });
+
   it("reprices pre-October detail but preserves priced, aggregate, unknown and pre-June rows and all identities", () => {
     ledger.apply(dashboardBatch([
       historical("a-detail"), historical("b-aggregate", { aggregate: true, actor: "compaction" }),

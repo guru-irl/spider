@@ -40,8 +40,8 @@ async function stopPaneService({ root, pkg }: Site): Promise<void> {
     for (const end = performance.now() + 10_000; performance.now() < end; await delay(Math.max(0, Math.min(100, end - performance.now()))))
       if (processStartIdentity(pid) !== start) return;
   } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ESRCH') return; }
-  const pids = owner.match(/^[1-9]\d{0,9}$/gm)?.join(', ') || 'unknown';
-  console.warn(`Pane service PID ${pids} was not confirmed stopped. Use lsof -nP -a -U -t -- '${socket.replace(/'/g, "'\\''")}' and ps -ww -p PID -o command=; only when the sole owner is Node running this package's dist/herdr/cli.mjs panes serve, run kill -TERM ${/^\d+$/.test(pids) ? pids : 'PID'}.`);
+  const pid = /^[1-9]\d{0,9}$/.test(owner) ? owner : 'unknown';
+  console.warn(`Pane service PID ${pid} was not confirmed stopped, so it may still run the previous version. If ps -ww -p ${pid} -o command= still shows panes serve, run kill -TERM ${pid}.`);
 }
 // Preserve the paths already referenced by the CLI, service and extension. The
 // previous package stays next to its replacement, including its native modules.

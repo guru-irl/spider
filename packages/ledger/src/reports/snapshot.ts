@@ -289,7 +289,7 @@ export function stageLedgerDigest(snapshot: Snapshot, excerpt: (text: string, wi
   db.transaction(() => {
     assertSnapshotCurrent(db, owner, snapshot);
     const since = snapshot.previous?.coveredRevision ?? 0;
-    const rows = db.prepare(`${reportScope} SELECT w.id, s.source_revision, w.state, w.goal, w.checkpoint, s.fold_pause
+    const rows = db.prepare(`${reportScope} SELECT w.id, s.source_revision, w.state, w.goal, COALESCE(w.checkpoint, w.outcome) AS checkpoint, s.fold_pause
       FROM report_scope s JOIN ledger_work w ON w.id=s.work_id
       WHERE s.inclusion='section' ORDER BY s.changed_at DESC, w.id`)
       .all({ lease: snapshot.leaseId, since, now: snapshot.scopeTime }) as {

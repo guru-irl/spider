@@ -19,7 +19,34 @@ import { fixedSyncReasons, globalChanged, globalIncomplete, holderUnavailable } 
 import { parseSyncTiming, type PeerSyncTiming } from './sync-timing';
 
 export type Site = { machine: string; root: string; alias: string; agentDir: string; dir: string; pkg: string;
-  trial: boolean; controller: string; run: string; committed?: boolean; hubSyncSuppressed?: boolean };
+  trial: boolean; controller: string; run: string; committed?: boolean; hubSyncSuppressed?: boolean;
+  syncAfter?: number; syncPeers?: readonly string[]; startedAt?: number };
+
+async function waitForSupervisors({ dir, pkg }: Site): Promise<void> {
+  const entry = join(pkg, 'dist/herdr/subagent-supervisor.mjs'), end = performance.now() + 5000;
+  let warning: string, last: string[] = [];
+  for (;;) {
+    const result = spawnSync('/bin/ps', ['-ww', '-A', '-o', 'pid=,uid=,stat=,command='],
+      { encoding: 'utf8', timeout: Math.max(1, Math.min(1000, Math.ceil(end - performance.now()))), maxBuffer: 4 * 1024 * 1024 });
+    if (result.status !== 0) { warning = `Subagent supervisor process list unavailable${last.length ? `; last seen: ${last.join(', ')}` : ''}`; break; }
+    const pids = result.stdout.split('\n').flatMap(line => {
+      const row = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(.+)$/.exec(line);
+      if (!row || Number(row[2]) !== process.getuid?.() || row[3].startsWith('Z')) return [];
+      const command = row[4], space = command.indexOf(' ');
+      return space > 0 && /(?:^|\/)node$/.test(command.slice(0, space)) && command.slice(space + 1).startsWith(`${entry} `) ? [row[1]] : [];
+    });
+    if (!pids.length) return;
+    last = pids;
+    const left = end - performance.now();
+    if (left <= 0) { warning = `Subagent supervisors still running: ${pids.join(', ')}`; break; }
+    await delay(Math.min(left, 500));
+  }
+  console.warn(warning);
+  try {
+    const file = join(dir, 'stop-warnings.json'), warnings = JSON.parse(readFileSync(file, 'utf8')) as string[];
+    warnings.push(warning); writeFileSync(file, JSON.stringify(warnings), { mode: 0o600 });
+  } catch { console.warn('Could not save stop warnings'); }
+}
 
 async function stopPaneService({ root, pkg }: Site): Promise<void> {
   const panes = join(root, 'herdr/panes'), socket = join(panes, 'service.sock');
@@ -169,7 +196,7 @@ export function earlierStepRunning(dir: string, token: string, alive: (pid: numb
   return false;
 }
 
-export const stepScript = `const mod = await import(process.argv[1]); const site = JSON.parse(process.argv[2]); await mod.runDeploySite(site,process.argv[3],process.argv[4]); try { const fs = await import('node:fs'); const path = await import('node:path'); console.log('SPIDER_USAGE_WARNINGS ' + fs.readFileSync(path.join(site.dir,'usage-warnings.json'),'utf8')); } catch {}`;
+export const stepScript = `const mod = await import(process.argv[1]); const site = JSON.parse(process.argv[2]); await mod.runDeploySite(site,process.argv[3],process.argv[4]); const fs = await import('node:fs'); const path = await import('node:path'); if (process.argv[3] === 'convert' && fs.existsSync(path.join(site.dir,'usage-upgraded'))) console.log(site.alias + ': usage upgraded'); try { console.log('SPIDER_USAGE_WARNINGS ' + fs.readFileSync(path.join(site.dir,'usage-warnings.json'),'utf8')); } catch {}`;
 /** Start the step once, then wait for its done or failed marker. A retry after
  * a dropped connection finds the step running and only waits. */
 export async function waitDetached(files: { done: string; busy: string; failed: string }, launch: () => void, io: {
@@ -220,7 +247,8 @@ function linkDropped(result: V0SyncOutcome): boolean {
     failed.every(row => linkFailure.test(row.reason) || heldBack.includes(withoutStore(row.reason)));
 }
 
-async function syncDeploy(root: string): Promise<void> {
+async function syncDeploy(site: Site): Promise<void> {
+  const { root, syncAfter, syncPeers } = site;
   // Use the staged deploy's client with the already-installed hub. The same
   // request works against older hubs; they just return no peer timestamps.
   const hub = requestV0Services(root, ROUND_TIMEOUT_MS);
@@ -270,10 +298,14 @@ async function syncDeploy(root: string): Promise<void> {
       continue;
     }
     if (status !== 'ok') throw Error(status === 'failed' ? 'Synchronization needs attention' : 'The roaming hub is unavailable');
-    // The first request can join a round that began before the writers stopped,
-    // so only a later quiet round proves the stores it attempted had no transfers.
+    // A joined first round counts only if every peer's hub timestamp is after
+    // all stop calls completed. Missing or ambiguous evidence keeps the old rule.
+    const proof = parseSyncTiming(timing), expected = new Set(syncPeers);
+    const postStop = syncAfter !== undefined && expected.size > 0 && proof?.omitted === 0 && !proof.skipped &&
+      proof.peers.length === expected.size && new Set(proof.peers.map(peer => peer.machineId)).size === expected.size &&
+      proof.peers.every(peer => expected.has(peer.machineId) && peer.start > syncAfter);
     complete++;
-    if (round > 1 && result?.value?.outcomes.length === 0) break;
+    if ((round > 1 || postStop) && result?.value?.outcomes.length === 0) break;
   }
 }
 
@@ -285,8 +317,14 @@ async function runStep(site: Site, step: Step): Promise<void> {
   const read = <T>(name: string): T => decode<T>(readFileSync(join(dir, name)));
   const output = (name: string, value: unknown) => writeFileSync(join(dir, name), encode(value));
   switch (step) {
-    case 'stop': await launch.stop(); return stopUsageDashboard(site);
-    case 'sync': return syncDeploy(root);
+    case 'warm-sync': {
+      // The client deadline closes its socket without cancelling the hub's round.
+      const result = await requestV0Services(root, 5 * 60_000).sync({});
+      if (result.code) throw Error('Pre-stop sync failed');
+      return;
+    }
+    case 'stop': await launch.stop(); await waitForSupervisors(site); return stopUsageDashboard(site);
+    case 'sync': return syncDeploy(site);
     case 'quiet': return launch.quiet();
     case 'backup': writeFileSync(stores, JSON.stringify(backupStores(root, dir, trial))); return;
     case 'install': return switchPackage(site, false);

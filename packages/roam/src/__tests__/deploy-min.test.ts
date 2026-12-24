@@ -26,6 +26,8 @@ afterAll(() => {
   else process.env.GIT_CEILING_DIRECTORIES = gitCeiling;
 });
 import { deployFleet, once, retryUnavailable, type Step } from '../deploy-min';
+import { retryBoxStep } from '../deploy-min-owner';
+import { HerdrError } from '@spider/herdr/client/parse';
 
 function fleet(trial: boolean, fail?: Step) {
   const sites = Array.from({ length: 8 }, (_, i) => ({ i, live: 14, copy: 0, release: 14, running: true, restores: 0 }));
@@ -564,6 +566,18 @@ it('finds an earlier step still running so restore never writes under it', () =>
   expect(earlierStepRunning(dir, 'own', pid => pid !== 12)).toBe(false);
   expect(earlierStepRunning(dir, 'own', () => true)).toBe(true);
   expect(earlierStepRunning(dir, 'b', pid => pid === 12)).toBe(false);
+});
+
+it('reattaches after a Node warning precedes the hc timeout', async () => {
+  let calls = 0;
+  const result = await retryBoxStep(async () => {
+    if (++calls === 1) throw new HerdrError('cli-exit', 'failed', {
+      exitCode: 124, stderr: '(node:123) ExperimentalWarning: fixture\n[hc] timed out after 600000 ms: ended\n',
+    });
+    return Buffer.from('finished');
+  }, async () => {});
+  expect(result.toString()).toBe('finished');
+  expect(calls).toBe(2);
 });
 
 it('reattaches once after a timed-out call, then stops on a stuck machine', async () => {

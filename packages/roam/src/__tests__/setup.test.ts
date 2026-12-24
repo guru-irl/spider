@@ -192,6 +192,14 @@ it("preserves existing Pi settings, machine identity, and a populated 0644 datab
   expect(modes()).toEqual([0o644, 0o644, 0o600]);
 });
 
+it.each([
+  ["core/one+two=", 1], ["x".repeat(4096), 1], ["", 2], ["x".repeat(4097), 2], ["core\nother", 2],
+] as const)("accepts only transport-valid core IDs at box setup: %s", async (coreId, code) => {
+  const f = fixture();
+  const request = { version: 1, machineId: BOX, hubMachineId: HUB, coreId, agentDir: f.agent };
+  expect(await setupBox(f.root, request, { env: f.env })).toMatchObject({ ok: false, code });
+});
+
 it("prepares only the claimed box and verifies enabled replay without rewriting it", async () => {
   const f = fixture(), release = join(f.home, "release"), bundle = join(release, "dist", "roam", "cli-main.mjs");
   claimMachineIdentity(f.root, BOX);

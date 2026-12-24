@@ -1,5 +1,39 @@
-export type Step = 'stop' | 'sync' | 'quiet' | 'backup' | 'install' | 'collect' | 'convert' | 'repos' |
+export type Step = 'warm-sync' | 'stop' | 'sync' | 'quiet' | 'backup' | 'install' | 'collect' | 'convert' | 'repos' |
   'services' | 'restart' | 'controller' | 'restore' | 'revert' | 'cleanup';
+
+/** Site calls overlap. Merge their intervals so a step reports wall time, not peer-seconds. */
+export function createDeployTimes(startedAt: number, now: () => number = Date.now): {
+  start(step: Step | 'stage'): () => void; report(succeeded: boolean): string;
+} {
+  const steps = new Map<Step | 'stage', { start: number; end: number }[]>();
+  const seconds = (ms: number) => (Math.max(0, ms) / 1000).toFixed(1) + 's';
+  return {
+    start(step: Step | 'stage') {
+      const ranges = steps.get(step) ?? [];
+      steps.set(step, ranges);
+      const range = { start: now(), end: 0 }; ranges.push(range);
+      return () => { range.end = now(); };
+    },
+    report(succeeded: boolean) {
+      const durations = [...steps].map(([step, ranges]) => {
+        let total = 0, end = -Infinity;
+        for (const range of [...ranges].sort((a, b) => a.start - b.start)) {
+          total += Math.max(0, range.end - Math.max(end, range.start));
+          end = Math.max(end, range.end);
+        }
+        return `${step}=${seconds(total)}`;
+      });
+      const stops = steps.get('stop'), controller = steps.get('controller'), restarts = steps.get('restart');
+      // Dispatch precedes the first signal; the last completed check follows the
+      // last ready session. Remote clocks and command replies cannot narrow this bound.
+      const pause = succeeded && stops?.length && controller?.length && restarts?.length
+        ? `pause<=${seconds(Math.max(...controller.map(row => row.end), ...restarts.map(row => row.end)) - Math.min(...stops.map(row => row.start)))}`
+        : 'pause=unconfirmed';
+      const elapsed = now() - startedAt;
+      return `Deploy timing ${durations.join(' ')} ${pause} total=${seconds(elapsed)} target=${succeeded ? elapsed <= 600_000 ? 'met' : 'missed' : 'incomplete'}`;
+    },
+  };
+}
 
 /** The box tunnels drop for a few seconds at a time. Retry only that. */
 const retried = new Set(['unavailable', 'unreachable', 'cli-timeout']);
@@ -77,6 +111,8 @@ export async function deployFleet<Site>(sites: Site[], trial: boolean,
     }
   }
   try {
+    try { await run(sites[0], 'warm-sync', false); }
+    catch { console.log('Pre-stop sync failed or exceeded five minutes; continuing'); }
     // Box supervisors relaunch homed sessions, so they stop before the Pis.
     // The hub keeps its service for the final sync.
     const early = await Promise.allSettled(sites.slice(1).map(site => run(site, 'quiet', false)));

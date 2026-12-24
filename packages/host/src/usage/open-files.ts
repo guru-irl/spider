@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, readlinkSync, realpathSync, statSync } from "node:fs";
+import { basename } from "node:path";
 
 /** PIDs that have any of these files open. Throws open-check-unavailable or open-check-failed if it can't tell. */
 export function fileHolders(paths: readonly string[], proc = "/proc"): number[] {
@@ -8,8 +9,8 @@ export function fileHolders(paths: readonly string[], proc = "/proc"): number[] 
 
 // lsof also reads fdinfo on Linux. Next to a large file watcher that took 17 s; this takes milliseconds.
 function procHolders(paths: readonly string[], proc: string): number[] {
-  const identity = (path: string) => { const { dev, ino } = statSync(path, { bigint: true }); return `${dev}:${ino}`; };
-  const wanted = new Set(paths.map(identity));
+  const identity = (path: string) => { const file = statSync(path, { bigint: true, throwIfNoEntry: false }); return file && `${file.dev}:${file.ino}`; };
+  const wanted = new Set(paths.map(identity).filter(Boolean)), names = new Set(paths.filter(existsSync).map(path => basename(realpathSync(path))));
   let pids: string[];
   try { pids = readdirSync(proc).filter(name => /^\d+$/.test(name)); }
   catch { throw new Error("open-check-unavailable"); }
@@ -18,15 +19,24 @@ function procHolders(paths: readonly string[], proc: string): number[] {
     let descriptors: string[];
     try { descriptors = readdirSync(directory); }
     catch { if (holdsNothing(`${proc}/${pid}`, directory)) return false; throw new Error("open-check-failed"); }
-    // This follows the descriptor itself, so it also finds a deleted file.
-    return descriptors.some(fd => { try { return wanted.has(identity(`${directory}/${fd}`)); } catch { return false; } });
+    return descriptors.some(fd => {
+      // Reading the name never waits for the file's mount. Following the descriptor also finds a deleted file.
+      try { return names.has(basename(readlinkSync(`${directory}/${fd}`)).replace(/ \(deleted\)$/, "")) && wanted.has(identity(`${directory}/${fd}`)); }
+      catch (error) { if (gone(error) || holdsNothing(`${proc}/${pid}`, directory)) return false; throw new Error("open-check-failed"); }
+    });
   }).map(Number);
 }
 
-// Other users can't open a 0600 ledger. A process that exited, even an unreaped one, holds no files.
+const gone = (error: unknown) => ["ENOENT", "ESRCH"].includes((error as NodeJS.ErrnoException).code ?? "");
+
+// Skips other users and protected processes such as sshd, whose folder belongs to root, and the user's systemd. Every machine
+// has some, and lsof can't read them either. A process that exited, even an unreaped one, holds no files.
 function holdsNothing(process_: string, directory: string): boolean {
-  try { return statSync(directory).uid !== process.getuid!() || /^Z/.test(readFileSync(`${process_}/stat`, "utf8").split(") ").at(-1)!); }
-  catch (error) { return ["ENOENT", "ESRCH"].includes((error as NodeJS.ErrnoException).code ?? ""); }
+  try {
+    if (statSync(directory).uid !== process.getuid!()) return true;
+    const stat = readFileSync(`${process_}/stat`, "utf8");
+    return /^\d+ \(systemd\) /.test(stat) || /^Z/.test(stat.split(") ").at(-1)!);
+  } catch (error) { return gone(error); }
 }
 
 function lsofHolders(paths: readonly string[]): number[] {

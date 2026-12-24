@@ -1,6 +1,6 @@
 import nodeFs, { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { EventEmitter, once } from "node:events";
 import childProcess, { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -106,16 +106,16 @@ function onPlatform(value: NodeJS.Platform): void {
 
 it("finds a Linux process that has the ledger open through any path, without lsof", () => {
   oldFile();
-  const proc = join(dirname(file), "proc"), link = `${file}-link`;
-  symlinkSync(file, link);
-  for (const [pid, target] of [["11", link], ["12", dirname(file)], ["13", `${file}-gone`]] as const) {
+  const proc = join(dirname(file), "proc"), wal = `${file}-wal`, other = join(dirname(file), "other");
+  symlinkSync(dirname(file), other); writeFileSync(wal, "");
+  for (const [pid, target] of [["11", join(other, basename(file))], ["12", dirname(file)], ["13", `${file}-gone`], ["16", wal]] as const) {
     mkdirSync(join(proc, pid, "fd"), { recursive: true });
     symlinkSync(target, join(proc, pid, "fd", "3"));
   }
   mkdirSync(join(proc, "14")); // Exited during the scan.
   mkdirSync(join(proc, "self", "fd"), { recursive: true });
   onPlatform("linux");
-  expect(fileHolders([file], proc)).toEqual([11]);
+  expect(fileHolders([file, wal, `${file}-shm`], proc)).toEqual([11, 16]);
   expect(() => fileHolders([file], join(proc, "missing"))).toThrow("open-check-unavailable");
   const hidden = join(proc, "15", "fd");
   mkdirSync(hidden, { recursive: true }); chmodSync(hidden, 0);
@@ -125,6 +125,28 @@ it("finds a Linux process that has the ledger open through any path, without lso
     writeFileSync(join(proc, "15", "stat"), "15 (a) S) Z 1");
     expect(fileHolders([file], proc)).toEqual([11]);
   } finally { chmodSync(hidden, 0o700); }
+  // Listed, but the entries can't be followed: another group, or extra capabilities.
+  symlinkSync(file, join(hidden, "3")); chmodSync(hidden, 0o400);
+  try {
+    writeFileSync(join(proc, "15", "stat"), "15 (pi) S 1");
+    expect(() => fileHolders([file], proc)).toThrow("open-check-failed");
+    writeFileSync(join(proc, "15", "stat"), "15 (systemd) S 1");
+    expect(fileHolders([file], proc)).toEqual([11]);
+  } finally { chmodSync(hidden, 0o700); }
+});
+
+it("does not touch unrelated open files, whose mount may hang", () => {
+  oldFile();
+  const proc = join(dirname(file), "proc"), stuck = join(dirname(file), "stuck.txt");
+  writeFileSync(stuck, ""); mkdirSync(join(proc, "11", "fd"), { recursive: true });
+  symlinkSync(stuck, join(proc, "11", "fd", "3")); symlinkSync(file, join(proc, "11", "fd", "4"));
+  onPlatform("linux");
+  const stat = nodeFs.statSync, seen: string[] = [];
+  const spy = vi.spyOn(nodeFs, "statSync").mockImplementation(((path: string, options: object) => { seen.push(String(path)); return stat(path, options); }) as typeof stat);
+  syncBuiltinESMExports();
+  try { expect(fileHolders([file], proc)).toEqual([11]); }
+  finally { spy.mockRestore(); syncBuiltinESMExports(); }
+  expect(seen).toEqual([file, join(proc, "11", "fd", "4")]);
 });
 
 it("distinguishes a missing open-check tool from a failed check on macOS", () => {

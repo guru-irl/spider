@@ -274,6 +274,7 @@ it("settles dashboard and doctor on one actionable upgrade state", () => {
   const error = new DashboardClientError("upgrade-required");
   expect(errorCopy(error)).toContain("Usage data needs an upgrade");
   expect(errorCopy(error)).toContain("usage-upgrade.mjs");
+  expect(errorCopy(error)).toMatch(/stop.*back up.*-wal.*run/i);
   expect(shouldStopPolling(error)).toBe(true);
   const diagnosis = usageDoctorLines({ health: null, counter: null, backfill: "failed", reconciliation: null, errorCode: "usage-upgrade-required" },
     { calibration: "auto", footer: true, counterPoll: true });

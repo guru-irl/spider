@@ -30,7 +30,7 @@ Do not continue if a backup command fails. Then run the installed command:
 node ~/.local/share/spider/scripts/usage-upgrade.mjs
 ```
 
-If Spider is installed elsewhere, use that package's `scripts/usage-upgrade.mjs` path. The command respects `SPIDER_GLOBAL_ROOT`. It reports `missing`, `current`, `upgraded` with a quick layout and row-count check, or `failed` with a safe reason. An interrupted upgrade can be run again. On failure, leave Spider stopped and keep the backup; the deploy tool can restore it. After a successful upgrade, start Spider again. Restoring the old backup after new collection starts would discard the newer usage data.
+If Spider is installed elsewhere, use that package's `scripts/usage-upgrade.mjs` path. The command respects `SPIDER_GLOBAL_ROOT`. It reports `missing`, `current`, `upgraded` with a quick layout and row-count check, or `failed` with a safe reason. An interrupted upgrade can be run again. On failure, leave Spider stopped and keep the backup; the deploy tool can restore it. To restore manually, keep Spider stopped, move the current `usage.db`, `usage.db-wal` and `usage.db-shm` aside together, and restore the backup's `usage.db` and any sidecars it contains. Do not leave newer sidecars next to the restored file. After a successful upgrade, start Spider again. Restoring the old backup after new collection starts would discard the newer usage data.
 
 ## Choose an account
 

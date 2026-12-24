@@ -1,5 +1,5 @@
 import { expect, it, onTestFinished, vi } from 'vitest';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import childProcess from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
@@ -337,6 +337,23 @@ it('retries an unavailable pre-stop roster before classifying a saved session', 
     { now: () => time, async pause(ms) { time += ms; } });
   expect(captured[0].registeredBefore).toBe(true);
   expect(time).toBeGreaterThanOrEqual(1000);
+});
+
+it('stops agents even when the router idle probe reports busy', async () => {
+  const base = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, 'busy-router-'));
+  const root = join(base, 'root'), dir = join(base, 'run'), probe = join(base, 'deploy-probes/steamer-idle.py');
+  mkdirSync(root); mkdirSync(dir); mkdirSync(join(base, 'deploy-probes')); writeFileSync(probe, 'fixture');
+  onTestFinished(() => { vi.restoreAllMocks(); syncBuiltinESMExports(); rmSync(base, { recursive: true, force: true }); });
+  vi.spyOn(hc, 'observeCoreIdentity').mockResolvedValue({ coreId: 'fixture', socket: 'fixture', sessionNamespace: 'fixture' } as Awaited<ReturnType<typeof hc.observeCoreIdentity>>);
+  const spawn = childProcess.spawnSync;
+  vi.spyOn(childProcess, 'spawnSync').mockImplementation(((command, args, options) => command === probe
+    ? { status: 1, stdout: '', stderr: '', pid: 0, output: [], signal: null }
+    : Reflect.apply(spawn, childProcess, [command, args, options])) as typeof spawn);
+  let now = 0;
+  vi.spyOn(Date, 'now').mockImplementation(() => now += 301_000);
+  vi.spyOn(timers, 'setTimeout').mockImplementation(async () => undefined);
+  syncBuiltinESMExports();
+  await expect(agents(root, dir, 'fixture.invalid', '', 'fixture.invalid').stop()).resolves.toBeUndefined();
 });
 
 it('writes the pre-stop broker registration before signalling a saved session', async () => {

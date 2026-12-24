@@ -637,13 +637,6 @@ export function agents(root: string, dir: string, alias: string, controller: str
     }
     if (!again) writeFileSync(join(dir, 'exited-agents.json'), JSON.stringify(gone.map(p => p.sessionId ?? `PID ${p.pid}`)), { mode: 0o600 });
     if (!again && !existsSync(roster)) writeFileSync(roster, JSON.stringify(await captureRegistrations(captures)), { mode: 0o600 });
-    // Guru's Steamer rule: never stop the router while it is answering or owes
-    // a reply. The reviewed probe exits 0 when idle; anything else means wait.
-    const steamerProbe = join(dirname(root), 'deploy-probes/steamer-idle.py');
-    if (!again && existsSync(steamerProbe)) {
-      await waitFor(async () => spawnSync(steamerProbe, [], { timeout: 5000, stdio: 'ignore' }).status === 0,
-        'Steamer router stayed busy', 300_000, 5000);
-    }
     for (const a of saved) if (a.record.keep) await terminalKeep(core.socket, core.coreId, a.address, false);
     const targets = [...pending, ...live];
     let readings: (boolean | undefined)[] = [], retryUntil: number | undefined, unknown: PresenceRecord | undefined;

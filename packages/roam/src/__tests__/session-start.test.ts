@@ -256,8 +256,21 @@ async function fixture({ at = box, adopted = false }: { at?: string; adopted?: b
 
 const neighbor = { pid: 83009, startIdentity: "checkout-neighbor" };
 const neighborSession = "neighbor-session";
+const supervisorPid = 83010;
+const supervisorBirth = "subagent-supervisor-birth";
 
-function showNeighborPi(f: Awaited<ReturnType<typeof fixture>>, platform: "linux" | "darwin", onTestFinished: (fn: () => void) => void) {
+function showNeighborPi(f: Awaited<ReturnType<typeof fixture>>, platform: "linux" | "darwin", onTestFinished: (fn: () => void) => void,
+  supervised?: { sessionId: string; state?: "unreadable" | "stale child"; reuse?: boolean }) {
+  const directory = join(f.placement.cwd, "agent scratch", "sa", "fixture-run");
+  let parentBirth = supervisorBirth;
+  if (supervised) {
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
+    // The supervisor has already unlinked request.json after publishing state.json.
+    writeFileSync(join(directory, "state.json"), JSON.stringify({ version: 1, directory, runId: "fixture-run",
+      sessionId: supervised.sessionId, supervisorPid, supervisorStartTime: supervisorBirth,
+      childPid: neighbor.pid, childStartTime: supervised.state === "stale child" ? "previous-child-birth" : neighbor.startIdentity,
+    }), { mode: supervised.state === "unreadable" ? 0o644 : 0o600 });
+  }
   vi.mocked(processes.locklessPiInCheckout).mockRestore();
   const lockless = processes.locklessPiInCheckout;
   vi.spyOn(processes, "locklessPiInCheckout").mockImplementation((checkout, scope) => lockless(checkout, scope, {
@@ -268,10 +281,20 @@ function showNeighborPi(f: Awaited<ReturnType<typeof fixture>>, platform: "linux
     },
   }));
   const birth = vi.mocked(handoff.processStartIdentity).getMockImplementation()!;
-  vi.mocked(handoff.processStartIdentity).mockImplementation(pid => pid === neighbor.pid ? neighbor.startIdentity : birth(pid));
+  vi.mocked(handoff.processStartIdentity).mockImplementation(pid => pid === neighbor.pid ? neighbor.startIdentity
+    : supervised && pid === supervisorPid ? parentBirth : birth(pid));
   const list = inventory.getMockImplementation()!;
   inventory.mockImplementation(async (binary, argv, options) => {
-    if (binary === "/bin/ps") return { stdout: ` ${neighbor.pid} 1 ${neighbor.pid} ${process.getuid!()} S pi\n`, stderr: "" };
+    const uid = process.getuid!();
+    if (binary === "/bin/ps" && argv.includes("-A")) return {
+      stdout: ` ${neighbor.pid} ${supervised ? supervisorPid : 1} ${neighbor.pid} ${uid} S pi\n` +
+        (supervised ? ` ${supervisorPid} 1 ${supervisorPid} ${uid} S ${platform === "darwin" ? "/fixture/bin/node" : "node"}\n` : ""), stderr: "",
+    };
+    if (binary === "/bin/ps" && supervised && argv.includes(String(supervisorPid)) && argv.includes("command=")) {
+      if (supervised.reuse) parentBirth = "reused-supervisor-birth";
+      const launcherPid = platform === "linux" ? " 83011" : "";
+      return { stdout: `/fixture/bin/node /fixture/bin/subagent-supervisor.mjs ${directory}/request.json${launcherPid}\n`, stderr: "" };
+    }
     if (binary === "/usr/sbin/lsof" && argv.includes(String(neighbor.pid))) {
       if (platform !== "darwin") throw new Error("Linux must not use lsof for cwd");
       return { stdout: `p${neighbor.pid}\0fcwd\0n${f.placement.cwd}\0\n`, stderr: "" };
@@ -283,6 +306,41 @@ function showNeighborPi(f: Awaited<ReturnType<typeof fixture>>, platform: "linux
 }
 
 for (const platform of ["linux", "darwin"] as const) {
+it(`leaves and starts on ${platform} beside another session's supervised subagent`, async ({ onTestFinished }) => {
+  const f = await fixture();
+  showNeighborPi(f, platform, onTestFinished, { sessionId: neighborSession });
+  const io = local.createLocalIO(f.targetRuntime.options);
+  const leaving = await local.stopLocalSession(id, { ...f.stopped, state: "moving", destination: mac, moveId }, io, f.clock, DEFAULT_LIMITS.readyMs);
+  f.admit();
+  const arrival = await f.runtime.startSession(f.request);
+  expect({ leaving, arrival, launches: f.launches.length }).toMatchObject({
+    leaving: { ok: true }, arrival: { outcome: "complete", status: "running" }, launches: 1,
+  });
+});
+
+it.for(["own subagent", "unreadable state", "stale child", "reused supervisor", "own lock", "no supervisor"] as const)(
+  `blocks departure and arrival on ${platform} with %s`, async (kind, { onTestFinished }) => {
+    const f = await fixture({ at: mac, adopted: true });
+    const root = showNeighborPi(f, platform, onTestFinished, kind === "no supervisor" ? undefined : {
+      sessionId: kind === "own subagent" ? id : neighborSession,
+      state: kind === "unreadable state" ? "unreadable" : kind === "stale child" ? kind : undefined, reuse: kind === "reused supervisor",
+    });
+    if (kind === "own lock") {
+      await idLock.claimIdLock(root, id, neighbor, async () => ({ kind: "absent" }), { bootId: async () => bootId });
+    }
+    const io = local.createLocalIO(f.targetRuntime.options);
+    const leaving = await local.stopLocalSession(id, { ...f.stopped, state: "moving", destination: box, moveId }, io, f.clock, DEFAULT_LIMITS.readyMs);
+    const description = kind === "own lock" || kind === "own subagent" ? "pi; this session" : "pi";
+    const busy = { ok: false, refusal: { code: "session-busy", message: expect.stringContaining(`PID ${neighbor.pid} (${description})`) } };
+    expect(leaving).toMatchObject(busy);
+    expect(await f.runtime.startSession(f.request)).toMatchObject({ outcome: "pending", status: "starting" });
+    const home = await f.targetRuntime.homes.read(id);
+    if (!home || home.state !== "running") throw new Error("Expected a running home for Start");
+    expect(await f.targetRuntime.adapters.ports.start(home, f.placement)).toMatchObject(busy);
+    expect(f.launches).toHaveLength(0);
+  },
+);
+
 it(`starts on ${platform} while another session's live pi holds its own ID lock in the checkout`, async ({ onTestFinished }) => {
   const f = await fixture();
   const root = showNeighborPi(f, platform, onTestFinished);
@@ -306,19 +364,42 @@ it.for(["no lock", "this session's lock", "this session's lock and another sessi
       }
       if (kind === "an unreadable lock") fs.chmodSync(join(root, "id-locks"), 0o755);
     }
-    await expect(local.createLocalIO(f.targetRuntime.options).writerBlockers(id, f.placement)).resolves.toEqual([`PID ${neighbor.pid} (pi)`]);
+    const known = kind === "this session's lock" || kind === "this session's lock and another session's lock";
+    await expect(local.createLocalIO(f.targetRuntime.options).writerBlockers(id, f.placement)).resolves.toEqual([`PID ${neighbor.pid} (${known ? "pi; this session" : "pi"})`]);
     if (kind === "this session's lock") {
       expect(await f.runtime.startSession(f.request)).toMatchObject({ outcome: "pending", status: "starting" });
       const home = await f.targetRuntime.homes.read(id);
       if (!home || home.state !== "running") throw new Error("Expected a running home for Start");
       expect(await f.targetRuntime.adapters.ports.start(home, f.placement)).toMatchObject({ ok: false, refusal: {
-        code: "session-busy", message: expect.stringContaining(`PID ${neighbor.pid} (pi)`),
+        code: "session-busy", message: expect.stringContaining(`PID ${neighbor.pid} (pi; this session)`),
       } });
       expect(f.launches).toHaveLength(0);
     }
   },
 );
 }
+
+it("blocks departure and launch while the linked store has a live subagent run", async () => {
+  const f = await contextRelocateFixture({ nativeEffects: true });
+  const moved = await f.relocate();
+  if (!moved.ok || !("placement" in moved.value) || moved.value.placement.version !== 1 || moved.value.home.state !== "running") {
+    throw new Error(`Expected a running linked placement: ${JSON.stringify(moved)}`);
+  }
+  const { home, placement } = moved.value;
+  f.exitOwner(arrivalBox);
+  f.boxStore(placement.stores[0], db => db.prepare(`INSERT INTO runs (id,session_id,agent,status,pid,pid_start_time,origin_machine)
+    VALUES ('local-run',?,'worker','running',?,?,?)`).run(arrivalSession, neighbor.pid, neighbor.startIdentity, arrivalBox));
+  const birth = handoff.processStartIdentity;
+  vi.spyOn(handoff, "processStartIdentity").mockImplementation(pid => pid === neighbor.pid ? neighbor.startIdentity : birth(pid));
+  const busy = { ok: false, refusal: { code: "session-busy", message: expect.stringContaining(`PID ${neighbor.pid} (pi; this session)`) } };
+  await f.onBox(async () => {
+    const io = local.createLocalIO(f.target.options);
+    const moving = { ...home, state: "moving" as const, destination: mac, moveId };
+    expect(await local.stopLocalSession(arrivalSession, moving, io, f.target.options.clock, DEFAULT_LIMITS.readyMs, undefined, undefined, placement)).toMatchObject(busy);
+    expect(await f.target.adapters.ports.start(home, placement)).toMatchObject(busy);
+  });
+  expect(f.launches).toEqual([arrivalBox]);
+});
 
 it.each([false, true])("public Start finishes a pending arrival without changing its note epoch (stopped=%s)", async stopped => {
   const f = await contextRelocateFixture({ stopped });

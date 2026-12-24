@@ -70,10 +70,7 @@ export interface SearchCtx {
   repoDb: Db;      // memory, repo vector_map
 }
 
-/** Reading every event of a very long session holds up the terminal for seconds. */
-const RUN_EVENT_LIMIT = 100_000;
-
-export function searchSession(db: Db, sessionId: string, opts: { query: string; limit?: number; kinds?: RankedKind[]; localMachineId?: string; onLimit?: (notice: string) => void }): SearchResultRow[] {
+export function searchSession(db: Db, sessionId: string, opts: { query: string; limit?: number; kinds?: RankedKind[]; localMachineId?: string }): SearchResultRow[] {
   const query = sanitizeQuery(opts.query, "OR");
   const terms = [...query.matchAll(/"([^"]+)"/g)].map(match => match[1]);
   if (!terms.length) return [];
@@ -112,10 +109,8 @@ export function searchSession(db: Db, sessionId: string, opts: { query: string; 
     const eventId = hasColumn("run_events", "uuid") ? "uuid" : "CAST(id AS TEXT) AS uuid";
     const events = db.prepare(`SELECT uuid,type,summary,payload,ts FROM (
       SELECT id,${eventId},type,summary,payload,ts,coalesce(type,'') || ' ' || coalesce(tool,'') || ' ' || coalesce(summary,'') || ' ' || coalesce(payload,'') AS search_text
-      FROM run_events WHERE session_id = ? ORDER BY id DESC LIMIT ?
-    ) WHERE ${condition} ORDER BY ts DESC, id DESC LIMIT ?`).all(sessionId, RUN_EVENT_LIMIT, ...terms, limit) as Array<{ uuid: string; type: string; summary: string | null; payload: string | null; ts: number }>;
-    if (db.prepare("SELECT 1 FROM run_events WHERE session_id = ? ORDER BY id DESC LIMIT 1 OFFSET ?").get(sessionId, RUN_EVENT_LIMIT))
-      opts.onLimit?.(`Only the newest ${RUN_EVENT_LIMIT} run events were searched.`);
+      FROM run_events WHERE session_id = ?
+    ) WHERE ${condition} ORDER BY ts DESC, id DESC LIMIT ?`).all(sessionId, ...terms, limit) as Array<{ uuid: string; type: string; summary: string | null; payload: string | null; ts: number }>;
     const hits: { ts: number; hit: SearchResultRow }[] = [
       ...runs.map(row => ({ ts: row.started_at ?? Number.MIN_SAFE_INTEGER, hit: {
         key: `run:${row.id}`, kind: "run" as const, id: row.id, title: row.name ?? row.agent, snippet: [row.task, row.result].filter(Boolean).join("\n").slice(0, 300),

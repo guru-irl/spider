@@ -130,7 +130,6 @@ function scopedResult({ port, request }: ScopedSearch, preview?: SessionSearchRe
       const result = renderRows([...hits, ...ordinary.slice(0, count)]);
       if (unverified) result.text += "\nLedger history unverified: check limit reached.";
       if (incomplete) result.text += "\nIncomplete results.";
-      if (preview?.notice) result.text += `\n${preview.notice}`;
       if (count < ordinary.length) result.text += "\nSearch the other kinds separately for more results.";
       if (cursor) result.text += `\nCursor: ${cursor}`;
       return { ...result, cursor, incomplete, unverified };
@@ -216,9 +215,7 @@ function ordinarySessionSearch(args: any, globalDb: Db | undefined, worktreeDb?:
     const machineDb = replica ? globalDb! : db;
     const localMachineId = hasTable(machineDb, "roam_meta")
       ? (machineDb.prepare("SELECT machine_id FROM roam_meta WHERE id=1").get() as { machine_id: string } | undefined)?.machine_id : undefined;
-    const hits = searchSession(db, sessionId, { query: String(args.query ?? ""), limit: args.limit, kinds: args.kinds, localMachineId,
-      onLimit: text => { notice = notice ? `${notice}\n${text}` : text; } });
-    const result = withNotice(renderRows([...hits, ...conversations]), feedNotice);
+    const result = withNotice(renderRows([...searchSession(db, sessionId, { query: String(args.query ?? ""), limit: args.limit, kinds: args.kinds, localMachineId }), ...conversations]), feedNotice);
     return notice ? { ...withNotice(result, notice), notice } : result;
   } finally { replica?.close(); }
 }

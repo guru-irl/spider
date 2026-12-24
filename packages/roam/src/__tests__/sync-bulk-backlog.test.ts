@@ -273,6 +273,26 @@ it.each(["batch", "bulk-batch"] as const)("recovers a lost %s pull release reply
   expect(await restart().sync(BOX)).toEqual([]);
 });
 
+it.each(["batch", "bulk-batch"] as const)("completes a committed %s pull after the peer pruned its release history", async kind => {
+  const { f, remote, sync, restart, hooks } = fixture();
+  const rows = kind === "batch" ? ["a"] : ["a", "b", "c"];
+  for (const id of rows) remote.global.db.prepare(insert).run(id, id.repeat(1000));
+  hooks.after = (request, value) => {
+    if (request.kind === "data" && request.operation.kind === "release-export" && value)
+      throw new Error("Release reply lost after deletion");
+  };
+  expect(await sync.sync(BOX)).toEqual(expect.arrayContaining([expect.objectContaining({ code: 3 })]));
+  const pending = loadPeerState(f.global.db, BOX, f.config.limits.targetBatchBytes).pending["pull:global"];
+  (remote.ports.journal as ArtifactJournal).prune(Date.now() + 10_000, 1);
+  expect(remote.ports.journal.read(pending.id)).toEqual([]);
+  hooks.after = undefined;
+  expect((await restart().sync(BOX)).filter(row => row.code)).toEqual([]);
+  expect(f.global.db.prepare(ids).pluck().all()).toEqual(rows);
+  expect((f.journal as ArtifactJournal).lookupOperation(`release-${pending.id}`)?.state).toBe("done");
+  expect(loadPeerState(f.global.db, BOX, f.config.limits.targetBatchBytes).pending["pull:global"]).toBeUndefined();
+  expect(await restart().sync(BOX)).toEqual([]);
+});
+
 it("recovers a committed bulk pull already marked for abandonment", async () => {
   const { f, remote, sync, restart, hooks } = fixture();
   for (const id of ["a", "b", "c"]) remote.global.db.prepare(insert).run(id, id.repeat(1000));
@@ -341,7 +361,7 @@ it.each([
   if (kind === "batch" && exportState === "present") {
     const read = remote.ports.journal.read.bind(remote.ports.journal);
     const failure = vi.spyOn(remote.ports.journal, "read").mockImplementation(id => {
-      if (id === pending.id) throw new Error("Unrelated journal read failure");
+      if (id === pending.id) throw Object.assign(new Error("Unrelated journal read failure"), { code: "SQLITE_IOERR" });
       return read(id);
     });
     try {
@@ -367,7 +387,8 @@ it.each([
         throw new Error("Second release reply lost after deletion");
     };
     expect(await resumed.sync(BOX)).toEqual(expect.arrayContaining([expect.objectContaining({ code: 3 })]));
-    expect(loadPeerState(restored, BOX, f.config.limits.targetBatchBytes).pending["pull:global"]?.id).toBe(pending.id);
+    // The forgotten export is dropped at once; its replacement recovers like any lost release.
+    expect(loadPeerState(restored, BOX, f.config.limits.targetBatchBytes).pending["pull:global"]?.id).not.toBe(pending.id);
     hooks.after = undefined;
   }
   const result = await resumed.sync(BOX);

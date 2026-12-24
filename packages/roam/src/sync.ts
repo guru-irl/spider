@@ -234,12 +234,12 @@ export function createSync(ports: SyncPorts): SyncAdapter {
     if (!config.enabled || config.role !== "hub" || matches.length !== 1 || !isDeepStrictEqual(matches[0], peer))
       throw new SyncFailure(1, "Ledger proof peer changed");
   }
-  async function remote(peer: Peer, kind: AgentOperationKind, args: JsonObject, id: string = randomUUID(), remaining?: Remaining, move?: MoveTransportScope, replay = false): Promise<JsonObject> {
+  async function remote(peer: Peer, kind: AgentOperationKind, args: JsonObject, id: string = randomUUID(), remaining?: Remaining, move?: MoveTransportScope): Promise<JsonObject> {
     assertNotRevoked(peer);
     const operation: Operation = { id, machineId: peer.machineId, expectedEpoch: null, kind, args };
     const readOnly = readOnlyOperation(kind);
     const saved = readOnly ? { kind: "new", result: null } as const : journal.begin(operation);
-    if (saved.kind === "done" && kind !== "ledger-proof" && !replay) {
+    if (saved.kind === "done" && kind !== "ledger-proof") {
       if (kind === "split" && typeof saved.result?.wire === "string") {
         const replay = JSON.parse(saved.result.wire) as { value: JsonObject };
         if (!object(replay.value)) throw new SyncFailure(1, "Invalid saved manifest page");
@@ -391,32 +391,18 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       releaseJournalArtifact(journal, pending.id);
     } finally { try { release?.(); } finally { releaseArtifact?.(); } }
   }
-  function exportArgs(pending: PendingBatch): JsonObject {
-    return { storeKey: pending.key, after: pending.after, targetBytes: pending.targetBytes, batchId: pending.id,
-      ...(pending.relayRefs && { relayRefsV1: true }), ...(pending.memoryReplayBefore !== undefined && { memoryReplayV1: pending.memoryReplayBefore }),
-      ...(pending.bulkBytes !== undefined && { bulkStoreV1: pending.bulkBytes }) };
+  async function releaseExport(peer: Peer, pending: PendingBatch, sha256: string, remaining?: Remaining, move?: MoveTransportScope): Promise<void> {
+    const id = `release-${pending.id}`;
+    try { await remote(peer, "release-export", { exportId: pending.id, sha256 }, id, remaining, move); }
+    catch (error) {
+      // The local store decides what committed. A peer that no longer knows this export has nothing left to release.
+      if (!(error instanceof SyncFailure) || error.code !== 1 || error.causeCode !== "unexpected-release-export") throw error;
+      record(id, "done", { value: { released: null } });
+    }
   }
   async function supersededPull(peer: Peer, pending: PendingBatch, value: JsonObject | null, movePriority: boolean, remaining?: Remaining, move?: MoveTransportScope): Promise<void> {
     const descriptor = value?.artifact;
-    if (object(descriptor) && typeof descriptor.sha256 === "string") {
-      const release = (sha256: string) => remote(peer, "release-export", { exportId: pending.id, sha256 }, `cleanup-${pending.id}-${sha256}`, remaining, move);
-      try { await release(descriptor.sha256); }
-      catch (error) {
-        if (error instanceof SyncFailure && error.code === 1 && error.causeCode === "unexpected-release-export") {
-          // The peer may have pruned the old export after release. Recheck it rather than guessing from a generic error.
-          const fresh = await remote(peer, "export", exportArgs(pending), pending.id, remaining, move, true);
-          const header: unknown = fresh.header;
-          assertBatchHeader(header);
-          const previous = value!.header as { senderStream: string };
-          if (header.storeKey !== pending.key || header.senderMachine !== peer.machineId || header.senderStream !== previous.senderStream ||
-              header.after !== pending.after || header.batchId !== pending.id || !header.count) throw new SyncFailure(1, "Conflicting export header");
-          const bulk = "bulk" in fresh ? parseBulkEncoding(fresh.bulk, pending.bulkBytes ?? 0) : undefined;
-          const artifact = await manifest(peer, fresh, pending, bulk, remaining, move);
-          checkpoint(peer, "pull", pending, current => { current.exported = fresh; });
-          await release(artifact.sha256);
-        } else throw error;
-      }
-    }
+    if (object(descriptor) && typeof descriptor.sha256 === "string") await releaseExport(peer, pending, descriptor.sha256, remaining, move);
     discardPending(peer, pending, movePriority); complete(peer, "pull", pending);
   }
   async function pull(peer: Peer, key: StoreKey, results: Outcome<ApplyReceipt>[], moveExchange?: MoveExchange, holder?: Pin) {
@@ -463,7 +449,10 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       }
       let value: JsonObject;
       try {
-        value = pending.exported ?? await remote(peer, "export", exportArgs(pending), pending.id, remaining, move);
+        value = pending.exported ?? await remote(peer, "export", { storeKey: key, after: pending.after,
+          targetBytes: pending.targetBytes, batchId: pending.id, ...(pending.relayRefs && { relayRefsV1: true }),
+          ...(pending.memoryReplayBefore !== undefined && { memoryReplayV1: pending.memoryReplayBefore }),
+          ...(pending.bulkBytes !== undefined && { bulkStoreV1: pending.bulkBytes }) }, pending.id, remaining, move);
       } catch (error) {
         if (!(pending.memoryReplayBefore !== undefined && !memoryReplayAvailable && error instanceof SyncFailure && error.code !== 3)) throw error;
         abandonBulk(peer, "pull", pending); continue;
@@ -559,7 +548,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       if (timing) timing.pulledChanges += header.count;
       results.push(outcome(0, "pulled", receiptId, receipt));
       // A receipt on this hub is the authorization to release the peer's export.
-      await remote(peer, "release-export", { exportId: pending.id, sha256: artifact.sha256 }, `release-${pending.id}`, remaining, move);
+      await releaseExport(peer, pending, artifact.sha256, remaining, move);
       releaseJournalArtifact(journal, pending.id);
       complete(peer, "pull", pending, bulk ? undefined : receipt);
       // A regular result means the snapshot fit below the bulk cutoff. Avoid

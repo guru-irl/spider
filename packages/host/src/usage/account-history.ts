@@ -12,6 +12,7 @@ type Reason = "origin" | "clock" | "barrier" | "cadence" | "period" | "login" | 
 export type Attribution = { kind: "inferred"; account: string; support: [string, string] }
   | { kind: "unknown"; reason: Reason };
 const unknown = (reason: Reason): Attribution => ({ kind: "unknown", reason });
+const maxSpan = 86_400_000;
 const valid = (n: number | null): n is number => n !== null && Number.isSafeInteger(n) && n >= 0;
 function periodStart(end: number): number {
   const date = new Date(end), year = date.getUTCFullYear(), month = date.getUTCMonth();
@@ -148,7 +149,8 @@ function localReader(db: Db, source: { collector: string; generation: string; ma
     const call: CallEvidence = { occurrence: row.occurrence, machine: source.collector,
       proof: row.proof === "unknown" ? "live" : row.proof, at, uncertaintyMs: widen(row.observed_at - at + 1, row.uncertainty_ms),
       directAccount: null, copied: false, aggregate: false };
-    if (!valid(call.uncertaintyMs)) return unknown("clock");
+    // An assignable interval is no wider than the invalidation search radius.
+    if (!valid(call.uncertaintyMs) || 2 * call.uncertaintyMs > maxSpan) return unknown("clock");
     const lo = at - call.uncertaintyMs, hi = at + call.uncertaintyMs;
     const polls = [...before.all(lo).reverse(), ...inside.all(lo, hi), ...after.all(hi)] as Poll[];
     const result = attribute(call, polls.map(p => observation(p, row, source.collector, domain)));
@@ -165,28 +167,29 @@ function localReader(db: Db, source: { collector: string; generation: string; ma
   };
 }
 
-// The frozen triggers cover two poll neighbors on each side. A long call
-// can overlap that range even when its transcript timestamp is outside it.
+// Frozen triggers hide nearby stale results immediately; expansion hides
+// distant overlapping calls on the next pass.
 // A fresh range has an empty cursor. '!' sorts before every occurrence hash
 // and marks an expanded range without skipping any call at its lower bound.
 const rangeStart = "!";
 function expandPollDirty(db: Db) {
   if (!db.prepare("SELECT 1 FROM history_dirty WHERE lo<hi AND after_id='' LIMIT 1").get()) return;
-  db.exec(`WITH fresh AS (SELECT lo,hi FROM history_dirty WHERE lo<hi AND after_id=''),
+  db.exec(`WITH fresh AS MATERIALIZED (SELECT lo,hi FROM history_dirty WHERE lo<hi AND after_id=''),
     spans AS (
-      SELECT o.at,coalesce(o.uncertainty_ms,0)+2 AS padding,
+      SELECT d.lo,d.hi,o.at,coalesce(o.uncertainty_ms,0)+2 AS padding,
         CASE WHEN o.proof='run-origin' THEN m.started_at ELSE o.request_started_at END AS earliest,
         CASE WHEN o.proof='run-origin' THEN o.observed_at ELSE w.observed_at END AS observed
-      FROM call_occurrences o
+      FROM fresh d CROSS JOIN call_occurrences o INDEXED BY history_order
       LEFT JOIN live_witnesses w ON o.proof<>'run-origin' AND w.entry_key=o.entry_key
       LEFT JOIN calls c ON o.proof='run-origin' AND c.id=o.call_id AND c.source_generation=o.source_generation
       LEFT JOIN runs_meta m ON m.id=c.run_id
       WHERE o.retained=1 AND NOT (o.copied OR o.aggregate)
+        AND o.at>=d.lo-${maxSpan} AND o.at<=d.hi+${maxSpan}
     )
     INSERT INTO history_dirty(lo,hi)
-    SELECT DISTINCT s.at,s.at FROM spans s JOIN fresh d
-      ON (s.at<d.lo AND s.observed+s.padding>=d.lo) OR (s.at>d.hi AND s.earliest-s.padding<=d.hi)
-    WHERE s.earliest IS NOT NULL AND s.observed IS NOT NULL
+    SELECT DISTINCT s.at,s.at FROM spans s
+    WHERE ((s.at<s.lo AND s.observed+s.padding>=s.lo) OR (s.at>s.hi AND s.earliest-s.padding<=s.hi))
+      AND s.earliest IS NOT NULL AND s.observed IS NOT NULL
     ON CONFLICT(lo) DO UPDATE SET after_id='';`);
   db.prepare("UPDATE history_dirty SET after_id=? WHERE lo<hi AND after_id=''").run(rangeStart);
 }

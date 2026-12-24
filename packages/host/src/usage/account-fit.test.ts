@@ -13,7 +13,7 @@ import { priceCall } from "./price.js";
 import { CounterPoller } from "./counter.js";
 import { createLiveEntryRecorder } from "./account-evidence.js";
 import { reconcileHistory } from "./account-history.js";
-import { resolveAccount, type ChargeKey } from "./account-scope.js";
+import type { ChargeKey, DashboardSources } from "./account-scope.js";
 import type { DashboardQueryContext, DashboardReader, Period } from "./dashboard-contract.js";
 import { openDashboardReader } from "./dashboard-reader.js";
 import { createDashboardFixture, dashboardBatch, dashboardCall, DASHBOARD_DAY as day } from "./__tests__/fixtures/dashboard-ledger.js";
@@ -63,23 +63,23 @@ beforeEach(() => {
 afterEach(() => { vi.useRealTimers(); reader?.close(); f?.close(); });
 
 // DashboardReader sanitizes thrown errors. Re-throw test assertions outside its boundary.
-function inspect(check: (ctx: DashboardQueryContext) => void, account?: string) {
-  const failure = reader.snapshot(ctx => {
-    try { check(ctx); } catch (error) { return error; }
-  }, account);
+function inspect(check: (ctx: DashboardQueryContext, all: DashboardSources) => void, account?: string) {
+  const failure = reader.snapshot(all => reader.snapshot(ctx => {
+    try { check(ctx, all.sources!); } catch (error) { return error; }
+  }, account));
   if (failure) throw failure;
 }
-function input(ctx: DashboardQueryContext, projected = false): DashboardFitInput {
-  const all = resolveAccount(ctx.db, Number(ctx.db.pragma("user_version")), ctx.revision, undefined, undefined, projected).sources;
+function input(all: DashboardSources, projected = false): DashboardFitInput {
   return { all, projected, complete: full };
 }
 function current(projected = false) {
-  return reader.snapshot(ctx => createDashboardFit(ctx, input(ctx, projected)).calibration.current("auto").factor, a.accountId);
+  return reader.snapshot(all => reader.snapshot(ctx => createDashboardFit(ctx, input(all.sources!, projected))
+    .calibration.current("auto").factor, a.accountId));
 }
 
 it("fits a scoped whole day, and corrects only the exact selected charge", () => {
-  inspect(ctx => {
-    const fit = createDashboardFit(ctx, input(ctx));
+  inspect((ctx, all) => {
+    const fit = createDashboardFit(ctx, input(all));
     expect(fit.calibration.current("auto").factor).toBe(1.2);
     expect(fit.intervals({ start, end })).toMatchObject([{ start, end, inferred: 500, direct: 0, difference: 100 }]);
     expect(fit.intervals({ start: start + 1, end })).toEqual([]);
@@ -88,14 +88,14 @@ it("fits a scoped whole day, and corrects only the exact selected charge", () =>
     expect(fit.chargeFactor(a, "first", ts + 1, 500, end)).toBeNull();
     expect(fit.chargeFactor(a, "first", ts, 499, end)).toBeNull();
     expect(fit.chargeFactor(b, "first", ts, 500, end)).toBeNull();
-    expect(createDashboardFit({ ...ctx, calibrationMode: "off" }, input(ctx)).chargeFactor(a, "first", ts, 500, end)).toBeNull();
+    expect(createDashboardFit({ ...ctx, calibrationMode: "off" }, input(all)).chargeFactor(a, "first", ts, 500, end)).toBeNull();
   }, a.accountId);
 });
 
 it("corrects each account and reset independently without a combined or unattributed fit", () => {
   now = next + day;
-  inspect(ctx => {
-    const fit = createDashboardFit(ctx, input(ctx));
+  inspect((ctx, all) => {
+    const fit = createDashboardFit(ctx, input(all));
     expect(fit.calibration.current("auto").factor).toBeNull();
     expect(fit.chargeFactor(a, "first", ts, 500, end)).toBe(1.2);
     expect(fit.chargeFactor(b, "other", ts + 2 * day, 500, end + 2 * day)).toBe(0.8);
@@ -103,14 +103,14 @@ it("corrects each account and reset independently without a combined or unattrib
     expect(fit.chargeFactor(a, "first", ts, 500, now)).toBeNull();
     expect(fit.intervals({ start, end })).toEqual([]);
   });
-  inspect(ctx => {
-    const service = createDashboardFit(ctx, input(ctx)).calibration;
+  inspect((ctx, all) => {
+    const service = createDashboardFit(ctx, input(all)).calibration;
     expect(service.atMany([end, end + 2 * day, now], "auto").map(r => r.factor)).toEqual([1.2, null, 0.6]);
     expect(service.windows({ start, end: now }, "auto").at(-1)?.calibration.factor).toBe(0.6);
     expect(service.history({ start, end: end + 1 }, { limit: 3 }, "auto").rows.at(-1)?.calibration.factor).toBe(1.2);
   }, a.accountId);
-  inspect(ctx => {
-    const fit = createDashboardFit(ctx, input(ctx));
+  inspect((ctx, all) => {
+    const fit = createDashboardFit(ctx, input(all));
     expect(fit.chargeFactor(a, "first", ts, 500, end)).toBeNull();
     expect(fit.intervals({ start, end })).toEqual([]);
   }, "unknown");
@@ -132,14 +132,14 @@ it("recomputes after a price or earlier reading changes in place, without crossi
 });
 
 it("withholds stale, incomplete, externally contaminated and unobserved evidence", () => {
-  inspect(ctx => {
+  inspect((ctx, all) => {
     for (const complete of [() => [], () => [{ start: start + 1, end }]]) {
-      const fit = createDashboardFit(ctx, { ...input(ctx), complete });
+      const fit = createDashboardFit(ctx, { ...input(all), complete });
       expect(fit.chargeFactor(a, "first", ts, 500, end)).toBeNull();
       expect(fit.intervals({ start, end })[0]?.withheld).toBe("coverage");
     }
     expect(createDashboardFit(ctx).calibration.current("auto").factor).toBeNull();
-    const contaminated = createDashboardFit(ctx, { ...input(ctx), external: () => [{ start: ts, end: ts + 1 }] });
+    const contaminated = createDashboardFit(ctx, { ...input(all), external: () => [{ start: ts, end: ts + 1 }] });
     expect(contaminated.chargeFactor(a, "first", ts, 500, end)).toBeNull();
   }, a.accountId);
   now = end + 4 * day;
@@ -229,8 +229,8 @@ function boundedPolls() {
 
 it("bounds an unstamped local turn from both polls and its follower witness", () => {
   boundedPolls();
-  inspect(ctx => {
-    const rows = databaseRows(ctx, input(ctx))({ start, end: now });
+  inspect((ctx, all) => {
+    const rows = databaseRows(ctx, input(all))({ start, end: now });
     expect([...rows.polls].sort((x, y) => x.at - y.at).map(p => p.uncertaintyMs)).toEqual([1261, 1511]);
     expect([...rows.calls]).toMatchObject([{ id: "first", kind: "inferred", uncertaintyMs: 1538 }]);
   }, a.accountId);
@@ -378,11 +378,11 @@ it("uses only the published projection's own IDs, witness and bounded pair", () 
   const projected = f.db.prepare("SELECT id,aic FROM usage_projected_calls WHERE ts=?").get(ts) as { id: string; aic: number };
   expect(projected.id).not.toBe("first");
   expect(projected.aic).toBe(500);
-  const factor = () => reader.snapshot(ctx => createDashboardFit(ctx, input(ctx, true))
-    .chargeFactor(a, projected.id, ts, 500, now), a.accountId);
+  const factor = () => reader.snapshot(all => reader.snapshot(ctx => createDashboardFit(ctx, input(all.sources!, true))
+    .chargeFactor(a, projected.id, ts, 500, now), a.accountId));
   expect(factor()).toBe(1.2);
-  inspect(ctx => {
-    const options = input(ctx, true), fit = createDashboardFit(ctx, options);
+  inspect((ctx, all) => {
+    const options = input(all, true), fit = createDashboardFit(ctx, options);
     const rows = databaseRows(ctx, options)({ start, end: now });
     expect([...rows.calls]).toMatchObject([{ id: projected.id, kind: "inferred", uncertaintyMs: 1538 }]);
     expect(fit.chargeFactor(a, "first", ts, 500, now)).toBeNull();
@@ -424,8 +424,8 @@ it("withholds contradictory reset evidence from two collectors for the same paye
 });
 
 it("does not project a fit past the pinned snapshot horizon", () => {
-  inspect(ctx => {
-    const service = createDashboardFit(ctx, input(ctx)).calibration;
+  inspect((ctx, all) => {
+    const service = createDashboardFit(ctx, input(all)).calibration;
     const windows = service.windows({ start: end, end: end + 100 }, "auto");
     expect(windows[0]?.calibration.factor).toBe(1.2);
     expect(windows.at(-1)?.calibration.factor).toBeNull();

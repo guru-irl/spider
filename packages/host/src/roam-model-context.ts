@@ -5,20 +5,24 @@ export function cleanMovedModelContext({ messages }: ContextWithSystemEvent, ctx
   const arrival = messages.findLastIndex(message =>
     message.role === "custom" && message.customType === ROAM_ARRIVAL_MESSAGE_TYPE);
   // Rewinding to before the arrival takes it out of the context, but the session still has it.
-  const last = ctx.sessionManager.getEntries().findLast(entry =>
-    entry.type === "custom_message" && entry.customType === ROAM_ARRIVAL_MESSAGE_TYPE);
-  if (arrival < 0 && !last) return undefined;
-  const cutoff = last ? Date.parse(last.timestamp) : 0;
+  const entries = ctx.sessionManager.getEntries();
+  const last = entries.findLastIndex(entry => entry.type === "custom_message" && entry.customType === ROAM_ARRIVAL_MESSAGE_TYPE);
+  if (arrival < 0 && last < 0) return undefined;
+  // The arrival is stamped when the move starts, so the messages stored before it decide what is old.
+  let cutoff = 0;
+  for (const entry of entries.slice(0, Math.max(last, 0))) if (entry.type === "message") cutoff = Math.max(cutoff, entry.message.timestamp);
 
   const calls = new Map<string, string>();
   let changed = false;
   const cleaned = messages.flatMap<typeof messages[number]>((message, index) => {
     if (message.role !== "assistant" && message.role !== "toolResult") return [message];
-    if (index >= arrival && message.timestamp >= cutoff) return [message];
     if (message.role === "toolResult") {
       const toolCallId = calls.get(message.toolCallId);
       return [toolCallId === undefined ? message : { ...message, toolCallId }];
     }
+    // Results belong to the assistant message before them.
+    calls.clear();
+    if (index >= arrival && message.timestamp > cutoff) return [message];
     if (message.content == null) return [message];
     // All three APIs replay item IDs and encrypted reasoning through Pi's shared converter.
     if (message.api !== "openai-responses" && message.api !== "azure-openai-responses" && message.api !== "openai-codex-responses") return [message];

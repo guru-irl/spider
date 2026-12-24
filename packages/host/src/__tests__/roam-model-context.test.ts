@@ -117,14 +117,38 @@ it("uses the last session arrival across rewound branches", async () => {
   const firstId = session.appendMessage(first);
   session.appendCustomMessageEntry(arrival.customType, "First move", true);
   session.branch(firstId);
-  const second = { ...reply(), content: [{ type: "text" as const, text: "Second", textSignature: "msg_second" }] };
+  const second = { ...reply(), timestamp: Date.now(), content: [{ type: "text" as const, text: "Second", textSignature: "msg_second" }] };
   const secondId = session.appendMessage(second);
   session.appendCustomMessageEntry(arrival.customType, "Second move", true);
   session.branch(secondId);
-  const latest = { ...reply(), timestamp: Date.now(), content: [{ type: "text" as const, text: "Latest", textSignature: "msg_latest" }] };
+  const latest = { ...reply(), timestamp: Date.now() + 1000, content: [{ type: "text" as const, text: "Latest", textSignature: "msg_latest" }] };
   session.appendMessage(latest);
   const output = await (await contextHook(session))(structuredClone(session.buildSessionContext().messages));
   expect(output).toEqual([{ ...first, content: cleanContent }, { ...second, content: [{ type: "text", text: "Second" }] }, latest]);
+});
+
+it("cleans a reply that finished after the move began", async () => {
+  const session = SessionManager.inMemory();
+  const late = { ...reply(), timestamp: Date.now() + 60_000 };
+  const lateId = session.appendMessage(late);
+  session.appendCustomMessageEntry(arrival.customType, arrival.content, true);
+  session.branch(lateId);
+  expect(await (await contextHook(session))(session.buildSessionContext().messages)).toEqual([{ ...late, content: cleanContent }]);
+});
+
+it("keeps a tool result with its call when their times straddle the arrival", async () => {
+  const session = SessionManager.inMemory();
+  const old = reply(), call = { ...reply(), timestamp: old.timestamp + 1 };
+  session.appendMessage(old);
+  session.appendMessage(result);
+  session.appendCustomMessageEntry(arrival.customType, arrival.content, true);
+  session.appendMessage(call);
+  const callResult = { ...result, timestamp: Date.now() + 60_000 };
+  session.appendMessage(callResult);
+  const output = await (await contextHook(session))(session.buildSessionContext().messages);
+  const calls = JSON.stringify(output).match(/"(?:id|toolCallId)":"call_read[^"]*"/g)!.map(text => text.split(":")[1]);
+  expect(calls.slice(0, 2)).toEqual(['"call_read"', '"call_read"']);
+  expect(new Set(calls.slice(2)).size).toBe(1);
 });
 
 it.each([null, undefined])("leaves assistant content %s intact while cleaning other replies", async content => {

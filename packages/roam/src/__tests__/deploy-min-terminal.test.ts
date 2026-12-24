@@ -139,8 +139,8 @@ it('continues after the lookup deadline even if Herdr never replies', async () =
   await started;
   expect(f.kill).not.toHaveBeenCalled();
   await vi.advanceTimersByTimeAsync(10_000);
-  expect(f.kill.mock.calls).toEqual([[pid, 'SIGTERM']]);
   await expect(stopped).resolves.toBeUndefined();
+  expect(f.kill.mock.calls).toEqual([[pid, 'SIGTERM']]);
   expect(warning.mock.calls.flat().join(' ')).toMatch(/saved.*resume manually/);
 });
 
@@ -211,9 +211,17 @@ it('names an unsaved conversation even if its terminal is unavailable', async ()
   expect(warning.mock.calls.flat().join(' ')).toMatch(/saved.*no saved conversation/i);
 });
 
-it('does not signal a Pi with a damaged saved conversation', async () => {
+it.each([true, false])('does not signal a Pi with a damaged saved conversation (terminal available=%s)', async available => {
   const f = await fixture();
   writeFileSync(f.file, 'not a session');
+  if (!available) {
+    let time = 0;
+    vi.spyOn(performance, 'now').mockImplementation(() => time);
+    vi.spyOn(timers, 'setTimeout').mockImplementation(async ms => { time += Number(ms); });
+    syncBuiltinESMExports();
+    f.terminal.mockRejectedValue(Error('unavailable'));
+    vi.spyOn(hc, 'invokeCli').mockResolvedValue({ terminals: [] });
+  }
   await expect(f.stop()).rejects.toThrow('Session has no valid persistent header');
   expect(f.kill).not.toHaveBeenCalled();
 });
@@ -499,6 +507,17 @@ it('checks other agents while one identity remains unreadable', async () => {
   expect([...checked].sort()).toEqual([secondPid, thirdPid]);
   expect(f.kill).not.toHaveBeenCalled();
   expect(time).toBeGreaterThanOrEqual(30_000);
+});
+
+it('records only the agents that got the signal when a later signal fails', async () => {
+  const f = await fixture({ second: true });
+  f.kill.mockImplementation(value => {
+    if (f.stopped.size) throw Object.assign(Error('signal failed'), { code: 'EPERM' });
+    f.stopped.add(value); return true;
+  });
+  await expect(f.stop()).rejects.toThrow('signal failed');
+  const reached = JSON.parse(readFileSync(join(f.root, 'signalled-agents.json'), 'utf8')) as { pid: number }[];
+  expect(reached.map(agent => agent.pid)).toEqual([...f.stopped]);
 });
 
 it('records signals if a later signal fails', async () => {

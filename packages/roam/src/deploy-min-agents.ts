@@ -421,6 +421,12 @@ export async function restartSaved(items: RestartItem[], ports: RestartPorts,
         }
         stable = undefined;
         if (owner.kind === 'free' && !owned && !attempt) {
+          if (!hasLane()) {
+            // The old process outlived this lane. Another launcher can act while a new one is awaited.
+            releaseLane = await takeLane();
+            const current = await ports.observe(item);
+            if (current.kind !== 'free') { next(); await ports.pause(250); continue; }
+          }
           if (options.requireServices && !await ports.servicesActive()) throw Error('Roaming service is not active');
           if (journal.claim(item.session, 1)) {
             attempt = { address: null, attempts: 1 };
@@ -671,13 +677,14 @@ export function agents(root: string, dir: string, alias: string, controller: str
           warnings.push(warning); console.warn(warning); continue;
         }
       }
-      if (!address || !file || !record || !raw) {
+      // A damaged or replaced conversation stops the deploy before any agent is stopped.
+      const header = file ? await readSessionHeader(file) : undefined;
+      if (header && p.sessionId && p.sessionId !== header.id) throw Error(`Session identity changed for Pi ${p.pid}`);
+      if (!address || !file || !header || !record || !raw) {
         const command = `${quote(process.env.SPIDER_ROAM_PI || join(dirname(process.execPath), 'pi'))} ${file ? `--session ${quote(file)}` : '--resume'}`;
         const warning = `${p.sessionName || p.sessionId || `PID ${p.pid}`}: pane unavailable; if not already running, resume manually with ${command}${file ? '' : ' and select the session'}`;
         warnings.push(warning); console.warn(warning); continue;
       }
-      const header = await readSessionHeader(file);
-      if (p.sessionId && p.sessionId !== header.id) throw Error(`Session identity changed for Pi ${p.pid}`);
       if (raw.pid !== p.pid) {
         // A shell's argv would reopen only the shell, not its interactive Pi.
         record.argv = [process.env.SPIDER_ROAM_PI || join(dirname(process.execPath), 'pi'), ...p.extensionArguments, '--session', file];
@@ -712,13 +719,20 @@ export function agents(root: string, dir: string, alias: string, controller: str
     const stopped = [];
     // Record the old identities before any signal, including a partial stop.
     const signalling = captures.filter(({ pid, birth }) => targets.some((p, index) => readings[index] && p.pid === pid && p.startIdentity === birth));
-    if (signalling.length) writeFileSync(join(dir, 'signalled-agents.json'), JSON.stringify(
-      signalling.map(({ session, pid, birth }) => ({ session, pid, birth }))), { mode: 0o600 });
+    const recordSignalled = (list: typeof signalling) => writeFileSync(join(dir, 'signalled-agents.json'), JSON.stringify(
+      list.map(({ session, pid, birth }) => ({ session, pid, birth }))), { mode: 0o600 });
+    if (signalling.length) recordSignalled(signalling);
     try {
       for (const [index, p] of targets.entries()) {
         if (!readings[index]) continue;
         try { process.kill(p.pid, 'SIGTERM'); }
-        catch (error) { if ((error as NodeJS.ErrnoException).code === 'ESRCH') continue; throw error; }
+        catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'ESRCH') continue;
+          // The rest keep running, so a recovery must not wait for them to end.
+          const reached = new Set(targets.slice(0, index).map(target => target.pid));
+          recordSignalled(signalling.filter(({ pid }) => reached.has(pid)));
+          throw error;
+        }
         if (p.kind === 'child') stopped.push({ pid: p.pid, session: p.sessionId, transcript: p.sessionFile });
       }
     } finally {

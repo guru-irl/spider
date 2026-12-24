@@ -151,7 +151,43 @@ it("isolates repeated, nested and changed account snapshots, including ambiguous
   expect(reader.snapshot(ids)).toEqual(expected.get(undefined));
 });
 
-it("cleans up scoped lists after errors and keeps detached sources readable", () => {
+it("matches the history view for retained, current and replayed assignments", () => {
+  const f = createDashboardFixture(false); close.push(f.close);
+  const base = DASHBOARD_NOW - 10_000;
+  const names = ["nonret", "oldgen", "replay", "unknown-kind", "empty", "null", "other"];
+  f.ledger.apply(dashboardBatch(names.map((name, i) => dashboardCall(name, { ts: base + i * 100 }))));
+  const columns = (f.db.prepare("PRAGMA table_info(call_occurrences)").all() as { name: string }[]).map(row => row.name);
+  const clone = (call: string, occurrence: string, overrides: Record<string, string>) => {
+    f.db.exec(`INSERT INTO call_occurrences (${columns.join(",")}) SELECT ${columns.map(name =>
+      name === "occurrence" ? `'${occurrence}'` : overrides[name] ?? name).join(",")}
+      FROM call_occurrences WHERE call_id='${call}' LIMIT 1`);
+  };
+  f.db.exec("UPDATE call_occurrences SET occurrence='replay-a' WHERE call_id='replay'");
+  clone("nonret", "nonret-copy", { retained: "0" });
+  clone("oldgen", "oldgen-copy", { source_generation: "source_generation+1" });
+  clone("replay", "replay-z", {});
+  f.db.exec(`DELETE FROM history_dirty;
+    INSERT INTO account_assignments(occurrence,at,revision,kind,account)
+      SELECT occurrence,at,1,CASE WHEN call_id='unknown-kind' THEN 'unknown' ELSE 'inferred' END,
+        CASE call_id WHEN 'empty' THEN '' WHEN 'null' THEN NULL WHEN 'other' THEN 'seat-b' ELSE 'seat-a' END
+      FROM call_occurrences;
+    INSERT INTO history_dirty(lo,hi,after_id) VALUES (${base + 200},${base + 200},'replay-m')`);
+  const reader = open(f.file), options = accounts(reader);
+  const a = options.find(row => row.label === "Office")!.id, b = options.find(row => row.label === "Home")!.id;
+  const history = reader.snapshot(ctx => ctx.db.prepare(`SELECT c.id,
+    CASE WHEN count(h.occurrence)=1 AND h.kind='inferred' THEN nullif(h.account,'') END AS payer
+    FROM calls c LEFT JOIN account_history h ON h.call_id=c.id GROUP BY c.id ORDER BY c.id`).all()) as { id: string; payer: string | null }[];
+  expect(history).toEqual([
+    { id: "empty", payer: null }, { id: "nonret", payer: "seat-a" }, { id: "null", payer: null },
+    { id: "oldgen", payer: "seat-a" }, { id: "other", payer: "seat-b" }, { id: "replay", payer: "seat-a" },
+    { id: "unknown-kind", payer: null },
+  ]);
+  for (const [account, payer] of [[a, "seat-a"], [b, "seat-b"], ["unknown", null]] as const) {
+    expect(reader.snapshot(ids, account)).toEqual(history.filter(row => row.payer === payer).map(row => row.id));
+  }
+});
+
+it("cleans up scoped lists after errors and rejects detached sources", () => {
   const { reader, a, b } = seed();
   const detached = reader.snapshot(ctx => {
     expect(ids(ctx)).toEqual(["one"]);
@@ -160,7 +196,7 @@ it("cleans up scoped lists after errors and keeps detached sources readable", ()
     return ctx;
   }, a);
   expect(reader.snapshot(ids, b)).toEqual(["original", "three", "two"]);
-  expect(ids(detached)).toEqual(["one"]);
+  expect(() => ids(detached)).toThrow("internal");
   expect(() => reader.snapshot(ctx => { ids(ctx); throw new Error("fixture failure"); }, a)).toThrow();
   const state = reader.snapshot(ctx => ({
     readonly: ctx.db.pragma("query_only"),
@@ -168,6 +204,23 @@ it("cleans up scoped lists after errors and keeps detached sources readable", ()
     ids: ids(ctx),
   }), b);
   expect(state).toEqual({ readonly: 1, tables: [], ids: ["original", "three", "two"] });
+});
+
+it("can retry a failed list fill within the same snapshot", () => {
+  const { reader, a } = seed();
+  reader.snapshot(ctx => {
+    const prepare = ctx.db.prepare.bind(ctx.db), failure = new Error("fixture fill failure");
+    let failed = false;
+    const spy = vi.spyOn(ctx.db, "prepare").mockImplementation(sql => {
+      if (!failed && /INSERT INTO temp\.usage_account_calls_/i.test(sql)) { failed = true; throw failure; }
+      return prepare(sql);
+    });
+    try {
+      expect(() => ids(ctx)).toThrow(failure);
+      expect(ctx.db.pragma("query_only")).toBe(1);
+      expect(ids(ctx)).toEqual(["one"]);
+    } finally { spy.mockRestore(); }
+  }, a);
 });
 
 it("never picks one account's balance or monthly budget to represent two accounts", () => {

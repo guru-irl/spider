@@ -7,7 +7,8 @@ import { countedUsageSql, selectedPredicate, selectionCtes } from "./schema.js";
 export type AccountScope = Readonly<{ kind: "all" } | { kind: "unknown" } | { kind: "account"; id: string }>;
 export type ChargeKey = Readonly<{ accountId: string; resetKey: string }>;
 /** SQL relations are FROM operands, not table names. Callers supply only static
- * SQL fragments and bind all query values as usual. No account bindings needed. */
+ * SQL fragments and bind all query values as usual. No account bindings needed.
+ * Build SQL before opening an iterator: getters and callPredicate may write TEMP. */
 export type DashboardSources = Readonly<{
   scope: AccountScope;
   multipleAccounts: boolean;
@@ -17,9 +18,10 @@ export type DashboardSources = Readonly<{
   calls: string;
   counters: string;
   attempts: string;
+  /** Metadata may include extra sessions or runs, especially for Unknown.
+   * Derive visibility from calls, not these relations. */
   sessions: string;
-  /** Only active runs have display metadata. The owner relation additionally
-   * carries parent links for runs without selected calls. */
+  /** The owner relation also carries parent links for runs without selected calls. */
   runs: string;
   ownerRuns: string;
   /** Use only on canonical candidates carrying the original call id and row number. */
@@ -44,7 +46,7 @@ function accountId(stream: Stream, login: string): string {
 /** The history view already rejects invalidated or superseded generations.
  * The global coverage graph must never be built from a payer's subset. */
 function makeSources(db: Db, version: number, scope: AccountScope, stream?: Stream, loginSql?: string, projected = false,
-  materialize?: (condition: string) => string | undefined): DashboardSources {
+  materialize?: (select: string) => string | undefined): DashboardSources {
   const stored = version >= 3, scoped = scope.kind !== "all";
   const history = projected ? "usage_projected_account_history" : "account_history";
   const noAssignments = !projected && (version < 8 || !db.prepare("SELECT 1 FROM account_assignments LIMIT 1").get());
@@ -63,13 +65,23 @@ function makeSources(db: Db, version: number, scope: AccountScope, stream?: Stre
     if (allCalls) return "1";
     if (emptyCalls || !stream) return "0";
     if (scope.kind === "account" && !loginSql) return "0";
+    if (projected) {
+      const payer = `(SELECT CASE WHEN count(*)=1 AND kind='inferred' THEN nullif(account,'') END
+        FROM ${history} WHERE call_id=${alias}.id)`;
+      return scope.kind === "unknown" ? `${payer} IS NULL` : `${payer}=${loginSql}`;
+    }
     // Row numbers keep the period and session indexes covering; call ids would read every row.
-    const paid = `SELECT call_id FROM ${history} GROUP BY call_id
-      HAVING count(*)=1 AND kind='inferred' AND ${scope.kind === "unknown" ? "account<>''" : `account=${loginSql}`}`;
     const listed = scope.kind === "unknown" ? "NOT IN" : "IN";
     const condition = scope.kind === "unknown" ? "a.account<>''" : `a.account=${loginSql}`;
-    const rows = projected ? paid : materialize?.(condition) ?? `SELECT rowid FROM calls WHERE id IN (${paid})`;
-    return `${alias}.${projected ? "id" : "rowid"} ${listed} (${rows})`;
+    // account_history's validity rules, grouped by the already joined call rowid.
+    const rows = materialize?.(`SELECT c.rowid FROM account_assignments a
+      CROSS JOIN call_occurrences o ON o.occurrence=a.occurrence AND o.retained=1
+      CROSS JOIN calls c ON c.id=o.call_id AND c.source_generation=o.source_generation
+      WHERE NOT EXISTS (SELECT 1 FROM history_dirty d WHERE d.lo<=a.at AND d.hi>=a.at
+        AND (d.lo<a.at OR d.after_id<a.occurrence))
+      GROUP BY c.rowid HAVING count(*)=1 AND a.kind='inferred' AND ${condition}`);
+    if (!rows) throw new DashboardQueryError("internal");
+    return `${alias}.rowid ${listed} (${rows})`;
   };
   const calls = () => projected ? `(SELECT c.* FROM usage_projected_calls c WHERE ${callPredicate("c")})`
     : `(WITH RECURSIVE ${selectionCtes} SELECT c.* FROM calls c
@@ -254,7 +266,7 @@ type AccountSnapshot = Required<Pick<DashboardQueryContext, "scope" | "sources" 
 
 /** Called after the reader has pinned the SQLite snapshot with a revision read. */
 export function resolveAccount(db: Db, version: number, revision: string, account?: string, aliases?: ReadonlyMap<string, string>, projected = false,
-  localLogin?: () => string | undefined, materialize?: (condition: string) => string | undefined): AccountSnapshot {
+  localLogin?: () => string | undefined, materialize?: (select: string) => string | undefined): AccountSnapshot {
   const stream = version >= 8 ? db.prepare("SELECT collector,generation,history_revision FROM usage_source WHERE id=1").get() as Stream | undefined : undefined;
   if (version >= 8 && !stream) throw new DashboardQueryError("ledger-unavailable");
   let entries: ReturnType<typeof directory> | undefined;

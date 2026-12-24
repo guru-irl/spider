@@ -93,20 +93,19 @@ export function openDashboardReader(file: string, options: ReaderOptions): Dashb
         try { write(); } finally { db.pragma("query_only=ON"); }
       };
       return {
-        materialize(condition: string): string | undefined {
+        materialize(select: string): string | undefined {
           if (!active) return;
           if (!built) writeTemp(() => {
             db.raw.exec(`CREATE TEMP TABLE ${table}(id INTEGER PRIMARY KEY)`);
             created = true;
-            // account_history's validity rules, grouped by the already joined
-            // call rowid to avoid looking up each call a second time.
-            db.prepare(`INSERT INTO temp.${table} SELECT c.rowid FROM account_assignments a
-              CROSS JOIN call_occurrences o ON o.occurrence=a.occurrence AND o.retained=1
-              CROSS JOIN calls c ON c.id=o.call_id AND c.source_generation=o.source_generation
-              WHERE NOT EXISTS (SELECT 1 FROM history_dirty d WHERE d.lo<=a.at AND d.hi>=a.at
-                AND (d.lo<a.at OR d.after_id<a.occurrence))
-              GROUP BY c.rowid HAVING count(*)=1 AND a.kind='inferred' AND ${condition}`).run();
-            built = true;
+            try {
+              db.prepare(`INSERT INTO temp.${table} ${select}`).run();
+              built = true;
+            } catch (error) {
+              db.raw.exec(`DROP TABLE temp.${table}`);
+              created = false;
+              throw error;
+            }
           });
           return `SELECT id FROM temp.${table}`;
         },

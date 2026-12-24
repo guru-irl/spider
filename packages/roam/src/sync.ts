@@ -438,12 +438,14 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       const pending = attempt(peer, "pull", key, cursor, holder ? info.through as number : exchange?.cut.through,
         { ...(acceptRelayRefs && { relayRefs: "requested" }), ...(memoryReplayBefore !== undefined && { memoryReplayBefore }), ...(offer !== undefined && { bulkBytes: offer }) });
       if (!pending) break;
-      if (pending.abandonBulk) {
-        await supersededPull(peer, pending, pending.exported, movePriority, remaining, move);
+      if (pending.abandonBulk && !pending.exported) {
+        if (journal.read(`accept-${pending.id}`).some(row => row.action === "done"))
+          throw new SyncFailure(1, "Committed journal has no matching local receipt");
+        await supersededPull(peer, pending, null, movePriority, remaining, move);
         offer = undefined;
         continue;
       }
-      if (lostBulkOffer(pending, availableBulk) && (cursor === pending.after || !pending.exported)) {
+      if (!pending.abandonBulk && lostBulkOffer(pending, availableBulk) && (cursor === pending.after || !pending.exported)) {
         abandonBulk(peer, "pull", pending); continue;
       }
       let value: JsonObject;
@@ -460,23 +462,33 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       assertBatchHeader(header);
       if (header.storeKey !== key || header.senderMachine !== peer.machineId || header.senderStream !== info.stream || header.after !== pending.after || header.batchId !== pending.id) throw new SyncFailure(1, "Conflicting export header");
       checkpoint(peer, "pull", pending, current => { current.exported ??= value; });
+      const candidate = { header, file: "", sha256: object(value.artifact) ? value.artifact.sha256 as string : "", byteLength: object(value.artifact) ? value.artifact.byteLength as number : 0 };
+      const currentReceipt = () => (stores as Partial<StoreAdapter>).receipt?.(key, candidate) ?? null;
+      const committed = currentReceipt();
+      if (committed && !receiptMatches({ ...committed }, header, candidate.sha256)) throw new SyncFailure(1, "Conflicting local receipt");
+      if (!committed && journal.read(`accept-${pending.id}`).some(row => row.action === "done"))
+        throw new SyncFailure(1, "Committed journal has no matching local receipt");
+      const localCursor = stores.cursor(key, peer.machineId, header.senderStream);
+      if (!committed && localCursor < pending.after) {
+        // A newly mapped store can have an earlier cursor; discard this attempt and export from that cursor.
+        await supersededPull(peer, pending, value, movePriority, remaining, move); continue;
+      }
+      if (!committed && localCursor > pending.after) throw new SyncFailure(1, "Advanced pull cursor has no matching receipt");
+      if (pending.abandonBulk && !committed) {
+        await supersededPull(peer, pending, value, movePriority, remaining, move); offer = undefined; continue;
+      }
       let bulk: BulkEncoding | undefined;
       if ("bulk" in value) {
         try { bulk = parseBulkEncoding(value.bulk, pending.bulkBytes ?? 0); }
         catch (error) {
-          if (pending.bulkBytes === undefined) throw error;
+          if (committed || pending.bulkBytes === undefined) throw error;
           abandonBulk(peer, "pull", pending); continue;
         }
       }
-      if (pending.relayRefs === "missing-proof") {
+      if (pending.relayRefs === "missing-proof" && !committed) {
         acceptRelayRefs = false;
         await supersededPull(peer, pending, value, movePriority, remaining, move);
         continue;
-      }
-      const candidate = { header, file: "", sha256: object(value.artifact) ? value.artifact.sha256 as string : "", byteLength: object(value.artifact) ? value.artifact.byteLength as number : 0 };
-      const currentReceipt = () => (stores as Partial<StoreAdapter>).receipt?.(key, candidate) ?? null;
-      if (stores.cursor(key, peer.machineId, header.senderStream) !== pending.after && !currentReceipt()) {
-        await supersededPull(peer, pending, value, movePriority, remaining, move); continue;
       }
       if (header.count === 0) {
         if (value.artifact !== null || bulk) throw new SyncFailure(1, "Invalid empty export");
@@ -485,8 +497,8 @@ export function createSync(ports: SyncPorts): SyncAdapter {
           throw new SyncFailure(3, "Move source has not reached the saved cut");
         break;
       }
-      let artifact: Awaited<ReturnType<typeof manifest>>;
-      try { artifact = await manifest(peer, value, pending, bulk, remaining, move); }
+      let artifact: Awaited<ReturnType<typeof manifest>> | typeof candidate;
+      try { artifact = committed ? candidate : await manifest(peer, value, pending, bulk, remaining, move); }
       catch (error) {
         if (!(error instanceof InvalidBulkPayload) && !(bulk && bulkRejected(error))) throw error;
         abandonBulk(peer, "pull", pending); continue;
@@ -496,12 +508,19 @@ export function createSync(ports: SyncPorts): SyncAdapter {
         args: { header: { ...header }, sha256: artifact.sha256, ...(bulk && { bulk: { ...bulk } }) } };
       const saved = journal.begin(operation);
       let receipt: ApplyReceipt;
-      if (saved.kind === "done" && object(saved.result?.value) && receiptMatches(saved.result.value, header, artifact.sha256)) receipt = saved.result.value as unknown as ApplyReceipt;
+      if (committed) {
+        if (saved.kind === "done" && (!object(saved.result?.value) || !receiptMatches(saved.result.value, header, artifact.sha256)))
+          throw new SyncFailure(1, "Conflicting committed journal result");
+        receipt = committed;
+        if (saved.kind !== "done") record(receiptId, "done", { value: { ...receipt } });
+      } else if (saved.kind === "done") throw new SyncFailure(1, "Committed journal has no matching local receipt");
       else {
+        const exportManifest = artifact;
+        if (!("chunks" in exportManifest)) throw new SyncFailure(1, "Export manifest is unavailable");
         let file = journal.read(receiptId).find(row => row.action === "staged")?.result.file;
         if (typeof file !== "string") {
           const limits = remaining ? { ...config.limits, transferMs: Math.min(config.limits.transferMs, remaining()) } : config.limits;
-          const transfer = (budget: Limits) => pullArtifact(peer, artifact,
+          const transfer = (budget: Limits) => pullArtifact(peer, exportManifest,
             { transport, journal, limits: budget, root: syncRoot(), operationId: `pull-${pending.id}`, movePriority });
           const pulled = await timePhase("transport", () => movePriority ? retryMoveArtifact(transfer, limits, clock) : transfer(limits));
           if (bulk && pulled.reason === "Committed artifact is unavailable; reconcile its receipt" && !currentReceipt()) {
@@ -527,8 +546,10 @@ export function createSync(ports: SyncPorts): SyncAdapter {
             checkpoint(peer, "pull", pending, current => { current.relayRefs = "missing-proof"; });
             continue;
           }
-          if (!(error instanceof CursorMismatchError) || stores.cursor(key, peer.machineId, header.senderStream) === pending.after || currentReceipt()) throw error;
-          await supersededPull(peer, pending, value, movePriority, remaining, move); continue;
+          if (error instanceof CursorMismatchError && stores.cursor(key, peer.machineId, header.senderStream) < pending.after && !currentReceipt()) {
+            await supersededPull(peer, pending, value, movePriority, remaining, move); continue;
+          }
+          throw error;
         }
         if (!receiptMatches({ ...receipt }, header, artifact.sha256)) throw new SyncFailure(1, "Invalid committed local receipt");
         record(receiptId, "done", { value: { ...receipt } });

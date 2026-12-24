@@ -579,6 +579,11 @@ export function agents(root: string, dir: string, alias: string, controller: str
       return [{ session: 'router-timers', reason: `could not confirm timers active (${units.join(', ')}): ${reason}` }];
     }
   }
+  const terminalAddresses = async () => {
+    const result = await invokeCli(binary, ['ls', '--json'], env) as { terminals?: { address?: unknown }[] };
+    if (!Array.isArray(result.terminals)) throw Error('Cannot list running Pi terminals');
+    return result.terminals.flatMap(row => typeof row.address === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(row.address) ? [row.address] : []);
+  };
   const timerFile = join(dir, 'timer-failures.json');
   const reportTimers = (failures: RestartFailure[]) => writeFileSync(timerFile, JSON.stringify(failures), { mode: 0o600 });
   async function services(committed = false) {
@@ -608,7 +613,8 @@ export function agents(root: string, dir: string, alias: string, controller: str
     const discovered = (await presence.list()).filter(p => p.kind === 'top-level' && alive(p) !== false);
     const core = await observeCoreIdentity(binary, env);
     const live: PresenceRecord[] = [], gone: PresenceRecord[] = [];
-    const saved: Agent[] = [], captures: { agent: Agent; session: string; pid: number; birth: string }[] = [];
+    const saved: Agent[] = [], captures: { agent: Agent; session: string; pid: number; birth: string }[] = [], warnings: string[] = [];
+    const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
     for (const p of discovered) {
       let state = await probeLocalProcess(p.pid);
       for (let attempt = 1; state.kind === 'unknown' && attempt < 3; attempt++) {
@@ -618,12 +624,26 @@ export function agents(root: string, dir: string, alias: string, controller: str
       if (state.kind === 'absent' || state.kind === 'live' && state.startIdentity !== p.startIdentity) { gone.push(p); continue; }
       if (state.kind !== 'live' || !state.pi) throw Error(`Cannot identify Pi ${p.sessionId ?? p.pid} (PID ${p.pid})`);
       live.push(p);
-      const address = p.hcAddress, file = p.sessionFile;
-      if (!address || !file) throw Error(`Cannot resume Pi ${p.pid}`);
+      const file = p.sessionFile;
+      let address = p.hcAddress, raw: ({ pid: number } & Record<string, unknown>) | undefined, record: TerminalDefinition | undefined;
+      const readTerminal = async (target: string) => {
+        const value = await getTerminalRecord(binary, env, core.coreId, target) as { pid: number } & Record<string, unknown>;
+        return { raw: value, record: definition(value) };
+      };
+      if (address) try { ({ raw, record } = await readTerminal(address)); } catch { /* Look for the current pane. */ }
+      if (!record && file) try {
+        address = await findRunningTerminal(p.pid, terminalAddresses, async target => {
+          const value = await readTerminal(target); return { state: 'live', pid: value.raw.pid };
+        }) as PresenceRecord['hcAddress'];
+        if (address) ({ raw, record } = await readTerminal(address));
+      } catch { /* A missing pane is not a deploy gate. */ }
+      if (!address || !file || !record || !raw) {
+        const command = `${quote(process.env.SPIDER_ROAM_PI || join(dirname(process.execPath), 'pi'))} ${file ? `--session ${quote(file)}` : '--resume'}`;
+        const warning = `${p.sessionName || p.sessionId || `PID ${p.pid}`}: pane unavailable; if not already running, resume manually with ${command}${file ? '' : ' and select the session'}`;
+        warnings.push(warning); console.warn(warning); continue;
+      }
       const header = await readSessionHeader(file);
       if (p.sessionId && p.sessionId !== header.id) throw Error(`Session identity changed for Pi ${p.pid}`);
-      const raw = await getTerminalRecord(binary, env, core.coreId, address) as { pid: number };
-      const record = definition(raw);
       if (raw.pid !== p.pid) {
         // A shell's argv would reopen only the shell, not its interactive Pi.
         record.argv = [process.env.SPIDER_ROAM_PI || join(dirname(process.execPath), 'pi'), ...p.extensionArguments, '--session', file];
@@ -635,6 +655,7 @@ export function agents(root: string, dir: string, alias: string, controller: str
       saved.push({ address, file, record, session: header.id, name: (raw as { name?: unknown }).name === 'steamer' ? 'steamer' : undefined });
       captures.push({ agent: saved[saved.length - 1], session: header.id, pid: p.pid, birth: p.startIdentity });
     }
+    if (!again) writeFileSync(join(dir, 'stop-warnings.json'), JSON.stringify(warnings), { mode: 0o600 });
     if (!again) writeFileSync(join(dir, 'exited-agents.json'), JSON.stringify(gone.map(p => p.sessionId ?? `PID ${p.pid}`)), { mode: 0o600 });
     if (!again && !existsSync(roster)) writeFileSync(roster, JSON.stringify(await captureRegistrations(captures)), { mode: 0o600 });
     for (const a of saved) if (a.record.keep) await terminalKeep(core.socket, core.coreId, a.address, false);
@@ -678,6 +699,7 @@ export function agents(root: string, dir: string, alias: string, controller: str
     let client: ReturnType<typeof createHcClient> | undefined;
     let selected: Agent[] = [], items: RestartItem[] = [];
     try {
+      if (!last && existsSync(join(dir, 'stop-warnings.json'))) for (const warning of JSON.parse(readFileSync(join(dir, 'stop-warnings.json'), 'utf8')) as string[]) note(warning);
       const exited = join(dir, 'exited-agents.json');
       if (!last && existsSync(exited)) for (const session of JSON.parse(readFileSync(exited, 'utf8')) as string[])
         note(`${session}: exited before the deploy stopped it; not restarted`);
@@ -706,11 +728,7 @@ export function agents(root: string, dir: string, alias: string, controller: str
               try { const found = await record(owner.address); if (found.state === 'live' && found.pid === owner.pid) return owner.address; }
               catch { /* Fall back to the current terminal list. */ }
             }
-            return findRunningTerminal(owner.pid, async () => {
-              const result = await invokeCli(binary, ['ls', '--json'], env) as { terminals?: { address?: unknown }[] };
-              if (!Array.isArray(result.terminals)) throw Error('Cannot list running Pi terminals');
-              return result.terminals.flatMap(row => typeof row.address === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(row.address) ? [row.address] : []);
-            }, record);
+            return findRunningTerminal(owner.pid, terminalAddresses, record);
           }, record,
           async keep(address, value) { await terminalKeep(core.socket, core.coreId, address, value); },
           async labels(address, values) { await currentClient.setLabels(address as TerminalAddress, values); }, log: note,

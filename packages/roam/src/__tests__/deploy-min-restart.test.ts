@@ -356,6 +356,40 @@ it('stops agents even when the router idle probe reports busy', async () => {
   await expect(agents(root, dir, 'fixture.invalid', '', 'fixture.invalid').stop()).resolves.toBeUndefined();
 });
 
+it.each(['address', 'record', 'unavailable', 'file'] as const)('handles a missing %s while stopping a session', async missing => {
+  const root = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, 'missing-pane-'));
+  onTestFinished(() => { vi.restoreAllMocks(); rmSync(root, { recursive: true, force: true }); });
+  const file = join(root, 'session with spaces.jsonl'), pid = 987651;
+  writeFileSync(file, JSON.stringify({ type: 'session', id: 'saved', cwd: '/work', version: 3 }) + '\n');
+  await createProcessPresence(join(root, 'herdr')).record({ sessionId: 'saved' as PresenceRecord['sessionId'],
+    sessionFile: missing === 'file' ? null : file, pid, startIdentity: 'birth', kind: 'top-level', sessionName: 'named session',
+    hcAddress: missing === 'address' || missing === 'unavailable' ? null : 'old' as PresenceRecord['hcAddress'] });
+  let stopped = false;
+  vi.spyOn(handoff, 'processStartIdentity').mockImplementation(() => stopped ? null : 'birth');
+  vi.spyOn(local, 'probeLocalProcess').mockResolvedValue({ kind: 'live', pi: true, startIdentity: 'birth' });
+  vi.spyOn(hc, 'observeCoreIdentity').mockResolvedValue({ coreId: 'fixture', socket: 'fixture', sessionNamespace: 'fixture' } as Awaited<ReturnType<typeof hc.observeCoreIdentity>>);
+  vi.spyOn(hc, 'invokeCli').mockResolvedValue({ terminals: missing === 'unavailable' ? [] : [{ address: 'found' }] } as never);
+  vi.spyOn(hc, 'getTerminalRecord').mockImplementation(async (_binary, _env, _core, address) => {
+    if (missing === 'record' && address === 'old') throw Error('missing');
+    return { pid, state: 'live', keep: false, argv: ['pi'], cwd: '/work', labels: {}, restart_env: {} };
+  });
+  vi.spyOn(IntercomClient.prototype, 'connect').mockResolvedValue();
+  vi.spyOn(IntercomClient.prototype, 'disconnect').mockResolvedValue();
+  vi.spyOn(IntercomClient.prototype, 'listSessions').mockResolvedValue([]);
+  vi.spyOn(process, 'kill').mockImplementation(() => { stopped = true; return true; });
+  await expect(agents(root, root, 'fixture.invalid', '', 'fixture.invalid').stop()).resolves.toBeUndefined();
+  expect(stopped).toBe(true);
+  const saved = JSON.parse(readFileSync(join(root, 'agents.json'), 'utf8'));
+  if (missing === 'address' || missing === 'record') expect(saved).toMatchObject([{ session: 'saved', address: 'found' }]);
+  else {
+    expect(saved).toEqual([]);
+    const warnings = readFileSync(join(root, 'stop-warnings.json'), 'utf8');
+    expect(warnings).toContain('named session');
+    expect(warnings).toContain(missing === 'file' ? '--resume' : `--session '${file}'`);
+    expect(warnings).toMatch(/already running/i);
+  }
+});
+
 it('writes the pre-stop broker registration before signalling a saved session', async () => {
   const root = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, 'capture-'));
   onTestFinished(() => { vi.restoreAllMocks(); rmSync(root, { recursive: true, force: true }); });

@@ -63,6 +63,16 @@ function fsSpy(name: 'existsSync' | 'statSync' | 'statfsSync' | 'copyFileSync', 
   onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
   return spy;
 }
+function cloneHook(from: string, afterCopy: (to: string) => void) {
+  const original = nodeChild.spawnSync;
+  const spy = vi.spyOn(nodeChild, 'spawnSync').mockImplementation(((command: string, args: string[], options: object) => {
+    const result = Reflect.apply(original, nodeChild, [command, args, options]);
+    if (command === '/bin/cp' && args[1] === from) afterCopy(args[2]);
+    return result;
+  }) as unknown as typeof original);
+  syncBuiltinESMExports();
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
+}
 async function dashboard(root: string, stubborn = false) {
   const signalFile = join(root, 'signal');
   const code = `const fs=require('node:fs'); process.on('SIGTERM',()=>{ fs.appendFileSync(${JSON.stringify(signalFile)},'x'); ${stubborn ? '' : 'process.exit(0)'} }); process.stdout.write('ready'); setInterval(()=>{},1000);`;
@@ -173,6 +183,20 @@ it('clones usage backups on macOS and copies normally elsewhere', () => {
   else expect(calls).toEqual([]);
 });
 
+it('clones the backup when restoring usage on macOS', () => {
+  const f = fixture(); moduleFor(f.pkg, upgrade); operation('convertUsage', f.site);
+  const original = nodeChild.spawnSync, calls: string[][] = [];
+  const spy = vi.spyOn(nodeChild, 'spawnSync').mockImplementation(((command: string, args: string[], options: object) => {
+    if (command === '/bin/cp') calls.push(args);
+    return Reflect.apply(original, nodeChild, [command, args, options]);
+  }) as unknown as typeof original);
+  syncBuiltinESMExports(); onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
+  operation('restoreUsage', f.site);
+  expect(contents(f.file).version).toBe(7);
+  if (process.platform === 'darwin') expect(calls.some(args => args[0] === '-c' && args[1] === f.backup)).toBe(true);
+  else expect(calls).toEqual([]);
+});
+
 it('does not publish a backup if a reader arrives during the copy', () => {
   const f = fixture(); moduleFor(f.pkg, upgrade);
   const originalChild = nodeChild.spawnSync, originalCopy = nodeFs.copyFileSync;
@@ -228,7 +252,7 @@ it.each([
   expect(contents(f.file)).toEqual({ version: 10, rows: oldRows });
   expect(contents(f.backup).version).toBe(7);
   expect(warning(f.dir)).toContain(reason); expect(warning(f.dir)).toContain('site-a');
-  expect(warning(f.dir)).toContain('usage-upgrade.mjs');
+  expect(warning(f.dir)).toContain('installed release');
 });
 
 it('kills a timed-out converter with SIGKILL and does not restore', () => {
@@ -252,7 +276,7 @@ it('warns on a held rollback, retains the backup, and can retry', () => {
   try { expect(() => operation('restoreUsage', f.site)).not.toThrow(); expect(reader.pragma('user_version')).toBe(10); }
   finally { reader.close(); }
   expect(warning(f.dir)).toContain(String(process.pid)); expect(warning(f.dir)).toContain(f.backup);
-  expect(warning(f.dir)).toContain('ls -l');
+  expect(warning(f.dir)).toContain('sidecars');
   operation('restoreUsage', f.site);
   expect(contents(f.file)).toEqual({ version: 7, rows: oldRows });
 });
@@ -261,6 +285,7 @@ it('keeps the newer file if a process opens it while the backup is copied back',
   const f = fixture(); moduleFor(f.pkg, upgrade); operation('convertUsage', f.site);
   const original = nodeFs.copyFileSync;
   let reader: ReturnType<typeof openDbReadOnly>;
+  cloneHook(f.backup, () => { reader = openDbReadOnly(f.file); });
   fsSpy('copyFileSync', ((from, to, flags) => {
     const result = original(from, to, flags);
     if (String(from) === f.backup) reader = openDbReadOnly(f.file);
@@ -276,6 +301,7 @@ it('keeps the newer file if a process opens it while the backup is copied back',
 it('does not lose the live file if rollback runs out of space', () => {
   const f = fixture(); moduleFor(f.pkg, upgrade); operation('convertUsage', f.site);
   const original = nodeFs.copyFileSync;
+  cloneHook(f.backup, to => { rmSync(to, { force: true }); throw Object.assign(Error('disk full'), { code: 'ENOSPC' }); });
   fsSpy('copyFileSync', ((from, to, flags) => {
     if (String(from) === f.backup) { original(from, to, flags); rmSync(to, { force: true }); throw Object.assign(Error('disk full'), { code: 'ENOSPC' }); }
     return original(from, to, flags);
@@ -344,6 +370,33 @@ it('warns rather than killing a dashboard that does not exit', async () => {
   expect(server.child.signalCode).toBeNull(); expect(warning(f.dir)).toMatch(/dashboard/i);
 });
 
+it('reports a detached usage upgrade on the convert reply only', () => {
+  const f = fixture(), module = join(f.pkg, 'step.mjs'); moduleFor(f.pkg, upgrade);
+  operation('convertUsage', f.site);
+  writeFileSync(module, 'export async function runDeploySite() {}');
+  const reply = (step: string) => spawnSync(process.execPath, ['--input-type=module', '-e', siteModule.stepScript,
+    module, JSON.stringify(f.site), step, 'fixture'], { encoding: 'utf8' });
+  expect(reply('convert').stdout).toContain('site-a: usage upgraded');
+  expect(reply('restart').stdout).not.toContain('usage upgraded');
+});
+
+it('gives release-neutral guidance for a newer usage file', () => {
+  const f = fixture(), db = openDb(f.file);
+  try { db.pragma('user_version=999'); } finally { db.close(); }
+  operation('convertUsage', f.site);
+  expect(warning(f.dir)).toContain('installed release');
+  expect(warning(f.dir)).not.toContain('usage-upgrade.mjs');
+});
+
+it('explains how to recover a usage backup after a failed restore', () => {
+  const f = fixture(); moduleFor(f.pkg, upgrade); operation('convertUsage', f.site);
+  const reader = openDbReadOnly(f.file)!;
+  try { operation('restoreUsage', f.site); } finally { reader.close(); }
+  expect(warning(f.dir)).toContain('sidecars');
+  expect(warning(f.dir)).toContain('stop Spider');
+  expect(warning(f.dir)).toContain(f.backup);
+});
+
 it('returns detached site warnings with the completed step reply', () => {
   const f = fixture(), module = join(f.pkg, 'step.mjs');
   writeFileSync(module, `import {writeFileSync} from 'node:fs'; import {join} from 'node:path'; export async function runDeploySite(site) { writeFileSync(join(site.dir,'usage-warnings.json'),JSON.stringify(['site-a: usage check failed'])); }`);
@@ -394,10 +447,13 @@ async function deployFixture() {
 it.each(['disk full', 'read only'])('continues fleet recovery after a usage restore is %s', async mode => {
   const f = await deployFixture(); moduleFor(f.pkg, upgrade);
   const original = nodeFs.copyFileSync;
-  if (mode === 'disk full') fsSpy('copyFileSync', ((from, to, flags) => {
-    if (String(from) === f.backup) throw Object.assign(Error('disk full'), { code: 'ENOSPC' });
-    return original(from, to, flags);
-  }) as typeof original);
+  if (mode === 'disk full') {
+    cloneHook(f.backup, () => { throw Object.assign(Error('disk full'), { code: 'ENOSPC' }); });
+    fsSpy('copyFileSync', ((from, to, flags) => {
+      if (String(from) === f.backup) throw Object.assign(Error('disk full'), { code: 'ENOSPC' });
+      return original(from, to, flags);
+    }) as typeof original);
+  }
   onTestFinished(() => { if (existsSync(f.file)) chmodSync(f.file, 0o600); });
   const steps: string[] = [];
   await expect(deployFleet([f.site], false, async (site, step) => {
@@ -406,7 +462,7 @@ it.each(['disk full', 'read only'])('continues fleet recovery after a usage rest
     if (step === 'repos') { if (mode === 'read only') chmodSync(f.file, 0o444); throw Error('repository failed'); }
     if (step === 'restore') await siteModule.runDeploySite(site, step);
   })).rejects.toThrow('repository failed');
-  expect(steps).toEqual(['stop', 'sync', 'quiet', 'backup', 'install', 'collect', 'convert', 'repos', 'restore', 'revert', 'services', 'restart', 'controller']);
+  expect(steps).toEqual(['warm-sync', 'stop', 'sync', 'quiet', 'backup', 'install', 'collect', 'convert', 'repos', 'restore', 'revert', 'services', 'restart', 'controller']);
   expect(contents(f.file).version).toBe(10); expect(contents(f.backup).version).toBe(7);
   expect(warning(f.site.dir)).toContain(f.backup);
 });

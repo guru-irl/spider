@@ -82,6 +82,39 @@ export function openDashboardReader(file: string, options: ReaderOptions): Dashb
     const calibration = createCalibrationService(db, { revision });
     const budgetOwner = createTerminalObserver();
     const rates = options.rates ?? COPILOT_RATE_VERSIONS;
+    let nextList = 0;
+    const snapshotList = () => {
+      const table = `usage_account_calls_${++nextList}`;
+      let active = true, created = false, built = false;
+      // query_only also protects TEMP. The main database is opened read-only;
+      // enable TEMP writes only for these synchronous internal statements.
+      const writeTemp = (write: () => void) => {
+        db.pragma("query_only=OFF");
+        try { write(); } finally { db.pragma("query_only=ON"); }
+      };
+      return {
+        materialize(select: string): string | undefined {
+          if (!active) return;
+          if (!built) writeTemp(() => {
+            db.raw.exec(`CREATE TEMP TABLE ${table}(id INTEGER PRIMARY KEY)`);
+            created = true;
+            try {
+              db.prepare(`INSERT INTO temp.${table} ${select}`).run();
+              built = true;
+            } catch (error) {
+              db.raw.exec(`DROP TABLE temp.${table}`);
+              created = false;
+              throw error;
+            }
+          });
+          return `SELECT id FROM temp.${table}`;
+        },
+        close() {
+          active = false;
+          if (created) writeTemp(() => db.raw.exec(`DROP TABLE temp.${table}`));
+        },
+      };
+    };
     const readStatus = (now: number, sources: DashboardSources): DashboardStatus => {
       const metadata = db.prepare("SELECT key,value FROM ledger_metadata WHERE key IN ('worker-snapshot','backfill-state')").all() as { key: string; value: string }[];
       let published: { health?: { lastIngestAt?: number }; backfill?: DashboardIngestState["backfill"]; ingestRole?: DashboardIngestState["role"] } = {};
@@ -124,38 +157,41 @@ export function openDashboardReader(file: string, options: ReaderOptions): Dashb
             const image = peers.length && schemaVersion >= 10 ? usageProjectionState(db, peers, now - 120000, now) : undefined;
             const currentRevision = image ? `${localRevision}:${image.revision}` : localRevision;
             const binding = terminalBinding(db, now);
-            const resolved = resolveAccount(db, schemaVersion, currentRevision, account, policy?.aliases ?? options.accountAliases, image?.ready,
-              () => binding.latest?.accountLogin);
-            // Preserve balance and budget selection independently of price eligibility.
-            const single = peers.length === 0 && resolved.scope.kind === "all" && binding.price.single;
-            const eligible = peers.length === 0 && binding.price.eligible && schemaVersion >= 8;
-            const soleAccount = eligible && resolved.scope.kind === "account" &&
-              !!resolved.sources.accountKey(binding.price.login ?? null);
-            const until = peers.length ? image?.coveredUntil ?? null : undefined;
-            const ctx: DashboardQueryContext = { db, instanceId, ...resolved, now: () => now, rates, collectionThrough: until,
-              accountBalancesComplete: () => resolved.accountBalancesComplete() && (!peers.length || !!image?.ready && image.complete),
-              singleLocal: single, calibration: single && binding.price.eligible || soleAccount ? calibration : publishedOnly, calibrationMode,
-              monthlyBudget: single ? options.monthlyBudget : resolved.scope.kind === "account" && options.monthlyBudget ? () => {
-                if (!budgetOwner.observe(binding).budgetBound || !binding.latest) return;
-                const { accountLogin, resetDate } = binding.latest;
-                if (!resolved.sources.counterKey(accountLogin ?? null, resetDate ?? null)) return;
-                const counter = readDashboardCounter(db, now, resolved.sources);
-                if (counter.availability === "available" && counter.resetDate?.slice(0, 10) === resetDate) return options.monthlyBudget?.();
-              } : undefined,
-              participantActive: options.participantActive,
-              status: () => {
-                const status = readStatus(now, resolved.sources);
-                if (until !== undefined) {
-                  status.ingest.lastIngestAt = until;
-                  status.ingest.ageMs = until === null ? null : now - until;
-                  status.ingest.stale = !image?.complete;
-                }
-                return status;
-              } };
-            if (single) return read({ ...ctx, legacyTerminal: eligible });
-            // Per-account fitting is deferred; counter history still supplies pace.
-            return read(Object.freeze({ ...ctx, legacyTerminal: soleAccount,
-              ...(soleAccount ? {} : { accountIntervals: () => [] }), counterOnlyPace: true }));
+            const list = snapshotList();
+            try {
+              const resolved = resolveAccount(db, schemaVersion, currentRevision, account, policy?.aliases ?? options.accountAliases, image?.ready,
+                () => binding.latest?.accountLogin, list.materialize);
+              // Preserve balance and budget selection independently of price eligibility.
+              const single = peers.length === 0 && resolved.scope.kind === "all" && binding.price.single;
+              const eligible = peers.length === 0 && binding.price.eligible && schemaVersion >= 8;
+              const soleAccount = eligible && resolved.scope.kind === "account" &&
+                !!resolved.sources.accountKey(binding.price.login ?? null);
+              const until = peers.length ? image?.coveredUntil ?? null : undefined;
+              const ctx: DashboardQueryContext = { db, instanceId, ...resolved, now: () => now, rates, collectionThrough: until,
+                accountBalancesComplete: () => resolved.accountBalancesComplete() && (!peers.length || !!image?.ready && image.complete),
+                singleLocal: single, calibration: single && binding.price.eligible || soleAccount ? calibration : publishedOnly, calibrationMode,
+                monthlyBudget: single ? options.monthlyBudget : resolved.scope.kind === "account" && options.monthlyBudget ? () => {
+                  if (!budgetOwner.observe(binding).budgetBound || !binding.latest) return;
+                  const { accountLogin, resetDate } = binding.latest;
+                  if (!resolved.sources.counterKey(accountLogin ?? null, resetDate ?? null)) return;
+                  const counter = readDashboardCounter(db, now, resolved.sources);
+                  if (counter.availability === "available" && counter.resetDate?.slice(0, 10) === resetDate) return options.monthlyBudget?.();
+                } : undefined,
+                participantActive: options.participantActive,
+                status: () => {
+                  const status = readStatus(now, resolved.sources);
+                  if (until !== undefined) {
+                    status.ingest.lastIngestAt = until;
+                    status.ingest.ageMs = until === null ? null : now - until;
+                    status.ingest.stale = !image?.complete;
+                  }
+                  return status;
+                } };
+              if (single) return read({ ...ctx, legacyTerminal: eligible });
+              // Per-account fitting is deferred; counter history still supplies pace.
+              return read(Object.freeze({ ...ctx, legacyTerminal: soleAccount,
+                ...(soleAccount ? {} : { accountIntervals: () => [] }), counterOnlyPace: true }));
+            } finally { list.close(); }
           }).deferred();
         });
       },

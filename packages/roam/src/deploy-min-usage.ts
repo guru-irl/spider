@@ -13,9 +13,8 @@ export function usageWarnings(site: Site): string[] {
   catch { return []; }
 }
 function warn(site: Site, reason: string, restoring = false): void {
-  const script = join(site.pkg, 'scripts/usage-upgrade.mjs').replaceAll("'", "'\\''");
-  const message = restoring ? `${site.alias}: usage restore ${reason}; backup: ${backup(site)}; stop Spider and repair usage; inspect with ls -l '${dirname(backup(site)).replaceAll("'", "'\\''")}'` :
-    `${site.alias}: usage ${reason}; stop Spider, back up the files, then run node '${script}' --backed-up`;
+  const message = restoring ? `${site.alias}: usage restore ${reason}; backup: ${backup(site)}; stop Spider, move the current file and sidecars aside, then restore the backup and its sidecars; see docs/guide/usage.md` :
+    `${site.alias}: usage ${reason}; stop Spider, back up the files, and check the installed release's docs/guide/usage.md before upgrading`;
   console.warn(message);
   try { const file = join(site.dir, 'usage-warnings.json'), temp = `${file}.${process.pid}.tmp`;
     writeFileSync(temp, JSON.stringify([...new Set([...usageWarnings(site), message])]), { mode: 0o600 }); renameSync(temp, file);
@@ -55,9 +54,9 @@ function room(file: string, dir: string, copy: boolean): void {
   if (statSync(file).dev === statSync(dir).dev ? free(dir) < bytes + reserve : free(dir) < bytes + 1_000_000_000 || free(file) < reserve) throw Error('insufficient free space for usage backup and conversion');
 }
 const stamp = (file: string) => suffixes.slice(0, 2).map(s => { const v = statSync(file + s, { bigint: true, throwIfNoEntry: false }); return v && `${v.ino}:${v.size}:${v.mtimeNs}`; }).join('|');
-function copyUsage(from: string, to: string, clone: boolean): void {
+function copyUsage(from: string, to: string): void {
   for (const s of suffixes) if (existsSync(from + s)) {
-    if (!clone || process.platform !== 'darwin') copyFileSync(from + s, to + s);
+    if (process.platform !== 'darwin') copyFileSync(from + s, to + s);
     else { const result = spawnSync('/bin/cp', ['-c', from + s, to + s], { timeout: 300_000, killSignal: 'SIGKILL' });
       if (result.error || result.status !== 0) throw result.error ?? Error(`clone failed: ${result.status}`); }
   }
@@ -74,7 +73,7 @@ export function convertUsage(site: Site, limit = 300_000): void {
     holders(file); room(file, site.dir, !existsSync(saved));
     if (!existsSync(saved)) {
       temp = mkdtempSync(join(site.dir, 'backup/.usage-')); const before = stamp(file);
-      copyUsage(file, join(temp, 'usage.db'), true); holders(file);
+      copyUsage(file, join(temp, 'usage.db')); holders(file);
       if (stamp(file) !== before) throw Error('usage changed while copying');
       renameSync(temp, dirname(saved)); temp = '';
     } else if (version(saved) !== current) throw Error('backup version differs from live file');
@@ -84,6 +83,7 @@ export function convertUsage(site: Site, limit = 300_000): void {
     let result: { status?: string; reason?: string }; try { result = JSON.parse(child.stdout); } catch { throw Error('unreadable conversion output'); }
     if (!['missing', 'current', 'upgraded'].includes(result?.status ?? '')) throw Error(result?.status === 'failed' ? `conversion failed: ${result.reason ?? 'unknown'}` : 'upgrade unavailable or unreadable conversion output');
     console.log(`${site.alias}: usage ${result.status}`);
+    if (result.status === 'upgraded') try { writeFileSync(join(site.dir, 'usage-upgraded'), '', { mode: 0o600 }); } catch { /* Reporting cannot fail a deploy. */ }
   } catch (error) { warn(site, error instanceof Error ? `${(error as NodeJS.ErrnoException).code ?? error.message}` : String(error)); }
   finally { if (temp) try { rmSync(temp, { recursive: true, force: true }); } catch { /* Keep partial backup private. */ } }
 }
@@ -93,7 +93,7 @@ export function restoreUsage(site: Site): void {
     if (!statSync(saved, { throwIfNoEntry: false })) return; const file = realpathSync(join(site.root, 'usage.db')); holders(file);
     if (version(file) <= version(saved)) return;
     temp = mkdtempSync(join(dirname(file), '.usage-restore-')); const staged = join(temp, 'usage.db');
-    copyUsage(saved, staged, false); checkpoint(staged, true);
+    copyUsage(saved, staged); checkpoint(staged, true);
     if (version(staged) !== version(saved)) throw Error('backup version check failed');
     const fd = openSync(staged, 'r+'); try { fsyncSync(fd); } finally { closeSync(fd); }
     holders(file); checkpoint(file); // Preserve the newer version if interrupted before the rename.

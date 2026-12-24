@@ -167,7 +167,7 @@ export function collectInputs(snapshot: Snapshot, check: () => void): SectionInp
       omitOldProgress(group);
       prompt = JSON.stringify(input);
       if (Buffer.byteLength(prompt) > 8192) {
-        const checkpoint = input.work.checkpoint;
+        const checkpoint = input.work.checkpoint ?? input.work.outcome;
         if (checkpoint !== undefined && typeof checkpoint !== "string") throw Error("Invalid report checkpoint");
         return { ...binding, checkpoint: checkpoint ?? null };
       }

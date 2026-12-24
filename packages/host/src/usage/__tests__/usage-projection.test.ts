@@ -265,6 +265,13 @@ it("filters a published three-collector cut by charge and drops a disabled peer 
   expect(shared).toMatchObject({ inputs: [5, 7], keys: [b, b], readings: 4 });
   expect(read("unknown")).toMatchObject({ inputs: [2], keys: [], readings: 0 });
   expect(read().inputs).toEqual([2, 5, 7, 14]);
+  for (const account of [a, "unknown"]) {
+    const plan = reader.snapshot(ctx => {
+      const predicate = sourcesFor(ctx).callPredicate("c");
+      return ctx.db.prepare(`EXPLAIN QUERY PLAN SELECT c.id FROM usage_projected_calls c WHERE ${predicate}`).all() as { detail: string }[];
+    }, account);
+    expect(plan.map(row => row.detail).join(" ")).toContain("CORRELATED SCALAR SUBQUERY");
+  }
   function route(path: string, account?: string, id?: string) {
     return reader.snapshot(ctx => DASHBOARD_ROUTES.find(r => r.path === path)!.handle(ctx, new URLSearchParams(), id), account);
   }

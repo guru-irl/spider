@@ -3,12 +3,25 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, symlinkSync,
 import { join } from "node:path";
 import { createReplica } from "@spider/db-core/testutil";
 import { loadMachineIdentity } from "@spider/db-core/roam/machine";
-import { installBoxEnrollment } from "../enrollment";
+import { installBoxEnrollment, installSupervisorCorePin, readSupervisorCorePin } from "../enrollment";
 import { parseConfig } from "../config";
 const HUB = "00000000-0000-4000-8000-000000000001", OTHER = "00000000-0000-4000-8000-000000000003";
 const fixtures: ReturnType<typeof createReplica>[] = [];
 afterEach(() => { for (const f of fixtures.splice(0)) f.close(); });
 function fixture() { const f = createReplica("global", HUB); fixtures.push(f); return { ...f, box: loadMachineIdentity(f.root), file: join(f.root, "roam", "config.json") }; }
+it.each(["core/one+two=", "x".repeat(4096)])("round trips a transport-valid pinned core ID", coreId => {
+  const f = fixture();
+  const pin = { binary: join(f.root, "hc"), coreId, socket: join(f.root, "socket"), sessionNamespace: "fixture",
+    stateHome: join(f.root, "state"), configHome: join(f.root, "config") };
+  installSupervisorCorePin(f.root, pin);
+  expect(readSupervisorCorePin(f.root)).toEqual(pin);
+});
+it.each(["", "x".repeat(4097), "core\nother"])("refuses an invalid pinned core ID", coreId => {
+  const f = fixture();
+  expect(() => installSupervisorCorePin(f.root, { binary: join(f.root, "hc"), coreId, socket: join(f.root, "socket"),
+    sessionNamespace: "fixture", stateHome: join(f.root, "state"), configHome: join(f.root, "config") })).toThrow("core-pin-invalid");
+});
+
 it("publishes a disabled enrollment once and a lost reply repeats without replacement", () => {
   const f = fixture();
   expect(installBoxEnrollment(f.root, f.box, HUB, "fixture.service")).toBe("enrolled");

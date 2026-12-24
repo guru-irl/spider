@@ -59,7 +59,7 @@ export async function deployFleet<Site>(sites: Site[], trial: boolean,
       const error = result.reason, stderr = (error as { details?: { stderr?: unknown } } | null)?.details?.stderr;
       // Remote CLI errors carry the process's bounded stderr separately from their generic message.
       const identity = typeof stderr === 'string'
-        ? /(?:^|\n)(?:Error: )?(Cannot (?:identify|verify) Pi [^\x00-\x1f\x7f]{1,256} \(PID \d+\))/.exec(stderr)?.[1] : undefined;
+        ? /(?:^|\n)(?:Error: )?(?:Step failed: Error: )?(Cannot (?:identify|verify) Pi [^\x00-\x1f\x7f]{1,256} \(PID \d+\))/.exec(stderr)?.[1] : undefined;
       throw new Error(`${siteName(sites[index])}: ${identity ?? (error instanceof Error ? error.message : String(error))}`, { cause: error });
     }
   }

@@ -67,7 +67,7 @@ type StopCheckDiagnostic = Diagnostic & StopTrace & { substep: string; at: numbe
 export interface LocalIO {
   inspect(sessionId: string): Promise<IdLockObservation | null>;
   probe(pid: number, readStartedAt?: boolean): Promise<{kind:"absent"}|{kind:"unknown"}|{kind:"live";startIdentity:string;pi:boolean;startedAt?:number}>;
-  removeStaleLock(sessionId: string, observed: IdLockObservation): Promise<void>;
+  removeStaleLock(sessionId: string): Promise<void>;
   cleanup?(sessionId: string, replacement: string, terminalPid: number): Promise<void>;
   tree(pid: number, stop?: StopTreeCheck): Promise<SessionProcessTree>;
   groupBlockers(groups: readonly number[]): Promise<readonly string[]>;
@@ -190,7 +190,7 @@ export function createLocalIO(options: RelocateAdapterOptions, shellInspection: 
       const stores = known?.stores ?? (row ? parseLocationStores(JSON.parse(row.stores_json)) : []);
       return [...await piWriters(checkout, known?.file ?? row?.file), ...await localWriterBlockers(id,checkout,stores,options)];
     },
-    removeStaleLock: (id, observed) => removeStaleIdLock(lockRoot, id, observed, probeLocalProcess),
+    removeStaleLock: id => removeStaleIdLock(lockRoot, id, probeLocalProcess),
     async signal(pid, signal) { process.kill(pid,signal); },
     async shutdown(operation, timeoutMs = options.limits.controlMs) {
       try {
@@ -356,10 +356,11 @@ export async function stopLocalSession(sessionId: SessionId, moving: MovingHome 
     let observed = await io.inspect(sessionId);
     target = observed?.identity ?? null;
     substep = "probe-owner";
+    const holder = observed && await io.probe(observed.identity.pid);
     if (observed && (bootIdChanged(observed.bootId, await (io.bootId ? io.bootId() : localBootId())) ||
-        (await io.probe(observed.identity.pid)).kind === "absent")) {
+        holder?.kind === "absent" || holder?.kind === "live" && holder.startIdentity !== observed.identity.startIdentity)) {
       substep = "claim-stale";
-      await io.removeStaleLock(sessionId, observed);
+      await io.removeStaleLock(sessionId);
       substep = "inspect-lock";
       observed = await io.inspect(sessionId);
       target = observed?.identity ?? null;
@@ -519,7 +520,7 @@ export async function stopLocalSession(sessionId: SessionId, moving: MovingHome 
     if (residual) {
       target = residual.identity;
       substep = "claim-stale";
-      await io.removeStaleLock(sessionId, residual);
+      await io.removeStaleLock(sessionId);
     }
     substep = "wait-terminal";
     for (;;) {
@@ -811,7 +812,7 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
           }
           return {owner:{kind:"live",pid:lock.identity.pid,terminal:terminal?.terminal ?? null}};
         }
-        await io.removeStaleLock(id, lock);
+        await io.removeStaleLock(id);
       }
       for (const terminal of live) {
         if (await terminalMayOwnSession(id, terminal, io)) return {owner:{kind:"unknown"}};

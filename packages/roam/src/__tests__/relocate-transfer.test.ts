@@ -529,13 +529,13 @@ describe("v0 transfer stop boundary",()=>{
   expect(result).toMatchObject({ok: false, refusal: {code: "session-busy", message: expect.stringContaining("PID 44 (bash)"), nextStep: "Close these, then rerun relocate."}});
   expect(f.signals).toEqual([42]);
  });
- it.each([false,true])("stops an admitted Pi with no matching terminal only if its birth matches (reused=%s)", async reused => {
+ it.each([false,true])("signals an admitted Pi with no matching terminal only if its birth matches (reused=%s)", async reused => {
   const f = stopFixture();
   f.io.terminals = async () => [];
   if (reused) f.io.probe = async () => ({kind:"live",startIdentity:"different-birth",pi:true});
   const result = await stopLocalSession(id,null,f.io,f.clock,30);
-  if (reused) expect(result).toMatchObject({ok:false,refusal:{code:"session-busy"}});
-  else expect(result).toEqual({ok:true,value:undefined});
+  // A different birth proves that the owner is gone. Its number now belongs to another process.
+  expect(result).toEqual({ok:true,value:undefined});
   expect(f.signals).toEqual(reused ? [] : [42]);
  });
  it.each(["tool", "Pi", "unverified ancestry", "reused PID"] as const)("a move escalates only for a verified surviving tool: %s", async kind => {

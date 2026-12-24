@@ -34,8 +34,6 @@ interface IdLockRecord {
 }
 
 const execFileAsync = promisify(execFile);
-// Keep the full record, including claim and handoff secrets, out of observations.
-const observedRecords = new WeakMap<IdLockObservation, string>();
 
 export async function localBootId(readers: {
   platform?: NodeJS.Platform;
@@ -123,10 +121,8 @@ export async function inspectIdLock(root: string, sessionId: string): Promise<Id
   const value = await readIdLockJson(file);
   if (value === null) return null;
   const record = parseRecord(value, sessionId);
-  const observation = { identity: { ...record.identity }, bootId: record.bootId ?? '', pendingOperationId: record.handoff?.operationId ?? null,
+  return { identity: { ...record.identity }, bootId: record.bootId ?? '', pendingOperationId: record.handoff?.operationId ?? null,
     pendingFile: record.handoff?.file ?? null, pendingCoreId: record.handoff?.coreId ?? null, operationId: record.operationId ?? null };
-  observedRecords.set(observation, JSON.stringify([file, record]));
-  return observation;
 }
 
 /** The last released adoption is retained per session so a clean exit is distinguishable from no launch. */
@@ -216,14 +212,14 @@ async function withIdLock<T>(stateRoot: string, sessionId: string, operation: ()
   return withProcessLock(stateRoot, key, operation, { reclaimReusedOwner: true });
 }
 
-export async function removeStaleIdLock(root: string, sessionId: string, observed: IdLockObservation,
+/** Remove the current record only while its owner is proven gone. Never claims the session. */
+export async function removeStaleIdLock(root: string, sessionId: string,
   probe: (pid: number) => Promise<ProcessProbe>, readBootId: () => Promise<string> = localBootId): Promise<void> {
   const stateRoot = resolve(root), bootId = await readBootId().catch(() => '');
   await withIdLock(stateRoot, sessionId, async () => {
     const current = await inspectIdLock(stateRoot, sessionId);
     if (!current) return;
-    if (current.pendingOperationId !== null || observedRecords.get(current) !== observedRecords.get(observed))
-      throw new HerdrError('session-id-owner', 'Session ID ownership changed or handoff is pending');
+    if (current.pendingOperationId !== null) throw new HerdrError('session-id-owner', 'Session ID handoff is pending');
     const exited = bootIdChanged(current.bootId, bootId) || await probe(current.identity.pid).then(owner =>
       owner.kind === 'absent' || owner.kind === 'live' && owner.startIdentity !== current.identity.startIdentity);
     if (!exited) throw new HerdrError('session-id-owner', 'Cannot prove the session ID owner absent');

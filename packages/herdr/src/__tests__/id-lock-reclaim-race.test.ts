@@ -3,7 +3,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { claimIdLock, inspectIdLock, removeStaleIdLock, type IdLockObservation } from '../sessions/id-lock.js';
+import { claimIdLock, inspectIdLock, removeStaleIdLock } from '../sessions/id-lock.js';
 import type { ProcessProbe } from '../sessions/lease.js';
 import { hash } from '../sessions/registry.js';
 
@@ -36,12 +36,7 @@ const probe = async (pid: number): Promise<ProcessProbe> => processes.get(pid) ?
 const inspect = () => inspectIdLock(root, sessionId);
 const claim = (identity: typeof owner) => claimIdLock(root, sessionId, identity, probe, { bootId });
 const claimFile = () => join(root, 'id-locks', `${hash(sessionId)}.json`);
-async function snapshot() {
-  const observed = await inspect();
-  if (!observed) throw new Error('Expected a lock record');
-  return observed;
-}
-const clear = (observed: IdLockObservation) => removeStaleIdLock(root, sessionId, observed, probe, bootId);
+const clear = () => removeStaleIdLock(root, sessionId, probe, bootId);
 function barrier() {
   let resolve!: () => void;
   const promise = new Promise<void>(done => { resolve = done; });
@@ -59,7 +54,6 @@ afterEach(async () => {
 
 it('does not block a new owner with a temporary lock after the stale record disappears', async () => {
   const old = await claim(stale);
-  const observed = await snapshot();
   await old.release();
   const writing = barrier(), publish = barrier();
   hooks.beforeWrite = async () => {
@@ -67,7 +61,7 @@ it('does not block a new owner with a temporary lock after the stale record disa
     writing.resolve();
     await publish.promise;
   };
-  const reclaim = clear(observed);
+  const reclaim = clear();
   // The old cleaner pauses before writing its record. Queue the owner behind
   // it, but don't wait for a write when cleanup correctly removes nothing.
   await Promise.race([writing.promise, reclaim]);
@@ -80,7 +74,6 @@ it('does not block a new owner with a temporary lock after the stale record disa
 
 it('does not take over a new owner in the same process after inspection', async () => {
   await claim(stale);
-  const observed = await snapshot();
   const writing = barrier(), publish = barrier();
   hooks.beforeWrite = async () => {
     hooks.beforeWrite = undefined;
@@ -91,7 +84,7 @@ it('does not take over a new owner in the same process after inspection', async 
   await writing.promise;
   const queued = barrier();
   hooks.beforeLock = () => queued.resolve();
-  const reclaim = clear(observed).catch((error: unknown) => error);
+  const reclaim = clear().catch((error: unknown) => error);
   await Promise.race([queued.promise, reclaim]);
   publish.resolve();
   const [held, result] = await Promise.all([replacement, reclaim]);
@@ -99,41 +92,35 @@ it('does not take over a new owner in the same process after inspection', async 
   expect(await held.isHeldByClaim!()).toBe(true);
 });
 
-it('keeps a replacement record even when its public owner fields match', async () => {
-  const old = await claim(stale);
-  const observed = await snapshot();
-  await old.release();
-  await claim(stale);
-  expect(await inspect()).toEqual(observed);
-  await expect(clear(observed)).rejects.toMatchObject({ code: 'session-id-owner' });
-  expect(await inspect()).toEqual(observed);
-});
-
 it('two reclaimers clear the same stale record without publishing an owner', async () => {
   await claim(stale);
-  const observed = await snapshot();
   let writes = 0;
   hooks.beforeWrite = () => { writes++; };
-  await Promise.all([clear(observed), clear(observed)]);
+  await Promise.all([clear(), clear()]);
   expect(await inspect()).toBeNull();
   expect(writes).toBe(0);
 });
 
 it.each(['null', '{'])('leaves an unreadable replacement record alone: %s', async bytes => {
   await claim(stale);
-  const observed = await snapshot();
   await writeFile(claimFile(), bytes);
-  await expect(clear(observed)).rejects.toThrow();
+  await expect(clear()).rejects.toThrow();
   await expect(inspect()).rejects.toThrow();
   expect(await readFile(claimFile(), 'utf8')).toBe(bytes);
 });
 
 it.each([{ kind: 'live', startIdentity: owner.startIdentity }, { kind: 'unknown' }] as const)(
-  'preserves the observed lock when the owner is $kind', async state => {
+  'preserves the lock when the owner is $kind', async state => {
     const held = await claim(owner);
-    const observed = await snapshot();
-    processes.set(owner.pid, state);
-    await expect(clear(observed)).rejects.toMatchObject({ code: 'session-id-owner' });
+      processes.set(owner.pid, state);
+    await expect(clear()).rejects.toMatchObject({ code: 'session-id-owner' });
     expect(await held.isHeldByClaim!()).toBe(true);
   },
 );
+
+it('keeps a pending handoff after its owner is gone', async () => {
+  const held = await claim(stale);
+  await held.prepareHandoff('op');
+  await expect(clear()).rejects.toMatchObject({ code: 'session-id-owner' });
+  expect(await inspect()).toMatchObject({ pendingOperationId: 'op' });
+});

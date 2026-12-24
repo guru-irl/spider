@@ -90,8 +90,8 @@ async function darwinCwds(pids: readonly number[]): Promise<ReadonlyMap<number, 
   try { ({stdout: output} = await execute("/usr/sbin/lsof", ["-nP", "-a", "-p", pids.join(","), "-d", "cwd", "-F0pfn"], runOptions)); }
   catch (error) {
     const e = error as {code?: unknown; stdout?: string; stderr?: string};
-    if (e.code !== 1 || e.stdout || e.stderr) throw error;
-    return result;
+    if (e.code !== 1 || e.stderr) throw error;
+    output = e.stdout ?? "";
   }
   let pid: number | null = null;
   for (const raw of output.split("\0")) {
@@ -109,7 +109,7 @@ async function currentBootLockOwners(lockRoot: string) {
 }
 
 async function subagentSession(child: ProcessRow, parent: ProcessRow | undefined): Promise<string | undefined> {
-  if (!parent || parent.uid !== child.uid || !/(?:^|\/)node(?:js)?$/.test(parent.command)) return;
+  if (!parent || parent.uid !== child.uid) return;
   const birth = processStartIdentity(parent.pid);
   if (!birth) return;
   const { stdout } = await execute("/bin/ps", ["-ww", "-p", String(parent.pid), "-o", "command="], runOptions);
@@ -157,7 +157,7 @@ export async function locklessPiInCheckout(checkout: string, scope: { lockRoot: 
     if (cwd && isAbsolute(cwd)) {
       if (!insideDirectory(checkout, cwd)) continue;
       const owner = await ownerSession(row);
-      if (!owner || owner === scope.sessionId) blockers.push(`PID ${row.pid} (pi${owner ? "; this session" : ""})`);
+      if (owner === scope.sessionId || !owner && processStartIdentity(row.pid) !== null) blockers.push(`PID ${row.pid} (pi${owner ? "; this session" : ""})`);
     } else {
       if (processStartIdentity(row.pid) !== null) blockers.push(`PID ${row.pid} (pi; working folder unavailable)`);
     }

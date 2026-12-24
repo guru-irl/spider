@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { afterAll, beforeAll, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, expect, it, onTestFinished, vi } from 'vitest';
 import { migrate, openDb, openDbReadOnly, resolveProjectReadOnlyIn } from '@spider/db-core';
 import { assertStartupUpgradeSafe, readPlan, readUpgrade } from '@spider/db-core/roam/upgrade-state';
 import { canonicalScopedJson } from '@spider/db-core/roam/scoped-prefix';
@@ -11,6 +11,7 @@ import { HUB, BOX, nativeInput, WORK_KEY } from '../../../db-core/src/__tests__/
 import { createReplica } from '../../../db-core/src/__tests__/roam-v14-replica';
 import { commitChange, readWork } from '../../../ledger/src/store';
 import { createLedgerAuthority } from '../../../host/src/ledger/authority';
+import { deployFleet } from '../deploy-min';
 import { backupStores, collectStores, convertStores, restoreStores } from '../deploy-min-data';
 import type { MigratedStore } from '../deploy-min-facts';
 import { proveStore, upgradePlan } from '../ledger-upgrade-sync';
@@ -67,10 +68,13 @@ function migrated(invalidHeldText = false) {
   return { source, work, dir, originals };
 }
 
-function files(path: string) {
+function files(path: string, ignoreEmptyWal = false) {
   return ['', '-wal'].map(suffix => {
-    try { return createHash('sha256').update(readFileSync(path + suffix)).digest('hex'); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw error; }
+    try {
+      const bytes = readFileSync(path + suffix);
+      if (ignoreEmptyWal && suffix && !bytes.length) return null;
+      return createHash('sha256').update(bytes).digest('hex');
+    } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw error; }
   });
 }
 
@@ -105,6 +109,112 @@ it.each([false, true])('reports and leaves migrated stores unchanged through all
   writeFileSync(join(dir, 'all-homes.gz'), readFileSync(join(dir, 'homes.gz')));
   await runDeploySite(site, 'repos');
   unchanged();
+});
+
+const writerIndex = 'idx_roam_changes_ledger_writer';
+
+function unindexed(blocked = false) {
+  const fixture = migrated();
+  const db = openDb(fixture.work);
+  try {
+    db.exec(`DROP INDEX IF EXISTS ${writerIndex};
+      CREATE TABLE padding (bytes BLOB);
+      INSERT INTO padding VALUES (zeroblob(${8 * 1024 * 1024}));
+      DROP TABLE padding;`);
+    if (blocked) db.exec(`CREATE TABLE ${writerIndex} (x)`);
+  } finally { db.close(); }
+  return fixture;
+}
+
+function hasWriterIndex(file: string) {
+  const db = openDbReadOnly(file)!;
+  try { return !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='index' AND name=?").get(writerIndex); }
+  finally { db.close(); }
+}
+
+function redeploySite({ source, dir }: ReturnType<typeof migrated>, trial: boolean): Site {
+  return { root: source.globalRoot, dir, trial, machine: HUB, alias: 'hub', pkg: dir,
+    agentDir: dir, controller: '', run: 'redeploy' };
+}
+
+async function dataStep(site: Site, step: 'backup' | 'collect' | 'convert' | 'repos' | 'restore', token?: string) {
+  if (step === 'convert') writeFileSync(join(site.dir, 'parts.gz'), encode([decode(readFileSync(join(site.dir, 'part.gz')))]));
+  if (step === 'repos') writeFileSync(join(site.dir, 'all-homes.gz'), readFileSync(join(site.dir, 'homes.gz')));
+  await runDeploySite(site, step, token);
+}
+
+async function collectAndConvert(site: Site) {
+  for (const step of ['backup', 'collect', 'convert'] as const) await dataStep(site, step);
+}
+
+it.each([false, true])('builds a missing index after repos checks (trial=%s)', async trial => {
+  const fixture = unindexed();
+  const { work, dir } = fixture;
+  const site = redeploySite(fixture, trial);
+  // Read-only collection can create an empty WAL, but must not change data.
+  const live = files(work, true);
+  const detached = process.env.SPIDER_DEPLOY_DETACHED;
+  onTestFinished(() => { vi.stubEnv('SPIDER_DEPLOY_DETACHED', detached); });
+  vi.stubEnv('SPIDER_DEPLOY_DETACHED', '1');
+  await collectAndConvert(site);
+  const stores = JSON.parse(readFileSync(join(dir, 'stores.json'), 'utf8')) as ReturnType<typeof backupStores>;
+  const target = stores.find(store => store.path === work)!.target;
+  expect(hasWriterIndex(target)).toBe(false);
+  await runDeploySite(site, 'convert'); // Both conversion passes still see the original pins.
+  await dataStep(site, 'repos', 'index-test');
+  expect(hasWriterIndex(target)).toBe(true);
+  const indexed = files(target);
+  await runDeploySite(site, 'repos', 'index-test'); // A retry after a lost reply uses the done marker.
+  expect(files(target)).toEqual(indexed);
+  if (trial) expect(files(work, true)).toEqual(live);
+});
+
+it('leaves the index missing if a store changed after convert', async () => {
+  const fixture = unindexed();
+  const site = redeploySite(fixture, false);
+  await collectAndConvert(site);
+  const db = openDb(fixture.work);
+  try { db.exec("UPDATE ledger_work SET goal='changed after convert'"); } finally { db.close(); }
+  await expect(dataStep(site, 'repos')).rejects.toThrow('Store changed');
+  expect(hasWriterIndex(fixture.work)).toBe(false);
+});
+
+it('warns and finishes repos when SQLite cannot build the index', async () => {
+  const fixture = unindexed(true);
+  const site = redeploySite(fixture, false);
+  await collectAndConvert(site);
+  const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+  onTestFinished(() => log.mockRestore());
+  await dataStep(site, 'repos');
+  expect(log).toHaveBeenCalledWith(expect.stringMatching(/Could not create Ledger writer index:.*already a table/));
+  expect(hasWriterIndex(fixture.work)).toBe(false);
+});
+
+it('rolls back after a repos interruption and accepts fresh pins on redeploy', async () => {
+  const fixture = unindexed();
+  const site = redeploySite(fixture, false);
+  const digest = rowDigest(fixture.work);
+  const recovery: string[] = [];
+  // Use real data steps, but no package switch or service calls. Interrupt the reply
+  // after SQLite has written, before the fleet has committed the release.
+  await expect(deployFleet([site], false, async (local, step) => {
+    if (step === 'backup' || step === 'collect' || step === 'convert' || step === 'repos' || step === 'restore')
+      await dataStep(local, step);
+    if (step === 'repos') {
+      expect(hasWriterIndex(fixture.work)).toBe(true);
+      throw Error('repos interrupted');
+    }
+    if (step === 'restore' || step === 'revert' || step === 'services') recovery.push(step);
+  })).rejects.toThrow('repos interrupted');
+  expect(recovery).toEqual(['restore', 'revert', 'services']);
+  expect(rowDigest(fixture.work)).toBe(digest);
+  expect(hasWriterIndex(fixture.work)).toBe(true); // Same-schema rollback keeps the index.
+  const fresh = { ...site, dir: join(site.dir, 'retry'), run: 'retry' };
+  mkdirSync(fresh.dir);
+  await collectAndConvert(fresh);
+  const indexed = files(fixture.work, true);
+  await dataStep(fresh, 'repos');
+  expect(files(fixture.work, true)).toEqual(indexed);
 });
 
 function registerForeign(root: string, dir: string) {

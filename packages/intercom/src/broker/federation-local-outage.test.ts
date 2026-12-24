@@ -43,14 +43,33 @@ it.each([
   }
 });
 
-it("continues delivering to an unfenced current homed session", async () => {
+it.each([true, false])("queues mail for a homed session that reconnects, with fence %s", async fenced => {
+  vi.stubEnv("PI_CODING_AGENT_DIR", fx.agentDir);
+  const sender = new IntercomClient(), recipient = new IntercomClient(), back = new IntercomClient();
+  onTestFinished(async () => {
+    try { await Promise.all([sender.disconnect(), recipient.disconnect(), back.disconnect()]); }
+    finally { vi.unstubAllEnvs(); }
+  });
+  const homed = { ...registration, address: { sessionId: "homed", scopeId: null }, v0HomeEpoch: 3 };
+  fx.db.prepare("INSERT INTO session_homes (session_id, machine_id, epoch, state, updated_at) VALUES (?, ?, 3, 'running', 1)").run("homed", machineId);
+  if (fenced) expect(await fx.request({ kind: "fenceResident", sessionId: "homed", fenceId: "first-move" })).toMatchObject({ ok: true });
+  await sender.connect(registration, "sender");
+  await recipient.connect(homed, "homed");
+  await recipient.disconnect();
+  expect(await sender.send("homed", { messageId: "while-away", text: "hello" })).toMatchObject({ delivered: true, delivery: "queued" });
+  const received = once(back, "message");
+  await back.connect(homed, "homed");
+  expect(await received).toEqual(expect.arrayContaining([expect.objectContaining({ id: "while-away" })]));
+});
+
+it("delivers to an unfenced homed session without reading its home", async () => {
   vi.stubEnv("PI_CODING_AGENT_DIR", fx.agentDir);
   const sender = new IntercomClient(), recipient = new IntercomClient();
   onTestFinished(async () => {
     try { await Promise.all([sender.disconnect(), recipient.disconnect()]); }
     finally { vi.unstubAllEnvs(); }
   });
-  fx.db.prepare("INSERT INTO session_homes (session_id, machine_id, epoch, state, updated_at) VALUES (?, ?, 3, 'running', 1)").run("homed", machineId);
+  fx.db.exec("PRAGMA user_version=1");
   await sender.connect(registration, "sender");
   await recipient.connect({ ...registration, address: { sessionId: "homed", scopeId: null }, v0HomeEpoch: 3 }, "homed");
   const received = once(recipient, "message");
@@ -76,10 +95,8 @@ it("accepts a raw local ask addressed to the returned agent's name", async () =>
 });
 
 it.each([
-  { fenced: true, machine: originId, epoch: 4 }, { fenced: false, machine: originId, epoch: 4 },
-  { fenced: true, machine: machineId, epoch: 4 }, { fenced: false, machine: machineId, epoch: 4 },
-  { fenced: true, machine: originId, epoch: 3 }, { fenced: false, machine: originId, epoch: 3 },
-])("refuses a stale connected session with fence $fenced, current machine $machine and epoch $epoch", async ({ fenced, machine, epoch }) => {
+  { machine: originId, epoch: 4 }, { machine: machineId, epoch: 4 }, { machine: originId, epoch: 3 },
+])("refuses a stale fenced session, current machine $machine and epoch $epoch", async ({ machine, epoch }) => {
   vi.stubEnv("PI_CODING_AGENT_DIR", fx.agentDir);
   const sender = new IntercomClient(), recipient = new IntercomClient();
   onTestFinished(async () => {
@@ -87,7 +104,7 @@ it.each([
     finally { vi.unstubAllEnvs(); }
   });
   fx.db.prepare("INSERT INTO session_homes (session_id, machine_id, epoch, state, updated_at) VALUES (?, ?, 3, 'running', 1)").run("stale", machineId);
-  if (fenced) expect(await fx.request({ kind: "fenceResident", sessionId: "stale", fenceId: "first-move" })).toMatchObject({ ok: true });
+  expect(await fx.request({ kind: "fenceResident", sessionId: "stale", fenceId: "first-move" })).toMatchObject({ ok: true });
   await sender.connect(registration, "sender");
   await recipient.connect({ ...registration, name: "Stale Agent", address: { sessionId: "stale", scopeId: null }, v0HomeEpoch: 3 }, "stale");
   const messages: string[] = [];
@@ -99,29 +116,6 @@ it.each([
   }
   await recipient.listSessions();
   expect(messages).toEqual([]);
-});
-
-it("refuses a stale homed socket even when a bridge is connected", async () => {
-  vi.stubEnv("PI_CODING_AGENT_DIR", fx.agentDir);
-  const bridge = new IntercomFederationClient(), recipient = new IntercomClient(), sender = fx.connect();
-  onTestFinished(async () => { try { await Promise.all([bridge.close(), recipient.disconnect()]); } finally { vi.unstubAllEnvs(); } });
-  fx.db.prepare("INSERT INTO session_homes (session_id, machine_id, epoch, state, updated_at) VALUES (?, ?, 3, 'running', 1)").run("stale", machineId);
-  await bridge.connect({ feature: FEDERATION_FEATURE, agentDir: fx.agentDir,
-    credential: authorizeTestBridge(fx.agentDir, "machine-fixture"), machineId: "machine-fixture", machineAlias: "local.invalid", moveFences: true }, {
-    async dispatch() { throw new Error("Unexpected bridge dispatch"); }, receipt() {}, control() {},
-    async intake(_action, fence) { return fence.generation; },
-  });
-  sender.send({ type: "register", sessionId: "raw-sender", session: registration });
-  await sender.take("registered");
-  await recipient.connect({ ...registration, address: { sessionId: "stale", scopeId: null }, v0HomeEpoch: 3 }, "stale");
-  fx.db.prepare("UPDATE session_homes SET machine_id=?, epoch=4 WHERE session_id=?").run(originId, "stale");
-  sender.send({ type: "send", to: "stale", message: { id: "stale-with-bridge", timestamp: 1, content: { text: "not here" } } });
-  sender.send({ type: "list", requestId: "barrier" });
-  await sender.take("sessions");
-  expect(sender.frames.filter(frame => frame.type === "delivery_failed")).toEqual([
-    expect.objectContaining({ messageId: "stale-with-bridge", code: "E_FEDERATION_REFUSED" }),
-  ]);
-  expect(sender.frames.filter(frame => frame.type === "delivered")).toEqual([]);
 });
 
 it.each(["moving", "stopped", "missing", "unavailable"] as const)("refuses homed delivery when its home is %s", async state => {
@@ -166,7 +160,7 @@ it("refuses a homed session when an away marker exists before its catalog change
     .toMatchObject({ delivered: false, code: "E_FEDERATION_REFUSED", reason: "bridge-unavailable" });
 });
 
-it.each([true, false])("does not queue or hand over disconnected homed mail with fence %s", async fenced => {
+it("does not queue or hand over mail for a fenced session that left", async () => {
   vi.stubEnv("PI_CODING_AGENT_DIR", fx.agentDir);
   const sender = new IntercomClient(), departed = new IntercomClient(), namesake = new IntercomClient();
   onTestFinished(async () => {
@@ -174,7 +168,7 @@ it.each([true, false])("does not queue or hand over disconnected homed mail with
     finally { vi.unstubAllEnvs(); }
   });
   fx.db.prepare("INSERT INTO session_homes (session_id, machine_id, epoch, state, updated_at) VALUES (?, ?, 3, 'running', 1)").run("departed", machineId);
-  if (fenced) expect(await fx.request({ kind: "fenceResident", sessionId: "departed", fenceId: "first-move" })).toMatchObject({ ok: true });
+  expect(await fx.request({ kind: "fenceResident", sessionId: "departed", fenceId: "first-move" })).toMatchObject({ ok: true });
   await sender.connect(registration, "sender");
   await departed.connect({ ...registration, name: "Helper", address: { sessionId: "departed", scopeId: null }, v0HomeEpoch: 3 }, "departed");
   await departed.disconnect();

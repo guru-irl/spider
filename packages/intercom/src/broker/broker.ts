@@ -1852,7 +1852,7 @@ class IntercomBroker {
             this.writeDeliveryFailure(socket, message.id, "intercom-frozen", "E_INTERCOM_FROZEN", true); break;
           }
           // During an outage use the final exact target, not the display name.
-          if (this.requiresBridgeDuringOutage(target.info, true)) {
+          if (this.requiresBridgeDuringOutage(target.info)) {
             this.writeDeliveryFailure(socket, message.id, "bridge-unavailable", "E_FEDERATION_REFUSED"); break;
           }
           const fingerprint = this.deliveryFingerprint(message, target.info.id);
@@ -1961,7 +1961,7 @@ class IntercomBroker {
             if (this.intakeClosed(sessionAddress(liveMailboxTarget.info, liveMailboxTarget.scopeId ?? null))) {
               this.writeDeliveryFailure(socket, message.id, "intercom-frozen", "E_INTERCOM_FROZEN", true); break;
             }
-            if (this.requiresBridgeDuringOutage(liveMailboxTarget.info, true)) {
+            if (this.requiresBridgeDuringOutage(liveMailboxTarget.info)) {
               this.writeDeliveryFailure(socket, message.id, "bridge-unavailable", "E_FEDERATION_REFUSED"); break;
             }
             const deliveredMessage: Message = {
@@ -2351,7 +2351,7 @@ class IntercomBroker {
 
   private flushMailboxForSession(session: ConnectedSession, now = Date.now()): void {
     this.pruneMailboxMessages(now);
-    if (!this.mailboxMessages.length || session.info.homeEpoch == null && this.refusesLocalAdmission(session.info, true)) return;
+    if (!this.mailboxMessages.length || this.fencedAway(session.info)) return;
     const sessionName = session.info.name?.toLowerCase();
     const uniqueMailboxIdentity = this.findLiveSessionsSharingMailboxIdentity(session).length === 1;
 
@@ -2375,7 +2375,7 @@ class IntercomBroker {
         && entry.target.name?.toLowerCase() === sessionName
         && sameCwd(entry.target.cwd, session.info.cwd),
       );
-      if (!matchesId && (!matchesUniqueName || entry.target.homeEpoch == null && this.refusesLocalAdmission(entry.target, false))) {
+      if (!matchesId && (!matchesUniqueName || this.fencedAway(entry.target))) {
         index += 1;
         continue;
       }
@@ -2512,20 +2512,18 @@ class IntercomBroker {
       .map(([, session]) => session);
   }
 
-  private requiresBridgeDuringOutage(recipient: LocalSessionInfo, connected = false): boolean {
-    if (recipient.homeEpoch != null) return !this.bridgeMachineId;
-    return (recipient.v0HomeEpoch !== undefined || !this.bridgeMachineId) && this.refusesLocalAdmission(recipient, connected);
+  private requiresBridgeDuringOutage(recipient: LocalSessionInfo): boolean {
+    return !this.bridgeMachineId && (recipient.homeEpoch != null || this.fencedAway(recipient));
   }
 
-  private refusesLocalAdmission(recipient: LocalSessionInfo, connected: boolean): boolean {
+  /** The fence stays after a first departure. A session that came back passes only at its current home here. */
+  private fencedAway(recipient: LocalSessionInfo): boolean {
     const sessionId = sessionAddress(recipient).sessionId;
-    if (recipient.v0HomeEpoch !== undefined) {
-      if (!connected || !INTERCOM_GLOBAL_ROOT) return true;
-      // A registration is only a snapshot: use the same current pin as relay admission.
-      const admission = inspectIntercomLocalPinSync(INTERCOM_GLOBAL_ROOT, sessionId);
-      return admission.kind !== "pinned" || admission.pin.kind !== "homed" || admission.pin.homeEpoch !== recipient.v0HomeEpoch;
-    }
-    return typeof process.getuid === "function" && supportsResidentFenceSession(sessionId) && this.residentFences.has(sessionId);
+    if (recipient.homeEpoch != null || typeof process.getuid !== "function" ||
+        !supportsResidentFenceSession(sessionId) || !this.residentFences.has(sessionId)) return false;
+    if (recipient.v0HomeEpoch === undefined || !INTERCOM_GLOBAL_ROOT) return true;
+    const admission = inspectIntercomLocalPinSync(INTERCOM_GLOBAL_ROOT, sessionId);
+    return admission.kind !== "pinned" || admission.pin.kind !== "homed" || admission.pin.homeEpoch !== recipient.v0HomeEpoch;
   }
 
   private findUniqueLiveSessionForDisconnectedSession(disconnected: DisconnectedSession, senderKey?: string): ConnectedSession | null {

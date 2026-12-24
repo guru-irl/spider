@@ -419,6 +419,9 @@ it('writes the pre-stop broker registration before signalling a saved session', 
   });
   await agents(root, root, 'fixture', '', 'fixture').stop();
   expect(stopped).toBe(true);
+  expect(JSON.parse(readFileSync(join(root, 'signalled-agents.json'), 'utf8'))).toEqual([
+    { session: 'saved', pid: 987651, birth: 'birth' },
+  ]);
 });
 
 it('captures only the matching local process from the right broker scope', async () => {
@@ -648,6 +651,28 @@ it.each([
   else await expect(restart).rejects.toThrow('Pi did not acquire its session ID lock');
   expect(reads).toBeGreaterThan(1);
 }, 15_000);
+
+it('waits for the old signalled owner to exit before replaying it', async () => {
+  const { ports, launches, messages } = restartFixture();
+  ports.observe = async () => launches.length ? { kind: 'live', pid: 8, birth: 'new', address: 'new-1' }
+    : ports.now() < 40_000 ? { kind: 'live', pid: 7, birth: 'old', address: 'old' } : { kind: 'free' };
+  ports.terminal = async () => ({ state: 'live', pid: 8 });
+  const result = await restartSaved([item('local', 'deploy')], ports, {
+    signalled: [{ session: 'local', pid: 7, birth: 'old' }],
+  });
+  expect(result).toEqual([]);
+  expect(launches).toEqual(['local']);
+  expect(messages.join(' ')).not.toContain('already running; not replayed');
+});
+
+it('reports a signalled owner that remains alive without replaying it', async () => {
+  const { ports, launches } = restartFixture();
+  ports.observe = async () => ({ kind: 'live', pid: 7, birth: 'old', address: 'old' });
+  expect(await restartSaved([item('local', 'deploy')], ports, {
+    signalled: [{ session: 'local', pid: 7, birth: 'old' }],
+  })).toMatchObject([{ session: 'local', reason: 'Pi is still stopping' }]);
+  expect(launches).toEqual([]);
+});
 
 it('does not replay a live ID-lock owner when presence is missing', async () => {
   const { ports, launches, messages } = restartFixture();

@@ -269,7 +269,7 @@ export function stoppedRouterTimers(units: readonly string[]): RestartFailure[] 
 
 /** A supervised or timer-owned session is observed, never replayed by deploy. */
 export async function restartSaved(items: RestartItem[], ports: RestartPorts,
-  options: { requireServices?: boolean; runDirectory?: string } = {}): Promise<RestartFailure[]> {
+  options: { requireServices?: boolean; runDirectory?: string; signalled?: readonly { session: string; pid: number; birth: string }[] } = {}): Promise<RestartFailure[]> {
   const journal = restartJournal(options.runDirectory);
   const ordered = [...items.filter(item => item.launcher !== 'deploy'), ...items.filter(item => item.launcher === 'deploy')];
   const pending: Promise<RestartFailure | null>[] = [];
@@ -313,6 +313,12 @@ export async function restartSaved(items: RestartItem[], ports: RestartPorts,
         const owner = await ports.observe(item);
         if (owner.kind === 'uncertain' && !warned) { ports.log(`${item.session}: owner is unverified; not replayed`); warned = true; }
         if (owner.kind === 'live') {
+          if (options.signalled?.some(old => old.session === item.session && old.pid === owner.pid && old.birth === owner.birth)) {
+            stable = undefined;
+            if (ports.now() >= deadline) throw Error('Pi is still stopping');
+            await ports.pause(1000);
+            continue;
+          }
           if (!await ports.locked(item, owner)) {
             stable = undefined;
             if (ports.now() >= deadline) throw Error('Pi did not acquire its session ID lock');
@@ -675,6 +681,9 @@ export function agents(root: string, dir: string, alias: string, controller: str
       await delay(Math.min(250, retryUntil! - performance.now()));
     }
     const stopped = [];
+    // Record the old identities before any signal, including a partial stop.
+    writeFileSync(join(dir, again ? 'rollback-signalled-agents.json' : 'signalled-agents.json'), JSON.stringify(
+      captures.map(({ session, pid, birth }) => ({ session, pid, birth }))), { mode: 0o600 });
     try {
       for (const [index, p] of targets.entries()) {
         if (!readings[index]) continue;
@@ -765,7 +774,11 @@ export function agents(root: string, dir: string, alias: string, controller: str
           } }),
           servicesActive: knownService, now: () => performance.now(), pause: delay, log: note,
         };
-        failures.push(...await restartSaved(items, ports, { requireServices, runDirectory: dir }));
+        const signalled = ['signalled-agents.json', 'rollback-signalled-agents.json'].flatMap(name => {
+          const file = join(dir, name);
+          return existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) as { session: string; pid: number; birth: string }[] : [];
+        });
+        failures.push(...await restartSaved(items, ports, { requireServices, runDirectory: dir, signalled }));
       }
     } catch (error) {
       const affected = items.length ? items.map(item => item.session) : selected.map(agent => agent.session ?? agent.address);

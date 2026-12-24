@@ -65,7 +65,7 @@ export function retryBoxStep(call: () => Promise<Buffer>, pause?: (ms: number) =
   return retryUnavailable(() => call().catch(error => {
     if (error instanceof HerdrError && error.code === 'cli-exit') {
       const details = error.details as { exitCode?: number; stderr?: string } | undefined;
-      if (details?.exitCode === 124 && details.stderr?.startsWith('[hc] timed out after'))
+      if (details?.exitCode === 124 && /(?:^|\n)\[hc\] timed out after /.test(details.stderr ?? ''))
         throw new HerdrError('cli-timeout', 'hc exec timed out', details);
     }
     throw error;

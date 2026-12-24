@@ -973,8 +973,8 @@ async function run(): Promise<unknown> {
         }
       temporary = installPrefix + ".tmp-" + randomUUID();
       mkdirSync(temporary, { mode: 0o700 });
-      // npm writes this file last, so an interrupted install does not have it.
-      if (exists(join(installPrefix, "node_modules", ".package-lock.json"))) {
+      // Never replace a folder with all the entries: Pi may be running from it.
+      if (RELEASE_ENTRIES.every(entry => exists(join(release, entry)))) {
         const unpacked = spawnSync("tar", ["-xf", "-", "-C", temporary],
           { env, input: gunzipSync(bytes), stdio: ["pipe", "ignore", "ignore"], timeout });
         if (unpacked.status !== 0) bad("release-install-failed");
@@ -983,8 +983,10 @@ async function run(): Promise<unknown> {
         await npmCommand("release", npm, ["install", "--prefix", temporary, "--no-audit", "--no-fund", archive], env, timeout);
         installWalk(temporary, true);
         if (!RELEASE_ENTRIES.every(entry => exists(join(temporary, "node_modules/@guru-irl/spider", entry)))) bad("incomplete-release");
-        if (exists(installPrefix)) renameSync(installPrefix, installPrefix + ".incomplete-" + randomUUID());
-        renameSync(temporary, installPrefix);
+        const aside = exists(installPrefix) ? installPrefix + ".incomplete-" + randomUUID() : null;
+        if (aside) renameSync(installPrefix, aside);
+        try { renameSync(temporary, installPrefix); }
+        catch (error) { if (aside && !exists(installPrefix)) renameSync(aside, installPrefix); throw error; }
       }
       for (const file of RELEASE_ENTRIES.map(entry => join(release, entry))) {
         const info = lstatSync(file); if (!info.isFile() || info.isSymbolicLink() || !own(info)) bad("incomplete-release");

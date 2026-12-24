@@ -330,6 +330,34 @@ it.each(["prefix", "prefix.tmp-old"])("moves an old incomplete directory in %s a
   expect(readFileSync(retained[0], "utf8")).toBe("keep this");
 }, 10_000);
 
+it("puts an old incomplete directory back when the new release cannot be published", async () => {
+  const f = fixture(), final = join(f.npmPrefix, "spider-releases", f.input.sha256);
+  mkdirSync(final, { recursive: true, mode: 0o700 });
+  writeFileSync(join(final, "unfinished"), "keep this", { mode: 0o600 });
+  releaseNpm(f);
+  f.launchState.workerPrelude = `{
+    const rename = paFs.renameSync;
+    paFs.renameSync = function(from, to) {
+      if (to === ${JSON.stringify(final)} && from.includes('.tmp-')) throw Object.assign(new Error('interrupted'), {code:'EIO'});
+      return rename.apply(this, arguments);
+    };
+    paSync();
+  }`;
+  await expect(create!(f.options).installRelease(f.peer, f.input)).rejects.toMatchObject({ code: "release-install-failed" });
+  expect(readFileSync(join(final, "unfinished"), "utf8")).toBe("keep this");
+  expect(readdirSync(dirname(final)).filter(name => name.startsWith(f.input.sha256))).toEqual([f.input.sha256]);
+}, 10_000);
+
+it("keeps an installed release whose npm record was deleted", async () => {
+  const f = fixture(), log = releaseNpm(f);
+  await create!(f.options).installRelease(f.peer, f.input);
+  rmSync(join(f.npmPrefix, "spider-releases", f.input.sha256, "node_modules/.package-lock.json"));
+  const file = join(f.releaseRoot, "dist/extension.js"), before = lstatSync(file), calls = readFileSync(log, "utf8");
+  await expect(create!({ ...f.options, operationId: "op-2" }).installRelease(f.peer, f.input)).resolves.toMatchObject({ cli: f.peer.cli });
+  expect([lstatSync(file).ino, lstatSync(file).mtimeMs]).toEqual([before.ino, before.mtimeMs]);
+  expect(readFileSync(log, "utf8")).toBe(calls);
+}, 10_000);
+
 it.each(["once", "node", "dependency"] as const)("keeps an installed release when a %s load check fails", async kind => {
   const f = fixture(), log = releaseNpm(f);
   await create!(f.options).installRelease(f.peer, f.input);

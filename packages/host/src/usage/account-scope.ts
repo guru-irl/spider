@@ -22,7 +22,7 @@ export type DashboardSources = Readonly<{
    * carries parent links for runs without selected calls. */
   runs: string;
   ownerRuns: string;
-  /** Use only on canonical candidates carrying the original call id. */
+  /** Use only on canonical candidates carrying the original call id and row number. */
   callPredicate(alias: string): string;
   countedUsageSql(predicate: string, projection: string, index?: "calls_period_read" | "calls_session_read"): string;
   /** Match an internal reading to the same opaque ID as the picker. */
@@ -61,22 +61,28 @@ function makeSources(db: Db, version: number, scope: AccountScope, stream?: Stre
     if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(alias)) throw new DashboardQueryError("internal");
     if (allCalls) return "1";
     if (emptyCalls || !stream) return "0";
-    const payer = `(SELECT CASE WHEN count(*)=1 AND kind='inferred' THEN nullif(account,'') END
-      FROM ${history} WHERE call_id=${alias}.id)`;
-    return scope.kind === "unknown" ? `${payer} IS NULL` : loginSql ? `${payer}=${loginSql}` : "0";
+    if (scope.kind === "account" && !loginSql) return "0";
+    // One list for the whole query. Looking up each call's payer separately read all history once per call.
+    // Row numbers keep the period and session indexes covering; call ids would read every row.
+    const paid = `SELECT call_id FROM ${history} GROUP BY call_id
+      HAVING count(*)=1 AND kind='inferred' AND ${scope.kind === "unknown" ? "account<>''" : `account=${loginSql}`}`;
+    const listed = scope.kind === "unknown" ? "NOT IN" : "IN";
+    return projected ? `${alias}.id ${listed} (${paid})` : `${alias}.rowid ${listed} (SELECT rowid FROM calls WHERE id IN (${paid}))`;
   };
   const calls = projected ? `(SELECT c.* FROM usage_projected_calls c WHERE ${callPredicate("c")})`
     : `(WITH RECURSIVE ${selectionCtes} SELECT c.* FROM calls c
       WHERE ${selectedPredicate("c", stored)} AND ${callPredicate("c")})`;
+  // Unknown account holds nearly every older call, so it shares All's sessions and runs instead of reading all calls for them.
+  const allOwners = allCalls || scope.kind === "unknown";
   const metadata = `WITH RECURSIVE visible AS MATERIALIZED (SELECT session_id,run_id FROM ${calls}),
     ancestry(id) AS (SELECT run_id FROM visible WHERE run_id IS NOT NULL
       UNION SELECT r.parent_run_id FROM ${runTable} r JOIN ancestry a ON a.id=r.id WHERE r.parent_run_id IS NOT NULL)`;
-  const sessions = allCalls ? sessionTable : emptyCalls ? `(SELECT * FROM ${sessionTable} WHERE 0)` : `(${metadata},
+  const sessions = allOwners ? sessionTable : emptyCalls ? `(SELECT * FROM ${sessionTable} WHERE 0)` : `(${metadata},
     owners(id) AS (SELECT session_id FROM visible UNION SELECT session_id FROM ${runTable} WHERE id IN ancestry
       UNION SELECT s.owner_session_id FROM ${sessionTable} s JOIN owners o ON o.id=s.id WHERE s.owner_session_id IS NOT NULL)
     SELECT * FROM ${sessionTable} WHERE id IN owners)`;
-  const runs = allCalls ? runTable : emptyCalls ? `(SELECT * FROM ${runTable} WHERE 0)` : `(SELECT * FROM ${runTable} WHERE id IN (SELECT run_id FROM ${calls}))`;
-  const ownerRuns = allCalls ? runTable : emptyCalls ? `(SELECT * FROM ${runTable} WHERE 0)` : `(${metadata}
+  const runs = allOwners ? runTable : emptyCalls ? `(SELECT * FROM ${runTable} WHERE 0)` : `(SELECT * FROM ${runTable} WHERE id IN (SELECT run_id FROM ${calls}))`;
+  const ownerRuns = allOwners ? runTable : emptyCalls ? `(SELECT * FROM ${runTable} WHERE 0)` : `(${metadata}
     SELECT id,session_id,parent_run_id,role,agent FROM ${runTable} WHERE id IN ancestry)`;
   const filter = (column: "account_login" | "login") => !scoped ? "1" : scope.kind === "unknown"
     ? `nullif(trim(${column}),'') IS NULL` : loginSql ? `lower(trim(${column}))=${loginSql}` : "0";

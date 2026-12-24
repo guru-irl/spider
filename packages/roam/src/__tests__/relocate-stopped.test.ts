@@ -263,7 +263,7 @@ async function expectContinuedReturn(f: Awaited<ReturnType<typeof contextRelocat
   const notes = arrivalNotes(f.file);
   expect(notes).toHaveLength(2);
   expect(notes[1]).toMatchObject({ parentId: boxLeaf,
-    content: `Moved to ${hubAlias} in ${f.cwd}. Only the session and Spider context moved. Workspace files stayed on the previous machine.` });
+    content: `Moved to ${hubAlias} in ${f.cwd}. Only the session and Spider context moved. Workspace files stayed on the previous machine. Open questions do not move with you. Run ask list and post again any question you still need answered.` });
   expect(await inspectSession(f.file, id)).toMatchObject({ leaf: notes[1].id, cwd: f.cwd });
   const bytes = readFileSync(f.file);
   expect(bytes.subarray(0, bytes.indexOf(10))).toEqual(original.subarray(0, original.indexOf(10)));

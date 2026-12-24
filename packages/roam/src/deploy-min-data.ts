@@ -1,6 +1,6 @@
 import { copyFileSync, existsSync, mkdirSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { migrate, prepareLegacyDeploy, openDb, openDbReadOnly, resolveProjectReadOnlyIn, SCHEMA_VERSION, type Db } from '@spider/db-core';
+import { ensureQueryIndexes, migrate, prepareLegacyDeploy, openDb, openDbReadOnly, resolveProjectReadOnlyIn, SCHEMA_VERSION, type Db } from '@spider/db-core';
 import { evidenceDigest } from '@spider/db-core/roam/upgrade-evidence';
 import { deployInventory } from '@spider/db-core/roam/upgrade-deploy';
 import { assertPlannedStore, assertStartupUpgradeSafe, installCheckedProof, readBinding, readPlan, readRoot, readUpgrade, saveBinding } from '@spider/db-core/roam/upgrade-state';
@@ -44,8 +44,8 @@ export function restoreStores(stores: Store[]): void {
       version = Number(backup.pragma('user_version'));
       partial = !!backup.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name IN ('roam_ledger_upgrade','ledger_work')").get();
     } finally { backup.close(); }
-    // Collection and conversion never write current or unknown schemas. A
-    // later writer may have changed them since backup; never restore over it.
+    // Current schemas may have new indexes, but no converted data to restore.
+    // Never overwrite current or unknown schemas with the backup.
     if (version > 0 && version < 15 && !partial) copy(store.backup, store.path, true);
   }
 }
@@ -457,5 +457,18 @@ export function convertStores(parts: Part[], machine: string, release: string, h
     } finally { db.close(); }
   }
   recheckStores(stores ?? [], pins);
+  // Repos is the last consumer of these pins. Indexes change the pinned bytes
+  // but can stay on the same schema if the release is rolled back.
+  if (homes !== null && stores) for (const { path } of local.migratedPins) {
+    const { target, scope } = stores.find(store => store.path === path)!;
+    try {
+      // Small stores can still build their indexes when the first writer opens.
+      if (statSync(target).size < 8 * 1024 * 1024) continue;
+      const db = openDb(target, { fileMustExist: true, busyTimeoutMs: 100 });
+      try { ensureQueryIndexes(db, scope); } finally { db.close(); }
+    } catch (error) {
+      console.warn(`Could not prepare query indexes for ${path}: ${String(error)}`);
+    }
+  }
   return results;
 }

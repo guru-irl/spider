@@ -1,12 +1,12 @@
 import { installFixtureWarningFooter, loggedWarnings } from '../__tests__/fixtures/warning-log.js';
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setImmediate as nextTick } from "node:timers/promises";
 import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager,
   type AgentSession, type CustomMessageEntry, type ExtensionAPI, type ExtensionContext, type ExtensionUIContext, type SessionStartEvent } from "@earendil-works/pi-coding-agent";
 import { fauxAssistantMessage, fauxProvider, InMemoryCredentialStore, InMemoryModelsStore, type FauxResponseFactory } from "@earendil-works/pi-ai";
 import { openDbAt, paths } from "@spider/db-core";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { createHostSessionFixture } from "../__tests__/fixtures/pi-events";
 import { windowedHistory } from "../__tests__/fixtures/windowed-session.js";
 import { installCompactionDelivery } from "../compaction/delivery.js";
@@ -46,11 +46,22 @@ describe("decision delivery", () => {
     expect(manager.getSessionFile()).toBeTruthy();
     return manager;
   }
+  function useReceiptClock() {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    onTestFinished(() => { vi.useRealTimers(); });
+    vi.setSystemTime(new Date("2026-10-04T12:00:00Z"));
+  }
+  function oldReceipt(manager: SessionManager) {
+    return manager.appendCustomMessageEntry(DECISION_MESSAGE_TYPE, "Earlier answer", true, {
+      sessionId: manager.getSessionId(), id: "D1", answerSeq: 1, title: "Earlier question",
+      answer: { kind: "custom", text: "Earlier answer" },
+    });
+  }
   function wire(pi: ExtensionAPI, admitted = () => true) {
     const sessions = registerDecisionSessions(pi, admitted, {
       openStore(_cwd, sessionId) {
         const db = openDb();
-        return { store: openDecisionStore(db, sessionId, () => 12345), close: () => db.close() };
+        return { store: openDecisionStore(db, sessionId), close: () => db.close() };
       },
     }, () => delivery.wake());
     const gate = installCompactionDelivery(pi, admitted, () => delivery.steered());
@@ -439,6 +450,212 @@ describe("decision delivery", () => {
       expect(reloaded.sent).toEqual([]);
       expect(receipts(fromDisk(manager))).toHaveLength(1);
     }
+  });
+
+  it.each(["active", "abandoned"])("delivers a reused D1 once across restart (%s branch)", async branch => {
+    useReceiptClock();
+    const manager = persisted();
+    oldReceipt(manager);
+    const fork = manager.getLeafId()!;
+    const live = controlled(fromDisk(manager));
+    live.emit("session_start", "resume");
+    vi.setSystemTime(new Date("2026-10-04T12:10:00Z"));
+    expect(live.active().store.post(fields).id).toBe("D1");
+    expect(live.active().submit(draft("D1")).answerSeq).toBe(1);
+    if (branch === "abandoned") vi.setSystemTime(new Date("2026-10-04T12:09:15Z"));
+    await nextTick();
+    expect(live.sent.map(message => message.details.answer)).toEqual([{ kind: "options", labels: ["Write-through"] }]);
+    expect(live.active().store.pendingAnswers()).toHaveLength(1); // Restart before acknowledgement.
+    live.emit("session_shutdown", "quit");
+
+    const reopened = fromDisk(manager);
+    if (branch === "abandoned") {
+      reopened.branch(fork);
+      reopened.appendCustomEntry("other-branch", {});
+      Object.assign(reopened, windowedHistory(() => reopened.getEntries(), () => reopened.getLeafId()));
+    }
+    const restarted = controlled(reopened);
+    restarted.emit("session_start", "reload");
+    await nextTick();
+    expect(restarted.sent).toEqual([]);
+    expect(restarted.active().store.pendingAnswers()).toEqual([]);
+    expect(receipts(fromDisk(manager))).toMatchObject([
+      { id: "D1", answerSeq: 1, title: "Earlier question" },
+      { id: "D1", answerSeq: 1, title: "Cache strategy" },
+    ]);
+  });
+
+  it("delivers a reused D6 on return to a store that has D1 through D5", async () => {
+    useReceiptClock();
+    const manager = persisted();
+    for (const [file, count] of [["project.db", 5], ["away.db", 7]] as const) {
+      const db = openDbAt(join(cwd, file), "worktree");
+      try {
+        const store = openDecisionStore(db, manager.getSessionId());
+        for (let i = 0; i < count; i++) {
+          const { id } = store.post({ ...fields, title: file === "away.db" ? "Away question" : "Home question" });
+          const { customType, content, display, details } = makeDecisionMessage(store.answer(draft(id)));
+          manager.appendCustomMessageEntry(customType, content, display, details);
+          store.markDelivered(id);
+        }
+      } finally { db.close(); }
+      vi.setSystemTime(Date.now() + 10 * 60_000);
+    }
+
+    const home = controlled(fromDisk(manager));
+    home.emit("session_start", "resume");
+    expect(home.active().store.post(fields).id).toBe("D6");
+    expect(home.active().submit(draft("D6")).answerSeq).toBe(6);
+    await nextTick();
+    expect(home.sent.map(message => message.details)).toMatchObject([{ id: "D6", title: "Cache strategy" }]);
+    home.emit("agent_settled");
+    await nextTick();
+    expect(home.active().store.pendingAnswers()).toEqual([]);
+    expect(receipts(fromDisk(manager)).filter(receipt => receipt.id === "D6").map(receipt => receipt.title))
+      .toEqual(["Away question", "Cache strategy"]);
+  });
+
+  it.each([
+    ["quick move", "2026-10-04T12:00:50Z"],
+    ["destination clock behind", "2026-10-04T11:58:00Z"],
+  ])("delivers a different answer after a %s", async (_case, at) => {
+    useReceiptClock();
+    const manager = persisted();
+    oldReceipt(manager);
+    vi.setSystemTime(new Date(at));
+    const live = controlled(fromDisk(manager));
+    live.emit("session_start", "resume");
+    live.active().store.post(fields);
+    live.active().submit(draft("D1"));
+    await nextTick();
+    expect(live.sent.map(message => message.details.answer)).toEqual([{ kind: "options", labels: ["Write-through"] }]);
+    live.emit("agent_settled");
+    expect(live.active().store.pendingAnswers()).toEqual([]);
+  });
+
+  it.each(["title", "answer", "note"] as const)("distinguishes a recent receipt by its %s", async changed => {
+    useReceiptClock();
+    const manager = persisted();
+    manager.appendCustomMessageEntry(DECISION_MESSAGE_TYPE, "Earlier answer", true, {
+      sessionId: manager.getSessionId(), id: "D1", answerSeq: 1,
+      title: changed === "title" ? "Earlier question" : fields.title,
+      answer: changed === "answer" ? { kind: "custom", text: "Earlier answer" } : { kind: "options", labels: ["Write-through"] },
+      note: changed === "note" ? "Earlier note" : "Keep counts fresh.",
+    });
+    vi.setSystemTime(new Date("2026-10-04T12:00:50Z"));
+    const live = controlled(fromDisk(manager));
+    live.emit("session_start", "resume");
+    live.active().store.post(fields);
+    live.active().submit(draft("D1"));
+    await nextTick();
+    expect(live.sent.map(message => message.details.title)).toEqual(["Cache strategy"]);
+    live.emit("agent_settled");
+    expect(live.active().store.pendingAnswers()).toEqual([]);
+  });
+
+  it("delivers when an otherwise identical receipt predates the skew window", async () => {
+    useReceiptClock();
+    const manager = persisted();
+    manager.appendCustomMessageEntry(DECISION_MESSAGE_TYPE, "Earlier answer", true, {
+      sessionId: manager.getSessionId(), id: "D1", answerSeq: 1, title: "Cache strategy",
+      answer: { kind: "options", labels: ["Write-through"] }, note: "Keep counts fresh.",
+    });
+    vi.setSystemTime(new Date("2026-10-04T12:01:01Z"));
+    const live = controlled(fromDisk(manager));
+    live.emit("session_start", "resume");
+    live.active().store.post(fields);
+    live.active().submit(draft("D1"));
+    await nextTick();
+    expect(live.sent.map(message => message.details.id)).toEqual(["D1"]);
+    live.emit("agent_settled");
+    expect(live.active().store.pendingAnswers()).toEqual([]);
+  });
+
+  it("recognizes a previous release receipt when answer keys are reordered", async () => {
+    useReceiptClock();
+    const manager = persisted();
+    const db = openDb();
+    try {
+      const store = openDecisionStore(db, manager.getSessionId());
+      store.post(fields);
+      store.answer(draft("D1"));
+    } finally { db.close(); }
+    // These are the exact details written by the previous release, without a question field.
+    manager.appendCustomMessageEntry(DECISION_MESSAGE_TYPE, modelAnswer, true, {
+      sessionId: manager.getSessionId(), id: "D1", answerSeq: 1, title: "Cache strategy",
+      answer: { labels: ["Write-through"], kind: "options" }, note: "Keep counts fresh.",
+    });
+    const live = controlled(fromDisk(manager));
+    live.emit("session_start", "reload");
+    await nextTick();
+    expect(live.sent).toEqual([]);
+    expect(live.active().store.pendingAnswers()).toEqual([]);
+  });
+
+  it.each([
+    ["the same", "Use a small cache", false],
+    ["a different", "Use no cache", true],
+  ])("matches %s custom answer with no note", async (_case, oldAnswer, shouldSend) => {
+    useReceiptClock();
+    const manager = persisted();
+    manager.appendCustomMessageEntry(DECISION_MESSAGE_TYPE, "Earlier answer", true, {
+      sessionId: manager.getSessionId(), id: "D1", answerSeq: 1, title: "Cache strategy",
+      answer: { text: oldAnswer, kind: "custom" },
+    });
+    vi.setSystemTime(new Date("2026-10-04T12:00:50Z"));
+    const live = controlled(fromDisk(manager));
+    live.emit("session_start", "resume");
+    live.active().store.post(fields);
+    live.active().submit({ id: "D1", revision: 1, answer: { kind: "custom", text: "Use a small cache" } });
+    await nextTick();
+    expect(live.sent.map(message => message.details.answer)).toEqual(shouldSend ? [{ kind: "custom", text: "Use a small cache" }] : []);
+    if (shouldSend) live.emit("agent_settled");
+    expect(live.active().store.pendingAnswers()).toEqual([]);
+  });
+
+  it("does not repeat an answer when the saved question text changes", async () => {
+    useReceiptClock();
+    const manager = persisted();
+    const db = openDb();
+    try {
+      const store = openDecisionStore(db, manager.getSessionId());
+      store.post(fields);
+      const saved = store.answer(draft("D1"));
+      const message = makeDecisionMessage(saved);
+      manager.appendCustomMessageEntry(message.customType, message.content, message.display, message.details);
+      // Simulate a later change to question text without changing the saved answer.
+      db.prepare("UPDATE decisions SET question = ? WHERE session_id = ? AND number = 1")
+        .run("Which strategy now?", manager.getSessionId());
+    } finally { db.close(); }
+    const live = controlled(fromDisk(manager));
+    live.emit("session_start", "reload");
+    await nextTick();
+    expect(live.sent).toEqual([]);
+    expect(live.active().store.pendingAnswers()).toEqual([]);
+  });
+
+  it.each([undefined, "not a date"])("delivers despite an earlier receipt with timestamp %s", async timestamp => {
+    useReceiptClock();
+    const manager = persisted();
+    const id = oldReceipt(manager);
+    const file = manager.getSessionFile()!;
+    const contents = readFileSync(file, "utf8").split("\n").map(line => {
+      if (!line) return line;
+      const entry = JSON.parse(line);
+      return entry.id === id ? JSON.stringify({ ...entry, timestamp }) : line;
+    }).join("\n");
+    writeFileSync(`${file}.new`, contents);
+    renameSync(`${file}.new`, file);
+
+    const live = controlled(fromDisk(manager));
+    live.emit("session_start", "resume");
+    expect(live.active().store.post(fields).id).toBe("D1");
+    live.active().submit(draft("D1"));
+    await nextTick();
+    expect(live.sent.map(message => message.details.title)).toEqual(["Cache strategy"]);
+    live.emit("agent_settled");
+    await nextTick();
+    expect(live.active().store.pendingAnswers()).toEqual([]);
   });
 
   it.each(["stock", "windowed", "unreadable"])("does not redeliver an off-branch answer (%s)", async mode => {

@@ -135,6 +135,13 @@ export function upgradeUsage(file: string): UsageUpgradeResult {
       return { status: "upgraded", from, to: USAGE_SCHEMA_VERSION, seconds: 0, checked: true };
     }).exclusive();
     db.close(); db = undefined;
+    if (result.status === "upgraded" || result.status === "current") {
+      try {
+        if (statSync(`${file}-wal`).size !== 0) return { status: "failed", reason: "check-failed" };
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+    }
     return result.status === "upgraded" ? { ...result, seconds: (performance.now() - started) / 1000 } : result;
   } catch (error) {
     const code = (error as { code?: unknown } | null)?.code;

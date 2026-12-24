@@ -1,4 +1,5 @@
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import nodeFs, { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { EventEmitter, once } from "node:events";
 import { spawn, spawnSync } from "node:child_process";
@@ -6,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { request } from "node:http";
 import { randomBytes } from "node:crypto";
 import type { MessagePort } from "node:worker_threads";
-import { afterEach, beforeEach, expect, it, onTestFinished } from "vitest";
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import { openDb, openDbReadOnly } from "@spider/db-core";
 import { openUsageLedger, openUsageLedgerReadOnly } from "../ledger.js";
 import { upgradeUsage } from "../migrate.js";
@@ -58,6 +59,18 @@ it("upgrades an old ledger once, verifies its layout and preserves calls and rea
     expect(db.prepare("SELECT rowid,* FROM counter_snapshots ORDER BY rowid").all()).toEqual(readings);
     expect(db.prepare("SELECT count(*) FROM poll_attempts WHERE state='legacy'").pluck().get()).toBe(readings.length);
   } finally { db.close(); }
+});
+
+it("fails when the WAL is still nonempty after the upgrade closes", () => {
+  oldFile();
+  const nonempty = statSync(file);
+  const realStat = nodeFs.statSync;
+  const spy = vi.spyOn(nodeFs, "statSync").mockImplementation(((path, ...args) =>
+    path === `${file}-wal` ? nonempty : realStat(path, ...args)) as typeof nodeFs.statSync);
+  syncBuiltinESMExports();
+  try {
+    expect(upgradeUsage(file)).toEqual({ status: "failed", reason: "check-failed" });
+  } finally { spy.mockRestore(); syncBuiltinESMExports(); }
 });
 
 it("fails safely when another connection has the ledger open", () => {

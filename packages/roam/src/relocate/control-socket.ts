@@ -30,7 +30,7 @@ export async function requestV0Read(root: string, kind: string, request: object,
     const socket = createConnection({ path });
     // Node keeps the listener of its own signal option after the socket
     // closes, so a caller's lifetime signal would collect one per read.
-    const abort = () => socket.destroy(signal?.reason);
+    const abort = () => { reject(signal?.reason); socket.destroy(); };
     if (signal?.aborted) abort(); else signal?.addEventListener("abort", abort, { once: true });
     const chunks: Buffer[] = [];
     let size = 0;

@@ -36,4 +36,5 @@ it("still ends an active read when the signal aborts", async () => {
   const read = requestV0Read(root, "sample", {}, lifetime.signal, { timeoutMs: 60_000, replyBytes: 1024 });
   await Promise.all([expect(read).rejects.toMatchObject({ name: "AbortError" }), asked.then(() => lifetime.abort())]);
   await expect(requestV0Read(root, "sample", {}, lifetime.signal)).rejects.toMatchObject({ name: "AbortError" });
+  await expect(requestV0Read(root, "sample", {}, AbortSignal.abort(null))).rejects.toBeNull();
 });

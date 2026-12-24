@@ -440,7 +440,7 @@ export function readCutoverJournal(global: Db, journal: Db | undefined, machine:
           WHERE o.result_json IS NULL AND o.operation_id<>? AND instr(a.result_json,?)>0 LIMIT 1`).get(id, JSON.stringify(id))) archivalCandidates.push(id);
   };
   const actions = journal.prepare("SELECT action,result_json FROM roam_operation_actions WHERE operation_id=? ORDER BY seq");
-  const operations = journal.prepare("SELECT operation_id,kind,machine_id,expected_epoch,result_json FROM roam_operations WHERE kind IN ('move','relocate-v0') ORDER BY operation_id")
+  const operations = journal.prepare("SELECT operation_id,kind,machine_id,expected_epoch,result_json FROM roam_operations NOT INDEXED WHERE kind IN ('move','relocate-v0') ORDER BY operation_id")
     .all() as { operation_id: string; kind: string; machine_id: string; expected_epoch: number | null; result_json: string | null }[];
   for (const { operation_id: id, kind, machine_id, expected_epoch, result_json } of operations) {
     const ids = new Set(owners.get(id));

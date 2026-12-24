@@ -200,9 +200,12 @@ it.each(["fresh", "legacy", "registered", "binding-change", "file-change", "fenc
     probeDone = once(probe, "close");
     await once(probe, "message");
     const catalog = openGlobal(), prepare = catalog.prepare.bind(catalog);
+    // Swap the file only after its identity was recorded. Any earlier, a slow
+    // run records the new file and has no change left to notice.
+    const start = shape === "file-change" ? "SELECT machine_id FROM roam_meta WHERE id=1" : "SELECT db_path FROM projects WHERE project_key=?";
     let signaled = false;
     const spy = vi.spyOn(catalog, "prepare").mockImplementation(((sql: string) => {
-      if (!signaled && sql === "SELECT db_path FROM projects WHERE project_key=?") { signaled = true; probe!.send!("go"); }
+      if (!signaled && sql === start) { signaled = true; probe!.send!("go"); }
       return prepare(sql);
     }) as typeof catalog.prepare);
     let failure: unknown;

@@ -6,7 +6,7 @@ import { connect } from 'node:net';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { paths } from '@spider/db-core';
-import { afterEach, expect, onTestFinished, test, vi } from 'vitest';
+import { expect, onTestFinished, test, vi } from 'vitest';
 import { HerdrError } from '../client/parse.js';
 import { servePaneRequests } from '../panes/socket.js';
 import { createPaneService, type PaneServicePorts } from '../panes/service.js';
@@ -15,8 +15,6 @@ import { createPanePlacementStore } from '../panes/store.js';
 import { parseMachineChoice, parseMachineChoices, parsePanePresentation, parsePaneServiceReply, parsePlacementState } from '../panes/codec.js';
 import type { PanePlacementStore, PlacementState } from '../panes/types.js';
 import type { HcClient, HcEvent } from '../contracts.js';
-const roots: string[] = [];
-afterEach(async () => { await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true }))); });
 function inMemoryStore(): PanePlacementStore {
   let state: PlacementState = { version: 2, revision: 0, slots: [], attempts: [], presentations: [], choices: [], launches: [] };
   let tail = Promise.resolve();
@@ -32,7 +30,9 @@ function inMemoryStore(): PanePlacementStore {
 }
 async function fixture(disk = false) {
   const base = join(paths.scratch('worktree', process.cwd()), 'b3', 'service'); await mkdir(base, { recursive: true });
-  const root = mkdtempSync(join(base, 's-')); roots.push(root);
+  const root = mkdtempSync(join(base, 's-'));
+  // Runs after a test's own onTestFinished, so the service has stopped writing.
+  onTestFinished(() => rm(root, { recursive: true, force: true }));
   const store = disk ? createPanePlacementStore(join(root, 'roam', 'placement')) : inMemoryStore();
   const presentation = parsePanePresentation({ id: 'p1', revision: 1, mode: 'proxy', role: 'agent', target: { coreId: 'core-remote', terminalId: 't7', address: 'core-remote/t7', createdMs: 17, identityLabels: { 'spider.session': 'session-1' }, alias: 'box-1.invalid', machineId: null, kind: 'session', sessionId: 'session-1', generation: 'gen-1', homeEpoch: 2, runId: null, consoleId: null, name: 'Example', cwd: '/home/example/work' }, proxy: 'core-local/t8', slot: null, visibility: 'visible', launch: 'acknowledged', closeOperationId: null, conversion: null });
   await store.update(s => ({ ...s, presentations: [presentation] }));

@@ -30,9 +30,10 @@ it('does not reproject an unchanged branch on streaming updates but shows saved 
   for (const handler of handlers.get('message_update') ?? []) handler({}, ctx);
   mounted.refresh();
   expect(getContextUsage).toHaveBeenCalledTimes(1);
-  // Pi dispatches message_end before appending the message to the session.
+  // Pi dispatches message_end before appending the message to the session, so a read here would be stale.
   for (const handler of handlers.get('message_end') ?? []) handler({}, ctx);
+  expect(getContextUsage).toHaveBeenCalledTimes(1);
   count = 2; mounted.refresh();
   expect(footer!.render(200).join('\n')).toContain('20.0%');
-  expect(getContextUsage).toHaveBeenCalledTimes(3);
+  expect(getContextUsage).toHaveBeenCalledTimes(2);
 });

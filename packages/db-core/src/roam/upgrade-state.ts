@@ -917,6 +917,8 @@ export function readPendingUnplannedStore(db: Db, key: StoreKey): PrivateUnplann
   return pending;
 }
 
+export class RegisteredStoreRefusal extends Error {}
+
 /** Creation cannot substitute for a pinned or unknown store. */
 export function assertStoreMayCreate(globalDb: Db, key: StoreKey, options?: { /** Authenticated hub decision only. */ hubSaysUnplanned?: boolean; resume?: PrivateUnplannedJoin }): void {
   const scope = storeScope(key);
@@ -965,7 +967,7 @@ export function assertStoreMayCreate(globalDb: Db, key: StoreKey, options?: { /*
     if (!db) throw new Error("Cannot inspect registered store");
     try {
       const meta = db.prepare("SELECT store_key FROM roam_meta WHERE id=1").get() as { store_key: string | null } | undefined;
-      if (!meta || meta.store_key === key || Number(db.pragma("user_version")) > SCHEMA_VERSION) throw new Error("Registered store is present or unfinished");
+      if (!meta || meta.store_key === key || Number(db.pragma("user_version")) > SCHEMA_VERSION) throw new RegisteredStoreRefusal("Registered store is present or unfinished");
     } finally { db.close(); }
   }
 }

@@ -30,6 +30,33 @@ function registerUnrelatedV14(f: Awaited<ReturnType<typeof convertedFixture>>, m
 }
 
 describe("fresh store safety", () => {
+  it("reports a destination's registered store refusal without stopping the agent", async () => {
+    const f = await convertedFixture(), fresh = f.freshFolder();
+    const workKey = "worktree:refused-folder:work" as const, repoKey = "repo:refused-folder" as const;
+    const work = openDb(fresh.projectFile), repo = openDb(join(fresh.project, ".spider", "repo.db"));
+    try {
+      assignStoreKey(work, workKey); assignStoreKey(repo, repoKey);
+      const target = f.runtimes.get(OTHER)!.options.globalDb;
+      const project = join(f.f.root, OTHER, "registered-conflict"), dir = join(project, ".spider");
+      mkdirSync(dir, { recursive: true });
+      const old = createReplica("worktree", OTHER);
+      old.db.prepare("UPDATE roam_meta SET store_key=?").run(workKey);
+      old.db.close();
+      const file = join(dir, "project.db");
+      renameSync(join(old.root, "store.db"), file);
+      target.prepare("INSERT INTO projects(project_key,real_path,git_common_dir,repo_key,db_path,created_at,last_seen_at) VALUES (?,?,NULL,NULL,?,1,1)")
+        .run(project, project, file);
+      process.env.HOME = join(f.f.root, HUB); process.env.PI_CODING_AGENT_DIR = f.f.root;
+      const result = await f.hub.services.relocate({ sessionId: fresh.id, destinationMachine: OTHER });
+      expect(f.joinCalls.map(call => call.key)).toContain(workKey);
+      expect(result, JSON.stringify(result)).toMatchObject({ ok: false, step: "check", refusal: {
+        code: "home-unavailable", message: "The destination has a registered store with a conflicting or unverified identity." } });
+      expect(f.stops).toEqual([]);
+      expect(f.owners.get(fresh.id)?.map(owner => owner.machine)).toEqual([HUB]);
+      expect(readStoreLink(target, workKey)).toBeUndefined();
+    } finally { work.close(); repo.close(); }
+  }, 60_000);
+
   it("D: moves an unlinked fresh folder out, back, and to a later box with its eligible memory", async () => {
     const f = await convertedFixture(), fresh = f.freshFolder();
     registerUnrelatedV14(f, HUB); registerUnrelatedV14(f, BOX);

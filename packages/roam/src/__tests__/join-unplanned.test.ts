@@ -260,6 +260,20 @@ it("creates an empty unplanned receiver at the converted cut and then syncs both
   } finally { f.close(); }
 }, 60_000);
 
+it("uses a fixed message instead of peer text for other refused joins", async () => {
+  const f = fleet();
+  try {
+    const transport = { ...f.transport, async exec(_peer: Peer, argv: readonly string[]) {
+      const operation = JSON.parse(argv[2]);
+      return Buffer.from(JSON.stringify({ code: 2, operationId: operation.id, reason: "/private/peer/path" }));
+    } } as Transport;
+    await expect(joinUnplannedStore({ config: f.hubConfig, globalDb: f.hubDb, peer, key: KEY,
+      transport, operationId: "safe-refusal" })).rejects.toMatchObject({ message:
+        "The destination refused to establish a receiving store. Check its roaming setup before retrying." });
+    expect(readStoreLink(f.boxDb, KEY)).toBeUndefined();
+  } finally { f.close(); }
+}, 60_000);
+
 it("refuses an unknown destination before sending anything", async () => {
   const f = fleet();
   try {

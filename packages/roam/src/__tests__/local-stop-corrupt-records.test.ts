@@ -72,7 +72,7 @@ function fixture() {
       const id = ids.find(candidate => files.get(candidate) === file), pid = id && pids.get(id);
       return pid && live.has(pid) ? { pid, startIdentity: `birth-${pid}`, bootId: boot } : null;
     },
-    claimFree: async () => {},
+    removeStaleLock: async () => {},
     probe: async pid => live.has(pid) ? { kind: "live", startIdentity: `birth-${pid}`, pi: true } : { kind: "absent" },
     tree: async () => ({ groups: [], descendants: [] }),
     groupBlockers: unused,

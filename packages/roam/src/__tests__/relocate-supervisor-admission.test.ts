@@ -34,7 +34,7 @@ it('does not spawn a queued ordinary retry after pause ends in roster mode', asy
     clock:{now:()=>0,later:()=>()=>{}},git:{run,journal,limits:DEFAULT_LIMITS,scratch:join(root,'git'),worktreeCommand:null},
     workspaceImport:{run,journal,limits:DEFAULT_LIMITS,scratch:join(root,'git'),worktreeCommand:null,resolveCommonRepository:async()=>null,lastExportedSnapshot:async()=>null,verifiedArtifactPath:async()=>null},limits:{...DEFAULT_LIMITS,readyMs:30}};
   let spawnCount = 0;
-  const io:LocalIO = {inspect:async()=>null,probe:async()=>({kind:'absent'}),claimFree:async()=>{},bootId:async()=> 'boot',signal:async()=>{},shutdown:async()=>({delivered:false}),
+  const io:LocalIO = {inspect:async()=>null,probe:async()=>({kind:'absent'}),removeStaleLock:async()=>{},bootId:async()=> 'boot',signal:async()=>{},shutdown:async()=>({delivered:false}),
     pause:async()=>{},terminals:async()=>[],tree:async()=>({descendants:[],groups:[]}),groupBlockers:async()=>[],writerBlockers:async()=>[],
     launch:async (_request,_before,_remaining,admit)=>{
       entered.resolve(); await release.promise;

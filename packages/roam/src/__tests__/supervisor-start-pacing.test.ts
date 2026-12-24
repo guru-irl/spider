@@ -66,7 +66,7 @@ it('requires a real matching ID-lock record, not just a live terminal', async ()
     inspect: (session: string) => inspectIdLock(join(root, 'herdr'), session),
     async probe() { return { kind: 'live', pi: true, startIdentity: 'birth' }; },
     async bootId() { return 'boot'; },
-    async claimFree() {},
+    async removeStaleLock() {},
     async terminals(session: string) { return f.starts.includes(session as SessionId) ? [{ terminal: `terminal-${session}`, state: 'live', pid: 71 }] : []; },
     async writerBlockers() { return []; },
     async tree() { return { descendants: [], groups: [] }; },

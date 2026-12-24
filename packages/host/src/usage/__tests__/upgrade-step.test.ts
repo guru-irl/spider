@@ -1,4 +1,4 @@
-import nodeFs, { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import nodeFs, { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { EventEmitter, once } from "node:events";
@@ -42,6 +42,24 @@ function oldFile(): void {
 it("reports a missing file without creating it", () => {
   expect(upgradeUsage(file)).toEqual({ status: "missing" });
   expect(openDbReadOnly(file)).toBeUndefined();
+});
+
+it("leaves an empty first-start file for the normal opener", () => {
+  writeFileSync(file, "");
+  expect(upgradeUsage(file)).toEqual({ status: "missing" });
+  expect(readFileSync(file)).toEqual(Buffer.alloc(0));
+  const ledger = openUsageLedger(file);
+  try { expect(ledger.health().schemaVersion).toBe(10); } finally { ledger.close(); }
+});
+
+it("refuses a version-zero database with foreign tables on upgrade and normal open", () => {
+  const db = openDb(file);
+  db.exec("CREATE TABLE foreign_data(value TEXT); INSERT INTO foreign_data VALUES ('fixture')");
+  db.close();
+  const before = readFileSync(file);
+  expect(upgradeUsage(file)).toEqual({ status: "failed", reason: "invalid-layout" });
+  expect(() => openUsageLedger(file)).toThrow(/layout/i);
+  expect(readFileSync(file)).toEqual(before);
 });
 
 it("upgrades an old ledger once, verifies its layout and preserves calls and readings", () => {

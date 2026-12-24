@@ -59,6 +59,9 @@ export function assertUsageSchemaVersion(db: Db): void {
   if (version > USAGE_SCHEMA_VERSION) {
     throw new Error(`Unsupported future usage schema ${version}; supported version is ${USAGE_SCHEMA_VERSION}`);
   }
+  if (version === 0 && db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' LIMIT 1").get()) {
+    throw new Error("Unsupported usage schema 0 layout");
+  }
   if (version > 0) {
     const metadata = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ledger_metadata'").get();
     const layout = metadata ? db.prepare("SELECT value FROM ledger_metadata WHERE key='schema-layout'").get() as { value: string } | undefined : undefined;
@@ -116,7 +119,11 @@ export function upgradeUsage(file: string): UsageUpgradeResult {
     if (!snapshot) return { status: "missing" };
     try {
       const version = Number(snapshot.pragma("user_version"));
-      if (version < 1 || version > USAGE_SCHEMA_VERSION) return { status: "failed", reason: "unsupported-version" };
+      if (version === 0) {
+        assertUsageSchemaVersion(snapshot);
+        return { status: "missing" };
+      }
+      if (version < 0 || version > USAGE_SCHEMA_VERSION) return { status: "failed", reason: "unsupported-version" };
     } finally { snapshot.close(); }
     db = openDb(file, { fileMustExist: true, busyTimeoutMs: 0, checkpointOnClose: false });
     db.pragma("locking_mode = EXCLUSIVE");

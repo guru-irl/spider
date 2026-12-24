@@ -2,7 +2,7 @@ import * as fs from "node:fs/promises";
 vi.mock("node:fs/promises", async importOriginal => { const actual = await importOriginal<typeof fs>(); return { ...actual, open: vi.fn(actual.open) }; });
 import { summarizeRunEvents } from "../run-events.js";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { openUsageLedger, openUsageLedgerReadOnly, type UsageLedger } from "../ledger.js";
 import { ingestOnce } from "../ingest.js";
@@ -170,10 +170,6 @@ it("a read-only follower treats the not-yet-migrated first-open file as pending"
     creating.exec("PRAGMA journal_mode=WAL; BEGIN IMMEDIATE");
     expect(openUsageLedgerReadOnly(file)).toBeUndefined();
   } finally { creating.exec("ROLLBACK"); creating.close(); }
-  const bytes = readFileSync(file);
-  expect(() => openUsageLedger(file)).toThrow(/usage data needs an upgrade/i);
-  expect(readFileSync(file)).toEqual(bytes);
-  unlinkSync(file);
   const migrated = openUsageLedger(file);
   const ready = openUsageLedgerReadOnly(file)!;
   try { expect(ready.getBackfillState()).toBe("pending"); }

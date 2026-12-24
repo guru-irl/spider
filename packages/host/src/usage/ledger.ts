@@ -18,7 +18,7 @@ import { openDb, openDbReadOnly, type Db } from "@spider/db-core";
 import { canonicalModelId, COPILOT_RATE_VERSIONS } from "./rates.js";
 import type { Actor, PriceResult, UsageTokens } from "./types.js";
 import { storedSelection, countedUsageSql, selectionCtes, selectedPredicate } from "./schema.js";
-import { assertUsageCurrent, migrateUsageLedger } from "./migrate.js";
+import { assertUsageCurrent, assertUsageSchemaVersion, migrateUsageLedger } from "./migrate.js";
 import { createUsageLeaseStore, type UsageLeaseStore } from "./lease.js";
 
 /**
@@ -332,7 +332,8 @@ export function openUsageLedger(file: string): UsageLedger {
         try {
           // Version 0 is a first start in progress or cut short. The write
           // transaction below creates it once, whoever gets the lock first.
-          if (snapshot.pragma("user_version") !== 0) assertUsageCurrent(snapshot);
+          if (snapshot.pragma("user_version") === 0) assertUsageSchemaVersion(snapshot);
+          else assertUsageCurrent(snapshot);
         } finally { snapshot.close(); }
       }
       const parentExisted = existsSync(dirname(file));

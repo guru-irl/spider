@@ -40,7 +40,7 @@ it('admits three sessions at once and waits for a slot before admitting a fourth
 
 it('reports a session that never starts while checking the other sessions', async () => {
   vi.useFakeTimers();
-  onTestFinished(() => vi.useRealTimers());
+  onTestFinished(() => { vi.useRealTimers(); });
   const launches: string[] = [], checks: string[] = [];
   const ports: RestartPorts = {
     async observe(row) { return row.session !== 'stuck' && launches.includes(row.session)

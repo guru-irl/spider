@@ -20,7 +20,7 @@ import { parseSyncTiming, type PeerSyncTiming } from './sync-timing';
 
 export type Site = { machine: string; root: string; alias: string; agentDir: string; dir: string; pkg: string;
   trial: boolean; controller: string; run: string; committed?: boolean; hubSyncSuppressed?: boolean;
-  syncAfter?: number; syncPeers?: readonly string[] };
+  syncAfter?: number; syncPeers?: readonly string[]; startedAt?: number };
 
 async function stopPaneService({ root, pkg }: Site): Promise<void> {
   const panes = join(root, 'herdr/panes'), socket = join(panes, 'service.sock');

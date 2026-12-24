@@ -104,7 +104,8 @@ async function prove(story: Story) {
     publishers.clear(); now = 22000; if (story === 'missing-feed-same-session') value = null; changed();
     await expect.poll(() => backoffs.length).toBeGreaterThan(0); expect(diagnostics).not.toContain('reconnect');
     const offlineReads = reads;
-    for (let i = 0; i < 20; i++) { changed(); await delay(5); }
+    // No real waits here: a stretched burst may rightly be read twice.
+    for (let i = 0; i < 20; i++) { changed(); await new Promise(resolve => setImmediate(resolve)); }
     expect(reads - offlineReads).toBeLessThanOrEqual(1);
     const foreign = story === 'replaced-session' || story === 'late-foreign-feed';
     if (story === 'replaced-session') {

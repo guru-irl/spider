@@ -482,9 +482,9 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
         return refusal("source-unreachable", "The box did not acknowledge the config review.", "Check spider roam status before retrying Start.");
       }
     },
-    publishHome: (home, machine) => machines.publishHome(home, machine, true),
+    publishHome: (home, machine) => machines.publishHome(home, machine, true, true),
     finalizeArrival: machines.finalizeArrival,
-    activate: machines.activate,
+    activate: (home, placement) => machines.activate(home, placement, placement.version === 1),
     start: machines.start,
     confirm: (home, placement, exact) => machines.confirm(home, placement, exact, true),
     async ownerFree(home, placement) {

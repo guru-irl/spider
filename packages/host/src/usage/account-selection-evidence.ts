@@ -48,7 +48,7 @@ function observation(source: string, p: Attempt, w: UsageFacts["witness"] | Occu
     if (drift <= 1000) uncertaintyMs = end - start + Math.ceil(drift) + 1 + (p.uncertaintyMs ?? 0);
   }
   return { source, id: p.attemptId, state: p.state, sequence: p.sequence, login: p.login, at: pollTime(p),
-    uncertaintyMs, intervalMs: p.intervalMs, resetEnd: p.resetDate ? Date.parse(p.resetDate) : null };
+    uncertaintyMs, intervalMs: p.intervalMs, resetEnd: p.resetDate ? Date.parse(p.resetDate) : null, clockEpoch: p.clockEpoch };
 }
 
 function matches(p: Attempt, r: Reading | undefined): boolean {
@@ -114,9 +114,8 @@ export function evidenceReader(source: string, f: SourceFacts): (call: Call) => 
     nearby.map(p => observation(source, p, w)));
     if (result.kind === "unknown") return { attribution: result };
     const left = polls[i - 1], right = polls[i];
-    // Observers share device monotonic time with the lease holder, but the
-    // bracket must come from a single uninterrupted polling worker.
-    if (!left.clockEpoch || left.clockEpoch !== right.clockEpoch) return unknown("clock");
+    // Shared evidence still validates only these two adjacent readings.
+    if (result.support[0] !== left?.attemptId || result.support[1] !== right?.attemptId) return unknown("clock");
     const j = lowerBound(readings, sampleTime, left.startedAt!);
     const paired = matches(left, readings[j]) && matches(right, readings[j + 1])
       && (!readings[j + 2] || sampleTime(readings[j + 2]) > right.finishedAt!);

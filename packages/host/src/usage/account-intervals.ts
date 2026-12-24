@@ -4,7 +4,7 @@ import type { CounterInterval } from "./dashboard-v4-contract.js";
 import { DAY_MS, safeTimestamp } from "./dashboard-selection.js";
 
 export type SeriesKey = Readonly<{ account: string; resetEnd: number }>;
-export type AccountPoll = Readonly<Observation & {
+export type AccountPoll = Readonly<Omit<Observation, "clockEpoch"> & {
   credits: number | null; entitlement?: number | null; remaining?: number | null;
 }>;
 /** The counted selection, not raw occurrences. Missing candidates means any payer. */

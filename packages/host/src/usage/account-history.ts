@@ -6,11 +6,13 @@ import { runKey, type CallEvidence } from "./account-evidence.js";
 export type Observation = {
   id: string; source: string; sequence: number | null; state: "legacy" | "pending" | "failed" | "ok";
   at: number; uncertaintyMs: number | null; intervalMs: number | null; resetEnd: number | null; login: string | null;
+  clockEpoch: string | null;
 };
 type Reason = "origin" | "clock" | "barrier" | "cadence" | "period" | "login" | "conflict" | "unsupported";
 export type Attribution = { kind: "inferred"; account: string; support: [string, string] }
   | { kind: "unknown"; reason: Reason };
 const unknown = (reason: Reason): Attribution => ({ kind: "unknown", reason });
+const maxSpan = 86_400_000;
 const valid = (n: number | null): n is number => n !== null && Number.isSafeInteger(n) && n >= 0;
 function periodStart(end: number): number {
   const date = new Date(end), year = date.getUTCFullYear(), month = date.getUTCMonth();
@@ -18,30 +20,38 @@ function periodStart(end: number): number {
   return Date.UTC(year, month - 1, Math.min(date.getUTCDate(), last));
 }
 
-/** Eligible Copilot detail only. The caller supplies all attempts on the
- * execution source or the immediate neighborhood, including barriers. */
+/** Eligible Copilot detail only. Supply the entire interval and the two
+ * nearest attempts on each side, including barriers. */
 export function attribute(call: CallEvidence, attempts: readonly Observation[]): Attribution {
   if (!call.machine?.trim() || call.copied || call.aggregate) return unknown("origin");
   if (!valid(call.at) || !valid(call.uncertaintyMs)) return unknown("clock");
   const rows = attempts.filter(p => p.source === call.machine).sort((a, b) => a.at - b.at);
-  const i = rows.findIndex(p => p.at >= call.at);
-  const a = rows[i - 1], b = rows[i], prev = rows[i - 2], next = rows[i + 1];
-  if (!a || !b || a.state !== "ok" || b.state !== "ok" || a.id === b.id || !valid(a.sequence)
-    || b.sequence !== a.sequence + 1 || prev?.at === a.at || next?.at === b.at
+  const lo = call.at - call.uncertaintyMs, hi = call.at + call.uncertaintyMs;
+  const i = rows.findIndex(p => p.at >= lo) - 1, j = rows.findIndex(p => p.at > hi);
+  if (i < 0 || j < 0) {
+    const middle = rows.findIndex(p => p.at >= call.at);
+    return unknown(middle > 0 ? "clock" : "barrier");
+  }
+  const chain = rows.slice(i, j + 1);
+  const a = rows[i]!, b = rows[j]!, prev = rows[i - 1], next = rows[j + 1];
+  if (!valid(a.sequence) || chain.some((p, k) => p.state !== "ok" || p.sequence !== a.sequence! + k || p.at === chain[k - 1]?.at)
+    || new Set(chain.map(p => p.id)).size !== chain.length || prev?.at === a.at || next?.at === b.at
     || (prev?.sequence != null && prev.sequence >= a.sequence)
-    || (next?.sequence != null && next.sequence <= b.sequence)) return unknown("barrier");
-  if (!valid(a.at) || !valid(b.at) || !valid(a.uncertaintyMs) || !valid(b.uncertaintyMs)
-    || (prev && valid(prev.uncertaintyMs) && prev.at + prev.uncertaintyMs >= a.at - a.uncertaintyMs)
-    || (next && valid(next.uncertaintyMs) && next.at - next.uncertaintyMs <= b.at + b.uncertaintyMs)
-    || a.at + a.uncertaintyMs >= call.at - call.uncertaintyMs
-    || b.at - b.uncertaintyMs <= call.at + call.uncertaintyMs) return unknown("clock");
-  const first = a.at - a.uncertaintyMs, last = b.at + b.uncertaintyMs;
-  if (!valid(a.intervalMs) || !a.intervalMs || a.intervalMs !== b.intervalMs || last - first > 2 * a.intervalMs)
-    return unknown("cadence");
-  if (!valid(a.resetEnd) || a.resetEnd !== b.resetEnd || a.resetEnd > 8.64e15
-    || first < periodStart(a.resetEnd) || last >= a.resetEnd) return unknown("period");
+    || (next?.sequence != null && next.sequence <= b.sequence!)) return unknown("barrier");
+  const before = (p: Observation) => p.at - p.uncertaintyMs!;
+  const after = (p: Observation) => p.at + p.uncertaintyMs!;
+  if (chain.some((p, k) => !valid(p.at) || !valid(p.uncertaintyMs) || (k > 0 && after(chain[k - 1]!) >= before(p)))
+    || (prev && valid(prev.uncertaintyMs) && after(prev) >= before(a))
+    || (next && valid(next.uncertaintyMs) && before(next) <= after(b))
+    || after(a) >= lo || before(b) <= hi) return unknown("clock");
+  const interval = a.intervalMs;
+  if (!valid(interval) || !interval || chain.some((p, k) => p.intervalMs !== interval
+    || (k > 0 && after(p) - before(chain[k - 1]!) > 2 * interval))) return unknown("cadence");
+  if (!valid(a.resetEnd) || a.resetEnd > 8.64e15 || chain.some(p => p.resetEnd !== a.resetEnd)
+    || before(a) < periodStart(a.resetEnd) || after(b) >= a.resetEnd) return unknown("period");
   const account = a.login?.trim().toLowerCase();
-  if (!account || account === "[redacted]" || account !== b.login?.trim().toLowerCase()) return unknown("login");
+  if (!account || account === "[redacted]" || chain.some(p => account !== p.login?.trim().toLowerCase())) return unknown("login");
+  if (!a.clockEpoch || chain.some(p => p.clockEpoch !== a.clockEpoch)) return unknown("clock");
   return { kind: "inferred", account, support: [a.id, b.id] };
 }
 
@@ -57,7 +67,9 @@ type Poll = {
   started_at: number | null; finished_at: number | null; sampled_at: number | null;
   clock_epoch: string | null; start_mono: number | null; finish_mono: number | null;
   login: string | null; reset_date: string | null; uncertainty_ms: number | null;
+  credits_used: number | null; entitlement: number | null; remaining: number | null; snapshot_login: string | null;
 };
+type Snapshot = Pick<Poll, "login" | "credits_used" | "reset_date" | "entitlement" | "remaining"> & { ts: number };
 function reset(value: string | null): number | null {
   if (!value || !/^\d{4}-\d\d-\d\d(?:T00:00:00(?:\.0+)?Z)?$/.test(value)) return null;
   const end = Date.parse(value);
@@ -84,7 +96,7 @@ function observation(p: Poll, w: LocalRow, source: string, domain: string): Obse
     if (drift <= 1000) uncertaintyMs = widen(end - start + Math.ceil(drift) + 1, p.uncertainty_ms);
   }
   return { source, id: p.attempt_id, state: p.state, sequence: p.source_sequence, login: p.login,
-    at: start ?? sample ?? NaN, uncertaintyMs, intervalMs: p.interval_ms, resetEnd: reset(p.reset_date) };
+    at: start ?? sample ?? NaN, uncertaintyMs, intervalMs: p.interval_ms, resetEnd: reset(p.reset_date), clockEpoch: p.clock_epoch };
 }
 
 const detail = `SELECT o.occurrence,o.at,o.request_started_at,o.uncertainty_ms,o.proof,o.machine,o.run_key,o.run_ended_at,c.run_id,c.session_id,c.execution_machine,
@@ -102,15 +114,15 @@ const detail = `SELECT o.occurrence,o.at,o.request_started_at,o.uncertainty_ms,o
 
 function localReader(db: Db, source: { collector: string; generation: string; machine: string | null }) {
   const domain = `${source.collector}:${source.generation}:`;
-  const nearby = ["<", ">="].map(op => db.prepare(`SELECT * FROM poll_attempts WHERE coalesce(started_at,sampled_at)${op}?
-    ORDER BY coalesce(started_at,sampled_at) ${op === "<" ? "DESC" : "ASC"} LIMIT 2`));
-  // A pre-upgrade or unclaimed writer may append without an attempt. Only
-  // the two matching snapshots are permitted, including at endpoint ties.
-  const readings = db.prepare(`SELECT s.ts,p.attempt_id FROM counter_snapshots s LEFT JOIN poll_attempts p
-    ON p.attempt_id IN (?,?) AND p.sampled_at=s.ts AND p.credits_used=s.credits_used
-      AND lower(trim(p.login))=lower(trim(s.account_login)) AND p.reset_date=s.reset_date
-      AND p.entitlement IS s.entitlement AND p.remaining IS s.remaining
-    WHERE s.ts BETWEEN ? AND ? ORDER BY s.ts LIMIT 3`);
+  const time = `coalesce(started_at,sampled_at)`;
+  const pollsAt = `SELECT *,lower(trim(login)) AS snapshot_login FROM poll_attempts WHERE ${time}`;
+  const before = db.prepare(`${pollsAt}<? ORDER BY ${time} DESC LIMIT 2`);
+  const inside = db.prepare(`${pollsAt} BETWEEN ? AND ? ORDER BY ${time}`);
+  const after = db.prepare(`${pollsAt}>? ORDER BY ${time} LIMIT 2`);
+  // An unclaimed writer may append without an attempt. Require exactly the
+  // chain's snapshots, including any ties at either end of the interval.
+  const readings = db.prepare(`SELECT lower(trim(account_login)) AS login,ts,credits_used,reset_date,entitlement,remaining
+    FROM counter_snapshots WHERE ts BETWEEN ? AND ? ORDER BY ts LIMIT ?`);
   const runs = db.prepare(`SELECT db_path AS dbPath,id,started_at AS startedAt,ended_at AS endedAt,session_id AS sessionId
     FROM runs_meta WHERE id=? LIMIT 2`);
   return (row: LocalRow): Attribution => {
@@ -137,15 +149,49 @@ function localReader(db: Db, source: { collector: string; generation: string; ma
     const call: CallEvidence = { occurrence: row.occurrence, machine: source.collector,
       proof: row.proof === "unknown" ? "live" : row.proof, at, uncertaintyMs: widen(row.observed_at - at + 1, row.uncertainty_ms),
       directAccount: null, copied: false, aggregate: false };
-    const polls = nearby.flatMap(q => q.all(at) as Poll[]);
+    // An assignable interval is no wider than the invalidation search radius.
+    if (!valid(call.uncertaintyMs) || 2 * call.uncertaintyMs > maxSpan) return unknown("clock");
+    const lo = at - call.uncertaintyMs, hi = at + call.uncertaintyMs;
+    const polls = [...before.all(lo).reverse(), ...inside.all(lo, hi), ...after.all(hi)] as Poll[];
     const result = attribute(call, polls.map(p => observation(p, row, source.collector, domain)));
     if (result.kind === "unknown") return result;
     const [left, right] = result.support;
-    const a = polls.find(p => p.attempt_id === left)!, b = polls.find(p => p.attempt_id === right)!;
-    if (a.clock_epoch !== b.clock_epoch) return unknown("clock");
-    const pair = readings.all(left, right, a.started_at, b.finished_at) as { attempt_id: string | null }[];
-    return pair.length === 2 && pair[0]?.attempt_id === left && pair[1]?.attempt_id === right ? result : unknown("barrier");
+    const chain = polls.slice(polls.findIndex(p => p.attempt_id === left), polls.findIndex(p => p.attempt_id === right) + 1);
+    const snapshots = readings.all(chain[0]!.started_at, chain.at(-1)!.finished_at, chain.length + 1) as Snapshot[];
+    if (snapshots.length !== chain.length || snapshots.some((s, i) => {
+      const p = chain[i]!;
+      return s.ts !== p.sampled_at || s.credits_used !== p.credits_used || s.login !== p.snapshot_login || s.reset_date !== p.reset_date
+        || s.entitlement !== p.entitlement || s.remaining !== p.remaining;
+    })) return unknown("barrier");
+    return result;
   };
+}
+
+// Frozen triggers hide nearby stale results immediately; expansion hides
+// distant overlapping calls on the next pass.
+// A fresh range has an empty cursor. '!' sorts before every occurrence hash
+// and marks an expanded range without skipping any call at its lower bound.
+const rangeStart = "!";
+function expandPollDirty(db: Db) {
+  if (!db.prepare("SELECT 1 FROM history_dirty WHERE lo<hi AND after_id='' LIMIT 1").get()) return;
+  db.exec(`WITH fresh AS MATERIALIZED (SELECT lo,hi FROM history_dirty WHERE lo<hi AND after_id=''),
+    spans AS (
+      SELECT d.lo,d.hi,o.at,coalesce(o.uncertainty_ms,0)+2 AS padding,
+        CASE WHEN o.proof='run-origin' THEN m.started_at ELSE o.request_started_at END AS earliest,
+        CASE WHEN o.proof='run-origin' THEN o.observed_at ELSE w.observed_at END AS observed
+      FROM fresh d CROSS JOIN call_occurrences o INDEXED BY history_order
+      LEFT JOIN live_witnesses w ON o.proof<>'run-origin' AND w.entry_key=o.entry_key
+      LEFT JOIN calls c ON o.proof='run-origin' AND c.id=o.call_id AND c.source_generation=o.source_generation
+      LEFT JOIN runs_meta m ON m.id=c.run_id
+      WHERE o.retained=1 AND NOT (o.copied OR o.aggregate)
+        AND o.at>=d.lo-${maxSpan} AND o.at<=d.hi+${maxSpan}
+    )
+    INSERT INTO history_dirty(lo,hi)
+    SELECT DISTINCT s.at,s.at FROM spans s
+    WHERE ((s.at<s.lo AND s.observed+s.padding>=s.lo) OR (s.at>s.hi AND s.earliest-s.padding<=s.hi))
+      AND s.earliest IS NOT NULL AND s.observed IS NOT NULL
+    ON CONFLICT(lo) DO UPDATE SET after_id='';`);
+  db.prepare("UPDATE history_dirty SET after_id=? WHERE lo<hi AND after_id=''").run(rangeStart);
 }
 
 const lost = Symbol("lost ingest fence");
@@ -160,6 +206,7 @@ export function reconcileHistory(db: Db, source: string, limit: number, guard: (
         { collector: string; generation: string; machine: string | null; history_revision: number } | undefined;
       const first = db.prepare("SELECT * FROM history_dirty ORDER BY lo LIMIT 1");
       if (!stream || !first.get() || !guard()) return 0;
+      expandPollDirty(db);
       const read = localReader(db, stream), page = db.prepare(detail);
       const put = db.prepare(`INSERT OR REPLACE INTO account_assignments
         (occurrence,at,revision,kind,account,reason,left_id,right_id) VALUES (?,?,?,?,?,?,?,?)`);
@@ -187,7 +234,7 @@ export function reconcileHistory(db: Db, source: string, limit: number, guard: (
         const through = more ? last!.at : range.hi;
         const { hi } = overlap.get(through) as { hi: number };
         remove.run(through);
-        if (more || hi > through) resume.run(through, hi, last?.at === through ? last.occurrence : "");
+        if (more || hi > through) resume.run(through, hi, last?.at === through ? last.occurrence : rangeStart);
       }
       if (!guard()) throw lost;
       return count;

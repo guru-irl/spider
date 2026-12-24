@@ -170,17 +170,25 @@ const PUBLIC_2026_12_12: RateVersion = {
   ])],
 };
 
-const PUBLIC_2027_05_17: RateVersion = {
+// As with prior launches, use the start of the UTC publication day as an estimate.
+const PUBLIC_2026_12_21: RateVersion = {
   ...PUBLIC_2026_12_12,
+  id: "copilot-public-2026-12-21", effectiveFrom: "2026-12-21T00:00:00.000Z", sourceAsOf: "2026-12-21",
+  source: PUBLIC_2026_12_12.source + " Claude Opus 5.6 launch: https://github.blog/changelog/2026-12-21-claude-opus-5-6-and-claude-sonnet-5-6-in-github-copilot/. Pricing: https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing.",
+  models: [...PUBLIC_2026_12_12.models, model("claude-opus-5.6", [tier("default", 0, 4, 0.2, 5, 20)], ["claude-opus-5-6"])],
+};
+
+const PUBLIC_2027_05_17: RateVersion = {
+  ...PUBLIC_2026_12_21,
   id: "copilot-public-2027-05-17", effectiveFrom: "2027-05-17T00:00:00.000Z",
-  source: PUBLIC_2026_12_12.source + " MAI Code 2 promotional rates end 2027-05-17.",
-  models: PUBLIC_2026_12_12.models.map(rate => rate.id === "mai-code-2"
+  source: PUBLIC_2026_12_21.source + " MAI Code 2 promotional rates end 2027-05-17.",
+  models: PUBLIC_2026_12_21.models.map(rate => rate.id === "mai-code-2"
     ? model(rate.id, [tier("default", 0, 1, 0.05, 0, 5)])
     : rate.id === "mai-code-2-flash" ? model(rate.id, [tier("default", 0, 0.1, 0.01, 0, 0.5)]) : rate),
 };
 
 export const COPILOT_RATE_VERSIONS: readonly RateVersion[] = [PUBLIC_2026_10_04, PUBLIC_2026_11_11,
-  PUBLIC_2026_11_13, PUBLIC_2026_11_17, PUBLIC_2026_11_18, PUBLIC_2026_12_01, PUBLIC_2026_12_12, PUBLIC_2027_05_17];
+  PUBLIC_2026_11_13, PUBLIC_2026_11_17, PUBLIC_2026_11_18, PUBLIC_2026_12_01, PUBLIC_2026_12_12, PUBLIC_2026_12_21, PUBLIC_2027_05_17];
 
 // Public aliases must retain their canonical identity across versions (tested).
 // For a historical call, priceCall resolves aliases within its effective version.

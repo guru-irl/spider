@@ -137,12 +137,13 @@ it('warns and skips a held file', () => {
   expect(warning(f.dir)).toContain(String(process.pid));
 });
 
-it('warns when lsof is missing and does not back up or convert', () => {
+it('needs lsof only on macOS', () => {
   const f = fixture(); moduleFor(f.pkg, upgrade); const original = nodeFs.existsSync;
   fsSpy('existsSync', (path: Parameters<typeof nodeFs.existsSync>[0]) => ['/usr/sbin/lsof', '/usr/bin/lsof'].includes(String(path)) ? false : original(path));
   operation('convertUsage', f.site);
+  if (process.platform === 'linux') { expect(contents(f.file).version).toBe(10); expect(warning(f.dir)).toBe(''); return; }
   expect(contents(f.file).version).toBe(7); expect(existsSync(f.backup)).toBe(false);
-  expect(warning(f.dir)).toMatch(/open-check-unavailable/); expect(warning(f.dir)).toContain('install lsof');
+  expect(warning(f.dir)).toMatch(/open-check-unavailable/);
 });
 
 it('skips conversion if space cannot cover the backup and upgrade', () => {
@@ -307,7 +308,7 @@ it('stops the detached dashboard only when its identity matches', async () => {
   expect(readFileSync(server.signalFile, 'utf8')).toBe('x');
 });
 
-it('does not signal a different process and still uses lsof for conversion', async () => {
+it('does not signal a different process and still converts', async () => {
   const f = fixture(), server = await dashboard(f.root, true); moduleFor(f.pkg, upgrade);
   const record = JSON.parse(readFileSync(server.lock, 'utf8'));
   writeFileSync(server.lock, JSON.stringify({ ...record, processIdentity: 'wrong' }));

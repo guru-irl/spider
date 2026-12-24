@@ -1,5 +1,4 @@
 import { existsSync, realpathSync, statSync } from "node:fs";
-import { spawnSync } from "node:child_process";
 import { openDb, openDbReadOnly, openSqliteRaw, type Db } from "@spider/db-core";
 import { USAGE_SCHEMA, USAGE_SCHEMA_V2, USAGE_SCHEMA_VERSION, USAGE_SCHEMA_LAYOUT, USAGE_LEASE_SCHEMA, USAGE_LEASE_COLUMNS, upgradeReportedCostSchema } from "./schema.js";
 
@@ -12,6 +11,7 @@ import { USAGE_SCHEMA_V9, USAGE_EXPORT_TRIGGERS_V9 } from "./schema-v9.js";
 import { USAGE_IMPORT_SCHEMA } from "./usage-import-schema.js";
 import { USAGE_PROJECTION_SCHEMA } from "./usage-projection-schema.js";
 import { USAGE_V10_QUERY_INDEXES } from "./schema-v10-query-indexes.js";
+import { fileHolders } from "./open-files.js";
 import { USAGE_UPGRADE_MESSAGE } from "./web/upgrade-instructions.js";
 
 // Never rewrite shipped migration SQL. Append additive versions here.
@@ -119,17 +119,11 @@ export function upgradeUsage(file: string): UsageUpgradeResult {
   // An idle file descriptor need not hold any SQLite lock. Check it before
   // opening our own connection; the exclusive lock protects the actual work.
   // The caller must still stop all writers so none can start after this check.
-  const lsof = ["/usr/sbin/lsof", "/usr/bin/lsof"].find(existsSync);
-  if (!lsof) return { status: "failed", reason: "open-check-unavailable" };
-  const paths = [file, ...[`${file}-wal`, `${file}-shm`].filter(existsSync)];
-  let holders: ReturnType<typeof spawnSync>;
-  try { holders = spawnSync(lsof, ["-w", "-n", "-t", "-f", "--", ...paths], { encoding: "utf8", timeout: 15000 }); }
-  catch { return { status: "failed", reason: "open-check-failed" }; }
-  if ((holders.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") return { status: "failed", reason: "open-check-unavailable" };
-  if (holders.error || ![0, 1].includes(holders.status ?? -1) || String(holders.stderr).trim()) return { status: "failed", reason: "open-check-failed" };
-  const pids = String(holders.stdout).trim();
-  if (pids && !/^\d+(?:\s+\d+)*$/.test(pids)) return { status: "failed", reason: "open-check-failed" };
-  if (pids) return { status: "failed", reason: "locked" };
+  try {
+    if (fileHolders([file, ...[`${file}-wal`, `${file}-shm`].filter(existsSync)]).length) return { status: "failed", reason: "locked" };
+  } catch (error) {
+    return { status: "failed", reason: error instanceof Error && error.message === "open-check-unavailable" ? "open-check-unavailable" : "open-check-failed" };
+  }
   let db: Db | undefined;
   try {
     const snapshot = openDbReadOnly(file, { busyTimeoutMs: 0 });

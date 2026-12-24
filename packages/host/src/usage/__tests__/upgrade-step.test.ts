@@ -1,6 +1,6 @@
-import nodeFs, { mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import nodeFs, { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { EventEmitter, once } from "node:events";
 import childProcess, { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -13,6 +13,7 @@ import * as dbCore from "@spider/db-core";
 import { openDb, openDbReadOnly } from "@spider/db-core";
 import { openUsageLedger, openUsageLedgerReadOnly } from "../ledger.js";
 import { upgradeUsage } from "../migrate.js";
+import { fileHolders } from "../open-files.js";
 import { releaseUsageProcessLeases } from "../lease.js";
 import { upgradeReportedCostSchema } from "../schema.js";
 import { USAGE_SCHEMA_V4 } from "../schema-v4.js";
@@ -97,8 +98,38 @@ it.each(["file", "symlink"])("fails when the WAL is still nonempty after the upg
   } finally { spy.mockRestore(); syncBuiltinESMExports(); }
 });
 
-it("distinguishes a missing open-check tool from a failed check", () => {
+function onPlatform(value: NodeJS.Platform): void {
+  const real = process.platform;
+  Object.defineProperty(process, "platform", { value });
+  onTestFinished(() => { Object.defineProperty(process, "platform", { value: real }); });
+}
+
+it("finds a Linux process that has the ledger open through any path, without lsof", () => {
   oldFile();
+  const proc = join(dirname(file), "proc"), link = `${file}-link`;
+  symlinkSync(file, link);
+  for (const [pid, target] of [["11", link], ["12", dirname(file)], ["13", `${file}-gone`]] as const) {
+    mkdirSync(join(proc, pid, "fd"), { recursive: true });
+    symlinkSync(target, join(proc, pid, "fd", "3"));
+  }
+  mkdirSync(join(proc, "14")); // Exited during the scan.
+  mkdirSync(join(proc, "self", "fd"), { recursive: true });
+  onPlatform("linux");
+  expect(fileHolders([file], proc)).toEqual([11]);
+  expect(() => fileHolders([file], join(proc, "missing"))).toThrow("open-check-unavailable");
+  const hidden = join(proc, "15", "fd");
+  mkdirSync(hidden, { recursive: true }); chmodSync(hidden, 0);
+  try {
+    writeFileSync(join(proc, "15", "stat"), "15 (a) Z) S 1");
+    expect(() => fileHolders([file], proc)).toThrow("open-check-failed");
+    writeFileSync(join(proc, "15", "stat"), "15 (a) S) Z 1");
+    expect(fileHolders([file], proc)).toEqual([11]);
+  } finally { chmodSync(hidden, 0o700); }
+});
+
+it("distinguishes a missing open-check tool from a failed check on macOS", () => {
+  oldFile();
+  onPlatform("darwin");
   const exists = nodeFs.existsSync;
   const missing = vi.spyOn(nodeFs, "existsSync").mockImplementation(path =>
     path === "/usr/sbin/lsof" || path === "/usr/bin/lsof" ? false : exists(path));

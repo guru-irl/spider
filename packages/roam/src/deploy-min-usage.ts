@@ -3,6 +3,7 @@ import { accessSync, closeSync, constants, copyFileSync, existsSync, fsyncSync, 
 import { dirname, join } from 'node:path';
 import { openDbReadOnly, openSqliteRaw } from '@spider/db-core';
 import { processStartIdentity } from '@spider/herdr/jobs/handoff';
+import { fileHolders } from '../../host/src/usage/open-files';
 import { USAGE_SCHEMA_VERSION } from '../../host/src/usage/schema';
 import { readUsageServerLock } from '../../host/src/usage/server-lock';
 import type { Site } from './deploy-min-site';
@@ -33,10 +34,8 @@ export async function stopUsageDashboard(site: Site, limit = 10_000): Promise<vo
   } catch (error) { warn(site, `dashboard stop failed: ${error instanceof Error ? error.message : String(error)}`); }
 }
 function holders(file: string): void {
-  const lsof = ['/usr/sbin/lsof', '/usr/bin/lsof'].find(existsSync); if (!lsof) throw Error('open-check-unavailable (install lsof first)');
-  const result = spawnSync(lsof, ['-w', '-n', '-t', '-f', '--', ...suffixes.map(s => file + s).filter(existsSync)], { encoding: 'utf8', timeout: 15_000, killSignal: 'SIGKILL' });
-  if (result.error || ![0, 1].includes(result.status ?? -1) || result.stderr.trim() || !/^(?:\d+(?:\s+\d+)*)?$/.test(result.stdout.trim())) throw Error('open-check-failed');
-  if (result.stdout.trim()) throw Error(`held by PID ${result.stdout.trim().replace(/\s+/g, ', ')}`);
+  const pids = fileHolders(suffixes.map(s => file + s).filter(existsSync));
+  if (pids.length) throw Error(`held by PID ${pids.join(', ')}`);
 }
 function version(file: string): number {
   const db = openDbReadOnly(file, { busyTimeoutMs: 0 }); if (!db) throw Error('file missing');

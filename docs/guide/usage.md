@@ -6,7 +6,7 @@ The dashboard has three pages: Overview, Session, and Calibration & data. It is 
 
 ## Upgrade older usage data
 
-Spider does not upgrade an existing usage ledger when pi or the dashboard opens. If usage data needs an upgrade, stop all pi sessions, dashboard servers and Spider services on this machine first. Keep them stopped until the upgrade finishes. An open file or lock makes the command fail. The command needs `lsof`; if it cannot check open files, it refuses to proceed.
+Spider does not upgrade an existing usage ledger when pi or the dashboard opens. If usage data needs an upgrade, stop all pi sessions, dashboard servers and Spider services on this machine first. Keep them stopped until the upgrade finishes. An open file or lock makes the command fail. On macOS the command needs `lsof`. If it cannot check open files, it refuses to proceed.
 
 Back up the ledger and its SQLite sidecars together before upgrading. Choose a new, private backup directory that does not already exist. For the default data location, run:
 

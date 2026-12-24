@@ -11,6 +11,7 @@ import { registerIntercomSessionNames } from "./intercom-session-names.js";
 import { readOrganismTranscript, registerHistoryDiagnostics, sessionHistory } from "./session-history.js";
 import { withClickExpansion } from "./message-click-expansion.js";
 import { ROAM_ARRIVAL_MESSAGE_TYPE, roamArrivalRenderer } from "./roam-arrival-card.js";
+import { cleanMovedModelContext } from "./roam-model-context.js";
 import { stripVTControlCharacters } from "node:util";
 import { isMainThread, parentPort, workerData } from "node:worker_threads";
 import { bootUsageWorker } from "./usage/worker-entry.js";
@@ -1746,6 +1747,10 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
     },
   });
   registerHooks(pi, event => isFileTool(event.toolName) ? Promise.resolve(undefined) : herdr?.guard(event) ?? Promise.resolve(undefined), activeTurnAllowed);
+  (pi as unknown as ExtensionAPI).on("context_with_system", (event, ctx) => {
+    try { return cleanMovedModelContext(event, ctx); }
+    catch { return undefined; }
+  });
   // Bind the zero-argument intro ports to the admitted visit, never a cached grant.
   let introContext: ExtensionContext | undefined;
   const introGrant = (): LedgerGrant | undefined => introContext && introContext === activationContext

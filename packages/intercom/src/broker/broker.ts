@@ -5,7 +5,7 @@ import {
 } from "../roam-v0.js";
 import { parseRelayBrokerRequest, relayRefused, RELAY_BROKER_FEATURE, type RelayBrokerRequest, type RelayTarget } from "../relay-protocol.js";
 import { INTERCOM_LINK_FEATURE, type EndpointPin, type HubLinkDelivery, type LinkOutcome, type LinkRefusal, type PinnedEndpoint, type RosterRow, type RosterSessionRow } from "../roam-link.js";
-import { inspectIntercomLocalPin, intercomGlobalRoot, readIntercomMachineId, supportsIntercomCatalog } from "./resident-admission.js";
+import { inspectIntercomLocalPin, inspectIntercomLocalPinSync, intercomGlobalRoot, readIntercomMachineId, supportsIntercomCatalog } from "./resident-admission.js";
 import { isLinkIdentifier, parseLinkBrokerReply } from "./protocol.js";
 import { linkThreadOf, parsePrivateLinkRequest, samePinnedEndpoint, type LinkThread, type LinkAskOutcome, type LinkBrokerFrame, type LinkBrokerReply } from "./roam-link-client.js";
 import { openResidentFences, supportsResidentFenceSession } from "./resident-fences.js";
@@ -2351,6 +2351,7 @@ class IntercomBroker {
 
   private flushMailboxForSession(session: ConnectedSession, now = Date.now()): void {
     this.pruneMailboxMessages(now);
+    if (!this.mailboxMessages.length || this.fencedAway(session.info)) return;
     const sessionName = session.info.name?.toLowerCase();
     const uniqueMailboxIdentity = this.findLiveSessionsSharingMailboxIdentity(session).length === 1;
 
@@ -2374,7 +2375,7 @@ class IntercomBroker {
         && entry.target.name?.toLowerCase() === sessionName
         && sameCwd(entry.target.cwd, session.info.cwd),
       );
-      if (!matchesId && !matchesUniqueName) {
+      if (!matchesId && (!matchesUniqueName || this.fencedAway(entry.target))) {
         index += 1;
         continue;
       }
@@ -2512,9 +2513,17 @@ class IntercomBroker {
   }
 
   private requiresBridgeDuringOutage(recipient: LocalSessionInfo): boolean {
+    return !this.bridgeMachineId && (recipient.homeEpoch != null || this.fencedAway(recipient));
+  }
+
+  /** The fence stays after a first departure. A session that came back passes only at its current home here. */
+  private fencedAway(recipient: LocalSessionInfo): boolean {
     const sessionId = sessionAddress(recipient).sessionId;
-    return !this.bridgeMachineId && (recipient.homeEpoch != null ||
-      (typeof process.getuid === "function" && supportsResidentFenceSession(sessionId) && this.residentFences.has(sessionId)));
+    if (recipient.homeEpoch != null || typeof process.getuid !== "function" ||
+        !supportsResidentFenceSession(sessionId) || !this.residentFences.has(sessionId)) return false;
+    if (recipient.v0HomeEpoch === undefined || !INTERCOM_GLOBAL_ROOT) return true;
+    const admission = inspectIntercomLocalPinSync(INTERCOM_GLOBAL_ROOT, sessionId);
+    return admission.kind !== "pinned" || admission.pin.kind !== "homed" || admission.pin.homeEpoch !== recipient.v0HomeEpoch;
   }
 
   private findUniqueLiveSessionForDisconnectedSession(disconnected: DisconnectedSession, senderKey?: string): ConnectedSession | null {

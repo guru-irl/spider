@@ -1747,7 +1747,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
     },
   });
   registerHooks(pi, event => isFileTool(event.toolName) ? Promise.resolve(undefined) : herdr?.guard(event) ?? Promise.resolve(undefined), activeTurnAllowed);
-  (pi as unknown as ExtensionAPI).on("context", cleanMovedModelContext);
+  (pi as unknown as ExtensionAPI).on("context_with_system", cleanMovedModelContext);
   // Bind the zero-argument intro ports to the admitted visit, never a cached grant.
   let introContext: ExtensionContext | undefined;
   const introGrant = (): LedgerGrant | undefined => introContext && introContext === activationContext

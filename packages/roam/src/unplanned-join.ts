@@ -8,6 +8,7 @@ import type { MachineId, StoreKey } from "@spider/db-core/roam/types";
 import { isDeepStrictEqual } from "node:util";
 import { assertDispatch } from "./peer-policy";
 import { assertPeerAdmitted, sealedThrough, upgradePlan } from "./ledger-upgrade-sync";
+import { MoveRefusal } from "./relocate/logical-path";
 import type { Operation, Peer, RoamConfig, Transport } from "./contracts";
 
 const pairName = (machine: MachineId, key: StoreKey) => JSON.stringify([machine, key]);
@@ -52,7 +53,11 @@ export async function joinUnplannedStore(input: { config: RoamConfig; globalDb: 
     { timeoutMs: config.limits.controlMs, maxBytes: config.limits.replyBytes });
   if (!Buffer.isBuffer(bytes) || bytes.length > config.limits.replyBytes) throw new Error("Invalid join reply");
   const reply = parseRoamJson(new TextDecoder("utf-8", { fatal: true }).decode(bytes)) as
-    { code?: unknown; operationId?: unknown; value?: { storeKey?: unknown; through?: unknown } };
+    { code?: unknown; operationId?: unknown; reason?: unknown; value?: { storeKey?: unknown; through?: unknown } };
+  if (reply?.operationId === operationId && (reply.code === 1 || reply.code === 2 || reply.code === 3))
+    throw new MoveRefusal("home-unavailable", reply.code === 1 && reply.reason === "registered-store-unavailable"
+      ? "The destination has a registered store with a conflicting or unverified identity."
+      : "The destination refused to establish a receiving store. Check its roaming setup before retrying.");
   if (reply?.code !== 0 || reply.operationId !== operationId || reply.value?.storeKey !== key || reply.value?.through !== args.through)
     throw new Error("Unplanned receiver was not established");
   const current = readStoreLink(globalDb, key);

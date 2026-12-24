@@ -502,6 +502,10 @@ export async function waitForService(active: () => boolean, clock: { now(): numb
   }
 }
 
+// A scheduled prompt or a message can start one more turn after the signal.
+// With child drain, service shutdown and identity checks, stop can outlast an hc call.
+const EXIT_LIMIT_MS = 6 * 60_000;
+
 async function waitFor(done: () => Promise<boolean>, message: string, limit = 60_000, every = 250) {
   const until = Date.now() + limit;
   while (!await done()) {
@@ -668,7 +672,7 @@ export function agents(root: string, dir: string, alias: string, controller: str
       writeFileSync(join(dir, again ? 'rollback-signalled-children.json' : 'signalled-children.json'), JSON.stringify(stopped), { mode: 0o600 });
     }
     await waitFor(async () => !targets.some(p => alive(p) !== false) &&
-      !(await presence.list()).some(p => !gone.some(g => g.pid === p.pid && g.startIdentity === p.startIdentity) && alive(p) !== false), 'Pi did not exit');
+      !(await presence.list()).some(p => !gone.some(g => g.pid === p.pid && g.startIdentity === p.startIdentity) && alive(p) !== false), 'Pi did not exit', EXIT_LIMIT_MS);
     writeFileSync(join(dir, again ? 'rollback-children.json' : 'stopped-children.json'), JSON.stringify(stopped));
     if (again) await quiet();
   }

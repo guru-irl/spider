@@ -41,6 +41,29 @@ describe("migrate", () => {
     expect(t).not.toContain("memory"); // memory is repo-tier
   });
 
+  it("seeks one writer's Ledger changes after opening an existing worktree store", () => {
+    const db = openDb(scratchDbPath("ledger-writer-seek")); opened.push(db);
+    migrate(db, "worktree");
+    // Reproduce an existing store with the original indexes and some history.
+    db.exec("DROP INDEX IF EXISTS idx_roam_changes_ledger_writer");
+    const insert = db.prepare(`INSERT INTO roam_changes(change_id,entity,row_key,op,hlc_ms,hlc_count,
+      origin_machine,origin_stream,writer_session,writer_epoch,schema_version,body_json)
+      VALUES (?,?,?,'put',0,0,'machine','stream',?,1,15,'{}')`);
+    insert.run("ordinary", "run_events", "a", "root");
+    insert.run("first", "ledger_work", "b", "root");
+    insert.run("other", "ledger_work", "c", "sibling");
+    insert.run("second", "ledger_steps", "d", "root");
+    const version = db.pragma("user_version");
+    migrate(db, "worktree");
+
+    const query = "SELECT change_id FROM roam_changes WHERE writer_session=? AND entity LIKE 'ledger_%' ORDER BY seq";
+    const plan = db.prepare(`EXPLAIN QUERY PLAN ${query}`).all("root") as { detail: string }[];
+    // Assert a lookup, not an index name or an elapsed-time threshold.
+    expect(plan.some(row => row.detail.includes("SEARCH roam_changes") && row.detail.includes("writer_session=?"))).toBe(true);
+    expect(db.prepare(query).pluck().all("root")).toEqual(["first", "second"]);
+    expect(db.pragma("user_version")).toBe(version);
+  });
+
   it("is idempotent (second run is a no-op)", () => {
     const db = openDb(scratchDbPath("idem")); opened.push(db);
     migrate(db, "project");

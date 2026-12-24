@@ -410,6 +410,24 @@ describe("public usage footer mount", () => {
     f.append(assistant("b", 200)); f.emit("turn_end"); expect(spy).toHaveBeenCalledTimes(2);
     expect(f.render()[1]).toMatch(/↑300 ↓20/);
   });
+  it.each(["stock", "windowed"] as const)("waits for the saved turn before recomputing context and usage (%s)", mode => {
+    const f = historyFooter(mode, accountingRows(), "tag");
+    mount(f); f.emit("agent_start");
+    const context = vi.mocked(f.ctx.getContextUsage);
+    context.mockClear(); f.getEntries.mockClear(); f.getUsageRecords.mockClear();
+    f.emit("message_end", { message: { role: "assistant" } });
+    expect(context).not.toHaveBeenCalled();
+    expect(f.getEntries).not.toHaveBeenCalled();
+    expect(f.getUsageRecords).not.toHaveBeenCalled();
+    f.appendRow(billedAssistant("next", "tag", 2_000));
+    context.mockReturnValue({ percent: 26, tokens: 26000, contextWindow: 100000 });
+    f.emit("turn_end");
+    expect(context).toHaveBeenCalledTimes(1);
+    expect(f.getEntries).toHaveBeenCalledTimes(mode === "stock" ? 1 : 0);
+    expect(f.getUsageRecords).toHaveBeenCalledTimes(mode === "windowed" ? 1 : 0);
+    expect(f.render()[1]).toContain("26.0%");
+    expect(f.render()[1]).toContain("↑6.5k");
+  });
   it("message usage summaries and async usage refresh after settlement and the UI tick", () => {
     const f = fixture(); mount(f);
     f.append({ ...assistant("tool", 5), message: { role: "toolResult", usage: usage(5) } }); f.emit("message_end");

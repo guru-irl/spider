@@ -29,6 +29,7 @@ import { isLedgerEntity } from "./ledger-codec";
 import { LEDGER_DESCRIPTORS } from "./ledger-descriptors";
 import { assertImportStore, assertLedgerLoser, isLedgerChange } from "./ledger-import";
 import { assertRecordedGap, recordUnresolved } from "./upgrade-readback";
+import { runningEpochsAtHome } from "./upgrade-history";
 
 
 // Match the memory package's default without making replication enforce write limits.
@@ -294,7 +295,11 @@ function writeWinner(db: Db, change: OrdinaryChange, meta: Meta, effects: Replic
   effects.winning(before, { rowid: after.rowid }, change);
 }
 
-type ApplyOptions = { hubMachine: MachineId; effects: ReplicaEffects; now: number; sessionHome: SessionHome };
+type ApplyOptions = {
+  hubMachine: MachineId; effects: ReplicaEffects; now: number; sessionHome: SessionHome;
+  /** The receiver's own global store, never a peer-supplied history. */
+  homeHistoryDb?: () => Db;
+};
 export type ScopedAdmission = { receiver: ScopedPresentReceiver; assertCurrent: () => void };
 
 function assertApplyOptions(options: ApplyOptions): void {
@@ -384,6 +389,16 @@ function mergeChanges(db: Db, records: readonly RecordChange[], meta: Meta, opti
           OR (s.state='active' AND s.epoch=? AND ?=? AND (s.move_id IS NULL OR s.move_id IS ?)))`);
     return !!replayMembership.get(change.changeId, home.epoch, home.epoch, home.machineId, meta.machine_id, home.moveId);
   }
+  type KnownHome = Extract<ReplicationHome, object>;
+  const histories = new Map<string, { home: KnownHome; epochs: ReadonlySet<number> }>();
+  function provedRunningEpoch(home: KnownHome, epoch: number): boolean {
+    if (!options.homeHistoryDb) return false;
+    const cached = histories.get(home.sessionId);
+    if (cached && isDeepStrictEqual(cached.home, home)) return cached.epochs.has(epoch);
+    const epochs = runningEpochsAtHome(options.homeHistoryDb(), options.hubMachine, home);
+    histories.set(home.sessionId, { home, epochs });
+    return epochs.has(epoch);
+  }
   function rememberWriter(session: string, epoch: number | null): void {
     db.prepare(`INSERT INTO roam_sessions(session_id, epoch, state) VALUES (?, ?, 'retired')
       ON CONFLICT(session_id) DO NOTHING`).run(session, epoch);
@@ -403,14 +418,15 @@ function mergeChanges(db: Db, records: readonly RecordChange[], meta: Meta, opti
               AND s.origin_machine=? AND r.epoch=1 AND r.state IN ('active','retired')`).get(change.writerSession, change.clock.machine) ||
             peer !== null && canReceiptPeerReplay(change, home))) continue;
       const current = home && typeof home === "object" ? home : undefined;
-      // Undo can restore the source two epochs later before the hub pulls its last writes.
-      const restoredSource = peer !== null && current?.machineId === peer && change.clock.machine === peer &&
-        current.moveId && change.writerEpoch === current.epoch - 2;
+      const fromHomePeer = peer !== null && current?.machineId === peer && change.clock.machine === peer;
+      // Undo can restore the source two epochs later; Stop advances it once.
+      const restoredSource = fromHomePeer && (change.writerEpoch === current.epoch - 2 ||
+        current.state === "stopped" && change.writerEpoch === current.epoch - 1);
       const hubHistory = sender === options.hubMachine && (meta.machine_id !== sender || (mode.kind === "normal" && mode.mapping));
-      if (mode.kind === "normal" && (hubHistory || restoredSource) &&
-          current && stableLedgerHome(current) && current.sessionId === change.writerSession &&
-          isRoamUuid(current.machineId) && Number.isSafeInteger(current.epoch) && change.writerEpoch < current.epoch) {
-        // Only a loser may trail a newer epoch. Winners must prove their own epoch.
+      if (mode.kind === "normal" && current && stableLedgerHome(current) && current.sessionId === change.writerSession &&
+          isRoamUuid(current.machineId) && Number.isSafeInteger(current.epoch) && change.writerEpoch < current.epoch &&
+          (hubHistory || fromHomePeer && (current.moveId && restoredSource || provedRunningEpoch(current, change.writerEpoch)))) {
+        // An older row may be a loser to a newer winner, but cannot replace it.
         owner = { sessionId: change.writerSession, epoch: change.writerEpoch };
         historyEpoch = current.epoch;
       } else if (mode.kind === "normal" && home === null && change.writerEpoch === 1 &&

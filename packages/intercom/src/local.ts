@@ -1130,12 +1130,13 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
     }
     process.env[INTERCOM_SESSION_ID_ENV] = previousIntercomSessionId;
   }
-  function syncPresenceStatus(): void {
+  // turn_start and agent_end publish the context. Reading it here too would
+  // make Pi walk the whole session again at every tool start and end.
+  function syncPresenceStatus(usage: ReturnType<typeof currentContextUsage> = {}): void {
     if (!client || !currentSessionId || !getLiveContext()) {
       return;
     }
-    // context% rides the status heartbeat so peers see live usage at turn boundaries.
-    client.updatePresence({ status: currentStatus(), ...currentContextUsage() });
+    client.updatePresence({ status: currentStatus(), ...usage });
   }
   function currentSessionTargetMatches(to: string, resolvedTo?: string | null, activeClient?: IntercomClient): boolean {
     const targets = new Set<string>();
@@ -2134,7 +2135,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
     retryReadyIncoming();
     agentRunning = false;
     activeTools.clear();
-    syncPresenceStatus();
+    syncPresenceStatus(currentContextUsage());
   });
   pi.on("turn_start", (_event, ctx) => {
     const sessionId = ctx.sessionManager.getSessionId();

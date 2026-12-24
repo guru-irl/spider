@@ -11,7 +11,7 @@ import type { Part } from './deploy-min-facts';
 import { requestV0Services, type V0SyncOutcome } from './relocate/service';
 import { safeControlOutcome } from './commands';
 import { isPeerFailureReason, recoveryRefusalCode } from './peer-errors';
-import { fixedSyncReasons } from './sync-reason';
+import { fixedSyncReasons, globalChanged, globalIncomplete, holderUnavailable } from './sync-reason';
 import { parseSyncTiming, type PeerSyncTiming } from './sync-timing';
 
 export type Site = { machine: string; root: string; alias: string; agentDir: string; dir: string; pkg: string;
@@ -81,35 +81,51 @@ export function writeMigratedReport(dir: string, parts: Pick<Part, 'machine' | '
 export function encode(value: unknown): Buffer { return gzipSync(JSON.stringify(value), { level: 1 }); }
 export function decode<T>(bytes: Buffer): T { return JSON.parse(gunzipSync(bytes).toString()); }
 
+// Allow the 13.5-minute stop budget (drain, service, identity and exit) plus a margin.
+const RECOVERY_WAIT_MS = 15 * 60_000;
+
 export async function runDeploySite(site: Site, step: Step, token?: string): Promise<void> {
   process.umask(0o077);
   if (!token) return runStep(site, step);
   const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  const pause = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
+  const detached = process.env.SPIDER_DEPLOY_DETACHED;
   const files = { done: join(site.dir, `step-${token}.done`), busy: join(site.dir, `step-${token}.pid`),
     failed: join(site.dir, `step-${token}.failed`) };
   // A step whose caller gave up may still be writing. Leave its files alone.
-  if ((step === 'restore' || step === 'cleanup') && earlierStepRunning(site.dir, token, alive))
-    throw Error(`An earlier step is still running; not ${step === 'restore' ? 'restoring' : 'cleaning up'}`);
-  if (process.platform === 'linux' && detached.has(step) && !process.env.SPIDER_DEPLOY_DETACHED) {
-    const keys = ['SPIDER_GLOBAL_ROOT', 'PI_CODING_AGENT_DIR', 'SPIDER_ROAM_PI',
-      ...(step === 'restart' ? ['HC_SOCKET', 'HC_SESSION', 'SPIDER_ROAM_HC', 'PI_INTERCOM_SCOPE_ID', 'HOME', 'PATH', 'XDG_RUNTIME_DIR', 'XDG_CONFIG_HOME', 'XDG_STATE_HOME'] : [])];
+  if (step === 'cleanup' && earlierStepRunning(site.dir, token, alive))
+    throw Error('An earlier step is still running; not cleaning up');
+  // Herdr kills an exec's processes when its connection drops, so box steps run
+  // in their own user unit and outlive it. Cleanup removes the step's markers.
+  if (process.platform === 'linux' && step !== 'cleanup' && !detached) {
+    const keys = ['SPIDER_GLOBAL_ROOT', 'PI_CODING_AGENT_DIR', 'SPIDER_ROAM_PI', 'HC_SOCKET', 'HC_SESSION', 'SPIDER_ROAM_HC',
+      'PI_INTERCOM_SCOPE_ID', 'HOME', 'PATH', 'XDG_RUNTIME_DIR', 'XDG_CONFIG_HOME', 'XDG_STATE_HOME'];
     const env = keys.flatMap(key => process.env[key] === undefined ? [] : [`${key}=${process.env[key]}`]);
     return waitDetached(files, () => {
       const run = spawnSync('systemd-run', ['--user', '--quiet', '--collect', `--unit=spider-deploy-${token}`, '--',
         '/usr/bin/env', 'SPIDER_DEPLOY_DETACHED=1', ...env, process.execPath, '--input-type=module', '-e', stepScript,
         process.argv[1]!, JSON.stringify(site), step, token], { encoding: 'utf8' });
       if (run.status !== 0 && !/already loaded|already exists/.test(run.stderr)) throw Error(`systemd-run failed: ${run.stderr.trim()}`);
-    }, { exists: existsSync, read: path => readFileSync(path, 'utf8'), alive, pause: ms => new Promise(r => setTimeout(r, ms)), now: Date.now },
+    }, { exists: existsSync, read: path => readFileSync(path, 'utf8'), alive, pause, now: Date.now },
     () => { spawnSync('systemctl', ['--user', 'stop', `spider-deploy-${token}.service`], { encoding: 'utf8' }); });
   }
   try {
-    await once(files.done, files.busy, () => runStep(site, step), {
+    await once(files.done, files.busy, async () => {
+      if (detached && (step === 'revert' || step === 'services' || step === 'restart' || step === 'restore')) {
+        const deadline = performance.now() + RECOVERY_WAIT_MS;
+        while (earlierStepRunning(site.dir, token, alive)) {
+          if (performance.now() >= deadline) throw Error(`An earlier step is still running after 15 minutes; not running ${step}`);
+          await pause(1000);
+        }
+      }
+      await runStep(site, step);
+    }, {
       exists: existsSync, read: path => readFileSync(path, 'utf8'), write: (path, text) => writeFileSync(path, text),
       claim: (path, text) => { try { writeFileSync(path, text, { flag: 'wx' }); return true; } catch (error) {
         if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false; throw error; } },
-      alive, pause: ms => new Promise(r => setTimeout(r, ms)), pid: process.pid });
+      alive, pause, pid: process.pid });
   } catch (error) {
-    if (process.env.SPIDER_DEPLOY_DETACHED) writeFileSync(files.failed, String((error as Error)?.stack ?? error));
+    if (detached) writeFileSync(files.failed, String((error as Error)?.stack ?? error));
     throw error;
   }
 }
@@ -117,7 +133,7 @@ export async function runDeploySite(site: Site, step: Step, token?: string): Pro
 export function earlierStepRunning(dir: string, token: string, alive: (pid: number) => boolean): boolean {
   for (const name of readdirSync(dir)) {
     const other = /^step-(.+)\.pid$/.exec(name)?.[1];
-    if (!other || other === token || existsSync(join(dir, `step-${other}.done`))) continue;
+    if (!other || other === token || existsSync(join(dir, `step-${other}.done`)) || existsSync(join(dir, `step-${other}.failed`))) continue;
     const pid = Number(readFileSync(join(dir, name), 'utf8'));
     if (pid > 0 && alive(pid)) return true;
   }
@@ -125,10 +141,6 @@ export function earlierStepRunning(dir: string, token: string, alive: (pid: numb
 }
 
 export const stepScript = `const mod = await import(process.argv[1]); await mod.runDeploySite(JSON.parse(process.argv[2]),process.argv[3],process.argv[4])`;
-// Long steps on boxes. Herdr kills an exec's processes when its
-// connection drops, so these run in their own user unit and outlive it.
-const detached = new Set<Step>(['backup', 'collect', 'convert', 'repos', 'restore', 'restart']);
-
 /** Start the step once, then wait for its done or failed marker. A retry after
  * a dropped connection finds the step running and only waits. */
 export async function waitDetached(files: { done: string; busy: string; failed: string }, launch: () => void, io: {
@@ -164,23 +176,25 @@ const iso = (ms: number) => new Date(ms).toISOString();
 const phase = (timing: PeerSyncTiming['queue']) => timing ? `${iso(timing.start)}/${iso(timing.end)}/${Math.round(timing.ms)}ms` : '-';
 
 // A dropped link fails one round, but its transfers stay pending and the next
-// round finishes them. Give a flaky link a few more rounds before rolling back,
-// but do not hold every agent stopped while a box stays unreachable.
-const LINK_RETRIES = 5, LINK_PAUSE_MS = 30_000, LINK_LIMIT_MS = 15 * 60_000;
+// round finishes them. Count rounds, not minutes: a round over a slow relay can
+// take ten minutes, and rolling back near the end stops every agent again.
+const LINK_RETRIES = 20, LINK_PAUSE_MS = 30_000, ROUND_TIMEOUT_MS = 30 * 60_000;
 const linkFailure = /^Peer command failed \((?:unavailable|unreachable|connection-closed|connection-refused)\)/;
 /** The hub adds the store name to a failure that stopped one planned store. */
 const withoutStore = (reason: string): string => isPeerFailureReason(reason) ? reason : String(reason).replace(/ \([^()]*\)$/, '');
 function linkDropped(result: V0SyncOutcome): boolean {
   if (result.code === 3) return true;
   const failed = result.value?.outcomes.filter(row => row.code !== 0) ?? [];
-  return failed.length > 0 && failed.every(row => linkFailure.test(row.reason));
+  // One dropped link also holds back the stores and the global copy that need it.
+  const heldBack: string[] = [holderUnavailable, globalIncomplete, globalChanged];
+  return failed.some(row => linkFailure.test(row.reason)) &&
+    failed.every(row => linkFailure.test(row.reason) || heldBack.includes(withoutStore(row.reason)));
 }
 
 async function syncDeploy(root: string): Promise<void> {
   // Use the staged deploy's client with the already-installed hub. The same
   // request works against older hubs; they just return no peer timestamps.
-  const hub = requestV0Services(root, 600_000);
-  const began = performance.now();
+  const hub = requestV0Services(root, ROUND_TIMEOUT_MS);
   for (let round = 1, complete = 0, dropped = 0; complete < 3; round++) {
     const prefix = `sync round=${round}`, start = Date.now(), started = performance.now();
     console.log(`${prefix} start=${iso(start)}`);
@@ -221,7 +235,7 @@ async function syncDeploy(root: string): Promise<void> {
       }))].slice(0, 16);
       console.log(`${prefix} Synchronization needs attention code=${safe.code}${failure ? `. ${failure}` : ''}${causes.length ? `. Causes: ${causes.join(', ')}` : ''}${operations.length ? `. Operations: ${operations.join(', ')}` : ''}`);
     }
-    if (result?.code && linkDropped(result) && dropped < LINK_RETRIES && performance.now() - began < LINK_LIMIT_MS) {
+    if (result?.code && linkDropped(result) && dropped < LINK_RETRIES) {
       console.log(`${prefix} incomplete; retry ${++dropped} of ${LINK_RETRIES}`);
       await new Promise(done => setTimeout(done, LINK_PAUSE_MS));
       continue;

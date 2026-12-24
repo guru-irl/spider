@@ -1,6 +1,5 @@
 import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, realpathSync } from "node:fs";
-import { lstat, open, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -116,47 +115,37 @@ export function readIntercomMachineId(root: string): string | null {
   catch { return null; }
 }
 
-async function hasAwayFence(root: string, sessionId: string): Promise<boolean> {
+function hasAwayFence(root: string, sessionId: string): boolean {
   const directory = join(root, "roam", "away-homes");
   try {
-    const info = await lstat(directory);
-    if (!info.isDirectory() || info.isSymbolicLink() || await realpath(directory) !== directory || !owned(info.uid) ||
+    const info = lstatSync(directory);
+    if (!info.isDirectory() || info.isSymbolicLink() || realpathSync(directory) !== directory || !owned(info.uid) ||
         process.platform !== "win32" && (info.mode & 0o7777) !== 0o700) throw new Error("Unsafe away-home fence directory");
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
     throw error;
   }
   const file = join(directory, `${createHash("sha256").update(sessionId).digest("hex")}.json`);
-  let handle;
-  try { handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); }
+  // The marker's presence fences admission, including a damaged or unsafe file.
+  try { lstatSync(file); return true; }
   catch (error) { return (error as NodeJS.ErrnoException).code !== "ENOENT"; }
-  try {
-    const info = await handle.stat();
-    if (!info.isFile() || info.nlink !== 1 || info.size > 4096 || process.platform !== "win32" && (info.mode & 0o7777) !== 0o600 || !owned(info.uid))
-      throw new Error("Unsafe away-home fence file");
-    parseAwayHomeRecord(JSON.parse(await handle.readFile("utf8")));
-    return true;
-  } catch {
-    // Any damaged or unreadable per-session fence still fences that session.
-    return true;
-  } finally { await handle.close(); }
 }
 
 type LocalAdmission = { kind: "pinned"; pin: EndpointPin } | { kind: "excluded" } | { kind: "unavailable" };
 
-/** Distinguishes a known refusal from an unreadable catalog for paged discovery. */
-export async function inspectIntercomLocalPin(root: string, sessionId: string, machineId: string): Promise<LocalAdmission> {
+/** The optional machine ID pins relay requests to their independently established machine. */
+export function inspectIntercomLocalPinSync(root: string, sessionId: string, machineId?: string): LocalAdmission {
   let catalog: Catalog | undefined;
   try {
-    if (typeof sessionId !== "string" || !sessionId.trim() || invalidSurrogate.test(sessionId) || /[\u0000-\u001f\u007f]/.test(sessionId) || !isUuid(machineId))
+    if (typeof sessionId !== "string" || !sessionId.trim() || invalidSurrogate.test(sessionId) || /[\u0000-\u001f\u007f]/.test(sessionId) || machineId !== undefined && !isUuid(machineId))
       throw new Error("Invalid local admission identity");
     catalog = openCatalog(root);
-    if (catalog.machineId !== machineId) throw new Error("Local machine does not match");
-    if (await hasAwayFence(root, sessionId)) return { kind: "excluded" };
+    if (machineId !== undefined && catalog.machineId !== machineId) throw new Error("Local machine does not match");
+    if (hasAwayFence(root, sessionId)) return { kind: "excluded" };
     const row = catalog.db.prepare("SELECT * FROM session_homes WHERE session_id=?").get(sessionId);
     if (!row) {
       if (hasManagedMarker(catalog.db, sessionId)) return { kind: "excluded" };
-      if (await hasAwayFence(root, sessionId)) return { kind: "excluded" };
+      if (hasAwayFence(root, sessionId)) return { kind: "excluded" };
       return { kind: "pinned", pin: { kind: "resident" } };
     }
     // Legacy rows are present but never prove residency.
@@ -170,10 +159,15 @@ export async function inspectIntercomLocalPin(root: string, sessionId: string, m
       return { kind: "excluded" };
     }
     if ((row.state !== "running" && row.state !== "stopped") || row.destination !== null) throw new Error("Invalid home state");
-    if (row.state !== "running" || row.machine_id !== machineId || await hasAwayFence(root, sessionId)) return { kind: "excluded" };
+    if (row.state !== "running" || row.machine_id !== catalog.machineId || hasAwayFence(root, sessionId)) return { kind: "excluded" };
     return { kind: "pinned", pin: { kind: "homed", homeEpoch: row.epoch } };
   } catch { return { kind: "unavailable" }; }
   finally { catalog?.db.close(); }
+}
+
+/** Distinguishes a known refusal from an unreadable catalog for paged discovery. */
+export async function inspectIntercomLocalPin(root: string, sessionId: string, machineId: string): Promise<LocalAdmission> {
+  return inspectIntercomLocalPinSync(root, sessionId, machineId);
 }
 
 /** Null means the local admission is fenced or cannot be proven. */

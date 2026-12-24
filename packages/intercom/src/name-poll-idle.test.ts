@@ -29,8 +29,9 @@ async function fixture() {
   const names = vi.spyOn(manager, "getSessionName");
   const handlers = new Map<string, Array<(event: unknown, ctx: ExtensionContext) => unknown>>();
   const events = new EventEmitter();
+  const usage = vi.fn(() => ({ percent: 25, tokens: 25_000, contextWindow: 100_000 }));
   const ctx = { cwd: root, hasUI: false, mode: "rpc", model: { id: "model-a" }, isIdle: () => true,
-    sessionManager: manager, getContextUsage: () => ({ percent: 25, tokens: 25_000, contextWindow: 100_000 }), ui: {} } as unknown as ExtensionContext;
+    sessionManager: manager, getContextUsage: usage, ui: {} } as unknown as ExtensionContext;
   const pi = { on(name: string, handler: (event: unknown, ctx: ExtensionContext) => unknown) {
     handlers.set(name, [...handlers.get(name) ?? [], handler]);
   }, events: { on(name: string, handler: (...args: any[]) => void) { events.on(name, handler); return () => events.off(name, handler); }, emit: events.emit.bind(events) },
@@ -50,7 +51,7 @@ async function fixture() {
     await vi.advanceTimersByTimeAsync(3_000);
     expect(names).not.toHaveBeenCalled();
   };
-  return { manager, names, start, idle };
+  return { manager, names, start, idle, emit, usage };
 }
 
 it("updates and clears the peer-visible name without scanning an unchanged session", async () => {
@@ -99,3 +100,20 @@ it("resets the name cache for a new session and preserves old-host polling", asy
   await vi.advanceTimersByTimeAsync(1_000);
   expect(state.presences.at(-1)).toMatchObject({ name: "Third", runtimeFallbackAlias: false });
 }, 5_000);
+
+it("shows the running tool to peers without computing the context again", async () => {
+  const f = await fixture(); await f.start();
+  await f.emit("agent_start"); await f.emit("turn_start");
+  expect(state.presences.at(-1)).toMatchObject({ contextPct: 25 });
+  f.usage.mockClear();
+  await f.emit("tool_execution_start", { toolCallId: "one", toolName: "sample" });
+  const running = state.presences.at(-1)!;
+  expect(running.status).toContain("sample");
+  // A missing field keeps the broker's last value; null would clear it.
+  expect(running).not.toHaveProperty("contextPct");
+  await f.emit("tool_execution_end", { toolCallId: "one", toolName: "sample" });
+  expect(state.presences.at(-1)!.status).not.toContain("sample");
+  expect(f.usage).not.toHaveBeenCalled();
+  await f.emit("agent_end");
+  expect(state.presences.at(-1)).toMatchObject({ contextPct: 25, contextTokens: 25_000 });
+});

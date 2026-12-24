@@ -392,6 +392,97 @@ function pair() {
   return { ...base, other };
 }
 
+it("discovers a final row after a caller joins an unfinished quiet round", async () => {
+  const { f, key, project, sync } = pair();
+  const service = sync();
+  let release!: () => void, entered!: () => void;
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  const reached = new Promise<void>(resolve => { entered = resolve; });
+  onTestFinished(async () => { release(); await service.drain(); service.stop(); });
+  let held = false;
+  f.hook((peer, op) => {
+    if (!held && peer.machineId === BOX2 && op.args.storeKey === key && proof(op)?.kind === "verify") {
+      held = true; entered(); return blocked;
+    }
+  });
+  const running = service.sync();
+  await reached;
+  const joined = service.sync();
+  f.seed(BOX, "last-writer");
+  release();
+  expect(await running).toEqual([]);
+  expect(await joined).toEqual([]);
+  const next = await service.sync();
+  expect(next.filter(row => row.code)).toEqual([]);
+  expect(next.some(row => row.reason === "pulled")).toBe(true);
+  expect(project.prepare("SELECT name FROM sessions WHERE id='last-writer'").get()).toEqual({ name: "portable" });
+});
+
+it("pulls a planned push echo before the round finishes", async () => {
+  const { f, key, other, sync } = pair();
+  const service = sync();
+  onTestFinished(() => service.stop());
+  f.seed(BOX, "source-row");
+  const first = await service.sync();
+  expect(first.filter(row => row.code)).toEqual([]);
+  expect(first.some(row => row.reason === "pushed")).toBe(true);
+  const head = f.remotes.get(BOX2)!.stores.head(key);
+  expect(other.prepare("SELECT name FROM sessions WHERE id='source-row'").get()).toEqual({ name: "portable" });
+  expect(f.stores.cursor(key, BOX2, head.stream)).toBe(head.through);
+  expect(await service.sync()).toEqual([]);
+  const offset = f.calls.length;
+  expect(await service.sync()).toEqual([]);
+  expect(f.calls.slice(offset).filter(call => call.operation.kind === "inventory" && call.operation.args.storeKey === key)).toHaveLength(4);
+});
+
+it("forwards a new original row mixed with a planned push echo", async () => {
+  const { f, key, db, project, sync } = pair();
+  const service = sync();
+  onTestFinished(() => service.stop());
+  f.seed(BOX, "source-row");
+  f.remotes.get(BOX2)!.worktree.storeKey = key;
+  let verified = false, added = false;
+  f.hook((peer, op) => {
+    if (peer.machineId === BOX2 && op.args.storeKey === key && verified && !added && op.kind === "inventory") {
+      added = true; f.seed(BOX2, "late-original");
+    }
+  });
+  f.replyHook((peer, op, bytes) => {
+    if (peer.machineId === BOX2 && op.args.storeKey === key && proof(op)?.kind === "verify") verified = true;
+    return bytes;
+  });
+  expect((await service.sync()).filter(row => row.code)).toEqual([]);
+  expect(added).toBe(true);
+  expect(project.prepare("SELECT name FROM sessions WHERE id='late-original'").get()).toEqual({ name: "portable" });
+  expect((await service.sync()).filter(row => row.code)).toEqual([]);
+  expect(db.prepare("SELECT name FROM sessions WHERE id='late-original'").get()).toEqual({ name: "portable" });
+});
+
+it("keeps a lost follow-up export pending and reconciles it on the next round", async () => {
+  const { f, key, sync } = pair();
+  const service = sync();
+  onTestFinished(() => service.stop());
+  f.seed(BOX, "source-row");
+  let verified = false, lost = false;
+  f.replyHook((peer, op, bytes) => {
+    if (peer.machineId === BOX2 && op.args.storeKey === key && proof(op)?.kind === "verify") verified = true;
+    if (verified && !lost && peer.machineId === BOX2 && op.args.storeKey === key && op.kind === "export") {
+      lost = true; return Buffer.from("lost");
+    }
+    return bytes;
+  });
+  const first = await service.sync();
+  expect(lost).toBe(true);
+  expect(first.filter(row => row.code)).toHaveLength(1);
+  const pending = loadPeerState(f.global.db, BOX2, f.config.limits.targetBatchBytes).pending[`pull:${key}`];
+  expect(pending?.id).toBeTruthy();
+  f.replyHook(null);
+  expect((await service.sync()).filter(row => row.code)).toEqual([]);
+  expect(loadPeerState(f.global.db, BOX2, f.config.limits.targetBatchBytes).pending[`pull:${key}`]).toBeUndefined();
+  const head = f.remotes.get(BOX2)!.stores.head(key);
+  expect(f.stores.cursor(key, BOX2, head.stream)).toBe(head.through);
+});
+
 it("box home and second box: commits hub readback before forwarding and releases only the home", async () => {
   const { f, db, project, other, globalDb, key, receiver, sync } = pair();
   const value = completion(receiver, "box-home");

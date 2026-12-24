@@ -939,7 +939,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
         throw new SyncFailure(1, holderUnavailable);
       return peer;
     }
-    function transfer(holder: Pin, direction: "pull" | "push") {
+    function transfer(holder: Pin, direction: "pull" | "push", pushed?: Set<Pin>) {
       let peer: Peer;
       try { peer = peerFor(holder); } catch (error) { throw new AttributedFailure(error, direction, holder.key); }
       const state = results.get(holder.machine)!;
@@ -949,7 +949,9 @@ export function createSync(ports: SyncPorts): SyncAdapter {
           await pull(peer, key, state.results, undefined, holder);
           state.gathered.add(key);
         } else {
+          const before = state.results.length;
           await push(peer, key, state.results, (k, stream, through) => state.cursors.set(k, { stream, through }), undefined, holder);
+          if (pushed && state.results.slice(before).some(result => result.reason === "pushed")) pushed.add(holder);
           if (key === "global") state.globalPushed = true;
         }
       }, holder.machine).catch(error => { throw new AttributedFailure(error, direction, holder.key); });
@@ -974,9 +976,10 @@ export function createSync(ports: SyncPorts): SyncAdapter {
         if (key === "global" && !holders.length && readUpgrade(globalDb).kind === "native" &&
             isDeepStrictEqual(upgradePlan(globalDb), plan)) continue;
         for (const holder of holders) peerFor(holder);
+        const pushed = new Set<Pin>();
         await proveStore({ globalDb, open: k => (stores as StoreAdapter).openStore(k).db,
           async transfer(holder, direction) {
-            if (key !== "global") return transfer(holder, direction);
+            if (key !== "global") return transfer(holder, direction, pushed);
             const state = results.get(holder.machine);
             if (!state?.gathered.has(key) || !state.globalPushed) throw new SyncFailure(1, holderUnavailable);
           },
@@ -985,6 +988,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
             const timing = timings.peer(step.receiver.machine);
             return key === "global" ? queuePeer(timing, send, step.receiver.machine) : activeTiming.run(timing, send);
           } }, plan, key);
+        for (const holder of pushed) await transfer(holder, "pull");
       } catch (error) {
         if (key === "global" && error instanceof GlobalProofFailures) {
           for (const [machine, cause] of error.failures)

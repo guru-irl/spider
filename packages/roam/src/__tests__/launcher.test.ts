@@ -74,7 +74,7 @@ it("proves no start only after hc exits and two same-core finished-inclusive que
   } });
   expect(f.queries).toEqual([{ operationId: "op-1", includeFinished: true, at: 100 },
     { operationId: "op-1", includeFinished: true, at: 350 }]);
-}, 5000);
+});
 
 it.each([
   ["core-unavailable", undefined, false], ["core-mismatch", undefined, false],
@@ -92,7 +92,7 @@ it.each([
   expect(evidence.proof).toMatchObject({ kind: "prelaunch-error", operationId: "op-1", beforeLaunch: true, errorCode: code,
     ...(needsPid ? { hcPid: null } : {}) });
   expect(f.queries).toEqual([]);
-}, 5000);
+});
 
 it.each([
   ["core-mismatch", { pid: undefined }], ["missing-hc", undefined], ["spawn-error", {}],
@@ -105,7 +105,7 @@ it.each([
   tracker.begin("op-1", 1);
   expect(tracker.failed("op-1", new HerdrError(code, "fixture", details))).toBe(false);
   expect((await module.createLaunchReconciler(f.ports)("op-1", { signal: new AbortController().signal })).proof).toBeUndefined();
-}, 5000);
+});
 
 it("keeps ordinary started receipts pending when terminal history is absent", async () => {
   const f = fixture();
@@ -132,7 +132,7 @@ it("proves a labelled terminal exited without ever adopting the pending lock", a
   expect(evidence.proof).toEqual({ kind: "terminal-exited-without-adoption", operationId: "op-1", coreId: "core-1",
     terminalId: "terminal-1", terminalExited: true, lockNeverAdopted: true });
   expect(f.queries).toHaveLength(1);
-}, 5000);
+});
 
 it("a missing or adopted lock cannot prove that a finished terminal never adopted", async () => {
   const module = await launcherModule(); if (!module) return;
@@ -141,7 +141,7 @@ it("a missing or adopted lock cannot prove that a finished terminal never adopte
   f.ports.terminals = async (id, options) => { const result = await query(id, options); f.setLock(null); return result; };
   const evidence = await module.createLaunchReconciler(f.ports)("op-1", { signal: new AbortController().signal });
   expect(evidence.proof).toBeUndefined();
-}, 5000);
+});
 
 it("does not prove absence when the hc reply arrives during confirmation", async () => {
   const module = await launcherModule(); if (!module) return;
@@ -152,7 +152,7 @@ it("does not prove absence when the hc reply arrives during confirmation", async
   };
   const evidence = await module.createLaunchReconciler(f.ports)("op-1", { signal: new AbortController().signal });
   expect(evidence.proof).toBeUndefined();
-}, 5000);
+});
 
 it("does not use an exit recorded before the corresponding process start", async () => {
   const module = await launcherModule(); if (!module) return;
@@ -160,7 +160,7 @@ it("does not use an exit recorded before the corresponding process start", async
   const start = f.actions.splice(1, 1)[0]; f.actions.push(start);
   const evidence = await module.createLaunchReconciler(f.ports)("op-1", { signal: new AbortController().signal });
   expect(evidence.proof).toBeUndefined();
-}, 5000);
+});
 
 it.each(["in-flight", "core-changed", "incomplete", "early-second", "wrong-operation"] as const)(
   "keeps incomplete launch evidence pending: %s", async mode => {
@@ -177,7 +177,7 @@ it.each(["in-flight", "core-changed", "incomplete", "early-second", "wrong-opera
     const evidence = await module.createLaunchReconciler(f.ports)(op, { signal: new AbortController().signal });
     expect(evidence.proof).toBeUndefined();
     if (mode === "in-flight") expect(f.queries).toHaveLength(1);
-  }, 5000);
+  });
 
 it("proves a pending handoff did not survive a reboot when its original core has no labelled terminal", async () => {
   const f = fixture(); f.ports.bootId = async () => "boot-2";
@@ -185,14 +185,14 @@ it("proves a pending handoff did not survive a reboot when its original core has
   expect(evidence.proof).toMatchObject({ kind: "boot-changed-no-terminal", operationId: "op-1", coreId: "core-1",
     previousBootId: "boot-1", currentBootId: "boot-2" });
   expect(f.queries).toHaveLength(1);
-}, 5000);
+});
 
 it("recovers a rebooted handoff even if hc tracking never began", async () => {
   const f = fixture(); f.actions.splice(0); f.ports.bootId = async () => "boot-2";
   const evidence = await launcher.createLaunchReconciler(f.ports)("op-1", { signal: new AbortController().signal });
   expect(evidence.proof).toMatchObject({ kind: "boot-changed-no-terminal", operationId: "op-1", coreId: "core-1" });
   expect(f.queries).toHaveLength(1);
-}, 5000);
+});
 
 it("checks every attempt for a live terminal after reboot", async () => {
   const f = fixture(); f.actions.splice(0, f.actions.length, { action: "exact-attempt", result: { attemptId: "latest" } },
@@ -204,14 +204,14 @@ it("checks every attempt for a live terminal after reboot", async () => {
   };
   expect((await launcher.createLaunchReconciler(f.ports)("op-1", { signal: new AbortController().signal })).proof).toBeUndefined();
   expect(attempt).toBeUndefined();
-}, 5000);
+});
 
 it("does not recover a rebooted handoff with contradictory journal core evidence", async () => {
   const f = fixture(); f.actions.splice(0, f.actions.length, { action: "exact-core", result: { coreId: "different-core" } });
   f.ports.bootId = async () => "boot-2";
   expect((await launcher.createLaunchReconciler(f.ports)("op-1", { signal: new AbortController().signal })).proof).toBeUndefined();
   expect(f.queries).toEqual([]);
-}, 5000);
+});
 
 it.each(["changed-core", "live-terminal", "finished-terminal", "incomplete"]) ("keeps a rebooted handoff fenced with %s", async kind => {
   const f = fixture(); f.ports.bootId = async () => "boot-2";
@@ -220,7 +220,7 @@ it.each(["changed-core", "live-terminal", "finished-terminal", "incomplete"]) ("
   if (kind === "incomplete") f.setComplete(false);
   const evidence = await launcher.createLaunchReconciler(f.ports)("op-1", { signal: new AbortController().signal });
   expect(evidence.proof).toBeUndefined();
-}, 5000);
+});
 
 it("cancels a stalled query without clearing the pending operation", async () => {
   const module = await launcherModule(); if (!module) return;
@@ -235,7 +235,7 @@ it("cancels a stalled query without clearing the pending operation", async () =>
   await queryStarted; abort.abort();
   expect((await pending).proof).toBeUndefined();
   expect((await f.ports.inspectLock())?.pendingOperationId).toBe("op-1");
-}, 5000);
+});
 
 async function exactFixture() {
   const parent = resolve(".spider/scratch/roam-launch-adapter");
@@ -320,7 +320,7 @@ it("composes exact Herdr launch with durable local hc process observations", asy
     expect(JSON.stringify(f.calls[0].terminal?.labels)).not.toContain(f.nonce());
     expect(f.journal.read(result.operationId!).map(item => item.action)).toEqual(expect.arrayContaining(["exact-core", "exact-hc-started", "exact-hc-exited"]));
   } finally { await f.release(); }
-}, 5000);
+});
 
 const placedTerminal = (address: string, createdMs: number, labels: Record<string, string>) => ({ address, state: "live", pid: 5, created_ms: createdMs,
   labels: { "spider.kind": "session", "spider.session": "session-1", ...labels } });
@@ -349,19 +349,19 @@ it("reads the newest placed session terminal from the local core, live or finish
   expect(await local.placementLabels!("session-1", new AbortController().signal)).toEqual({ "herdr.space": "sp-new", "herdr.tab": "tb-new", "herdr.close": "park" });
   expect(queries[0]).toEqual(["ls", "--all", "--json", "--label", "spider.session=session-1"]);
   expect(queries.slice(1).map(query => query.join(" ")).sort()).toEqual(["get t1 --json", "get t2 --json", "get t3 --json"]);
-}, 5000);
+});
 
 it("a terminal that cannot be read does not hide an older placement", async () => {
   const { local } = placementHc({ t1: placedTerminal("t1", 10, { "herdr.space": "sp-1", "herdr.tab": "tb-1" }) },
     { terminals: [{ address: "t1", state: "live" }, { address: "t2", state: "live" }] });
   expect(await local.placementLabels!("session-1", new AbortController().signal)).toEqual({ "herdr.space": "sp-1", "herdr.tab": "tb-1" });
-}, 5000);
+});
 
 it.each([["the list fails", new Error("core unavailable")], ["the list is malformed", { terminals: "none" }], ["there is no earlier terminal", { terminals: [] }]])(
   "a placement lookup gives no labels when %s", async (_name, list) => {
     const { local } = placementHc({}, list);
     expect(await local.placementLabels!("session-1", new AbortController().signal)).toEqual({});
-  }, 5000);
+  });
 
 it("exact launch carries the placement the hc adapter finds, under the roam labels", async () => {
   const module = await launcherModule(); if (!module) return;
@@ -376,7 +376,7 @@ it("exact launch carries the placement the hc adapter finds, under the roam labe
     expect(f.calls[0].terminal?.labels).toMatchObject({ "herdr.space": "sp-1", "herdr.tab": "tb-1", "herdr.close": "park",
       "spider.session": "session-1", "spider.roam.epoch": "1" });
   } finally { await f.release(); }
-}, 5000);
+});
 
 it("exact launch uses saved placement when no terminal remains", async () => {
   const f = await exactFixture();
@@ -386,7 +386,7 @@ it("exact launch uses saved placement when no terminal remains", async () => {
     await launcher.createExactLaunchAdapter({ base: f.base, journal: f.journal, hc, clock: f.clock }).launch(f.request);
     expect(f.calls[0].terminal?.labels).toMatchObject({ "herdr.space": "sp-saved", "herdr.tab": "tb-saved", "herdr.close": "park" });
   } finally { await f.release(); }
-}, 5000);
+});
 
 it("lost hc reply releases both locks only after a real exit and two absence queries", async () => {
   const module = await launcherModule(); if (!module) return;
@@ -402,7 +402,7 @@ it("lost hc reply releases both locks only after a real exit and two absence que
   expect(await f.leases.get(f.file)).toBeNull();
   const operation = f.calls[0].terminal!.labels["spider.roam.operation"];
   expect(await lstat(join(f.stateRoot, "handoffs", `${operation}.json`)).catch(() => null)).toBeNull();
-}, 5000);
+});
 
 it("an in-flight hc call retains the handoff and never launches a duplicate", async () => {
   const module = await launcherModule(); if (!module) return;
@@ -419,7 +419,7 @@ it("an in-flight hc call retains the handoff and never launches a duplicate", as
   expect(await inspectIdLock(f.stateRoot, "session-1")).toMatchObject({ pendingOperationId: operation, pendingCoreId: "core-1" });
   expect(await f.leases.get(f.file)).not.toBeNull();
   expect((await lstat(join(f.stateRoot, "handoffs", `${operation}.json`))).mode & 0o777).toBe(0o600);
-}, 5000);
+});
 
 it("keeps a launch pending when start recording fails before a later error", async () => {
   const module = await launcherModule(); if (!module) return;
@@ -437,7 +437,7 @@ it("keeps a launch pending when start recording fails before a later error", asy
   const operation = f.calls[0].terminal!.labels["spider.roam.operation"];
   expect(f.journal.read(operation).map(item => item.action)).not.toContain("exact-prelaunch-error");
   expect((await inspectIdLock(f.stateRoot, "session-1"))?.pendingOperationId).toBe(operation);
-}, 5000);
+});
 
 it("continues a proved reservation under the same operation with a distinct attempt", async () => {
   const actions: string[] = []; let exists = false;
@@ -447,7 +447,7 @@ it("continues a proved reservation under the same operation with a distinct atte
   expect(tracker.begin("operation-1", 1, { attemptId: "first", resume: false })).toBe(true);
   expect(tracker.begin("operation-1", 1, { attemptId: "second", resume: true })).toBe(true);
   expect(actions).toEqual(["exact-attempt", "exact-core", "exact-attempt", "exact-core"]);
-}, 5000);
+});
 
 it("ignores a prior attempt's finished terminal while a later attempt is unresolved", async () => {
   const f = fixture();
@@ -461,7 +461,7 @@ it("ignores a prior attempt's finished terminal while a later attempt is unresol
   const { createLaunchReconciler } = await import("../launcher");
   expect(await createLaunchReconciler(f.ports)("op-1", { signal: new AbortController().signal })).not.toHaveProperty("proof");
   expect(queries).toEqual(["second"]);
-}, 5000);
+});
 
 it("adopts a child that acquired the reserved operation while the supervisor was down", async () => {
   const module = await launcherModule(); if (!module) return;
@@ -476,7 +476,7 @@ it("adopts a child that acquired the reserved operation while the supervisor was
     expect(await second.launch(request, { mode: "reconcile" })).toMatchObject({ operationId: request.operationId, pid: 102 });
     expect(f.calls).toHaveLength(1);
   } finally { await f.release(); }
-}, 5000);
+});
 
 it.each(["lock retained", "lock released"])("recognizes an adopted owner that exited before live was recorded (%s)", async kind => {
   const f = await exactFixture(), request = { ...f.request, operationId: "reserved-operation" };
@@ -490,7 +490,7 @@ it.each(["lock retained", "lock released"])("recognizes an adopted owner that ex
   await expect(adapter.launch(request, { mode: "fresh" })).rejects.toMatchObject({ code: "launch-pending" });
   expect(await adapter.launch(request, { mode: "reconcile" })).toMatchObject({ kind: "adopted-exited", operationId: request.operationId });
   expect(f.calls).toHaveLength(1);
-}, 5000);
+});
 
 it("keeps a released adoption fenced while its process is still alive", async () => {
   const f = await exactFixture(), request = { ...f.request, operationId: "reserved-operation" };
@@ -502,7 +502,7 @@ it("keeps a released adoption fenced while its process is still alive", async ()
   expect(await f.leases.get(f.file)).toBeNull();
   await expect(adapter.launch(request, { mode: "reconcile" })).rejects.toMatchObject({ code: "launch-pending" });
   expect(f.calls).toHaveLength(1);
-}, 5000);
+});
 
 it("relaunches a pending handoff once after a reboot and an unchanged core observation", async () => {
   const f = await exactFixture(), request = { ...f.request, operationId: "reserved-operation" };
@@ -531,7 +531,7 @@ it("relaunches a pending handoff once after a reboot and an unchanged core obser
     expect(f.calls).toHaveLength(2);
     expect(f.calls[1].terminal?.labels["spider.roam.operation"]).toBe(request.operationId);
   } finally { await newLock?.release(); }
-}, 5000);
+});
 
 it("relaunches once after reboot when handoff preceded all hc tracking", async () => {
   const f = await exactFixture(), request = { ...f.request, operationId: "reserved-operation" };
@@ -564,7 +564,7 @@ it("relaunches once after reboot when handoff preceded all hc tracking", async (
     expect(await second.launch(request, { mode: "reconcile" })).toMatchObject({ pid: 102, operationId: request.operationId });
     expect(f.calls).toHaveLength(1);
   } finally { await childLock?.release(); }
-}, 5000);
+});
 
 it("refuses fresh launch and stays fenced when the old call lacks no-start proof", async () => {
   const module = await launcherModule(); if (!module) return;
@@ -578,7 +578,7 @@ it("refuses fresh launch and stays fenced when the old call lacks no-start proof
   await expect(second.launch(request, { mode: "reconcile" })).rejects.toMatchObject({ code: "launch-pending" });
   expect(f.calls).toHaveLength(1);
   expect((await inspectIdLock(f.stateRoot, "session-1"))?.pendingOperationId).toBe(request.operationId);
-}, 5000);
+});
 
 it("keeps a proved no-start handoff for a durable reservation until reconciliation", async () => {
   const module = await launcherModule(); if (!module) return;
@@ -588,7 +588,7 @@ it("keeps a proved no-start handoff for a durable reservation until reconciliati
   await expect(adapter.launch(request, { mode: "fresh" })).rejects.toMatchObject({ code: "launch-pending" });
   expect((await inspectIdLock(f.stateRoot, "session-1"))?.pendingOperationId).toBe(request.operationId);
   expect(await f.leases.get(f.file)).not.toBeNull();
-}, 5000);
+});
 
 it("persists launch process evidence when the SQLite journal is reopened", async () => {
   const parent = resolve(".spider/scratch/roam-launch-adapter"); await mkdir(parent, { recursive: true, mode: 0o700 });
@@ -599,7 +599,7 @@ it("persists launch process evidence when the SQLite journal is reopened", async
   expect(openJournal(file).read("operation-1").map(item => item.action)).toEqual(["exact-attempt", "exact-core", "exact-hc-started", "exact-hc-exited"]);
   const other = createLaunchTracker({ journal: openJournal(file), machineId: "10e674f6-9567-4109-a66c-a6870586c3e1", coreId: "core-1", bootId: "boot-1", sessionId: "other-session" });
   expect(() => other.begin("operation-1", 1, { attemptId: "attempt-2", resume: true })).toThrow(/different arguments/i);
-}, 5000);
+});
 
 it("a replacement supervisor reuses durable exit evidence before launching once", async () => {
   const module = await launcherModule(); if (!module) return;
@@ -634,7 +634,7 @@ it("a replacement supervisor reuses durable exit evidence before launching once"
     expect(nonces[1]).not.toBe(nonces[0]);
     expect(f.calls[1].terminal!.labels["spider.roam.attempt"]).not.toBe(f.calls[0].terminal!.labels["spider.roam.attempt"]);
   } finally { await f.release(); }
-}, 5000);
+});
 
 it("runs only on the selected local core and queries finished terminals by operation label", async () => {
   const module = await launcherModule(); if (!module) return;
@@ -664,7 +664,7 @@ it("runs only on the selected local core and queries finished terminals by opera
   expect(observed).toEqual(["41:hc-start", "exit:41"]);
   expect(await local.terminals("op-1", { signal: new AbortController().signal, includeFinished: true, attemptId: "attempt-1", terminalId: "terminal-1" })).toEqual({ complete: true, terminals: [{ id: "terminal-1", state: "finished" }] });
   expect(calls[1].argv).toEqual(["ls", "--all", "--json", "--label", "spider.roam.operation=op-1", "--label", "spider.roam.attempt=attempt-1"]);
-}, 5000);
+});
 
 const compactExitedTerminal = { address: "t1", agent: "sh", cwd: "/fixture/workspace",
   exit_code: 17, reason: "exited", state: "finished", turn: 0 };
@@ -688,7 +688,7 @@ it("proves the recorded launch exited from the compact native terminal row", asy
   expect(evidence.proof).toEqual({ kind: "terminal-exited-without-adoption", operationId: "op-1", coreId: "core-1",
     terminalId: "t1", terminalExited: true, lockNeverAdopted: true });
   expect(queries).toEqual([["ls", "--all", "--json", "--label", "spider.roam.operation=op-1", "--label", "spider.roam.attempt=attempt-1"]]);
-}, 5000);
+});
 
 it.each([
   ["missing exit code", { ...compactExitedTerminal, exit_code: undefined }],
@@ -704,12 +704,12 @@ it.each([
 ] as const)("keeps compact launch exit uncertain with %s", async (_name, row) => {
   const { evidence } = await reconcileCompactTerminal(row);
   expect(evidence.proof).toBeUndefined();
-}, 5000);
+});
 
 it("reports a running compact row as present without exit proof", async () => {
   const { evidence } = await reconcileCompactTerminal({ address: "t1", state: "live" });
   expect(evidence).toEqual({ receipt: "started", terminal: "present" });
-}, 5000);
+});
 
 it("does not trust a compact terminal without a filtered launch attempt", async () => {
   const local = launcher.createLocalExactHc({
@@ -718,11 +718,11 @@ it("does not trust a compact terminal without a filtered launch attempt", async 
   });
   await expect(local.terminals("op-1", { signal: new AbortController().signal, includeFinished: true, terminalId: "t1" }))
     .rejects.toMatchObject({ code: "invalid-reply" });
-}, 5000);
+});
 
 it("does not trust a compact terminal without a recorded launch address", async () => {
   expect((await reconcileCompactTerminal(compactExitedTerminal, null)).evidence.proof).toBeUndefined();
-}, 5000);
+});
 
 it("observes the actual local fake-hc process through the production adapter", async () => {
   const { createProductionLocalExactHc } = await import("../launcher.js");
@@ -754,7 +754,7 @@ it("observes the actual local fake-hc process through the production adapter", a
     expect(calls.every(call => call.session === "fixture")).toBe(true);
     expect(calls[2].args).not.toContain("--on");
   } finally { await hc?.dispose(); await new Promise<void>(ok => server.close(() => ok())); }
-}, 5000);
+});
 
 it('ordinary hc transport refuses a launch file it cannot forward to the terminal', async () => {
   let calls = 0;

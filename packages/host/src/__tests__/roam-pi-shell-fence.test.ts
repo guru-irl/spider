@@ -86,4 +86,4 @@ it("refused shell on a frozen copy writes no db rows and runs nothing", async ()
   expect(existsSync(join(globalRoot, "usage.db"))).toBe(false);
   expect(readFileSync(file, "utf8")).toBe(after);
   session.dispose(); session = undefined;
-}, 5000);
+});

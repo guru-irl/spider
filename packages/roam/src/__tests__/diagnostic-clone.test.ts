@@ -100,7 +100,7 @@ it.each([false, true])("clones the pinned inode when the source path is replaced
   expect(f.read()).toEqual([restored ? "original" : "replacement"]);
   expect(clone).toHaveBeenCalledTimes(restored ? 1 : 2);
   expect(readdirSync(f.tmp)).toEqual([]);
-}, 5000);
+});
 
 it("uses the fd copy after a clone fails leaving a partial destination", () => {
   const f = fixture();
@@ -116,7 +116,7 @@ it("uses the fd copy after a clone fails leaving a partial destination", () => {
   expect(f.read()).toEqual(["original"]);
   expect(clone).toHaveBeenCalledTimes(1);
   expect(readdirSync(f.tmp)).toEqual([]);
-}, 5000);
+});
 
 it("uses the fd copy without invoking the clone tool on another volume", () => {
   const f = fixture();
@@ -130,7 +130,7 @@ it("uses the fd copy without invoking the clone tool on another volume", () => {
   expect(f.read()).toEqual(["original"]);
   expect(clone).not.toHaveBeenCalled();
   expect(readdirSync(f.tmp)).toEqual([]);
-}, 5000);
+});
 
 it.each([false, true])("reads the published WAL without changing sources (clone supported: %s)", supported => {
   const f = fixture(), writer = f.writer("current", "checkpoint");
@@ -151,4 +151,4 @@ it.each([false, true])("reads the published WAL without changing sources (clone 
     expect(hashes()).toEqual(before);
     expect(readdirSync(f.tmp)).toEqual([]);
   } finally { writer.close(); }
-}, 5000);
+});

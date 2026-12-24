@@ -46,7 +46,7 @@ test('each command uses its own explicit deadline', async () => {
   }
   expect(deadlines).toEqual([30_000, 60_000, 120_000, 600_000]);
   expect(vi.getTimerCount()).toBe(0);
-}, 5000);
+});
 
 test('abort stops a pending byte call before its deadline', async () => {
   vi.useFakeTimers();
@@ -59,7 +59,7 @@ test('abort stops a pending byte call before its deadline', async () => {
   expect(await result).toMatchObject({ code: 'cli-aborted' });
   expect(child.kill).toHaveBeenCalledWith('SIGTERM');
   expect(vi.getTimerCount()).toBe(0);
-}, 5000);
+});
 
 test('remote timeout uses the budget remaining after the core liveness probe', async () => {
   const fixture = await createClientFixture();
@@ -75,7 +75,7 @@ test('remote timeout uses the budget remaining after the core liveness probe', a
     child.emit('close', 0, null);
     expect(await pending).toEqual(Buffer.from('ok'));
   } finally { vi.useRealTimers(); await fixture.close(); }
-}, 5000);
+});
 
 test('an exhausted liveness budget refuses to spawn a remote program', async () => {
   const fixture = await createClientFixture();
@@ -90,7 +90,7 @@ test('an exhausted liveness budget refuses to spawn a remote program', async () 
     expect(await pending).toMatchObject({ code: 'cli-timeout' });
     expect(spawn).not.toHaveBeenCalled();
   } finally { vi.useRealTimers(); await fixture.close(); }
-}, 5000);
+});
 
 test('the bracket passes only its remaining budget after observing the core', async () => {
   const fixture = await createClientFixture();
@@ -116,7 +116,7 @@ test('the bracket passes only its remaining budget after observing the core', as
     expect(await pending).toEqual(Buffer.from('ok'));
     expect(payloadBudget).toBe(3500);
   } finally { vi.useRealTimers(); await fixture.close(); }
-}, 5000);
+});
 
 test('background launch has a 60-second deadline', async () => {
   const fixture = await createClientFixture();
@@ -137,7 +137,7 @@ test('background launch has a 60-second deadline', async () => {
     vi.useRealTimers();
     await fixture.close();
   }
-}, 5000);
+});
 
 test('the transfer deadline aborts a hung core observation before payload launch', async () => {
   const fixture = await createClientFixture();
@@ -165,7 +165,7 @@ test('the transfer deadline aborts a hung core observation before payload launch
     vi.useRealTimers();
     await fixture.close();
   }
-}, 5000);
+});
 
 test('the transfer deadline aborts a hung payload and discards its result', async () => {
   const fixture = await createClientFixture();
@@ -202,4 +202,4 @@ test('the transfer deadline aborts a hung payload and discards its result', asyn
     vi.useRealTimers();
     await fixture.close();
   }
-}, 5000);
+});

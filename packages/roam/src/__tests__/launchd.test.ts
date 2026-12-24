@@ -99,7 +99,7 @@ it("different roots install independent labels and remove only their own plist",
   expect(existsSync(join(f.plistDir, `${second}.plist`))).toBe(true);
   await removeHubService({ globalRoot: secondRoot }, f.ports);
   expect(readdirSync(f.plistDir)).toEqual([]);
-}, 5000);
+});
 
 it("the default root keeps the production label beside a non-default root", async () => {
   const f = fixture(); vi.stubEnv("HOME", f.root);
@@ -113,7 +113,7 @@ it("the default root keeps the production label beside a non-default root", asyn
   expect(existsSync(file)).toBe(true);
   await removeHubService({ globalRoot: defaultRoot }, f.ports);
   expect(existsSync(file)).toBe(false);
-}, 5000);
+});
 
 it("canonical root aliases select the same service label", () => {
   const f = fixture(); mkdirSync(f.globalRoot);
@@ -122,7 +122,7 @@ it("canonical root aliases select the same service label", () => {
   expect(typeof label).toBe("function");
   expect(label!(alias)).toBe(label!(f.globalRoot));
   expect(label!(join(alias, "future"))).toBe(label!(join(f.globalRoot, "future")));
-}, 5000);
+});
 
 it("migrates only a legacy plist owned by the selected non-default root", async () => {
   const f = fixture(); mkdirSync(f.plistDir);
@@ -137,7 +137,7 @@ it("migrates only a legacy plist owned by the selected non-default root", async 
   await installHubService(f, f.ports);
   await removeHubService({ globalRoot: f.globalRoot }, f.ports);
   expect(readFileSync(legacy, "utf8")).toBe(definition("/home/fixture/other"));
-}, 5000);
+});
 
 it("keeps an owned legacy service if its replacement pi is unavailable", async () => {
   const f = fixture(); mkdirSync(f.plistDir);
@@ -148,7 +148,7 @@ it("keeps an owned legacy service if its replacement pi is unavailable", async (
   expect(existsSync(legacy)).toBe(true);
   expect(readFileSync(legacy, "utf8")).toBe(definition);
   expect(f.calls).toEqual([]);
-}, 5000);
+});
 
 it("enable writes resolved absolute executable paths", async () => {
   const f = fixture();
@@ -166,7 +166,7 @@ it("enable writes resolved absolute executable paths", async () => {
   expect(lstatSync(plistAt(f.plistDir, f.globalRoot)).mode & 0o777).toBe(0o600);
   expect(lstatSync(join(f.globalRoot, "roam", "logs", "hub.out.log")).mode & 0o777).toBe(0o600);
   expect(lstatSync(join(f.globalRoot, "roam", "logs", "hub.err.log")).mode & 0o777).toBe(0o600);
-}, 5000);
+});
 
 it("enable repairs changed supported Node path", async () => {
   const f = fixture();
@@ -176,7 +176,7 @@ it("enable repairs changed supported Node path", async () => {
   await installHubService({ ...f, node: replacement }, f.ports);
   expect(plist(plistAt(f.plistDir, f.globalRoot)).ProgramArguments[0]).toBe(realpathSync(replacement));
   expect(f.calls.map(call => call[0])).toEqual(["bootout", "bootstrap", "bootout", "bootstrap"]);
-}, 5000);
+});
 
 it("enable retains log contents and tolerates a service that is not loaded", async () => {
   const f = fixture();
@@ -189,7 +189,7 @@ it("enable retains log contents and tolerates a service that is not loaded", asy
   await installHubService(f, ports);
   expect(readFileSync(join(f.globalRoot, "roam", "logs", "hub.out.log"), "utf8")).toBe("previous log\n");
   expect(f.calls.map(call => call[0])).toEqual(["bootout", "bootstrap", "bootout", "bootstrap"]);
-}, 5000);
+});
 
 it("refuses unsafe destinations or executables before calling launchctl", async () => {
   const f = fixture();
@@ -203,7 +203,7 @@ it("refuses unsafe destinations or executables before calling launchctl", async 
   await expect(installHubService(f, f.ports)).rejects.toThrow(/unsafe|symlink/i);
   expect(readFileSync(target, "utf8")).toBe("untouched");
   expect(f.calls).toEqual([]);
-}, 5000);
+});
 
 it("enable refuses to replace an unrelated service definition", async () => {
   const f = fixture(); mkdirSync(f.plistDir);
@@ -211,7 +211,7 @@ it("enable refuses to replace an unrelated service definition", async () => {
   await expect(installHubService(f, f.ports)).rejects.toThrow(/unrelated|unsafe/i);
   expect(readFileSync(plistAt(f.plistDir, f.globalRoot), "utf8")).toBe("unrelated service");
   expect(f.calls).toEqual([]);
-}, 5000);
+});
 
 it("disable boots out its own service and never removes an unrelated definition", async () => {
   const f = fixture(); await installHubService(f, f.ports);
@@ -224,7 +224,7 @@ it("disable boots out its own service and never removes an unrelated definition"
   await expect(removeHubService({ globalRoot: f.globalRoot }, f.ports)).rejects.toThrow(/unrelated|unsafe/i);
   expect(readFileSync(plistAt(f.plistDir, f.globalRoot), "utf8")).toBe("unrelated service");
   expect(f.calls).toHaveLength(3);
-}, 5000);
+});
 
 it("rejects control characters in resolved executable paths", async () => {
   const f = fixture();
@@ -235,7 +235,7 @@ it("rejects control characters in resolved executable paths", async () => {
   }
   expect(f.calls).toEqual([]);
   expect(existsSync(f.plistDir)).toBe(false);
-}, 5000);
+});
 
 it("a failed plist write keeps the previous definition and removes its temporary file", async () => {
   const f = fixture(); await installHubService(f, f.ports);
@@ -245,7 +245,7 @@ it("a failed plist write keeps the previous definition and removes its temporary
   expect(readFileSync(plistAt(f.plistDir, f.globalRoot), "utf8")).toBe(previous);
   expect(readdirSync(f.plistDir)).toEqual([`${launchd.hubServiceLabel(f.globalRoot)}.plist`]);
   expect(f.calls.map(call => call[0])).toEqual(["bootout", "bootstrap"]);
-}, 5000);
+});
 
 it("reports an unexpected service failure without attempting bootstrap", async () => {
   const f = fixture();
@@ -254,7 +254,7 @@ it("reports an unexpected service failure without attempting bootstrap", async (
   } };
   await expect(installHubService(f, ports)).rejects.toThrow(/fixture launchd failure/);
   expect(f.calls.map(call => call[0])).toEqual(["bootout"]);
-}, 5000);
+});
 
 it("preserves the default definition apart from its stable working directory", async () => {
   const f = fixture(); vi.stubEnv("HOME", f.root);
@@ -406,7 +406,7 @@ it("the installed hub pins the same pi PATH resolution as ordinary session launc
   expect(resolveParticipantPi()).toBe(f.pi);
   await installHubService(f, f.ports);
   expect(plist(plistAt(f.plistDir, f.globalRoot)).xml).toContain(`<key>SPIDER_ROAM_PI</key><string>${f.pi}</string>`);
-}, 5000);
+});
 
 
 it.each([["group", 0o620], ["other", 0o602]])("refuses a %s-writable managed definition", async (_kind, mode) => {

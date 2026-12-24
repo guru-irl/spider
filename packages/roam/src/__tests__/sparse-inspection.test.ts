@@ -85,4 +85,4 @@ it.each([{ version: "2.54.0.vfs.0.4", ignoreCase: false }, { version: "2.56.1", 
   expect(git(destination, "ls-files", "-t", "skip/hidden.txt")).toBe("H skip/hidden.txt");
   expect(copiedBlobs).toBe(0);
   expect(importGitCalls).toBeLessThanOrEqual(100);
-}, 5000);
+});

@@ -72,7 +72,7 @@ it("migration seven preserves call IDs prices and proof", () => {
   expect(db.prepare("SELECT * FROM coverage_edges ORDER BY report_run_id,included_run_id").all()).toEqual(proof);
   expect(db.prepare("SELECT * FROM counter_snapshots ORDER BY rowid").all()).toEqual(counters);
   expect(() => assertUsageSchemaVersion(db)).not.toThrow();
-}, 5000);
+});
 
 // Old paths may already carry the same session and entry pair.
 it("migration seven succeeds on a ledger with duplicate session entry pairs", () => {
@@ -87,7 +87,7 @@ it("migration seven succeeds on a ledger with duplicate session entry pairs", ()
   expect(oldRowsAfter).toEqual(oldRowsBefore);
   expect(db.prepare("SELECT COUNT(*) AS n FROM calls WHERE managed_entry_key IS NULL").get()).toEqual({ n: 2 });
   expect(db.pragma("user_version")).toBe(USAGE_SCHEMA_VERSION);
-}, 5000);
+});
 
 it("migration and reingest preserve non-cache historical fields", async () => {
   const db = v6(), first = join(root, "first.jsonl"), second = join(root, "second.jsonl"), moved = join(root, "moved.jsonl");
@@ -128,7 +128,7 @@ it("migration and reingest preserve non-cache historical fields", async () => {
     .toEqual(oldRowsBefore.map(row => [row.selection_shadowed, row.selection_undercount]));
   expect(after.filter(row => row.managed_entry_key !== null)).toMatchObject([{ entry_id: "new", execution_machine: a }]);
   expect(after.some(row => row.entry_id === "foreign")).toBe(false);
-}, 5000);
+});
 
 it("historical selection undercount matches v6 behavior after sliced reingest", async () => {
   const db = v6(), file = join(root, "ledger.db"), referenceFile = join(root, "reference-v6.db"), path = join(root, "history.jsonl");
@@ -192,7 +192,7 @@ it("historical selection undercount matches v6 behavior after sliced reingest", 
   expect(sawIncomplete).toBe(true);
   expect(complete).toBe(true);
   expect(snapshot(reference).map(row => row.selection_undercount)).toEqual([0, 0]);
-}, 5000);
+});
 
 // A failure after all v7 DDL must roll back both the schema and user_version.
 it("failed v7 leaves version six and reopen never rewrites calls", () => {
@@ -224,7 +224,7 @@ it("failed v7 leaves version six and reopen never rewrites calls", () => {
     expect(execution_machine).toBeNull(); expect(managed_entry_key).toBeNull(); return old;
   });
   expect(oldRowsAfter).toEqual(oldRowsBefore);
-}, 5000);
+});
 
 it("the v7 usage opener refuses a newer ledger without writes then new ingest catches up", async () => {
   const file = join(root, "ledger.db"), transcript = join(root, "new.jsonl");
@@ -254,7 +254,7 @@ it("the v7 usage opener refuses a newer ledger without writes then new ingest ca
   } finally { current.close(); }
   const reopened = openDbReadOnly(file)!; handles.push(reopened);
   expect(reopened.prepare("SELECT entry_id,execution_machine FROM calls").all()).toEqual([{ entry_id: "local", execution_machine: b }]);
-}, 5000);
+});
 
 it("alias table change still refreshes historical rows after v7", () => {
   const db = v6(), model = COPILOT_RATE_VERSIONS[0]!.models[0]!;
@@ -288,7 +288,7 @@ it("alias table change still refreshes historical rows after v7", () => {
     expect(billed(reopened)).toEqual(beforeBilling);
     expect(reopened.prepare("SELECT value FROM ledger_metadata WHERE key='model-aliases'").get()).not.toEqual(oldDigest);
   } finally { aliases.splice(aliases.indexOf(alias), 1); }
-}, 5000);
+});
 
 it("rolls back interrupted evidence capture and preserves all v7 facts on retry", () => {
   const db = v6(); duplicate(db); db.exec(USAGE_SCHEMA_V7); db.pragma("user_version=7");

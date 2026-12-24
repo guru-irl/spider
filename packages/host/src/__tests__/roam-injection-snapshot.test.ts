@@ -31,7 +31,7 @@ it("host injects only local and untagged memory", () => {
   expect(snapshot.text).toContain(everywhere.content);
   expect(snapshot.text).toContain(here.content);
   expect(snapshot.text).not.toContain(there.content);
-}, 5000);
+});
 
 it("uses the global memory cap when the project cannot be resolved", () => {
   const global = createReplica("global", local);
@@ -47,4 +47,4 @@ it("uses the global memory cap when the project cannot be resolved", () => {
   expect(snapshot.counts.global).toEqual({ active: 2, injected: 1 });
   expect(snapshot.text).toContain("Keep this directive");
   expect(snapshot.text).not.toContain("Large global fact");
-}, 5000);
+});

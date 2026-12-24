@@ -108,7 +108,7 @@ describe("roaming schema migration", () => {
         fresh.close();
       }
     }
-  }, 5000);
+  });
 
   it.each([false, true])("indexes session and change lookups after schema migration (existing=%s)", existing => {
     const root = fixtureRoot();
@@ -127,7 +127,7 @@ describe("roaming schema migration", () => {
         }
       } finally { db.close(); }
     }
-  }, 5000);
+  });
 
   it("replica fixtures use separate roots and deterministic store keys", async () => {
     const testutil = await import("../testutil");
@@ -151,7 +151,7 @@ describe("roaming schema migration", () => {
       first.close(); second.close(); repo.close(); worktree.close();
     }
     expect(existsSync(root)).toBe(false);
-  }, 5000);
+  });
 
   function duplicateTodos(root: string, version: 13 | 14) {
     const source = oldDb(root, "worktree");
@@ -306,7 +306,7 @@ describe("roaming schema migration", () => {
       writer.exec("ROLLBACK");
       writer.close();
     }
-  }, 5000);
+  });
 
   it("concurrent writable opens reread version under IMMEDIATE", async () => {
     const root = fixtureRoot();
@@ -366,7 +366,7 @@ describe("roaming schema migration", () => {
       if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
       db.close();
     }
-  }, 5000);
+  });
 
   it("simultaneous migrations publish one verified backup", async () => {
     const root = fixtureRoot();
@@ -436,7 +436,7 @@ describe("roaming schema migration", () => {
       for (const child of children) if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
       db.close();
     }
-  }, 5000);
+  });
 
   it("trigger drift disables capture but open succeeds", async () => {
     const root = fixtureRoot();
@@ -460,7 +460,7 @@ describe("roaming schema migration", () => {
       expect(store.prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name = 'roam_unexpected'").get()).toEqual({ name: "roam_unexpected" });
       expect(() => store.prepare("INSERT INTO run_events (session_id, ts, type, tool) VALUES ('ordinary', 1, 'usable', 1)").run()).not.toThrow();
     } finally { reopened?.close(); }
-  }, 5000);
+  });
 
   it.each(["clean", "extra diagnostic", "real drift"] as const)("recovers old home-trigger drift only on a matching global store (%s)", async scenario => {
     const root = fixtureRoot(), file = join(root, "spider.db"), db = openDb(file);
@@ -498,7 +498,7 @@ describe("roaming schema migration", () => {
       expect(db.pragma("user_version")).toBe(15);
     } finally { db.close(); }
     expect(() => openDbAt(join(root, "worktree-old.db"), "worktree")).toThrow(/sessions.*name|name.*sessions/i);
-  }, 5000);
+  });
 
   it("missing roaming primary keys refuse open", () => {
     const root = fixtureRoot();
@@ -513,7 +513,7 @@ describe("roaming schema migration", () => {
       expect(() => migrate(db, "worktree", { machineId: MACHINE, globalRoot: root })).toThrow(/primary.*roam_versions|roam_versions.*primary/i);
     } finally { db.close(); }
     expect(() => openDbAt(join(root, "worktree-old.db"), "worktree")).toThrow(/primary.*roam_versions|roam_versions.*primary/i);
-  }, 5000);
+  });
 
   it("missing roaming uniqueness constraints refuse open", () => {
     const root = fixtureRoot();
@@ -533,7 +533,7 @@ describe("roaming schema migration", () => {
       `);
       expect(() => migrate(db, "worktree", { machineId: MACHINE, globalRoot: root })).toThrow(/unique.*roam_meta|roam_meta.*unique/i);
     } finally { db.close(); }
-  }, 5000);
+  });
 
   it("wrong UUID index collation refuses open", () => {
     const root = fixtureRoot();
@@ -543,7 +543,7 @@ describe("roaming schema migration", () => {
       db.exec("DROP INDEX idx_run_events_uuid; CREATE UNIQUE INDEX idx_run_events_uuid ON run_events(uuid COLLATE NOCASE)");
       expect(() => migrate(db, "worktree", { machineId: MACHINE, globalRoot: root })).toThrow(/idx_run_events_uuid/);
     } finally { db.close(); }
-  }, 5000);
+  });
 
   it.each([
     "capture_enabled = 2", "importing = -1", "roamable = 2", "hlc_ms = -1", "hlc_count = -1",
@@ -558,7 +558,7 @@ describe("roaming schema migration", () => {
       db.exec(`UPDATE roam_meta SET ${assignment}`);
       expect(() => migrate(db, "worktree", { machineId: MACHINE, globalRoot: root })).toThrow(/invalid.*roam|roam.*invalid/i);
     } finally { db.close(); }
-  }, 5000);
+  });
 
   it("backup failure refuses migration before mutation", () => {
     const root = fixtureRoot();
@@ -574,7 +574,7 @@ describe("roaming schema migration", () => {
       expect(db.prepare("SELECT name FROM sqlite_master WHERE name = 'roam_meta'").get()).toBeUndefined();
       expect((db.prepare("PRAGMA table_info(global_memory)").all() as Array<{ name: string }>).map(column => column.name)).not.toContain("machine_id");
     } finally { db.close(); }
-  }, 5000);
+  });
 
   it("creates a private backup tree for a new explicit global root", () => {
     const root = fixtureRoot();
@@ -587,7 +587,7 @@ describe("roaming schema migration", () => {
       expect(lstatSync(join(globalRoot, "roam", "backups")).mode & 0o777).toBe(0o700);
       expect(readdirSync(join(globalRoot, "roam", "backups")).filter(name => name.endsWith(".db"))).toHaveLength(1);
     } finally { db.close(); }
-  }, 5000);
+  });
 
   it("requires space for the main database, WAL, and reserve before migration", async () => {
     const root = fixtureRoot();
@@ -615,7 +615,7 @@ describe("roaming schema migration", () => {
       vi.resetModules();
       db.close();
     }
-  }, 5000);
+  });
 
   it("compares backup space without rounding large filesystem sizes", async () => {
     const root = fixtureRoot();
@@ -645,7 +645,7 @@ describe("roaming schema migration", () => {
       vi.resetModules();
       db.close();
     }
-  }, 5000);
+  });
 
   it("migrates through a symlinked global root without following inner symlinks", () => {
     const root = fixtureRoot();
@@ -659,7 +659,7 @@ describe("roaming schema migration", () => {
       expect(db.pragma("user_version")).toBe(15);
       expect(readdirSync(join(actualRoot, "roam", "backups")).filter(name => name.endsWith(".db"))).toHaveLength(1);
     } finally { db.close(); }
-  }, 5000);
+  });
 
   it("allows owner-controlled backup directories with broader permissions", () => {
     const root = fixtureRoot();
@@ -672,7 +672,7 @@ describe("roaming schema migration", () => {
       expect(lstatSync(roam).mode & 0o777).toBe(0o700);
       expect(db.pragma("user_version")).toBe(15);
     } finally { db.close(); }
-  }, 5000);
+  });
 
   it("creates a backup without POSIX directory or owner checks on Windows", async () => {
     const root = fixtureRoot();
@@ -689,7 +689,7 @@ describe("roaming schema migration", () => {
       try { expect(copy.pragma("user_version", { simple: true })).toBe(13); }
       finally { copy.close(); }
     } finally { db.close(); }
-  }, 5000);
+  });
 
   it("refuses a symlinked backup directory without changing the source", () => {
     const root = fixtureRoot();
@@ -704,7 +704,7 @@ describe("roaming schema migration", () => {
       expect(db.prepare("SELECT uuid, content FROM global_memory").all()).toEqual([{ uuid: "m1", content: "retained" }]);
       expect(readdirSync(join(root, "target"))).toEqual([]);
     } finally { db.close(); }
-  }, 5000);
+  });
 
   it("migration rollback preserves original and backup", () => {
     const root = fixtureRoot();
@@ -736,7 +736,7 @@ describe("roaming schema migration", () => {
         expect(reopened.prepare("SELECT id, started_at FROM sessions").all()).toEqual([{ id: "session-a", started_at: 1 }]);
       } finally { reopened.close(); }
     } finally { if (!closed) db.close(); }
-  }, 5000);
+  });
 
   it("VACUUM backup includes committed WAL data", () => {
     const root = fixtureRoot();
@@ -759,7 +759,7 @@ describe("roaming schema migration", () => {
         expect(backup.pragma("integrity_check", { simple: true })).toBe("ok");
       } finally { backup.close(); }
     } finally { db.close(); }
-  }, 5000);
+  });
 
   it("reuses only a verified backup for the same store and version", async () => {
     const root = fixtureRoot();
@@ -795,7 +795,7 @@ describe("roaming schema migration", () => {
       migrate(replacement, "global", { machineId: MACHINE, globalRoot: root });
       expect(replacement.pragma("user_version")).toBe(15);
     } finally { replacement.close(); }
-  }, 5000);
+  });
 
   it("restores a pre-migration backup and keeps a second verified backup", () => {
     const root = fixtureRoot();
@@ -826,7 +826,7 @@ describe("roaming schema migration", () => {
         } finally { backup.close(); }
       }
     } finally { restored.close(); }
-  }, 5000);
+  });
 
   it("keeps a version-mismatched backup and creates a verified replacement", async () => {
     const root = fixtureRoot();
@@ -848,7 +848,7 @@ describe("roaming schema migration", () => {
         expect(backup.pragma("quick_check", { simple: true })).toBe("ok");
       } finally { backup.close(); }
     } finally { db.close(); }
-  }, 5000);
+  });
 
   it("refuses a corrupted existing backup", async () => {
     const root = fixtureRoot();
@@ -872,7 +872,7 @@ describe("roaming schema migration", () => {
       finally { valid.close(); }
       expect(db.pragma("user_version")).toBe(13);
     } finally { db.close(); }
-  }, 5000);
+  });
 
   it("snapshotCoreDb exports committed WAL data independently", async () => {
     const root = fixtureRoot();
@@ -890,7 +890,7 @@ describe("roaming schema migration", () => {
       finally { snapshot.close(); }
       expect(lstatSync(destination).mode & 0o777).toBe(0o600);
     } finally { db.close(); }
-  }, 5000);
+  });
 
   it("snapshotCoreDb does not overwrite an existing destination", async () => {
     const root = fixtureRoot();
@@ -902,7 +902,7 @@ describe("roaming schema migration", () => {
       await expect(snapshotCoreDb(db, destination)).rejects.toThrow();
       expect(readFileSync(destination, "utf8")).toBe("retained");
     } finally { db.close(); }
-  }, 5000);
+  });
 
   it("future schema open leaves the database file unchanged", () => {
     const root = fixtureRoot();
@@ -918,7 +918,7 @@ describe("roaming schema migration", () => {
     expect(existsSync(`${path}-wal`)).toBe(false);
     expect(existsSync(`${path}-shm`)).toBe(false);
     expect(createHash("sha256").update(readFileSync(path)).digest("hex")).toBe(before);
-  }, 5000);
+  });
 
   it("the generic database opener has no core schema ceiling", () => {
     const root = fixtureRoot();
@@ -929,7 +929,7 @@ describe("roaming schema migration", () => {
     const db = openDb(path);
     try { expect(db.pragma("user_version")).toBe(16); }
     finally { db.close(); }
-  }, 5000);
+  });
 
   it("future schema in a committed WAL is refused", () => {
     const root = fixtureRoot();
@@ -947,7 +947,7 @@ describe("roaming schema migration", () => {
       expect(() => openDbAt(path, "global")).toThrow(/future/i);
       expect([digest(path), digest(`${path}-wal`)]).toEqual(before);
     } finally { writer.close(); }
-  }, 5000);
+  });
 
   it("future schema refuses before application queries", () => {
     const root = fixtureRoot();
@@ -961,5 +961,5 @@ describe("roaming schema migration", () => {
       expect(db.prepare("SELECT * FROM global_memory").all()).toEqual(before);
       expect(db.prepare("SELECT name FROM sqlite_master WHERE name = 'roam_meta'").get()).toBeUndefined();
     } finally { db.close(); }
-  }, 5000);
+  });
 });

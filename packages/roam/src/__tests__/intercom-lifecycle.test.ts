@@ -39,7 +39,7 @@ it("concurrent starts share readiness and connect only once", async () => {
     expect(secondReady).toBe(true);
     expect(existsSync(join(f.globalRoot, "roam", "intercom", "helper.json"))).toBe(true);
   } finally { f.broker.finish(); await first.catch(() => {}); }
-}, 5000);
+});
 
 it("stop during registration closes the pending connect and leaves no capability", async () => {
   const f = fixture(), starting = f.bridge.start().catch(error => error);
@@ -47,7 +47,7 @@ it("stop during registration closes the pending connect and leaves no capability
   const begin = performance.now(); await f.bridge.stop(); await starting;
   expect(performance.now() - begin).toBeLessThan(1000);
   expect(existsSync(join(f.globalRoot, "roam", "intercom", "helper.json"))).toBe(false);
-}, 5000);
+});
 
 
 it("stopping a contending startup does not disturb the current route owner", async () => {
@@ -64,4 +64,4 @@ it("stopping a contending startup does not disturb the current route owner", asy
   expect(performance.now() - begin).toBeLessThan(1000);
   expect(readFileSync(file, "utf8")).toBe(before);
   expect(secondBroker.count).toBe(0);
-}, 5000);
+});

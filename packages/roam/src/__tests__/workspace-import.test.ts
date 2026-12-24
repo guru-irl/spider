@@ -397,7 +397,7 @@ it.each([
 ] as const)("rejects unsafe worktree config key %s", async (key, value) => {
   const { isAllowedWorktreeConfig } = await import("../workspace");
   expect(isAllowedWorktreeConfig(key, value)).toBe(false);
-}, 5000);
+});
 
 it.each([
   ["custom.note", "[custom]\n\tnote = example\n"],
@@ -416,7 +416,7 @@ it.each([
   expect(["index", "config"].map(name => readFileSync(join(common, name)))).toEqual(before);
   expect(readFileSync(join(f.destination, "tracked.txt"), "utf8")).toBe("shared\n");
   expect(f.ports.journal.read(f.snapshot.moveId)).toEqual([]);
-}, 5000);
+});
 
 it.each(["sshCommand = secret-command", "worktree = ../outside"])(
   "refuses unsafe worktree config %s without installing it or checking out files", async setting => {
@@ -426,7 +426,7 @@ it.each(["sshCommand = secret-command", "worktree = ../outside"])(
     await expect(prepareWorkspace(snapshot, f.destination, f.ports)).rejects.toThrow(/workspace-config-unsafe/i);
     expect(readFileSync(join(f.destination, "tracked.txt"), "utf8")).toBe("shared\n");
     expect(f.calls.some(args => args[0] === "git" && args[1] === "fetch")).toBe(false);
-  }, 5000,
+  },
 );
 
 it.each(["missing", "corrupt"] as const)("refuses a %s destination LFS object before checkout", async state => {
@@ -445,7 +445,7 @@ it.each(["missing", "corrupt"] as const)("refuses a %s destination LFS object be
   expect(readFileSync(join(f.destination, "tracked.txt"), "utf8")).toBe("shared\n");
   expect(existsSync(join(f.destination, "lfs.dat"))).toBe(false);
   expect(f.calls.some(args => args[0] === "git" && args[1] === "read-tree" && args.includes("-u"))).toBe(false);
-}, 5000);
+});
 
 it.each(["staged", "working"] as const)("refuses a missing LFS object present only in the %s tree", async location => {
   const f = fixture();
@@ -454,7 +454,7 @@ it.each(["staged", "working"] as const)("refuses a missing LFS object present on
   await expect(prepareWorkspace(snapshot, f.destination, f.ports)).rejects.toThrow(/workspace-lfs-object-missing/i);
   expect(git(f.destination, "rev-parse", "HEAD")).toBe(f.previous.head);
   expect(existsSync(join(f.destination, "lfs.dat"))).toBe(false);
-}, 5000);
+});
 
 it.each([
   ["base", true], ["base", false], ["completed-unrecorded", true], ["completed-unrecorded", false],
@@ -506,7 +506,7 @@ it("uses a destination LFS object only after its content hash is verified", asyn
   const prepared = await prepareWorkspace(snapshot, f.destination, f.ports);
   await verifyWorkspace(prepared, f.ports);
   expect(readFileSync(join(prepared.root, "lfs.dat"))).toEqual(bytes);
-}, 5000);
+});
 
 it("returning home reuses the mapped checkout", async () => {
   const f = fixture();
@@ -528,7 +528,7 @@ it("returning home reuses the mapped checkout", async () => {
   expect(unrelatedRootDigestAfter).toBe(unrelatedRootDigestBefore);
   expect(readFileSync(join(returnedRoot, "binary.bin"))).toEqual(Buffer.from([255, 9, 0]));
   expect(readFileSync(join(returnedRoot, "untracked.bin"))).toEqual(Buffer.from([42, 0, 99]));
-}, 5000);
+});
 
 it("sparse cone and alternate-backed creation installs config before checkout", async () => {
   const f = fixture();
@@ -565,7 +565,7 @@ it("sparse cone and alternate-backed creation installs config before checkout", 
   expect(git(target, "ls-files", "-t", "--", "skip/item.txt")).toBe("S skip/item.txt");
   expect(git(alternate, "config", "--get", "extensions.worktreeConfig")).toBe("true");
   expect(f.ports.journal.read(snapshot.moveId).some(row => row.action === "workspace-shared-config-change")).toBe(true);
-}, 5000);
+});
 
 function withMappedConfig(f: Fixture, config: string | null, sparse: string | null): WorkspaceSnapshot {
   appendFileSync(join(f.destination, ".git", "config"), "\n[extensions]\n\tworktreeConfig = true\n");
@@ -595,7 +595,7 @@ it("returns to an exported sparse checkout while preserving local-only config", 
   await prepareWorkspace(f.snapshot, f.destination, f.ports);
   expect(git(f.destination, "config", "--worktree", "checkout.workers")).toBe("8");
   expect(git(f.destination, "config", "--worktree", "--type=bool", "core.sparseCheckout")).toBe("false");
-}, 5000);
+});
 
 it("accepts a legacy base with local-only keys but refuses them in incoming config", async () => {
   const f = fixture();
@@ -612,7 +612,7 @@ it("accepts a legacy base with local-only keys but refuses them in incoming conf
     .toEqual(Buffer.from('line\nquote"value\0\0'));
   expect(statSync(join(f.destination, ".git", "config.worktree")).mode & 0o777).toBe(0o640);
   expect(() => git(f.destination, "config", "--worktree", "index.sparse")).toThrow();
-}, 5000);
+});
 
 it("refuses an invalid saved branch before touching the checkout", async () => {
   const f = fixture(), snapshot = { ...f.snapshot, branch: "refs/heads/bad..name" };
@@ -622,7 +622,7 @@ it("refuses an invalid saved branch before touching the checkout", async () => {
   expect(readFileSync(join(f.destination, "tracked.txt"), "utf8")).toBe("shared\n");
   expect(readFileSync(join(f.destination, ".git", "index"))).toEqual(before);
   expect(f.ports.journal.read(snapshot.moveId)).toEqual([]);
-}, 5000);
+});
 
 it("refuses an unreadable saved branch before touching the checkout", async () => {
   const f = fixture(), run = f.ports.run;
@@ -636,7 +636,7 @@ it("refuses an unreadable saved branch before touching the checkout", async () =
   await expect(prepareWorkspace(f.snapshot, f.destination, f.ports)).rejects.toThrow(/workspace-branch-unavailable/i);
   expect(readFileSync(join(f.destination, "tracked.txt"), "utf8")).toBe("shared\n");
   expect(f.ports.journal.read(f.snapshot.moveId)).toEqual([]);
-}, 5000);
+});
 
 it("refuses a mapped destination that is not the Git worktree root", async () => {
   const f = fixture(), nested = join(f.destination, "nested");
@@ -648,7 +648,7 @@ it("refuses a mapped destination that is not the Git worktree root", async () =>
   expect(readFileSync(join(f.destination, "tracked.txt"), "utf8")).toBe("local unrelated edit\n");
   expect(readFileSync(join(f.destination, ".git", "index"))).toEqual(before);
   expect(f.ports.journal.read(f.snapshot.moveId)).toEqual([]);
-}, 5000);
+});
 
 it("refuses a mapped checkout whose effective sparse cone setting changed since export", async () => {
   const f = fixture();
@@ -657,7 +657,7 @@ it("refuses a mapped checkout whose effective sparse cone setting changed since 
   await expect(prepareWorkspace(f.snapshot, f.destination, f.ports)).rejects.toThrow(/workspace-config-diverged.*sparse\.cone/i);
   expect(readFileSync(join(f.destination, "tracked.txt"), "utf8")).toBe("shared\n");
   expect(f.ports.journal.read(f.snapshot.moveId)).toEqual([]);
-}, 5000);
+});
 
 it("refuses a snapshot missing its effective sparse settings", async () => {
   const f = fixture(), snapshot = { ...f.snapshot };
@@ -665,7 +665,7 @@ it("refuses a snapshot missing its effective sparse settings", async () => {
   const { prepareWorkspace } = await import("../workspace-import");
   await expect(prepareWorkspace(snapshot, f.destination, f.ports)).rejects.toThrow(/workspace-snapshot-invalid/i);
   expect(readFileSync(join(f.destination, "tracked.txt"), "utf8")).toBe("shared\n");
-}, 5000);
+});
 
 it("round-trips sparse checkout settings captured from a real Git worktree", async () => {
   const f = fixture(), source = join(f.root, "sparse-source");
@@ -697,7 +697,7 @@ it("round-trips sparse checkout settings captured from a real Git worktree", asy
   expect(readFileSync(join(f.destination, "keep", "item.txt"), "utf8")).toBe("keep item\n");
   expect(git(f.destination, "ls-files", "-t", "skip/item.txt")).toBe("S skip/item.txt");
   expect(existsSync(join(f.destination, "skip", "item.txt"))).toBe(false);
-}, 5000);
+});
 
 it("installs source effective cone settings when portable config omits them", async () => {
   const f = fixture(), snapshot = { ...sparseSnapshot(f), worktreeConfig: "[index]\n\tsparse = false\n" };
@@ -706,7 +706,7 @@ it("installs source effective cone settings when portable config omits them", as
   expect(git(f.destination, "config", "--worktree", "--type=bool", "--get", "core.sparseCheckout")).toBe("true");
   expect(git(f.destination, "config", "--worktree", "--type=bool", "--get", "core.sparseCheckoutCone")).toBe("true");
   expect(existsSync(join(f.destination, "skip", "item.txt"))).toBe(false);
-}, 5000);
+});
 
 it("overrides inherited cone=true when the enabled source left cone unset", async () => {
   const f = fixture();
@@ -720,7 +720,7 @@ it("overrides inherited cone=true when the enabled source left cone unset", asyn
   expect(prepared.adjustments).toEqual(["sparse-cone-defaulted-to-false"]);
   expect(f.ports.journal.read(snapshot.moveId).some(row => row.action === "workspace-sparse-cone-override" &&
     row.result.root === f.destination && row.result.value === false)).toBe(true);
-}, 5000);
+});
 
 it("abort removes a defaulted cone override and preserves the inherited true value", async () => {
   const f = fixture("sparse-prepared");
@@ -743,7 +743,7 @@ it("abort removes a defaulted cone override and preserves the inherited true val
     adjustments: ["sparse-cone-defaulted-to-false"] }, f.ports);
   expect(existsSync(join(f.destination, ".git", "config.worktree"))).toBe(false);
   expect(git(f.destination, "config", "--local", "--type=bool", "--get", "core.sparseCheckoutCone")).toBe("true");
-}, 5000);
+});
 
 it("replaces matching mapped sparse patterns and safe worktree config", async () => {
   const f = fixture(), oldConfig = "[core]\n\tsparseCheckout = false\n[index]\n\tsparse = false\n", oldSparse = "/*\n!/*/\n/old/\n";
@@ -758,7 +758,7 @@ it("replaces matching mapped sparse patterns and safe worktree config", async ()
   expect(existsSync(join(f.destination, "skip", "item.txt"))).toBe(false);
   expect(f.ports.journal.read(snapshot.moveId).some(row => row.action === "workspace-config-change" &&
     row.result.worktreeConfig === oldConfig && row.result.sparsePatterns === oldSparse)).toBe(true);
-}, 5000);
+});
 
 it("refuses an existing file in a path newly materialized by sparse expansion", async () => {
   const f = fixture("sparse-prepared");
@@ -785,7 +785,7 @@ it("refuses an existing file in a path newly materialized by sparse expansion", 
   expect(readFileSync(join(f.destination, ".git", "info", "sparse-checkout"))).toEqual(patternsBefore);
   expect(checkedRules).toBe(false);
   expect(writes).toEqual([]);
-}, 5000);
+});
 
 it("expands a cone checkout to full without requiring check-rules", async () => {
   const f = fixture("sparse-prepared");
@@ -802,7 +802,7 @@ it("expands a cone checkout to full without requiring check-rules", async () => 
   expect(readFileSync(join(f.destination, "skip", "item.txt"), "utf8")).toBe("excluded\n");
   expect(git(f.destination, "ls-files", "-t", "--", "skip/item.txt")).toBe("H skip/item.txt");
   expect(existsSync(join(f.destination, ".git", "info", "sparse-checkout"))).toBe(false);
-}, 5000);
+});
 
 it("restores cone sparse bits when index-only resets leave every path included", async () => {
   const f = fixture(), snapshot = sparseSnapshot(f);
@@ -820,7 +820,7 @@ it("restores cone sparse bits when index-only resets leave every path included",
   expect(git(f.destination, "ls-files", "-t", "--", "skip/item.txt")).toBe("S skip/item.txt");
   expect(readFileSync(join(f.destination, "keep", "item.txt"), "utf8")).toBe("included\n");
   expect(existsSync(join(f.destination, "skip", "item.txt"))).toBe(false);
-}, 5000);
+});
 
 it("restores a non-cone checkout with excluded paths marked skip-worktree", async () => {
   const f = fixture(), snapshot = { ...sparseSnapshot(f),
@@ -831,7 +831,7 @@ it("restores a non-cone checkout with excluded paths marked skip-worktree", asyn
   expect(readFileSync(join(f.destination, "keep", "item.txt"), "utf8")).toBe("included\n");
   expect(existsSync(join(f.destination, "skip", "item.txt"))).toBe(false);
   expect(git(f.destination, "ls-files", "-t", "--", "skip/item.txt")).toBe("S skip/item.txt");
-}, 5000);
+});
 
 it("requires Git 2.41 for non-cone sparse rules without mutating the checkout", async () => {
   const f = fixture("sparse-prepared");
@@ -849,7 +849,7 @@ it("requires Git 2.41 for non-cone sparse rules without mutating the checkout", 
   await expect(prepareWorkspace(final, f.destination, f.ports)).rejects.toThrow(/workspace-sparse-inspection-unavailable.*2\.41/i);
   expect(readFileSync(join(f.destination, ".git", "config.worktree"))).toEqual(configBefore);
   expect(existsSync(join(f.destination, "skip", "item.txt"))).toBe(false);
-}, 5000);
+});
 
 it("abort restores prior mapped sparse and local worktree config byte for byte", async () => {
   const f = fixture(), oldConfig = "[checkout]\n\tworkers = 8\n[core]\n\tsparseCheckout = false\n[index]\n\tsparse = false\n", oldSparse = "/*\n!/*/\n/old/\n";
@@ -863,7 +863,7 @@ it("abort restores prior mapped sparse and local worktree config byte for byte",
   expect(readFileSync(join(f.destination, ".git", "config.worktree"), "utf8")).toBe(oldConfig);
   expect(readFileSync(join(f.destination, ".git", "info", "sparse-checkout"), "utf8")).toBe(oldSparse);
   expect(tree(f.destination, f.root)).toBe(f.previous.workingTree);
-}, 5000);
+});
 
 it.each(["worktreeConfig", "sparsePatterns"] as const)("refuses a mapped checkout with changed %s without listing values", async setting => {
   const f = fixture(), oldConfig = "[core]\n\tsparseCheckout = false\n[index]\n\tsparse = false\n", oldSparse = "/*\n!/*/\n/old/\n";
@@ -880,7 +880,7 @@ it.each(["worktreeConfig", "sparsePatterns"] as const)("refuses a mapped checkou
   expect(failure.message).not.toContain("PRIVATE-VALUE");
   expect(readFileSync(join(f.destination, "tracked.txt"), "utf8")).toBe("shared\n");
   expect(f.ports.journal.read(f.snapshot.moveId)).toEqual([]);
-}, 5000);
+});
 
 it("custom worktree command preserves no-checkout order", async () => {
   const f = fixture(), target = join(f.root, "custom-checkout"), script = join(f.root, "worktree-tool.sh");
@@ -902,7 +902,7 @@ it("custom worktree command preserves no-checkout order", async () => {
     args[2] === "--detach" && args[3] === "--no-checkout")).toBe(true);
   expect(git(prepared.root, "rev-parse", "HEAD")).toBe(f.snapshot.head);
   expect(tree(prepared.root, f.root)).toBe(f.snapshot.workingTree);
-}, 5000);
+});
 
 it("restores staged-only binary, deletion, rename, mode and ignored-file behavior", async () => {
   const f = fixture(), source = f.snapshot.root;
@@ -938,7 +938,7 @@ it("restores staged-only binary, deletion, rename, mode and ignored-file behavio
   expect(readFileSync(join(prepared.root, "renamed.txt"), "utf8")).toBe("rename\n");
   expect(statSync(join(prepared.root, "mode.sh")).mode & 0o111).not.toBe(0);
   expect(existsSync(join(prepared.root, "ignored.generated"))).toBe(false);
-}, 5000);
+});
 
 it("a prepared checkout retry recognizes its journaled trees", async () => {
   const f = fixture();
@@ -949,7 +949,7 @@ it("a prepared checkout retry recognizes its journaled trees", async () => {
   expect(second).toEqual(first);
   expect(f.calls.filter(args => args[0] === "git" && args[1] === "fetch")).toHaveLength(fetchCount);
   expect(tree(f.destination, f.root)).toBe(f.snapshot.workingTree);
-}, 5000);
+});
 
 it("final delta reuses the prepared tree and preserves the original abort baseline", async () => {
   const f = fixture("prepared");
@@ -967,7 +967,7 @@ it("final delta reuses the prepared tree and preserves the original abort baseli
   await abortWorkspace(prepared, f.ports);
   expect(git(f.destination, "rev-parse", "HEAD")).toBe(f.previous.head);
   expect(tree(f.destination, f.root)).toBe(f.previous.workingTree);
-}, 5000);
+});
 
 it("retries a completed preparation if its final journal record was interrupted", async () => {
   const f = fixture("completed-unrecorded");
@@ -978,7 +978,7 @@ it("retries a completed preparation if its final journal record was interrupted"
   expect(git(f.destination, "write-tree")).toBe(f.snapshot.indexTree);
   expect(tree(f.destination, f.root)).toBe(f.snapshot.workingTree);
   expect(f.ports.journal.read(f.snapshot.moveId).some(row => row.action === "workspace-prepared")).toBe(true);
-}, 5000);
+});
 
 it("refuses an old partial settings journal without transition evidence", async () => {
   const f = fixture("sparse-unrecorded");
@@ -988,7 +988,7 @@ it("refuses an old partial settings journal without transition evidence", async 
   const { prepareWorkspace } = await import("../workspace-import");
   await expect(prepareWorkspace(f.snapshot, f.destination, f.ports)).rejects.toThrow(/workspace-journal-invalid/i);
   expect(observeSettings(f.destination)).toEqual(before);
-}, 5000);
+});
 
 it("retries a journaled configuration already installed before interruption", async () => {
   const { f, snapshot, prepareWorkspace } = sparseInstalled;
@@ -1003,7 +1003,7 @@ it("retries a journaled configuration already installed before interruption", as
   expect(prepared.previous).toEqual(f.previous);
   expect(readFileSync(join(f.destination, ".git", "config.worktree"), "utf8")).toBe(snapshot.worktreeConfig);
   expect(git(f.destination, "ls-files", "-t", "--", "skip/item.txt")).toBe("S skip/item.txt");
-}, 5000);
+});
 
 it("resumes an installed new checkout without reimporting its bundle", async () => {
   const f = fixture(), snapshot = sparseSnapshot(f), destination = join(f.root, "created-worktree");
@@ -1023,7 +1023,7 @@ it("resumes an installed new checkout without reimporting its bundle", async () 
   const prepared = await prepareWorkspace(snapshot, destination, f.ports);
   expect(prepared.previous).toBeNull();
   expect(git(destination, "ls-files", "-t", "--", "skip/item.txt")).toBe("S skip/item.txt");
-}, 5000);
+});
 
 async function interruptedInstalledFixture(f = fixture(), snapshot = sparseSnapshot(f)) {
   const { prepareWorkspace } = await import("../workspace-import");
@@ -1065,7 +1065,7 @@ it("reimports after an installed checkout is reset to its previous state", async
   expect(f.calls.filter(args => args[0] === "git" && args[1] === "fetch")).toHaveLength(fetches + 1);
   const recovery = f.ports.journal.read(snapshot.moveId).find(row => row.action === "workspace-settings-recovery-complete");
   expect(recovery?.result.workingApplied).toBe(false);
-}, 5000);
+});
 
 it("finishes an installed checkout after a mixed reset to the previous head", async () => {
   const { f, snapshot, prepareWorkspace } = await interruptedInstalledFixture();
@@ -1087,7 +1087,7 @@ it("finishes an installed checkout after a mixed reset to the previous head", as
   expect(f.calls.filter(args => args[0] === "git" && args[1] === "fetch")).toHaveLength(fetches + 1);
   const recovery = f.ports.journal.read(snapshot.moveId).find(row => row.action === "workspace-settings-recovery-complete");
   expect(recovery?.result.workingApplied).toBe(true);
-}, 5000);
+});
 
 it("restores an installed checkout when only HEAD was reset", async () => {
   const { f, snapshot, prepareWorkspace } = await interruptedInstalledFixture();
@@ -1103,7 +1103,7 @@ it("restores an installed checkout when only HEAD was reset", async () => {
   expect(tree(f.destination, f.root)).toBe(snapshot.workingTree);
   const recovery = f.ports.journal.read(snapshot.moveId).find(row => row.action === "workspace-settings-recovery-complete");
   expect(recovery?.result.workingApplied).toBe(true);
-}, 5000);
+});
 
 it("restores an installed checkout when only the index was reset", async () => {
   const f = fixture();
@@ -1126,7 +1126,7 @@ it("restores an installed checkout when only the index was reset", async () => {
   expect(tree(f.destination, f.root)).toBe(snapshot.workingTree);
   const recovery = f.ports.journal.read(snapshot.moveId).find(row => row.action === "workspace-settings-recovery-complete");
   expect(recovery?.result.workingApplied).toBe(true);
-}, 5000);
+});
 
 it("restores an installed checkout when a hidden sparse path loses its skip bit", async () => {
   const { f, snapshot, prepareWorkspace } = await interruptedInstalledFixture();
@@ -1143,7 +1143,7 @@ it("restores an installed checkout when a hidden sparse path loses its skip bit"
   expect(tree(f.destination, f.root)).toBe(snapshot.workingTree);
   const recovery = f.ports.journal.read(snapshot.moveId).find(row => row.action === "workspace-settings-recovery-complete");
   expect(recovery?.result.workingApplied).toBe(true);
-}, 5000);
+});
 
 it.sequential("restores an installed non-sparse checkout when a skip bit was set", async () => {
   const beforeFixture = gitCommandCount;
@@ -1160,7 +1160,7 @@ it.sequential("restores an installed non-sparse checkout when a skip bit was set
   expect(git(f.destination, "ls-files", "-t", "--", "tracked.txt")).toBe("H tracked.txt");
   const recovery = f.ports.journal.read(snapshot.moveId).find(row => row.action === "workspace-settings-recovery-complete");
   expect(recovery?.result.workingApplied).toBe(true);
-}, 5000);
+});
 
 it.sequential.each(["non-cone", "defaulted-cone", "non-sparse"] as const)("resumes a verified %s checkout without fetching", async kind => {
   let installed: Awaited<ReturnType<typeof interruptedInstalledFixture>>;
@@ -1187,7 +1187,7 @@ it.sequential.each(["non-cone", "defaulted-cone", "non-sparse"] as const)("resum
   expect(git(f.destination, "write-tree")).toBe(snapshot.indexTree);
   expect(tree(f.destination, f.root)).toBe(snapshot.workingTree);
   expect(f.ports.journal.read(snapshot.moveId).some(row => row.action === "workspace-settings-recovery-complete")).toBe(false);
-}, 5000);
+});
 
 it("reinstalls when effective sparse settings change after installation", async () => {
   const { f, snapshot, prepareWorkspace } = await interruptedInstalledFixture();
@@ -1201,7 +1201,7 @@ it("reinstalls when effective sparse settings change after installation", async 
   expect(git(f.destination, "ls-files", "-t", "--", "skip/item.txt")).toBe("S skip/item.txt");
   const recovery = f.ports.journal.read(snapshot.moveId).find(row => row.action === "workspace-settings-recovery-complete");
   expect(recovery?.result.workingApplied).toBe(true);
-}, 5000);
+});
 
 it("refuses a file edit during installed-checkout verification", async () => {
   const { f, snapshot, prepareWorkspace } = await interruptedInstalledFixture();
@@ -1221,7 +1221,7 @@ it("refuses a file edit during installed-checkout verification", async () => {
   expect(edited).toBe(true);
   expect(readFileSync(file, "utf8")).toBe("late user edit\n");
   expect(f.ports.journal.read(snapshot.moveId).some(row => row.action === "workspace-prepared")).toBe(false);
-}, 5000);
+});
 
 it("refuses a settings change during installed-checkout verification", async () => {
   const { f, snapshot, prepareWorkspace } = await interruptedInstalledFixture();
@@ -1241,7 +1241,7 @@ it("refuses a settings change during installed-checkout verification", async () 
   expect(treesWritten).toBe(2);
   expect(statSync(config).mode & 0o777).toBe(0o644);
   expect(f.ports.journal.read(snapshot.moveId).some(row => row.action === "workspace-prepared")).toBe(false);
-}, 5000);
+});
 
 it.each(["config", "tracked", "hidden"] as const)("refuses a %s edit during interrupted settings recovery", async edit => {
   const { f, snapshot, prepareWorkspace } = await interruptedInstalledFixture();
@@ -1252,7 +1252,7 @@ it.each(["config", "tracked", "hidden"] as const)("refuses a %s edit during inte
   writeFileSync(file, edited);
   await expect(prepareWorkspace(snapshot, f.destination, f.ports)).rejects.toThrow(/workspace-recovery-diverged/i);
   expect(readFileSync(file, "utf8")).toBe(edited);
-}, 5000);
+});
 
 it("finishes an installed configuration after the preparation record reply is interrupted", async () => {
   const { f, snapshot, prepareWorkspace } = await interruptedInstalledFixture();
@@ -1272,7 +1272,7 @@ it("finishes an installed configuration after the preparation record reply is in
   expect(prepared.previous).toEqual(f.previous);
   expect(f.ports.journal.read(snapshot.moveId).filter(row => row.action === "workspace-prepared")).toHaveLength(1);
   expect(git(f.destination, "ls-files", "-t", "--", "skip/item.txt")).toBe("S skip/item.txt");
-}, 5000);
+});
 
 it("aborts a resumed installed configuration back to the original checkout", async () => {
   const { f, snapshot, prepareWorkspace } = await interruptedInstalledFixture();
@@ -1283,7 +1283,7 @@ it("aborts a resumed installed configuration back to the original checkout", asy
   expect(git(f.destination, "write-tree")).toBe(f.previous.indexTree);
   expect(tree(f.destination, f.root)).toBe(f.previous.workingTree);
   expect(readFileSync(join(f.destination, "tracked.txt"), "utf8")).toBe("shared\n");
-}, 5000);
+});
 
 it("retries an installed final-stage configuration without reimporting its bundle", async () => {
   const f = fixture("sparse-prepared"), artifact = join(f.root, "sparse-full.bundle");
@@ -1308,7 +1308,7 @@ it("retries an installed final-stage configuration without reimporting its bundl
   expect(readFileSync(join(f.destination, "skip", "item.txt"), "utf8")).toBe("excluded\n");
   await abortWorkspace(prepared, f.ports);
   expect(tree(f.destination, f.root)).toBe(f.previous.workingTree);
-}, 5000);
+});
 
 it("startup recovery rolls installed settings back without completing preparation", async () => {
   const { f, snapshot } = await interruptedInstalledFixture();
@@ -1317,7 +1317,7 @@ it("startup recovery rolls installed settings back without completing preparatio
   expect(existsSync(join(f.destination, ".git", "config.worktree"))).toBe(false);
   expect(existsSync(join(f.destination, ".git", "info", "sparse-checkout"))).toBe(false);
   expect(f.ports.journal.read(snapshot.moveId).some(row => row.action === "workspace-prepared")).toBe(false);
-}, 5000);
+});
 
 it("resumes a rollback started after installation instead of completing it forward", async () => {
   const { f, snapshot, prepareWorkspace } = await interruptedInstalledFixture();
@@ -1333,7 +1333,7 @@ it("resumes a rollback started after installation instead of completing it forwa
   expect(prepared.previous).toEqual(f.previous);
   expect(f.ports.journal.read(snapshot.moveId).some(row => row.action === "workspace-settings-recovery-complete")).toBe(true);
   expect(git(f.destination, "ls-files", "-t", "--", "skip/item.txt")).toBe("S skip/item.txt");
-}, 5000);
+});
 
 it("resumes after the working tree is applied but before the real index is written", async () => {
   const f = fixture("working-applied");
@@ -1344,7 +1344,7 @@ it("resumes after the working tree is applied but before the real index is writt
   expect(git(f.destination, "rev-parse", "HEAD")).toBe(f.snapshot.head);
   expect(git(f.destination, "write-tree")).toBe(f.snapshot.indexTree);
   expect(tree(f.destination, f.root)).toBe(f.snapshot.workingTree);
-}, 5000);
+});
 
 it("resumes an interrupted new no-checkout worktree without recreating it", async () => {
   const f = fixture("prepared"), destination = join(f.root, "created-worktree");
@@ -1362,7 +1362,7 @@ it("resumes an interrupted new no-checkout worktree without recreating it", asyn
   expect(f.calls.filter(args => args[0] === "git" && args[1] === "worktree" && args[2] === "add")).toHaveLength(createdBefore);
   expect(git(destination, "write-tree")).toBe(f.snapshot.indexTree);
   expect(tree(destination, f.root)).toBe(f.snapshot.workingTree);
-}, 5000);
+});
 
 it("a prepared checkout accepts an equivalent snapshot after JSON key reordering", async () => {
   const f = fixture();
@@ -1379,7 +1379,7 @@ it("a prepared checkout accepts an equivalent snapshot after JSON key reordering
   expect(git(f.destination, "rev-parse", "HEAD")).toBe(f.snapshot.head);
   expect(git(f.destination, "write-tree")).toBe(f.snapshot.indexTree);
   expect(tree(f.destination, f.root)).toBe(f.snapshot.workingTree);
-}, 5000);
+});
 
 it("abort restores unchanged prepared trees to the prior mapped checkout", async () => {
   const f = fixture();
@@ -1391,7 +1391,7 @@ it("abort restores unchanged prepared trees to the prior mapped checkout", async
   expect(tree(f.destination, f.root)).toBe(f.previous.workingTree);
   expect(git(f.destination, "symbolic-ref", "HEAD")).toBe("refs/heads/main");
   expect(existsSync(join(f.destination, "untracked.bin"))).toBe(false);
-}, 5000);
+});
 
 it("verification refuses sparse configuration changed after preparation", async () => {
   const f = fixture("prepared");
@@ -1400,7 +1400,7 @@ it("verification refuses sparse configuration changed after preparation", async 
   await expect(verifyWorkspace({ root: f.destination, snapshot: f.snapshot, previous: f.previous, moveId: f.snapshot.moveId,
     adjustments: [] }, f.ports)).rejects.toThrow(/workspace-verification-failed.*sparsePatterns/i);
   expect(readFileSync(join(f.destination, ".git", "info", "sparse-checkout"), "utf8")).toBe("/changed/\n");
-}, 5000);
+});
 
 it("abort refuses when a prepared checkout has new user edits", async () => {
   const f = fixture();
@@ -1410,7 +1410,7 @@ it("abort refuses when a prepared checkout has new user edits", async () => {
   await expect(abortWorkspace(prepared, f.ports)).rejects.toThrow(/workspace-abort-diverged/i);
   expect(readFileSync(join(f.destination, "tracked.txt"), "utf8")).toBe("new destination edit\n");
   expect(git(f.destination, "rev-parse", "HEAD")).toBe(f.snapshot.head);
-}, 5000);
+});
 
 it.each(["missing status", "non-buffer stdout"] as const)("fails closed on refresh errors with %s", async defect => {
   const f = fixture(), run = f.ports.run;
@@ -1428,7 +1428,7 @@ it.each(["missing status", "non-buffer stdout"] as const)("fails closed on refre
   };
   const { prepareWorkspace } = await import("../workspace-import");
   await expect(prepareWorkspace(f.snapshot, f.destination, f.ports)).rejects.toThrow(/workspace-index-refresh-failed/i);
-}, 5000);
+});
 
 it("refuses a locally edited assume-unchanged file before updating the checkout", async () => {
   const f = fixture();
@@ -1439,7 +1439,7 @@ it("refuses a locally edited assume-unchanged file before updating the checkout"
   await expect(prepareWorkspace(f.snapshot, f.destination, f.ports)).rejects.toThrow(/workspace-diverged/i);
   expect(readFileSync(join(f.destination, "tracked.txt"), "utf8")).toBe("local changed content\n");
   expect(readFileSync(join(f.destination, ".git", "index"))).toEqual(before);
-}, 5000);
+});
 
 it("refuses an incoming bundle larger than the destination workspace limit", async () => {
   const f = fixture();
@@ -1449,7 +1449,7 @@ it("refuses an incoming bundle larger than the destination workspace limit", asy
   await expect(prepareWorkspace(f.snapshot, f.destination, f.ports)).rejects.toThrow(/workspace-bundle-limit/i);
   expect(readFileSync(join(f.destination, "tracked.txt"), "utf8")).toBe("shared\n");
   expect(f.calls.some(args => args[0] === "git" && args[1] === "fetch")).toBe(false);
-}, 5000);
+});
 
 it("refuses a final bundle when both received stages exceed the workspace limit", async () => {
   const f = fixture("prepared");
@@ -1460,7 +1460,7 @@ it("refuses a final bundle when both received stages exceed the workspace limit"
   const { prepareWorkspace } = await import("../workspace-import");
   await expect(prepareWorkspace({ ...templateFinal, root: f.snapshot.root }, f.destination, f.ports)).rejects.toThrow(/workspace-bundle-limit/i);
   expect(tree(f.destination, f.root)).toBe(f.snapshot.workingTree);
-}, 5000);
+});
 
 it("refuses a destination missing a declared prerequisite before applying the bundle", async () => {
   const f = fixture();
@@ -1470,7 +1470,7 @@ it("refuses a destination missing a declared prerequisite before applying the bu
     .rejects.toThrow(/workspace-prerequisite-missing/i);
   expect(git(f.destination, "rev-parse", "HEAD")).toBe(f.previous.head);
   expect(f.calls.some(args => args[0] === "git" && args[1] === "bundle" && args[2] === "unbundle")).toBe(false);
-}, 5000);
+});
 
 function withAddedPaths(f: Fixture, paths: readonly string[], moveId: string): WorkspaceSnapshot {
   const source = f.snapshot.root;
@@ -1525,7 +1525,7 @@ it.each(["ignored file", "ignored symlink", "symlinked parent"] as const)(
     expect(f.ports.journal.read(snapshot.moveId)).toEqual([]);
     expect(f.calls.some(args => args[0] === "git" && args[1] === "fetch")).toBe(false);
     expect(f.calls.some(args => args[0] === "git" && args[1] === "update-ref")).toBe(false);
-  }, 5000,
+  },
 );
 
 it.each(["symlink", "directory"] as const)("refuses a local %s replacing a tracked incoming path", async kind => {
@@ -1540,7 +1540,7 @@ it.each(["symlink", "directory"] as const)("refuses a local %s replacing a track
   expect(readFileSync(outside, "utf8")).toBe("outside unchanged\n");
   expect(kind === "symlink" ? lstatSync(local).isSymbolicLink() : lstatSync(local).isDirectory()).toBe(true);
   expect(f.ports.journal.read(snapshot.moveId)).toEqual([]);
-}, 5000);
+});
 
 it("refuses a collision before running a destination clean filter", async () => {
   const f = fixture(), snapshot = withAddedPaths(f, ["local.generated"], "move-filter-collision");
@@ -1555,7 +1555,7 @@ it("refuses a collision before running a destination clean filter", async () => 
   expect(existsSync(sentinel)).toBe(false);
   expect(readFileSync(join(f.destination, "tracked.txt"), "utf8")).toBe("local modified\n");
   expect(readFileSync(join(f.destination, "local.generated"), "utf8")).toBe("local data\n");
-}, 5000);
+});
 
 it("lists at most twenty conflicting paths without overwriting any of them", async () => {
   const f = fixture();
@@ -1572,7 +1572,7 @@ it("lists at most twenty conflicting paths without overwriting any of them", asy
   expect(failure.message).not.toContain("local-20.generated");
   expect(readFileSync(join(f.destination, "local-21.generated"), "utf8")).toBe("local data\n");
   expect(f.ports.journal.read(snapshot.moveId)).toEqual([]);
-}, 5000);
+});
 
 function setEolConfig(root: string, autocrlf: string, eol: string): void {
   appendFileSync(join(root, ".git", "config"), `\n[core]\n\tautocrlf = ${autocrlf}\n\teol = ${eol}\n`);
@@ -1603,7 +1603,7 @@ it("refuses unpinned changed files for different effective EOL settings", async 
   expect(readFileSync(join(f.destination, ".git", "index"))).toEqual(beforeIndex);
   expect(readFileSync(join(f.destination, "tracked.txt"), "utf8")).toBe("shared\n");
   expect(f.ports.journal.read(snapshot.moveId)).toEqual([]);
-}, 5000);
+});
 
 it("restores changed files when the effective EOL settings agree", async () => {
   const f = fixture(), snapshot = normalizationSnapshot(f);
@@ -1612,7 +1612,7 @@ it("restores changed files when the effective EOL settings agree", async () => {
   const prepared = await prepareWorkspace(snapshot, f.destination, f.ports);
   expect(prepared.snapshot.normalization).toEqual({ autocrlf: "false", eol: "lf" });
   expect(readFileSync(join(f.destination, "staged-only.txt"), "utf8")).toBe("source tracked\n");
-}, 5000);
+});
 
 it("refuses a destination info/attributes override of a tracked EOL pin", async () => {
   const f = fixture(), snapshot = normalizationSnapshot(f, true);
@@ -1626,7 +1626,7 @@ it("refuses a destination info/attributes override of a tracked EOL pin", async 
   expect(failure.message).toMatch(/workspace-attributes-mismatch/i);
   expect(failure.message).toContain("staged-only.txt");
   expect(readFileSync(join(f.destination, "staged-only.txt"), "utf8")).toBe("original\n");
-}, 5000);
+});
 
 it.each([
   ["eol", "eol=crlf"], ["text", "-text"], ["crlf", "crlf"], ["filter", "filter=custom"],
@@ -1638,7 +1638,7 @@ it.each([
   await expect(prepareWorkspace(snapshot, f.destination, f.ports)).rejects.toThrow(/workspace-attributes-mismatch.*staged-only\.txt/i);
   expect(readFileSync(join(f.destination, "staged-only.txt"), "utf8")).toBe("original\n");
   expect(f.ports.journal.read(snapshot.moveId)).toEqual([]);
-}, 5000);
+});
 
 it("refuses an override from the destination core.attributesFile", async () => {
   const f = fixture(), snapshot = normalizationSnapshot(f, true);
@@ -1649,7 +1649,7 @@ it("refuses an override from the destination core.attributesFile", async () => {
   const { prepareWorkspace } = await import("../workspace-import");
   await expect(prepareWorkspace(snapshot, f.destination, f.ports)).rejects.toThrow(/workspace-attributes-mismatch.*staged-only\.txt/i);
   expect(readFileSync(join(f.destination, "staged-only.txt"), "utf8")).toBe("original\n");
-}, 5000);
+});
 
 it("does not reject an unpinned deletion solely because EOL settings differ", async () => {
   const f = fixture(), source = f.snapshot.root;
@@ -1661,7 +1661,7 @@ it("does not reject an unpinned deletion solely because EOL settings differ", as
   const { prepareWorkspace } = await import("../workspace-import");
   await prepareWorkspace(snapshot, f.destination, f.ports);
   expect(existsSync(join(f.destination, "delete.txt"))).toBe(false);
-}, 5000);
+});
 
 it("checks destination attributes for deleted paths before removing them", async () => {
   const f = fixture(), source = f.snapshot.root;
@@ -1671,7 +1671,7 @@ it("checks destination attributes for deleted paths before removing them", async
   const { prepareWorkspace } = await import("../workspace-import");
   await expect(prepareWorkspace(snapshot, f.destination, f.ports)).rejects.toThrow(/workspace-attributes-mismatch.*delete\.txt/i);
   expect(readFileSync(join(f.destination, "delete.txt"), "utf8")).toBe("delete\n");
-}, 5000);
+});
 
 it("does not treat an untracked source .gitattributes as a tracked pin", async () => {
   const f = fixture(), source = f.snapshot.root;
@@ -1681,7 +1681,7 @@ it("does not treat an untracked source .gitattributes as a tracked pin", async (
     normalization: { autocrlf: "false", eol: "lf" } };
   const { prepareWorkspace } = await import("../workspace-import");
   await expect(prepareWorkspace(snapshot, f.destination, f.ports)).rejects.toThrow(/workspace-attributes-mismatch.*staged-only\.txt/i);
-}, 5000);
+});
 
 it("honors tracked EOL pins despite differing Git settings", async () => {
   const f = fixture(), snapshot = normalizationSnapshot(f, true);
@@ -1689,7 +1689,7 @@ it("honors tracked EOL pins despite differing Git settings", async () => {
   const { prepareWorkspace } = await import("../workspace-import");
   await prepareWorkspace(snapshot, f.destination, f.ports);
   expect(readFileSync(join(f.destination, "staged-only.txt"), "utf8")).toBe("source tracked\n");
-}, 5000);
+});
 
 it("uses destination global Git config when checking EOL normalization", async () => {
   const f = fixture(), source = f.snapshot.root;
@@ -1703,7 +1703,7 @@ it("uses destination global Git config when checking EOL normalization", async (
   const { prepareWorkspace } = await import("../workspace-import");
   await expect(prepareWorkspace(snapshot, f.destination, f.ports)).rejects.toThrow(/workspace-normalization-mismatch.*staged-only\.txt/i);
   expect(readFileSync(join(f.destination, "staged-only.txt"), "utf8")).toBe("original\n");
-}, 5000);
+});
 
 it("refuses an incoming snapshot that names a non-roaming ref", async () => {
   const f = fixture();
@@ -1712,7 +1712,7 @@ it("refuses an incoming snapshot that names a non-roaming ref", async () => {
     .rejects.toThrow(/workspace-snapshot-invalid/i);
   expect(f.calls).toEqual([]);
   expect(git(f.destination, "rev-parse", "HEAD")).toBe(f.previous.head);
-}, 5000);
+});
 
 it("refuses an incoming bundle whose recorded tree does not match its refs", async () => {
   const f = fixture();
@@ -1721,7 +1721,7 @@ it("refuses an incoming bundle whose recorded tree does not match its refs", asy
     .rejects.toThrow(/workspace-snapshot-invalid/i);
   expect(readFileSync(join(f.destination, "tracked.txt"), "utf8")).toBe("shared\n");
   expect(f.calls.some(args => args[0] === "git" && args[1] === "read-tree" && args.includes("-u"))).toBe(false);
-}, 5000);
+});
 
 it("diverged mapped checkout refuses with a diff summary", async () => {
   const f = fixture();
@@ -1733,7 +1733,7 @@ it("diverged mapped checkout refuses with a diff summary", async () => {
   expect(readFileSync(join(f.destination, "tracked.txt"))).toEqual(before);
   expect(digest(join(f.unrelated, "sentinel"))).toBe(unrelatedRootDigestBefore);
   expect(f.calls.some(args => args[0] === "git" && args[1] === "fetch")).toBe(false);
-}, 5000);
+});
 
 it("branch conflict remains detached", async () => {
   const f = fixture();
@@ -1746,7 +1746,7 @@ it("branch conflict remains detached", async () => {
   expect(f.ports.journal.read(f.snapshot.moveId)).toContainEqual({
     action: "workspace-branch-conflict", result: { root: prepared.root, savedBranch: "refs/heads/main" },
   });
-}, 5000);
+});
 
 it("a detached source remains detached at its commit", async () => {
   const f = fixture();
@@ -1755,7 +1755,7 @@ it("a detached source remains detached at its commit", async () => {
   expect(git(prepared.root, "rev-parse", "HEAD")).toBe(f.snapshot.head);
   expect(() => git(prepared.root, "symbolic-ref", "-q", "HEAD")).toThrow();
   expect(f.ports.journal.read(f.snapshot.moveId).some(row => row.action === "workspace-branch-conflict")).toBe(false);
-}, 5000);
+});
 
 it("unbundled snapshots refuse before destination effects", async () => {
   const f = fixture();
@@ -1763,7 +1763,7 @@ it("unbundled snapshots refuse before destination effects", async () => {
   await expect(prepareWorkspace({ ...f.snapshot, bundle: { kind: "unbundled" } }, f.destination, f.ports))
     .rejects.toThrow(/workspace.*unbundled/i);
   expect(f.calls).toEqual([]);
-}, 5000);
+});
 
 it.each(["artifact", "repository", "baseline"] as const)("reports a failed %s lookup without changing the checkout", async which => {
   const f = fixture();
@@ -1775,7 +1775,7 @@ it.each(["artifact", "repository", "baseline"] as const)("reports a failed %s lo
   expect(git(f.destination, "rev-parse", "HEAD")).toBe(f.previous.head);
   expect(readFileSync(join(f.destination, "tracked.txt"), "utf8")).toBe("shared\n");
   expect(f.calls.some(args => args[0] === "git" && args[1] === "fetch")).toBe(false);
-}, 5000);
+});
 
 it("missing destination evidence refuses rather than guessing", async () => {
   const f = fixture();
@@ -1791,7 +1791,7 @@ it("missing destination evidence refuses rather than guessing", async () => {
   f.setPrevious(null);
   await expect(prepareWorkspace(f.snapshot, f.destination, f.ports)).rejects.toThrow(/workspace-baseline-missing/i);
   expect(readFileSync(join(f.destination, "tracked.txt"), "utf8")).toBe("shared\n");
-}, 5000);
+});
 
 type RecoveryCase = "pre-direct" | "pre-temporary" | "final-direct" | "final-temporary" | "created";
 type ObservedSetting = { bytes: Buffer | null; mode: number | null };
@@ -1878,7 +1878,7 @@ it.each(interruptionSteps)("automatically recovers %s after settings write %i", 
   expect(git(destination, "rev-parse", "HEAD")).toBe(snapshot.head);
   expect(git(destination, "write-tree")).toBe(snapshot.indexTree);
   expect(tree(destination, f.root)).toBe(snapshot.workingTree);
-}, 5000);
+});
 
 it.each(["config", "sparse", "working tree"] as const)("refuses a user edit to %s after a settings interruption", async edited => {
   const { f, snapshot, destination } = recoveryCase("pre-direct");
@@ -1893,7 +1893,7 @@ it.each(["config", "sparse", "working tree"] as const)("refuses a user edit to %
   await expect(prepareWorkspace(snapshot, destination, f.ports)).rejects.toThrow(/workspace-recovery-diverged/i);
   expect(readFileSync(file, "utf8")).toBe(contents);
   expect(observeSettings(destination)).toEqual(interrupted);
-}, 5000);
+});
 
 it("retries safely after recovery itself is interrupted", async () => {
   const { f, snapshot, destination, before } = recoveryCase("pre-direct");
@@ -1911,7 +1911,7 @@ it("retries safely after recovery itself is interrupted", async () => {
   await prepareWorkspace(snapshot, destination, f.ports);
   expect(restored).toEqual(before);
   expect(tree(destination, f.root)).toBe(snapshot.workingTree);
-}, 5000);
+});
 
 it("serializes startup recovery with an abort of the same checkout", async () => {
   const f = fixture("prepared");
@@ -1938,7 +1938,7 @@ it("serializes startup recovery with an abort of the same checkout", async () =>
   expect(enteredWhileHeld).toBe(false);
   expect(failure).toBeInstanceOf(Error);
   expect(readFileSync(join(f.destination, "tracked.txt"), "utf8")).toBe("unpushed\n");
-}, 5000);
+});
 
 it("serializes startup recovery with a restore of the same checkout", async () => {
   const { f, snapshot, destination } = recoveryCase("pre-direct");
@@ -1966,7 +1966,7 @@ it("serializes startup recovery with a restore of the same checkout", async () =
   expect(failure).toBeInstanceOf(Error);
   expect(failure.message).toMatch(/workspace-prerequisite-missing/i);
   expect(readFileSync(join(destination, "tracked.txt"), "utf8")).toBe("shared\n");
-}, 5000);
+});
 
 it("refuses a settings edit between recovery and the retry write", async () => {
   const { f, snapshot, destination } = recoveryCase("pre-direct");
@@ -1983,7 +1983,7 @@ it("refuses a settings edit between recovery and the retry write", async () => {
   };
   await expect(prepareWorkspace(snapshot, destination, f.ports)).rejects.toThrow(/workspace-(config|recovery)-diverged/i);
   expect(readFileSync(sparse, "utf8")).toBe("/user-edit/\n");
-}, 5000);
+});
 
 it("refuses a new edit after recovery itself is interrupted", async () => {
   const { f, snapshot, destination } = recoveryCase("pre-direct");
@@ -1997,7 +1997,7 @@ it("refuses a new edit after recovery itself is interrupted", async () => {
   const interrupted = observeSettings(destination);
   await expect(prepareWorkspace(snapshot, destination, f.ports)).rejects.toThrow(/workspace-recovery-diverged/i);
   expect(observeSettings(destination)).toEqual(interrupted);
-}, 5000);
+});
 
 it("restores special permission bits on interrupted settings", async () => {
   const { f, snapshot, destination } = recoveryCase("pre-direct");
@@ -2009,7 +2009,7 @@ it("restores special permission bits on interrupted settings", async () => {
   await expect(prepareWorkspace(snapshot, destination, f.ports)).rejects.toThrow("simulated settings interruption");
   await recoverInterruptedWorkspace(snapshot, destination, f.destination, f.ports);
   expect(observeSettings(destination)).toEqual(before);
-}, 5000);
+});
 
 it("running interrupted workspace recovery twice preserves the original settings", async () => {
   const { f, snapshot, destination, before } = recoveryCase("pre-direct");
@@ -2022,7 +2022,7 @@ it("running interrupted workspace recovery twice preserves the original settings
   expect(observeSettings(destination)).toEqual(before);
   await prepareWorkspace(snapshot, destination, f.ports);
   expect(tree(destination, f.root)).toBe(snapshot.workingTree);
-}, 5000);
+});
 
 it.each([false, true])("recovers an applied sparse working tree without overwriting a hidden edit: %s", async editHidden => {
   const { f, snapshot, destination, before } = recoveryCase("pre-direct");
@@ -2055,7 +2055,7 @@ it.each([false, true])("recovers an applied sparse working tree without overwrit
     expect(readFileSync(join(destination, "keep", "item.txt"), "utf8")).toBe("included\n");
     expect(existsSync(join(destination, "skip", "item.txt"))).toBe(false);
   }
-}, 5000);
+});
 
 it("refuses an edit to a sparse-expanded path before rolling back settings", async () => {
   const { f, snapshot, destination } = recoveryCase("final-temporary");
@@ -2068,7 +2068,7 @@ it("refuses an edit to a sparse-expanded path before rolling back settings", asy
   await expect(prepareWorkspace(snapshot, destination, f.ports)).rejects.toThrow(/workspace-recovery-diverged/i);
   expect(readFileSync(file, "utf8")).toBe("user sparse edit\n");
   expect(observeSettings(destination)).toEqual(interrupted);
-}, 5000);
+});
 
 it.each(["missing original", "bad mode", "wrong digest", "missing transition"] as const)("refuses a partial settings journal with %s", async defect => {
   const { f, snapshot, destination } = recoveryCase("pre-direct");
@@ -2084,7 +2084,7 @@ it.each(["missing original", "bad mode", "wrong digest", "missing transition"] a
     });
   await expect(prepareWorkspace(snapshot, destination, f.ports)).rejects.toThrow(/workspace-journal-invalid/i);
   expect(observeSettings(destination)).toEqual(interrupted);
-}, 5000);
+});
 
 it("abort resumes when the prior checkout was restored before the completion journal reply", async () => {
   const f = fixture("prepared"), { abortWorkspace } = await import("../workspace-import");
@@ -2096,7 +2096,7 @@ it("abort resumes when the prior checkout was restored before the completion jou
   expect(git(f.destination, "write-tree")).toBe(f.previous.indexTree);
   expect(tree(f.destination, f.root)).toBe(f.previous.workingTree);
   expect(git(f.destination, "symbolic-ref", "HEAD")).toBe("refs/heads/main");
-}, 5000);
+});
 
 it.each([".spider", ".pi-subagents"])("nested tracked %s fixtures remain part of workspace verification", async name => {
   const { verifyWorkspace } = await import("../workspace-import"), f = fixture();
@@ -2109,4 +2109,4 @@ it.each([".spider", ".pi-subagents"])("nested tracked %s fixtures remain part of
   writeFileSync(file, "edited fixture\n");
   await expect(verifyWorkspace(prepared, f.ports)).rejects.toThrow("workspace-verification-failed");
   expect(readFileSync(file, "utf8")).toBe("edited fixture\n");
-}, 5000);
+});

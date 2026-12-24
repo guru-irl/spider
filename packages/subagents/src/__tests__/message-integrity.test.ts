@@ -112,4 +112,4 @@ it.each(["unknown", "failed"] as const)("cross-session child results preserve re
   const result = await makeMessageHandler()({ to: "fixture-child", message: "synthetic" }, { ...f, pi, sessionId: "local-owner" });
   expect(result.isError).toBe(delivery === "failed");
   expect(result.details).toMatchObject({ messageId, deliveryState: delivery, accepted: delivery === "unknown", acceptance: { accepted: delivery === "unknown", durable: delivery === "unknown" } });
-}, 5000);
+});

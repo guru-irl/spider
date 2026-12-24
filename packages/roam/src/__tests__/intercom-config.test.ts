@@ -17,7 +17,7 @@ it("defaults federation to disabled with separate empty routes and bounded limit
   expect(config.peers).toEqual([]);
   expect(config.intercom).toEqual({ enabled: false, mode: "hub-only", machineAlias: null, protocolFeature: "federation-v1",
     routes: [], limits: { queueMessages: 256, queueBytes: 64 * 1024 * 1024 } });
-}, 5000);
+});
 
 it("box replication peers remain empty when intercom peers are configured", () => {
   const config = parseConfig({ ...box, enabled: false, intercom: { enabled: true, mode: "peers", machineAlias: "box-1.invalid",
@@ -25,20 +25,20 @@ it("box replication peers remain empty when intercom peers are configured", () =
   expect(config.enabled).toBe(false);
   expect(config.peers).toEqual([]);
   expect(config.intercom.routes.map(route => route.peer.machineId)).toEqual([HUB, OTHER]);
-}, 5000);
+});
 
 it("keeps an approved graph configured while intercom is disabled", () => {
   const config = parseConfig({ ...hub, intercom: { enabled: false, mode: "peers", machineAlias: "hub.invalid",
     routes: [direct(BOX, "box-1.invalid")] } });
   expect(config.intercom).toMatchObject({ enabled: false, mode: "peers", routes: [{ kind: "direct", peer: { machineId: BOX } }] });
-}, 5000);
+});
 
 it("accepts explicit hub-only relay destinations without changing replication", () => {
   const config = parseConfig({ ...box, intercom: { enabled: true, mode: "hub-only", machineAlias: "box-1.invalid",
     routes: [direct(HUB, "hub.invalid"), relay(OTHER, "box-2.invalid")] } });
   expect(config.peers).toEqual([]);
   expect(config.intercom.routes).toEqual([direct(HUB, "hub.invalid"), relay(OTHER, "box-2.invalid")]);
-}, 5000);
+});
 
 it.each([
   { enabled: true, mode: "peers", routes: [] },
@@ -52,7 +52,7 @@ it.each([
   { enabled: true, mode: "peers", machineAlias: "hub.invalid", routes: [relay(OTHER, "box.invalid")] },
 ])("rejects malformed or ambiguous hub graph %#", intercom => {
   expect(() => parseConfig({ ...hub, intercom })).toThrow(/invalid roaming config/i);
-}, 5000);
+});
 
 it.each([
   { routes: [direct(OTHER, "box-2.invalid")] },
@@ -60,7 +60,7 @@ it.each([
   { routes: [direct(HUB, "hub.invalid"), { ...relay(OTHER, "box-2.invalid"), via: OTHER }] },
 ])("rejects hub-only box routes without their authorized hub edge %#", ({ routes }) => {
   expect(() => parseConfig({ ...box, intercom: { enabled: true, mode: "hub-only", machineAlias: "box-1.invalid", routes } })).toThrow(/invalid roaming config/i);
-}, 5000);
+});
 
 it("allows only lower queue limits and rejects unknown limit fields", () => {
   const input = { ...hub, intercom: { enabled: true, mode: "peers", machineAlias: "hub.invalid", limits: { queueMessages: 2, queueBytes: 1024 } } };
@@ -68,7 +68,7 @@ it("allows only lower queue limits and rejects unknown limit fields", () => {
   for (const limits of [{ queueMessages: 257 }, { queueBytes: 64 * 1024 * 1024 + 1 }, { queueMessages: 0 }, { unexpected: 1 }]) {
     expect(() => parseConfig({ ...input, intercom: { ...input.intercom, limits } })).toThrow(/invalid roaming config/i);
   }
-}, 5000);
+});
 
 it("parses a machine-local connector recipe as bounded argv arrays", () => {
   const connector = { check: ["/fixture/connector", "check"], host: ["/fixture/connector", "host", "endpoint"],
@@ -76,7 +76,7 @@ it("parses a machine-local connector recipe as bounded argv arrays", () => {
   const config = parseConfig({ ...box, intercom: { enabled: false, connector } });
   expect(config.intercom.connector).toEqual(connector);
   expect(parseConfig(box).intercom.connector).toBeUndefined();
-}, 5000);
+});
 
 it("accepts a connector without a separate SSH listener port and rejects the obsolete field", () => {
   const connector = { check: ["/fixture/connector"], host: ["/fixture/connector"], connect: ["/fixture/connector"], localPort: 23222 };
@@ -84,7 +84,7 @@ it("accepts a connector without a separate SSH listener port and rejects the obs
   for (const sshPort of [1, 2222, 65535, 0, 65536, -1, 1.5, "2222", null]) {
     expect(() => parseConfig({ ...box, intercom: { connector: { ...connector, sshPort } } })).toThrow("intercom-connector-recipe-invalid");
   }
-}, 5000);
+});
 
 it("refuses malformed connector recipes by name without echoing their contents", () => {
   const connector = { check: ["/fixture/connector", "check"], host: ["/fixture/connector", "host"], connect: ["/fixture/connector", "connect"], localPort: 23222 };
@@ -97,7 +97,7 @@ it("refuses malformed connector recipes by name without echoing their contents",
     try { parseConfig({ ...box, intercom: { connector: recipe } }); throw new Error("accepted"); }
     catch (error) { expect((error as Error).message).toContain("intercom-connector-recipe-invalid"); expect(String(error)).not.toContain("fixture-secret"); }
   }
-}, 5000);
+});
 
 it("accepts explicit pair ports and refuses duplicate or unsafe port assignments", () => {
   const connector = { check: ["/fixture/connector", "check"], host: ["/fixture/connector", "host", "{pairId}"], connect: ["/fixture/connector", "connect", "{pairId}", "{localPort}"], localPort: 23222,
@@ -106,8 +106,8 @@ it("accepts explicit pair ports and refuses duplicate or unsafe port assignments
   for (const pairPorts of [{ "pair-1": 23222, "pair-2": 23222 }, { "../bad": 23222 }, { "pair-1": 65536 }, []]) {
     expect(() => parseConfig({ ...box, intercom: { connector: { ...connector, pairPorts } } })).toThrow("intercom-connector-recipe-invalid");
   }
-}, 5000);
+});
 
 it("HubPorts stays unchanged", () => {
   expectTypeOf<keyof HubPorts>().toEqualTypeOf<"config" | "sync" | "journal" | "clock" | "placement">();
-}, 5000);
+});

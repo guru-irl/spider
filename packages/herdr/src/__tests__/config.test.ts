@@ -33,13 +33,13 @@ test('full remains the default', () => {
     expect(() => parseHerdrConfig({ ...base, mode: 'full', app })).toThrow();
   }
   expect(() => parseHerdrConfig({ ...base, app: undefined })).toThrow();
-}, 5000);
+});
 
 test('invalid Herdr modes are rejected instead of changing activation mode', () => {
   for (const mode of ['core', 'FULL', '', null, true]) {
     expect(() => parseHerdrConfig({ ...config, machines: [], mode })).toThrow();
   }
-}, 5000);
+});
 
 test('the tab look setting defaults on and accepts a boolean opt-out', () => {
   const base = { ...config, machines: [] };

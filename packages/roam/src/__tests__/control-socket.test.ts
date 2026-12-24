@@ -32,7 +32,7 @@ it("uses a private socket for local requests and closes it cleanly", async () =>
   expect(observed).toEqual(["status"]);
   await endpoint.close();
   await expect(requestHubControl(file, { op: "status" })).rejects.toThrow();
-}, 5000);
+});
 
 it("times out a partial control reply at the request deadline", async () => {
   const { file } = fixture();
@@ -66,7 +66,7 @@ it("rejects malformed, oversized, and multiple requests before dispatch", async 
   expect(await send(file, '{"op":"status"}\n{"op":"status"}\n')).toMatchObject({ code: 2 });
   expect(await send(file, `${"x".repeat(32_769)}\n`)).toMatchObject({ code: 2 });
   expect(observed).toEqual([]);
-}, 5000);
+});
 
 it("refuses symlinked and nonprivate control destinations without dispatch", async () => {
   const { root, file } = fixture(), target = join(root, "actual.sock");
@@ -79,11 +79,11 @@ it("refuses symlinked and nonprivate control destinations without dispatch", asy
   await expect(requestHubControl(target, { op: "disable" })).rejects.toThrow(/unsafe|private/i);
   chmodSync(target, 0o600);
   expect(observed).toEqual([]);
-}, 5000);
+});
 
 it("refuses a socket symlink without touching its target", async () => {
   const { root, file } = fixture(); const target = join(root, "target");
   writeFileSync(target, "untouched"); symlinkSync(target, file);
   await expect(startHubControl(file, async () => ({ code: 0, reason: "ok", value: null }))).rejects.toThrow(/unsafe|symlink/i);
   expect(readFileSync(target, "utf8")).toBe("untouched");
-}, 5000);
+});

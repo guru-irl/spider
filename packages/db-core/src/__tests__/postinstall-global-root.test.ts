@@ -111,7 +111,7 @@ describe("postinstall global DB bootstrap", () => {
     expect(existsSync(`${path}-wal`)).toBe(false);
     expect(existsSync(`${path}-shm`)).toBe(false);
     expect(createHash("sha256").update(readFileSync(path)).digest("hex")).toBe(before);
-  }, 5000);
+  });
 
   it.each(["relative-root", "./x", "C:x", "\\x", "~/override", " ", "\t \n"])("skips non-absolute override %j without writes", async (override) => {
     const f = fixture();

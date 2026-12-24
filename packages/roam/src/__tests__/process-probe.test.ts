@@ -16,7 +16,7 @@ it("retries a delayed macOS process identity asynchronously within a bounded dea
   expect(await pending).toEqual({ kind: "live", startIdentity: "posix:Mon Jan  1 00:00:00 2024" });
   expect(eventLoopTurn).toBe(true); expect(timeouts).toHaveLength(2);
   expect(timeouts.every(value => value > 1000 && value <= 2000)).toBe(true);
-}, 5000);
+});
 
 it("fails closed after bounded identity retries and preserves the usage identity format", async () => {
   expect(probe).toBeTypeOf("function"); let attempts = 0;
@@ -24,4 +24,4 @@ it("fails closed after bounded identity retries and preserves the usage identity
   expect(unknown).toEqual({ kind: "unknown" }); expect(attempts).toBe(2);
   const usage = await probe!(process.pid, true, { platform: "darwin", async ps() { return "Mon Jan  1 00:00:00 2024"; } });
   expect(usage).toEqual({ kind: "live", startIdentity: "ps-utc:Mon Jan  1 00:00:00 2024" });
-}, 5000);
+});

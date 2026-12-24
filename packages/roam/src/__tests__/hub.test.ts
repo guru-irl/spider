@@ -109,7 +109,7 @@ it("refuses a staging root that belongs to a different global database", async (
   await expect(started).rejects.toThrow(/staging root.*global database/i);
   expect(existsSync(wrongRoot)).toBe(false);
   expect(existsSync(h.socketPath)).toBe(false);
-}, 5000);
+});
 
 it.each(["pending", "completed", "unrelated"])("the first verified startup sync recovers only %s moves for that peer", async state => {
   const h = fixture(), moveId = "startup-move";
@@ -129,7 +129,7 @@ it.each(["pending", "completed", "unrelated"])("the first verified startup sync 
   expect(peers).toEqual(state === "pending" ? [BOX] : []);
   await h.request("sync");
   expect(peers).toEqual(state === "pending" ? [BOX] : []);
-}, 5000);
+});
 
 it("unknown observations do not cancel a pending outage alert", async () => {
   const h = fixture(); h.home(); let afterSync!: Parameters<HubRuntimePorts["prepare"]>[0];
@@ -147,7 +147,7 @@ it("unknown observations do not cancel a pending outage alert", async () => {
   expect(h.notices.map(notice => notice.kind)).toEqual(["unreachable"]);
   await afterSync(peer, []);
   expect(h.publishCalls).toHaveLength(1);
-}, 5000);
+});
 
 it("verified peer recovery schedules one full pass outside sync and drains it on stop", async () => {
   const h = fixture(); const peer = h.f.config.peers[0];
@@ -184,7 +184,7 @@ it("verified peer recovery schedules one full pass outside sync and drains it on
   release(); await stopping;
   expect(passes).toEqual([BOX]);
   expect(stopped).toBe(true);
-}, 5000);
+});
 
 it("standalone cleanup is bounded and shutdown drains it before closing stores", async () => {
   const h = fixture();
@@ -207,7 +207,7 @@ it("standalone cleanup is bounded and shutdown drains it before closing stores",
   } finally { release(); await hub.stop(); }
   expect(order).toEqual(["cleanup-start", "cleanup-end", "stores-close"]);
   expect(h.timers.filter(timer => !timer.cancelled && timer.delay === 0)).toHaveLength(0);
-}, 5000);
+});
 
 it("standalone stop cancels deferred cleanup before it mounts a runtime", async () => {
   const h = fixture(), cleanup = vi.fn(async () => {});
@@ -218,7 +218,7 @@ it("standalone stop cancels deferred cleanup before it mounts a runtime", async 
   await hub.stop();
   expect(h.timers.filter(timer => !timer.cancelled && timer.delay === 0)).toHaveLength(0);
   expect(cleanup).not.toHaveBeenCalled();
-}, 5000);
+});
 
 it("a reconnect recovery can request real sync while cleanup shares its writer", async () => {
   const h = fixture(); let complete!: () => void, flight: Promise<void> | undefined;
@@ -241,7 +241,7 @@ it("a reconnect recovery can request real sync while cleanup shares its writer",
   await completed;
   await hub.stop();
   expect(h.timers.filter(timer => !timer.cancelled && timer.delay === 0)).toHaveLength(0);
-}, 5000);
+});
 
 it("move recovery failure prevents hub startup and new controls", async () => {
   const h = fixture();
@@ -249,7 +249,7 @@ it("move recovery failure prevents hub startup and new controls", async () => {
   const started = runStandaloneHub(ports).then(hub => { handles.push(hub); return hub; });
   await expect(started).rejects.toThrow("move recovery unavailable");
   expect(existsSync(h.socketPath)).toBe(false);
-}, 5000);
+});
 
 it("second hub refuses the process lock", async () => {
   const h = fixture(); const first = await h.start();
@@ -259,7 +259,7 @@ it("second hub refuses the process lock", async () => {
   const replacement = await h.start();
   expect((await h.request("status")).code).toBe(0);
   await replacement.stop();
-}, 5000);
+});
 
 it.each(["legacy", "v0"])("excludes the other hub when %s starts first", async first => {
   const h=fixture(), runtimeRoot=join(h.runtimeRoot,"roam");
@@ -309,7 +309,7 @@ it("uncertain lock ownership blocks startup and proved absence permits recovery"
   const hub = await runStandaloneHub({ ...h.ports, probe: absent }); handles.push(hub);
   expect(existsSync(stale)).toBe(false);
   expect((await h.request("status")).code).toBe(0);
-}, 5000);
+});
 
 it("a stale hub ticket with a reused PID is reclaimed without taking over a live owner", async () => {
   const h = fixture();
@@ -321,7 +321,7 @@ it("a stale hub ticket with a reused PID is reclaimed without taking over a live
   expect(existsSync(stale)).toBe(false);
   expect((await h.request("status")).code).toBe(0);
   await expect(runStandaloneHub({ ...h.ports, probe })).rejects.toThrow(/lock/i);
-}, 5000);
+});
 it("different process identity formats do not prove a hub owner absent", async () => {
   const h = fixture();
   const directory = join(h.runtimeRoot, "locks", hash("roam-hub")); mkdirSync(directory, { recursive: true, mode: 0o700 });
@@ -330,7 +330,7 @@ it("different process identity formats do not prove a hub owner absent", async (
   const probe = async (pid: number) => ({ kind: "live" as const, startIdentity: pid === 12345 ? "fixture-process" : "linux:123" });
   await expect(runStandaloneHub({ ...h.ports, probe })).rejects.toThrow(/uncertain|lock/i);
   expect(existsSync(stale)).toBe(true);
-}, 5000);
+});
 it("failed socket startup releases the lock and leaves a symlink target untouched", async () => {
   const h = fixture(); const target = join(h.runtimeRoot, "target");
   writeFileSync(target, "untouched"); symlinkSync(target, h.socketPath);
@@ -339,7 +339,7 @@ it("failed socket startup releases the lock and leaves a symlink target untouche
   unlinkSync(h.socketPath);
   await h.start();
   expect((await h.request("status")).code).toBe(0);
-}, 5000);
+});
 
 it("disable refuses an in-flight move before the move has journaled", async () => {
   const h = fixture();
@@ -361,7 +361,7 @@ it("disable refuses an in-flight move before the move has journaled", async () =
     expect(stops).toEqual([]);
   } finally { release(); await moving; }
   expect(await h.request("disable")).toMatchObject({ code: 0 });
-}, 5000);
+});
 
 it("new moves refuse while disable checks the journal", async () => {
   const h = fixture();
@@ -385,7 +385,7 @@ it("new moves refuse while disable checks the journal", async () => {
   expect((await h.request("status")).value).toMatchObject({ enabled: false });
   expect(await requestHubControl(h.socketPath, { op: "move", session: "session-1", machine: BOX })).toMatchObject({ code: 1, reason: "roaming-disabled" });
   expect(moves).toEqual([]);
-}, 5000);
+});
 
 it("a startup failure is reported only after cleanup releases the lock", async () => {
   const h = fixture(); let entered!: () => void, release!: () => void;
@@ -403,7 +403,7 @@ it("a startup failure is reported only after cleanup releases the lock", async (
   const hub = await h.start();
   expect((await h.request("status")).code).toBe(0);
   await hub.stop();
-}, 5000);
+});
 
 it("hub shutdown waits for an active transfer before closing its stores", async () => {
   const h = fixture(); let entered!: () => void, release!: () => void;
@@ -421,7 +421,7 @@ it("hub shutdown waits for an active transfer before closing its stores", async 
   expect(stopped).toBe(true);
   expect(await request).toBe("disconnected");
   expect(h.f.global.db.prepare("SELECT count(*) AS n FROM session_homes").get()).toEqual({ n: 0 });
-}, 5000);
+});
 
 it("unreachable home notifies once and clears on recovery", async () => {
   const h = fixture(); h.home(); h.unreachable();
@@ -435,7 +435,7 @@ it("unreachable home notifies once and clears on recovery", async () => {
   h.reachable(); await h.request("sync");
   expect(h.clears).toContain(noticesAfterTenMinutes[0].id);
   expect((await h.request("status")).value).toMatchObject({ warnings: [] });
-}, 5000);
+});
 
 it.each(["disconnected", "unreachable", "stopped"])("native %s alerts after ten minutes and clears on connected even when sync fails", async state => {
   const h = fixture(); h.home(); h.unreachable(); h.setNativeState(state);
@@ -452,7 +452,7 @@ it.each(["disconnected", "unreachable", "stopped"])("native %s alerts after ten 
   expect((await h.request("sync")).code).not.toBe(0);
   expect(h.clears).toEqual([h.notices[0].id]);
   expect((await h.request("status")).value).toMatchObject({ warnings: [] });
-}, 5000);
+});
 
 it.each([
   ["disconnected", undefined, "unreachable"], ["unreachable", undefined, "unreachable"], ["stopped", undefined, "unreachable"],
@@ -477,7 +477,7 @@ it("link-only outage coalesces hosting notices across retries and restart", asyn
   links = []; h.reachable(); await h.request("sync");
   expect((await h.request("status")).value).toMatchObject({ warnings: [], intercom: { links: [] } });
   expect(h.notices).toEqual([]);
-}, 5000);
+});
 
 it("resumes the unreachable deadline after restart without alerting sessions that have no home", async () => {
   const h = fixture(); h.unreachable();
@@ -488,7 +488,7 @@ it("resumes the unreachable deadline after restart without alerting sessions tha
   await h.start();
   h.fire(300_000); await h.noticeReady();
   expect(h.notices.filter(notice => notice.kind === "unreachable")).toHaveLength(1);
-}, 5000);
+});
 
 it("does not clear an unreachable notice on an unknown observation", async () => {
   const h = fixture(); h.home(); h.unreachable();
@@ -496,7 +496,7 @@ it("does not clear an unreachable notice on an unknown observation", async () =>
   h.unknown(); await h.request("sync");
   expect(h.clears).toEqual([]);
   expect((await h.request("status")).value).toMatchObject({ warnings: [{ kind: "unreachable" }] });
-}, 5000);
+});
 
 it("disable refuses an in-progress home change", async () => {
   const h = fixture(); h.setMoving(true); await h.start();
@@ -505,14 +505,14 @@ it("disable refuses an in-progress home change", async () => {
   h.setMoving(false);
   expect(await h.request("disable")).toMatchObject({ code: 0 });
   expect(await h.request("sync")).toMatchObject({ code: 1 });
-}, 5000);
+});
 
 it("disable refuses when a home change cannot be inspected", async () => {
   const h = fixture();
   const hub = await runStandaloneHub({ ...h.ports, async homeChangeInProgress() { return null; } }); handles.push(hub);
   expect(await h.request("disable")).toMatchObject({ code: 1 });
   expect((await h.request("sync")).code).toBe(0);
-}, 5000);
+});
 
 it("retains pending placement across restart and reconciles only fresh homed terminals", async () => {
   const h = fixture(); h.home(); h.setReadiness([ready]); h.setPending([ready.terminal]);
@@ -524,7 +524,7 @@ it("retains pending placement across restart and reconciles only fresh homed ter
   h.reachable(); h.setPending([]); await h.request("sync");
   expect(h.placements).toHaveLength(2);
   expect((await h.request("status")).value).toMatchObject({ pending: [] });
-}, 5000);
+});
 
 it("places only current homes and retains pending state when readiness is unknown", async () => {
   const h = fixture(); h.home();
@@ -535,7 +535,7 @@ it("places only current homes and retains pending state when readiness is unknow
   h.setReadiness(null); await h.request("sync");
   expect(h.placements).toHaveLength(2);
   expect((await h.request("status")).value).toMatchObject({ pending: [{ sessionId: "session-1", terminal: ready.terminal }] });
-}, 5000);
+});
 
 it("keeps an unknown placement outcome pending for the next reconciliation", async () => {
   const h = fixture(); h.home(); h.setReadiness([ready]); h.setPlacementFailure(true);
@@ -544,7 +544,7 @@ it("keeps an unknown placement outcome pending for the next reconciliation", asy
   await first.stop(); h.setPlacementFailure(false); h.setPending([ready.terminal]);
   await h.start(); await h.request("sync");
   expect((await h.request("status")).value).toMatchObject({ pending: [{ sessionId: "session-1", terminal: ready.terminal }] });
-}, 5000);
+});
 
 it("a hub without presentation composition retains readiness as pending", async () => {
   const h = fixture(); h.home(); h.setReadiness([ready]);
@@ -552,7 +552,7 @@ it("a hub without presentation composition retains readiness as pending", async 
   await h.request("sync");
   expect((await h.request("status")).value).toMatchObject({ pending: [{ sessionId: "session-1", terminal: "box-1.invalid/t1" }] });
   expect(h.placements).toEqual([]);
-}, 5000);
+});
 
 it("a legacy unknown proxy claim remains pending without relaunch after hub restart", async () => {
   const h = fixture(); h.home(); h.setReadiness([ready]);
@@ -587,7 +587,7 @@ it("a legacy unknown proxy claim remains pending without relaunch after hub rest
   expect(h.placements).toEqual([]);
   expect(JSON.parse(readFileSync(stateFile, 'utf8')).attempts).toEqual(state.attempts);
   expect((await h.request("status")).value).toMatchObject({ pending: [{ terminal: ready.terminal }] });
-}, 5000);
+});
 
 it("prunes a removed session from durable placement state and retains existing and unknown sessions", async () => {
   const h = fixture();
@@ -611,7 +611,7 @@ it("prunes a removed session from durable placement state and retains existing a
   const state = JSON.parse(readFileSync(join(stateRoot, "roam-placement.json"), "utf8")) as { slots: Array<{ session: string }> };
   expect(state.slots.map(slot => slot.session).sort()).toEqual(["homed-session", "kept-session", "unknown-session"]);
   expect(existsSync(join(h.f.global.root, "roam", "placement", "roam-placement.json"))).toBe(true);
-}, 5000);
+});
 
 it("keeps a recreated session even when its catalog still says the store is empty", async () => {
   const h = fixture();
@@ -631,7 +631,7 @@ it("keeps a recreated session even when its catalog still says the store is empt
   await h.request("sync");
   const state = JSON.parse(readFileSync(join(stateRoot, "roam-placement.json"), "utf8")) as { slots: Array<{ session: string }> };
   expect(state.slots.map(slot => slot.session)).toEqual(["recreated"]);
-}, 5000);
+});
 
 it.each(["missing", "corrupt"])("retains a deleted-session slot while a mapped store is %s", async mode => {
   const h = fixture();
@@ -654,7 +654,7 @@ it.each(["missing", "corrupt"])("retains a deleted-session slot while a mapped s
   await h.request("sync");
   const state = JSON.parse(readFileSync(join(stateRoot, "roam-placement.json"), "utf8")) as { slots: Array<{ session: string }> };
   expect(state.slots.map(slot => slot.session)).toEqual(["possibly-removed"]);
-}, 5000);
+});
 
 it("suspension emits one durable notice and clears it on a confirmed recovery", async () => {
   const h = fixture(); h.home(); h.setSuspended([{ sessionId: "session-1", epoch: 1 }]);
@@ -666,7 +666,7 @@ it("suspension emits one durable notice and clears it on a confirmed recovery", 
   h.setSuspended([]); await h.request("sync");
   expect(h.clears).toContain(h.notices[0].id);
   expect((await h.request("status")).value).toMatchObject({ warnings: [] });
-}, 5000);
+});
 
 it("retries a lost notification reply with the same durable identity", async () => {
   const h = fixture(); h.home(); h.setSuspended([{ sessionId: "session-1", epoch: 1 }]);
@@ -678,7 +678,7 @@ it("retries a lost notification reply with the same durable identity", async () 
   expect(h.notices).toHaveLength(1);
   const state = readLocal<{ suspensions: { id: string; delivered: boolean }[] }>(h.f.global.db, "hub-peer", BOX);
   expect(state?.suspensions).toMatchObject([{ id: h.notices[0].id, delivered: true }]);
-}, 5000);
+});
 
 it("recovery precedes catalog repair, cleanup, and sync construction and shutdown drains before closing stores", async () => {
   const h = fixture(); const order: string[] = [];
@@ -707,7 +707,7 @@ it("recovery precedes catalog repair, cleanup, and sync construction and shutdow
   expect(order).toEqual(["resume", "stores", "catalog", "sweep", "create-sync", "start"]);
   await hub.stop();
   expect(order).toEqual(["resume", "stores", "catalog", "sweep", "create-sync", "start", "stop", "drain", "close"]);
-}, 5000);
+});
 
 it("startup retains old mapping evidence without resuming the mapping", async () => {
   const h = fixture(), db = h.f.global.db;
@@ -722,7 +722,7 @@ it("startup retains old mapping evidence without resuming the mapping", async ()
   expect(db.prepare("SELECT repo_key FROM roam_workspace_maps").all()).toEqual([]);
   expect(existsSync(join(checkout, ".spider"))).toBe(false);
   expect((await h.request("status")).code).toBe(0);
-}, 5000);
+});
 
 it("direct agent imports update the hub catalog after commit", async () => {
   const h = fixture(); h.f.seed();
@@ -745,7 +745,7 @@ it("direct agent imports update the hub catalog after commit", async () => {
   } }, hub.agentPorts);
   expect(result.code).toBe(0);
   expect(h.f.global.db.prepare("SELECT session_id FROM roam_locations").all()).toEqual([{ session_id: "session-a" }]);
-}, 5000);
+});
 
 it("startup repairs committed catalog entries before the first sync", async () => {
   const h = fixture();
@@ -754,7 +754,7 @@ it("startup repairs committed catalog entries before the first sync", async () =
   expect(h.f.global.db.prepare("SELECT session_id FROM roam_locations").all()).toEqual([]);
   await h.start();
   expect(h.f.global.db.prepare("SELECT session_id FROM roam_locations").all()).toEqual([{ session_id: "recovered-session" }]);
-}, 5000);
+});
 
 it("startup sweeps only old artifacts absent from durable sync and activity references", async () => {
   const h = fixture(); const now = Date.now(); h.setNow(now);
@@ -767,7 +767,7 @@ it("startup sweeps only old artifacts absent from durable sync and activity refe
   await h.start();
   expect(existsSync(held)).toBe(true);
   expect(existsSync(orphan)).toBe(false);
-}, 5000);
+});
 
 it("startup keeps outgoing artifacts named by pending sync and sweeps unreferenced artifacts", async () => {
   const h = fixture(); const now = Date.now(); h.setNow(now);
@@ -785,7 +785,7 @@ it("startup keeps outgoing artifacts named by pending sync and sweeps unreferenc
     expect(pool.inspect("pending-batch").current).not.toBeNull();
     expect(pool.inspect("orphan-batch").current).toBeNull();
   } finally { pool.close(); }
-}, 5000);
+});
 
 it("startup retains evidence named by a pending journal operation", async () => {
   const h = fixture(); const now = Date.now(); h.setNow(now);
@@ -795,7 +795,7 @@ it("startup retains evidence named by a pending journal operation", async () => 
   h.f.journal.begin({ id: "pending-export", kind: "export", machineId: HUB, expectedEpoch: null, args: { file } });
   await h.start();
   expect(existsSync(file)).toBe(true);
-}, 5000);
+});
 
 it("startup retains old evidence when journal references are corrupt", async () => {
   const h = fixture(); const now = Date.now(); h.setNow(now);
@@ -808,7 +808,7 @@ it("startup retains old evidence when journal references are corrupt", async () 
   try { journal.prepare("UPDATE roam_operation_actions SET result_json='invalid'").run(); } finally { journal.close(); }
   await h.start();
   expect(existsSync(file)).toBe(true);
-}, 5000);
+});
 
 it("an unsafe incoming root is reported locally without blocking hub startup", async () => {
   const f = fixture(), outside = join(f.f.root, "outside"), incoming = join(f.f.root, "incoming");
@@ -819,14 +819,14 @@ it("an unsafe incoming root is reported locally without blocking hub startup", a
     { entry: incoming, problem: { reason: expect.stringMatching(/private directory|unsafe/i) } },
   ] } });
   expect(readFileSync(join(outside, "sentinel"), "utf8")).toBe("untouched");
-}, 5000);
+});
 it("one corrupt peer staging database is reported without blocking hub startup", async () => {
   const h = fixture(), directory = join(h.f.root, "incoming", BOX); mkdirSync(directory, { recursive: true, mode: 0o700 });
   writeFileSync(join(directory, "quota.db"), "not sqlite", { mode: 0o600 });
   await h.start();
   expect((await h.request("status")).code).toBe(0);
   expect(readLocal(h.f.global.db, "artifact-sweep-problem", directory)).toBeDefined();
-}, 5000);
+});
 it("startup sweeps snapshots beside a linked store before opening it for sync", async () => {
   const h = fixture(), local = h.f.remotes.get(BOX)!.worktree;
   const link = mappingApi.ensurePrivateStoreLink(h.f.global.db, local.storeKey, h.f.config.machineId);
@@ -837,7 +837,7 @@ it("startup sweeps snapshots beside a linked store before opening it for sync", 
   expect(existsSync(file)).toBe(false);
   expect((await h.request("status")).code).toBe(0);
   expect(h.f.stores.openStore(local.storeKey).db.prepare("SELECT count(*) AS n FROM roam_changes").get()).toEqual({ n: 0 });
-}, 5000);
+});
 it("unknown artifact activity retains old evidence", async () => {
   const h = fixture(); const now = Date.now(); h.setNow(now); h.setActive(null);
   const directory = h.f.stores.batchDirectories()[0]; mkdirSync(directory, { recursive: true, mode: 0o700 });
@@ -845,7 +845,7 @@ it("unknown artifact activity retains old evidence", async () => {
   writeFileSync(file, "fixture", { mode: 0o600 }); const old = new Date(now - h.f.config.limits.retentionMs - 1000); utimesSync(file, old, old);
   await h.start();
   expect(existsSync(file)).toBe(true);
-}, 5000);
+});
 
 it("interrupted workspace recovery failure prevents hub startup before move reconciliation", async () => {
   const h = fixture(), actions: string[] = [];
@@ -856,7 +856,7 @@ it("interrupted workspace recovery failure prevents hub startup before move reco
   await expect(started).rejects.toThrow("interrupted workspace needs recovery");
   expect(actions).toEqual(["workspace-recovery"]);
   expect(existsSync(h.socketPath)).toBe(false);
-}, 5000);
+});
 
 it("revoked peer observations cannot capture a remembered presentation", async () => {
   const h = fixture(); h.home(); h.setReadiness([ready]);
@@ -867,7 +867,7 @@ it("revoked peer observations cannot capture a remembered presentation", async (
     await h.request("sync");
     expect(h.placements).toEqual([]);
   } finally { for (const hub of handles.splice(0)) await hub.stop(); db.close(); }
-}, 5000);
+});
 
 it("standalone hub loads permanent revocation from its private journal by default", async () => {
   const h = fixture(); h.home(); h.setReadiness([ready]);
@@ -877,7 +877,7 @@ it("standalone hub loads permanent revocation from its private journal by defaul
   await h.request("sync");
   expect(h.placements).toEqual([]);
   expect(h.f.calls).toEqual([]);
-}, 5000);
+});
 
 it("revocation during an observation prevents presenting its stale target", async () => {
   const h = fixture(); h.home(); h.setReadiness([ready]);
@@ -890,7 +890,7 @@ it("revocation during an observation prevents presenting its stale target", asyn
     await h.request("sync");
     expect(h.placements).toEqual([]);
   } finally { for (const hub of handles.splice(0)) await hub.stop(); db.close(); }
-}, 5000);
+});
 
 it.each(["success", "failure"] as const)("source cleanup starts after successful sync returns, never after %s sync", async mode => {
   const h = fixture(); h.f.seed();
@@ -911,7 +911,7 @@ it.each(["success", "failure"] as const)("source cleanup starts after successful
     expect(deferred).toHaveLength(mode === "success" ? 1 : 0);
     if (mode === "success") { deferred[0].fn(); await started; expect(calls).toBe(1); }
   } finally { release(); }
-}, 5000);
+});
 
 
 it("caches and clears a peer hosting warning independently of suspension and placement", async () => {

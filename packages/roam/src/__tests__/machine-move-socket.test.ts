@@ -18,7 +18,7 @@ it("unknown machine-control failures keep their sanitized cause without changing
   expect(failure).toMatchObject({ message: "intercom-move-unavailable", code: "intercom-move-unavailable",
     diagnostic: { name: "FixtureFailure", code: "EIO", message: "fixture failed, token=[redacted]" } });
   expect(JSON.stringify(failure)).not.toMatch(/private-value|\/private\/fixture|stack|secret/);
-}, 5000);
+});
 it.each([null, "intercom-owner-unknown"])("fence errors keep their blockers and optional code %s across the socket", async code => {
   const blockers = [{ kind: "intercom-owner-unknown", id: "session-a", detail: "Cannot verify the intercom move fence." }];
   const error = new IntercomFenceError(blockers);
@@ -27,7 +27,7 @@ it.each([null, "intercom-owner-unknown"])("fence errors keep their blockers and 
   const failure = await machine.broker({ sessionId: "session-a", scopeId: null }).catch(error => error);
   expect(failure).toBeInstanceOf(IntercomFenceError);
   expect(failure).toMatchObject({ blockers, ...(code ? { code } : {}), diagnostic: { name: "IntercomFenceError", code, blockers } });
-}, 5000);
+});
 afterEach(async () => { for (const server of servers.splice(0)) await server.close(); for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 it("machine socket exposes named operations and refuses malformed and disabled requests without effects", async () => {
   const root = mkdtempSync(join(resolve(".spider/scratch"), "mm-")); roots.push(root);
@@ -49,7 +49,7 @@ it("machine socket exposes named operations and refuses malformed and disabled r
   await expect(machineMoveProxy(root).bridge(address)).rejects.toThrow("roaming-disabled");
   await expect(machineMoveProxy(root).broker(address)).rejects.toThrow("roaming-disabled");
   expect(effects).toEqual([]);
-}, 5000);
+});
 
 
 it.each([
@@ -67,4 +67,4 @@ it.each([
   expect(failure.diagnostic.code).toBe("ENOENT");
   expect(failure.diagnostic.message).not.toContain(forbidden);
   expect(failure.diagnostic.message).toMatch(/\[path\]|\[redacted/);
-}, 5000);
+});

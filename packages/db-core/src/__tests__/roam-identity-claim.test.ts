@@ -28,7 +28,7 @@ it("claims the requested private identity and accepts an identical retry", () =>
   expect(machine.loadMachineIdentity(root)).toBe(wanted);
   expect(lstatSync(join(root, "roam")).mode & 0o777).toBe(0o700);
   expect(lstatSync(file).mode & 0o777).toBe(0o600);
-}, 5000);
+});
 
 it("refuses a different existing identity without replacing its bytes", () => {
   expect(claim).toBeTypeOf("function");
@@ -39,7 +39,7 @@ it("refuses a different existing identity without replacing its bytes", () => {
   expect(() => claim!(root, wanted)).toThrow(expect.objectContaining({ code: "machine-mismatch" }));
   expect(readFileSync(file, "utf8")).toBe(original);
   expect(machine.readMachineIdentity(root)).toBe(other);
-}, 5000);
+});
 
 it("refuses a symlink identity and preserves the target", () => {
   expect(claim).toBeTypeOf("function");
@@ -49,7 +49,7 @@ it("refuses a symlink identity and preserves the target", () => {
   symlinkSync(target, join(directory, "machine.json"));
   expect(() => claim!(root, wanted)).toThrow();
   expect(JSON.parse(readFileSync(target, "utf8"))).toEqual({ machineId: other });
-}, 5000);
+});
 
 it("refuses a foreign-owned root without changing its mode", () => {
   expect(claim).toBeTypeOf("function");
@@ -58,11 +58,11 @@ it("refuses a foreign-owned root without changing its mode", () => {
   expect(() => claim!(root, wanted, { platform: "linux", uid: owner + 1 })).toThrow(/foreign-owned/i);
   expect(lstatSync(root).mode & 0o777).toBe(0o755);
   expect(() => lstatSync(join(root, "roam"))).toThrow();
-}, 5000);
+});
 
 it("rejects malformed requested identities before creating a roaming directory", () => {
   expect(claim).toBeTypeOf("function");
   const root = fixture();
   expect(() => claim!(root, "not-a-uuid")).toThrow();
   expect(() => lstatSync(join(root, "roam"))).toThrow();
-}, 5000);
+});

@@ -23,7 +23,7 @@ beforeEach(async () => {
   });
   vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
   vi.setSystemTime(now);
-}, 5000);
+});
 afterEach(async () => {
   vi.useRealTimers();
   for (const client of clients.splice(0)) await client.disconnect();
@@ -62,7 +62,7 @@ it("delivers queued injection evidence rather than a later cancellation status",
   expect(received).toEqual([injected]);
   expect(acknowledgements).toContainEqual(expect.objectContaining({ messageId: "target", status: "injected" }));
   expect(receiver.isConnected()).toBe(true);
-}, 5000);
+});
 
 it.each([
   { status: "unknown" },
@@ -81,7 +81,7 @@ it.each([
   await advance(250, receiver);
   await sender.listSessions();
   expect(received).toEqual([durable]);
-}, 5000);
+});
 
 it("retains every durable receipt when the waiting queue exceeds its limit", async () => {
   const receiver = await connect("receiver"), acknowledgements = new Map<string, string>();
@@ -93,7 +93,7 @@ it("retains every durable receipt when the waiting queue exceeds its limit", asy
   const missing = Array.from({ length: 4097 }, (_, i) => `durable-${i}`).filter(id => acknowledgements.get(id) !== "expired");
   expect(missing).toEqual([]);
   expect(receiver.isConnected()).toBe(true);
-}, 5000);
+});
 
 it("preserves a waiting message's position when its receipt becomes durable", async () => {
   const receiver = await connect("receiver"), acknowledgements: Array<{ messageId: string; status: string }> = [];
@@ -106,7 +106,7 @@ it("preserves a waiting message's position when its receipt becomes durable", as
   await advance(250, receiver);
   expect(acknowledgements).toContainEqual(expect.objectContaining({ messageId: "target", status: "injected" }));
   expect(acknowledgements.some(receipt => receipt.messageId === "later-19")).toBe(false);
-}, 5000);
+});
 
 it.each([
   { earlier: "unknown", later: "not_injected" },
@@ -126,7 +126,7 @@ it.each([
   await advance(250, receiver);
   await sender.listSessions();
   expect(received).toEqual([latest]);
-}, 5000);
+});
 
 it("retains observed injection evidence over a later uncertain outcome", async () => {
   const sender = await connect("sender"), receiver = await connect("receiver"), received: MessageReceipt[] = [];
@@ -140,4 +140,4 @@ it("retains observed injection evidence over a later uncertain outcome", async (
   await advance(250, receiver);
   await sender.listSessions();
   expect(received).toEqual([injected]);
-}, 5000);
+});

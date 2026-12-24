@@ -24,7 +24,7 @@ function client() { const value = new IntercomFederationClient(); clients.push(v
 it("proves a disconnected federation request was rejected before a socket write", async () => {
   expect(FederationRequestNotSentError).toBeTypeOf("function");
   await expect(client().deliver(from, to, message)).rejects.toBeInstanceOf(FederationRequestNotSentError);
-}, 5000);
+});
 
 it("does not claim not-sent when the broker saw the request then disconnected", async () => {
   expect(FederationRequestNotSentError).toBeTypeOf("function");
@@ -44,4 +44,4 @@ it("does not claim not-sent when the broker saw the request then disconnected", 
   await connection.connect({ feature: FEDERATION_FEATURE, agentDir: getAgentDirPath(), machineId: "recipient-machine", machineAlias: "recipient.invalid" }, bridge);
   const error = await connection.deliver(from, to, message).catch(error => error);
   expect(requests).toBe(1); expect(error).toBeInstanceOf(Error); expect(error).not.toBeInstanceOf(FederationRequestNotSentError);
-}, 5000);
+});

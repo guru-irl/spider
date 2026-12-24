@@ -257,7 +257,7 @@ it('retries promptly if reconnect occurs during an in-flight failed cleanup', as
     sweep.retry(['alpha']); reject(new Error('offline')); await vi.advanceTimersByTimeAsync(1);
     expect(attempts).toBe(2);
   } finally { reject(new Error('fixture cleanup')); await sweep.dispose(); vi.useRealTimers(); }
-}, 5000);
+});
 
 it('binds remote execution before any backlog cleanup starts', async () => {
   const f = await backlog(12), get = vi.spyOn(f.hc, 'get').mockRejectedValue(new Error('unreachable'));

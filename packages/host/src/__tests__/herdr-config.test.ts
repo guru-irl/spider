@@ -133,7 +133,7 @@ test('setup metadata does not access a core before an operation needs it', async
     expect(parts.globalRoot).toBe(globalRoot);
     expect(() => parts.hc).toThrow(/Tests must use a socket/);
   } finally { await ports.dispose(); }
-}, 5000);
+});
 
 test('commands share the session global root without SPIDER_GLOBAL_ROOT even with a custom pi directory', async () => {
   const home = join(root, 'home'), expected = join(home, '.pi/agent/spider');

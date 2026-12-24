@@ -79,7 +79,7 @@ it("keeps an unnamed or renamed footer current without rescanning an unchanged s
   vi.advanceTimersByTime(1_000);
   expect(f.render()).toContain("Renamed session");
   f.settleIdleTicks();
-}, 5_000);
+});
 
 it("keeps footer values current without a cheap entry count", () => {
   const f = fixture();
@@ -97,7 +97,7 @@ it("keeps footer values current without a cheap entry count", () => {
   f.manager.appendSessionInfo("Another name");
   vi.advanceTimersByTime(1_000);
   expect(f.render()).toContain("Another name");
-}, 5_000);
+});
 
 it("includes appended and abandoned usage even when the branch returns to the same leaf", () => {
   const f = fixture(); const first = f.manager.appendMessage(assistant(25_000)); f.mount();
@@ -114,7 +114,7 @@ it("includes appended and abandoned usage even when the branch returns to the sa
   expect(f.render()).toContain("50.0%/100k");
   expect(f.render()).toContain("↑90k ↓9.0k");
   f.settleIdleTicks();
-}, 5_000);
+});
 
 it("keeps totals without repeated scans when a loaded session has duplicate entry IDs", () => {
   const f = fixture(root => {
@@ -132,7 +132,7 @@ it("keeps totals without repeated scans when a loaded session has duplicate entr
   vi.advanceTimersByTime(1_000);
   expect(f.render()).toContain("↑65k ↓9.0k");
   f.settleIdleTicks();
-}, 5_000);
+});
 
 it("updates context after compaction, tree navigation, model and session changes, and reload", () => {
   const f = fixture(); const first = f.manager.appendMessage(assistant(25_000)); f.mount();
@@ -158,7 +158,7 @@ it("updates context after compaction, tree navigation, model and session changes
   f.reload();
   expect(f.render()).toContain("10.0%/300k");
   f.settleIdleTicks();
-}, 5_000);
+});
 
 it("refreshes the streaming context on the next tick without repeated work between updates", () => {
   const f = fixture(); f.manager.appendMessage(assistant(25_000)); f.mount();
@@ -174,4 +174,4 @@ it("refreshes the streaming context on the next tick without repeated work betwe
   vi.advanceTimersByTime(1_000);
   expect(f.render()).toContain("25.0%/200k");
   f.emit("agent_end"); f.setIdle(true);
-}, 5_000);
+});

@@ -39,7 +39,7 @@ it(droppedPairCase, async () => {
   expect(f.calls.slice(before).some(call => /(?:start|machine add|keygen)/.test(call))).toBe(false);
   expect(await maintenance.pairScopedHostReady("pair-1")).toBe(false);
   expect(await maintenance.recoverRevocations(queue)).toEqual([]);
-}, 5000);
+});
 it("the production hub adapter discovers and reconciles B's queue fence after a crash", async () => {
   const f = await scenario(); expect((await provisionIntercomEnrollment(f.request, f.enrollment)).code).toBe(0); f.queues.get(B)!.fencePair(A, "edge-1");
   const config = parseConfig({ role: "hub", machineId: HUB, hubMachineId: HUB, coreUnit: "fixture.service", peers: [f.source, f.target], intercom: { enabled: true, mode: "peers", machineAlias: "hub.invalid" } });
@@ -47,4 +47,4 @@ it("the production hub adapter discovers and reconciles B's queue fence after a 
   expect(await maintenance.recoverRevocations({ pairFence: () => null })).toMatchObject([{ code: 0, value: { cleanupReason: null } }]);
   expect(await createIntercomRegistry(f.root).get("pair-1")).toMatchObject({ state: "revoked", cleanupReason: null });
   const before = f.calls.length; expect(await maintenance.recoverRevocations({ pairFence: () => null })).toEqual([]); expect(f.calls).toHaveLength(before);
-}, 5000);
+});

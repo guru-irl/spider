@@ -25,7 +25,7 @@ it("rebinds a never-dispatched recipient without an impossible absence receipt",
   dest.acceptInbound({ peer: A, frame: source.pending({ kind: "outbound", peer: B, hopBudgetMs: 100 })[0] });
   dest.rebindInboundAfterAbsence("no-proof", next);
   expect(dest.retained("inbound", "no-proof")).toMatchObject({ state: "queued", endpoint: next, payloadRetained: true });
-}, 5000);
+});
 
 it("returns absence and later consumption to the original source after a local generation change", async () => {
   const root = mkdtempSync(join(resolve(".spider/scratch"), "rebind-")); roots.push(root);
@@ -56,7 +56,7 @@ it("returns absence and later consumption to the original source after a local g
   await sender.exchange(withHopRequest(returned));
   expect(source.retained("outbound", "same-id")).toMatchObject({ state: "injected", payloadRetained: false, endpoint: { activationEpoch: "new" } });
   expect(receipts).toMatchObject([{ messageId: "same-id", status: "not_injected" }, { messageId: "same-id", status: "injected" }]);
-}, 5000);
+});
 
 it("relays old-generation absence and new-generation consumption to the original source", async () => {
   const root = mkdtempSync(join(resolve(".spider/scratch"), "rebind-relay-")); roots.push(root);
@@ -80,4 +80,4 @@ it("relays old-generation absence and new-generation consumption to the original
   await bridge.exchange(withHopRequest(incoming));
   expect(relay.pending({ kind: "receipts", peer: A }).map(item => item.receipt.status)).toEqual(["not_injected", "injected"]);
   expect(relay.retained("outbound", "relayed")).toMatchObject({ state: "injected", endpoint: { activationEpoch: "new" } });
-}, 5000);
+});

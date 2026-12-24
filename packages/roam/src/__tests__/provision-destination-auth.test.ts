@@ -55,7 +55,7 @@ it("uses destination sign-in without opening hub auth and retains explicit paths
   expect(install).toHaveBeenCalledOnce();
   expect(f.reads.mock.calls.filter(([, name]) => name === "auth.json")).toEqual([]);
   expect(f.output()).not.toContain("Selected auth.json"); expect(f.errors()).toBe("");
-}, 5000);
+});
 it.each([0, 17, 1_000_000])("shows a path-free permission count %i in provision text and JSON", async count => {
   const f = fixture();
   vi.spyOn(provisionModule, "provision").mockImplementation(async request => ({ code: 0, reason: "installed", operationId: request.operation.id,
@@ -71,7 +71,7 @@ it.each([0, 17, 1_000_000])("shows a path-free permission count %i in provision 
   expect(JSON.parse(out)).toMatchObject({ value: { hostingReady: true, permissionTightenings: count } });
   expect(out).not.toContain("permission-tightening.json");
   expect(err).toContain(message);
-}, 5000);
+});
 
 it("replays a historical completed operation with an unavailable permission count", async () => {
   const f = fixture(), configFile = join(f.root, "roam", "config.json"), config = JSON.parse(fs.readFileSync(configFile, "utf8"));
@@ -92,7 +92,7 @@ it("replays a historical completed operation with an unavailable permission coun
   expect(JSON.parse(out)).toMatchObject({ value: { hostingReady: true, permissionTightenings: null } });
   expect(err).toContain("Installer permission tightenings: unavailable for this saved operation.");
   expect(out).not.toContain("permission-tightening.json");
-}, 5000);
+});
 
 it("carries destination-managed auth from the CLI through the real remote metadata verifier", async () => {
   const f = fixture(), home = join(f.root, "box-home"), agent = join(home, "install", "agent"), globalRoot = join(home, "state");
@@ -131,7 +131,7 @@ for(const key of ['openSync','readFileSync']){const original=fs[key];fs[key]=fun
   expect(verified).toEqual([{ providers: [], files: [], value: expect.objectContaining({ piSignedIn: true, privateModes: true }) }]);
   expect(existsSync(audit)).toBe(false);
   expect(f.reads.mock.calls.filter(([root]) => root === f.agent)).toEqual([]);
-}, 5000);
+});
 
 it.each(["hc-serve-0a1b2c3d.service", undefined])("provisions with the peer unit %s rather than the hub unit", async coreUnit => {
   const f = fixture(), unit = "hc-serve-0a1b2c3d.service";
@@ -165,14 +165,14 @@ it.each(["hc-serve-0a1b2c3d.service", undefined])("provisions with the peer unit
   for (const probe of probes) expect((probe as { coreUnit?: string }).coreUnit).toBe(coreUnit);
   expect(enrollments).toEqual([unit]);
   expect(serviceRequests).toEqual([]);
-}, 5000);
+});
 
 it("requires an explicit agent directory for a nonstandard prefix", async () => {
   const f = fixture(false), install = vi.spyOn(provisionModule, "provision");
   expect(await main(["roam", "provision", "box-1.invalid", "--use-destination-auth", "--yes", "--release", f.release], f.io), f.errors()).toBe(1);
   expect(f.errors()).toContain("provision-agent-directory-required"); expect(install).not.toHaveBeenCalled();
   expect(f.reads.mock.calls.filter(([, name]) => name === "auth.json")).toEqual([]);
-}, 5000);
+});
 function lookUpgradeFixture({ applyLook }: { applyLook: boolean }) {
   const f = fixture(), home = join(f.root, "box-home"), agent = join(home, "install", "agent"), globalRoot = join(home, "state");
   const config = join(f.root, "config.json"), theme = join(f.agent, "themes", "glass.json"), themeFile = '{"name":"glass","colors":{}}';
@@ -261,7 +261,7 @@ it.each([false, true])("upgrades with only the look (--no-settings: %s)", async 
   expect(f.lookRequests.length).toBeGreaterThan(0);
   expect(f.forbidden).toEqual([]);
   expect(f.output() + f.errors()).not.toContain("fixture-only");
-}, 5000);
+});
 
 
 function editHubLook(f: ReturnType<typeof lookUpgradeFixture>) {
@@ -286,7 +286,7 @@ it("replays a completed upgrade after hub edits without writing the box", async 
   expect(f.lookRequests).toHaveLength(applied);
   expect(f.forbidden).toEqual([]);
   expect(f.output() + f.errors()).not.toContain("fixture-only");
-}, 5000);
+});
 
 it.each([false, true])("refuses the opposite settings flag on replay (completed: %s)", async completed => {
   const f = lookUpgradeFixture({ applyLook: false });
@@ -296,7 +296,7 @@ it.each([false, true])("refuses the opposite settings flag on replay (completed:
   expect(await main(f.args, f.io)).toBe(1);
   expect(f.errors()).toContain("provision-operation-arguments-changed");
   expect(f.lookRequests).toHaveLength(applied);
-}, 5000);
+});
 
 it("retries an interrupted upgrade with the pinned theme file and UI values", async () => {
   const f = lookUpgradeFixture({ applyLook: false }), args = [...f.args, "--no-settings"];
@@ -312,7 +312,7 @@ it("retries an interrupted upgrade with the pinned theme file and UI values", as
     { kind: "ui", values: { "ui.icons": "nerd", "ui.spiderGlyphs": true } },
   ]);
   expect(existsSync(f.pinnedLook)).toBe(false);
-}, 5000);
+});
 
 it.each(["missing", "changed"])("refuses a pending retry when the pinned look is %s", async damage => {
   const f = lookUpgradeFixture({ applyLook: false });
@@ -329,7 +329,7 @@ it.each(["missing", "changed"])("refuses a pending retry when the pinned look is
   expect(f.errors()).toContain(`provision-pinned-look-${damage}`);
   expect(f.errors()).toContain("Restore");
   expect(f.lookRequests).toHaveLength(applied);
-}, 5000);
+});
 
 it.each([false, true])("shows names and sizes, not values, before consent (destination auth: %s)", async useDestinationAuth => {
   const f = fixture();
@@ -353,7 +353,7 @@ it.each([false, true])("shows names and sizes, not values, before consent (desti
   expect(preview).toContain(useDestinationAuth ? "theme key left unchanged" : "theme key -> /home/fixture/install/agent/settings.json");
   expect(preview).toContain("Spider ui keys: ui.icons -> /home/fixture/state/config.json");
   expect(preview).not.toMatch(/fixture-color|fixture-icons/);
-}, 5000);
+});
 
 it("does not ask the adapter to set a pair when a theme file was refused", async () => {
   const home = "/home/fixture", agentDir = home + "/agent", globalRoot = home + "/state", npmPrefix = home + "/npm";
@@ -410,4 +410,4 @@ it("returns exit 3 with a retry hint naming the operation ID and no done journal
   rmSync(lock, { recursive: true });
   expect(await main(f.args, f.io), f.errors()).toBe(0);
   expect(JSON.parse(readFileSync(f.destSettings, "utf8"))).toEqual({ theme: "glass", defaultModel: "local" });
-}, 5000);
+});

@@ -61,7 +61,7 @@ it.each([false, true])("delivers pre-adoption mail once with its original endpoi
   f.inbox.acceptInbound({ peer: A, frame: f.frame });
   await delivery.ready(to, "replayed-transfer");
   expect(f.deliveries).toHaveLength(1);
-}, 5000);
+});
 it.each(["activation", "machine", "later-epoch", "missing-record", "record-activation", "record-machine", "ended", "scope"] as const)("keeps pre-adoption mail fenced for %s", async mode => {
   const f = fixture(); if (mode !== "missing-record") f.adopt();
   if (mode === "record-activation" || mode === "record-machine") {
@@ -76,13 +76,13 @@ it.each(["activation", "machine", "later-epoch", "missing-record", "record-activ
   expect(f.inbox.retained("inbound", "before-adoption")).toMatchObject({ endpoint: original, state: mode === "activation" ? "unknown" : "queued", latestAttempt: mode === "activation" ? 1 : 0, payloadRetained: true });
   expect(f.inbox.pending({ kind: "receipts", peer: A })).toEqual([]);
   if (live) expect(() => f.inbox.rebindInboundAfterAbsence("before-adoption", live)).toThrow();
-}, 5000);
+});
 it("does not equate a non-null previous epoch with an adopted endpoint", async () => {
   const other = { ...original, homeEpoch: 2 }, f = fixture(other); f.adopt();
   await f.start(adopted).ready(to, "adopted");
   expect(f.deliveries).toEqual([]);
   expect(f.inbox.retained("inbound", "before-adoption")).toMatchObject({ state: "queued", endpoint: other, latestAttempt: 0 });
-}, 5000);
+});
 it("keeps the first durable adoption on replay and refuses changed adoption arguments", () => {
   const f = fixture(); f.adopt();
   recordFirstHomeAdoption(f.db, original, adopted, 2000);
@@ -90,7 +90,7 @@ it("keeps the first durable adoption on replay and refuses changed adoption argu
   expect(() => recordFirstHomeAdoption(f.db, original, { ...adopted, homeEpoch: 2 }, 2000)).toThrow("intercom-first-home-conflict");
   expect(() => recordFirstHomeAdoption(f.db, original, { ...adopted, activationEpoch: "other" })).toThrow("intercom-first-home-invalid");
   expect(() => recordFirstHomeAdoption(f.db, original, { ...adopted, machineId: C })).toThrow("intercom-first-home-invalid");
-}, 5000);
+});
 
 const attestedPresence = () => ({ remote: true as const, id: to.sessionId, address: to, machineId: B, machineAlias: "target.invalid", homeEpoch: 1,
   activationEpoch: "original", endpointEpoch: "original", cwd: "/fixture", model: "fixture", startedAt: 1, lastActivity: 1,
@@ -121,7 +121,7 @@ it.each([false, true])("continues sends and asks in order exactly once after fir
   for (const frame of f.inbox.pending({ kind: "receipts", peer: A })) f.source.settleReceipt({ queue: "outbound", peer: B, frame });
   expect(f.source.retained("outbound", "before-adoption")).toMatchObject({ endpoint: original, state: "injected" });
   expect(f.source.retained("outbound", "after-adoption")).toMatchObject({ endpoint: adopted, state: "injected" });
-}, 5000);
+});
 it.each(["activation", "machine", "non-null", "missing-attestation", "wrong-attestation", "later-epoch"] as const)("keeps the authoritative outbound rebind requirement for %s", mode => {
   const previous = { ...original, ...(mode === "activation" ? { activationEpoch: "earlier" } : {}),
     ...(mode === "machine" ? { machineId: C } : {}), ...(mode === "non-null" ? { homeEpoch: 2 } : {}) };
@@ -133,7 +133,7 @@ it.each(["activation", "machine", "non-null", "missing-attestation", "wrong-atte
     message: { id: "must-stay-fenced", timestamp: 2, content: { text: "synthetic" } } })).toThrow("Intercom route requires authoritative rebind proof");
   expect(f.source.retained("outbound", "must-stay-fenced")).toBeNull();
   expect(f.source.retained("outbound", "before-adoption")).toMatchObject({ endpoint: previous, latestAttempt: 0 });
-}, 5000);
+});
 
 it("accepts only an exact first-home attestation bound to the advertised activation and epoch", () => {
   const presence = attestedPresence();
@@ -142,7 +142,7 @@ it("accepts only an exact first-home attestation bound to the advertised activat
     { ...presence.firstHome, toEpoch: 2 }, { ...presence.firstHome, extra: true }]) {
     expect(isRemoteSessionInfo({ ...presence, firstHome })).toBe(false);
   }
-}, 5000);
+});
 
 it("does not persist pair continuity when the new acceptance is refused by quota", () => {
   const f = fixture(); f.restartSource({ queueMessages: 1 });
@@ -151,4 +151,4 @@ it("does not persist pair continuity when the new acceptance is refused by quota
   const db = openDbReadOnly(join(f.root, "source.db"))!;
   try { expect(db.prepare("SELECT COUNT(*) AS count FROM intercom_resumptions").get()).toEqual({ count: 0 }); } finally { db.close(); }
   expect(f.source.retained("outbound", "refused-after-adoption")).toBeNull();
-}, 5000);
+});

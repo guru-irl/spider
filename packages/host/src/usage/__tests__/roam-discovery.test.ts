@@ -68,7 +68,7 @@ it("native discovery ignores foreign run files usage and reported sentinels", as
   expect([...found.runEvents!.runs.values()].map(item => item.runId).sort()).toEqual(["legacy-run", "local-run"]);
   expect(found.runEvents!.auxiliary.map(item => item.runId).sort()).toEqual(["legacy-run", "local-run"]);
   expect(found.errors).toEqual([]);
-}, 5000);
+});
 
 it("native discovery excludes foreign runs without session participation", async () => {
   useLegacyRun();
@@ -79,7 +79,7 @@ it("native discovery excludes foreign runs without session participation", async
   expect(found.sources.some(source => source.path === foreignFile)).toBe(false);
   expect([...found.runEvents!.runs.values()].map(item => item.runId).sort()).toEqual(["legacy-run", "local-run"]);
   expect(found.runEvents!.auxiliary.map(item => item.runId).sort()).toEqual(["legacy-run", "local-run"]);
-}, 5000);
+});
 
 it("does not repeat per-source participation lookups for empty stores", async () => {
   const file = join(roots.sessionsDir, "group", "session.jsonl");
@@ -106,7 +106,7 @@ it("does not repeat per-source participation lookups for empty stores", async ()
     registry.prepare("INSERT INTO projects VALUES (?,?,?,?,?)").run(secondProject, secondProject, null, other.db.raw.name, secondScratch);
     expect(await countLookups()).toBe(oneStore);
   } finally { other.close(); }
-}, 5000);
+});
 
 // The ordinary discovery-to-ingest path must carry participation without a new worker API.
 it("discovered participants bill only their local physical segment", async () => {
@@ -127,7 +127,7 @@ it("discovered participants bill only their local physical segment", async () =>
   const db = openDbReadOnly(roots.ledgerFile)!;
   try { expect(db.prepare("SELECT entry_id,execution_machine FROM calls ORDER BY entry_id").all()).toEqual([{ entry_id: "local", execution_machine: B }]); }
   finally { db.close(); }
-}, 5000);
+});
 
 it("participant discovery uses session identity when the recorded cwd is unregistered", async () => {
   addParticipant(A);
@@ -147,7 +147,7 @@ it("participant discovery uses session identity when the recorded cwd is unregis
   const db = openDbReadOnly(roots.ledgerFile)!;
   try { expect(db.prepare("SELECT entry_id FROM calls ORDER BY entry_id").all()).toEqual([{ entry_id: "local" }]); }
   finally { db.close(); }
-}, 5000);
+});
 
 it("a large session header still identifies a participating transcript", async () => {
   addParticipant(A);
@@ -167,7 +167,7 @@ it("a large session header still identifies a participating transcript", async (
   const db = openDbReadOnly(roots.ledgerFile)!;
   try { expect(db.prepare("SELECT entry_id FROM calls ORDER BY entry_id").all()).toEqual([{ entry_id: "local" }]); }
   finally { db.close(); }
-}, 5000);
+});
 
 // Imported membership can arrive before its session row and has no known origin.
 it("unmarked participants without a session row do not charge", async () => {
@@ -180,4 +180,4 @@ it("unmarked participants without a session row do not charge", async () => {
   await ingestOnce(ledger, found, Date.now(), new AbortController().signal);
   expect(ledger.health().calls).toBe(0);
   expect(ledger.getSourceErrors().map(error => error.code)).toContain("missing-roam-history");
-}, 5000);
+});

@@ -25,7 +25,7 @@ it.each(['missing', 'throws'])('an intercom event bus that is %s cannot prevent 
   await hooks.get('session_start')![0]({}, ctx);
   expect(notices).toEqual([expect.stringMatching(/intercom.*(?:unavailable|could not|couldn't)/i)]);
   for (const fn of hooks.get('session_shutdown') ?? []) await fn({ reason: 'quit' }, ctx);
-}, 5000);
+});
 
 it.each([true, false])('Herdr mount failure cannot take down spider (child=%s)', async child => {
   const f = await createClientFixture();

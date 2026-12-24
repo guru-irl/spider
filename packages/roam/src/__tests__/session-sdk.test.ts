@@ -59,7 +59,7 @@ it("older selected leaf survives physical later branch", async () => {
   const installedHistoryDigest = createHash("sha256").update(installed.slice(1, -2).join("\n") + "\n").digest("hex");
   const sourceHistoryDigest = createHash("sha256").update(f.history).digest("hex");
   expect(installedHistoryDigest).toBe(sourceHistoryDigest);
-}, 5000);
+});
 
 it("a later move retains the initial history machine", async () => {
   const f = fixture();
@@ -77,7 +77,7 @@ it("a later move retains the initial history machine", async () => {
   expect((latest.data as Segment).historyMachine).toBe(machineA);
   expect((latest.data as Segment).parentRef).toBeNull();
   expect(opened.getBranch().map(e => e.id)).toEqual(["root", "selected", first.leaf, second.leaf]);
-}, 5000);
+});
 
 it("older session formats upgrade on the source through Pi before inspection", async () => {
   const f = fixture();
@@ -87,4 +87,4 @@ it("older session formats upgrade on the source through Pi before inspection", a
   expect(opened.getSessionId()).toBe(sessionId);
   expect(JSON.parse(readFileSync(f.source, "utf8").split("\n")[0]).version).toBe(3);
   expect((await inspectSession(f.source, sessionId)).leaf).toBe("later");
-}, 5000);
+});

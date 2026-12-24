@@ -62,7 +62,7 @@ describe("roaming seeding", () => {
         .toEqual([{ row_key: "old-z" }, { row_key: "old-a" }, { row_key: "new" }]);
       expect(db.prepare("SELECT row_key FROM roam_changes WHERE entity = 'run_events' AND row_key = 'finished-event'").all()).toEqual([]);
     } finally { close(); }
-  }, 5000);
+  });
 
   it("recently cancelled run restored after activation keeps its order", async () => {
     const fixture = createReplica("worktree", MACHINE);
@@ -101,7 +101,7 @@ describe("roaming seeding", () => {
       await Promise.resolve();
       fixture.close();
     }
-  }, 5000);
+  });
 
   it("activation includes recent and undated cancellations but defers older ones", () => {
     const { db, storeKey, close } = createReplica("worktree", MACHINE);
@@ -124,7 +124,7 @@ describe("roaming seeding", () => {
         { row_key: "boundary-event" }, { row_key: "recent-event" }, { row_key: "undated-event" },
       ]);
     } finally { clock.mockRestore(); close(); }
-  }, 5000);
+  });
 
   it("busy session refuses activation without partial state", () => {
     const { db, storeKey, close } = createReplica("worktree", MACHINE);
@@ -145,7 +145,7 @@ describe("roaming seeding", () => {
       expect(seedSession(db, SESSION, 1, storeKey, 4 * 1024 * 1024).complete).toBe(true);
       expect(readSessionState(db, SESSION)).toMatchObject({ state: "active", epoch: 1 });
     } finally { close(); }
-  }, 5000);
+  });
 
   it("busy activation leaves other participants and capture intact", () => {
     const { db, storeKey, close } = createReplica("worktree", MACHINE);
@@ -164,7 +164,7 @@ describe("roaming seeding", () => {
       expect(db.prepare("SELECT json_extract(body_json, '$.name') AS name FROM roam_changes WHERE entity = 'sessions' ORDER BY seq DESC LIMIT 1").get())
         .toEqual({ name: "still captured" });
     } finally { close(); }
-  }, 5000);
+  });
 
   it("activation accepts exactly the hard body limit and rejects one byte more", () => {
     const { db, storeKey, close } = createReplica("worktree", MACHINE);
@@ -181,7 +181,7 @@ describe("roaming seeding", () => {
       expect(seedSession(db, SESSION, 1, storeKey, hard).complete).toBe(true);
       expect(db.prepare("SELECT sum(length(CAST(body_json AS BLOB))) AS bytes FROM roam_changes").get()).toEqual({ bytes: hard });
     } finally { close(); }
-  }, 5000);
+  });
 
   it("live update during bulk seed is not overwritten by the seed", () => {
     const { db, storeKey, close } = createReplica("worktree", MACHINE);
@@ -200,7 +200,7 @@ describe("roaming seeding", () => {
       expect(db.prepare("SELECT change_id FROM roam_versions WHERE entity = 'runs' AND row_key = 'finished'").get()).toEqual(liveVersion);
       expect(db.prepare("SELECT name FROM sessions WHERE id = ?").get(SESSION)).toEqual({ name: "after" });
     } finally { close(); }
-  }, 5000);
+  });
 
   it("bulk seeding resumes after the store is reopened", () => {
     const fixture = createReplica("worktree", MACHINE);
@@ -228,7 +228,7 @@ describe("roaming seeding", () => {
         else rmSync(fixture.root, { recursive: true, force: true });
       }
     }
-  }, 5000);
+  });
 
   it("reused rowid during bulk seed is captured exactly once", () => {
     const { db, storeKey, close } = createReplica("worktree", MACHINE);
@@ -255,7 +255,7 @@ describe("roaming seeding", () => {
       expect(db.prepare("SELECT row_key, deleted FROM roam_versions WHERE entity = 'run_events' AND row_key IN ('old-max', 'new-reused') ORDER BY row_key").all())
         .toEqual([{ row_key: "new-reused", deleted: 0 }, { row_key: "old-max", deleted: 1 }]);
     } finally { close(); }
-  }, 5000);
+  });
 
   it("seed completes only after a zero unversioned sweep", () => {
     const { db, storeKey, close } = createReplica("worktree", MACHINE);
@@ -272,7 +272,7 @@ describe("roaming seeding", () => {
         .toEqual([{ entity: "run_events", row_key: "history" }, { entity: "runs", row_key: "finished" }]);
       expect(db.prepare("SELECT count(*) AS n FROM roam_seed_progress WHERE session_id = ? AND complete = 0").get(SESSION)).toEqual({ n: 0 });
     } finally { close(); }
-  }, 5000);
+  });
 
   it("finished runs and events seed in source rowid order", () => {
     const { db, storeKey, close } = createReplica("worktree", MACHINE);
@@ -293,7 +293,7 @@ describe("roaming seeding", () => {
         { row_key: "z-event" }, { row_key: "a-event" },
       ]);
     } finally { close(); }
-  }, 5000);
+  });
 
   it("last bulk batch and completion roll back together", () => {
     const { db, storeKey, close } = createReplica("worktree", MACHINE);
@@ -314,7 +314,7 @@ describe("roaming seeding", () => {
       expect(seedSession(db, SESSION, 1, storeKey, 1024).complete).toBe(true);
       expect(db.prepare("SELECT row_key FROM roam_changes WHERE entity = 'runs'").all()).toEqual([{ row_key: "finished" }]);
     } finally { close(); }
-  }, 5000);
+  });
 
   it("oversized finished row stops seeding with its key", () => {
     const { db, storeKey, close } = createReplica("worktree", MACHINE);
@@ -330,7 +330,7 @@ describe("roaming seeding", () => {
       expect(readSessionState(db, SESSION)).toMatchObject({ state: "active" });
       expect(db.prepare("SELECT capture_enabled FROM roam_meta").get()).toEqual({ capture_enabled: 1 });
     } finally { close(); }
-  }, 5000);
+  });
 
   it("seeding batches stay within the bound", () => {
     const { db, storeKey, close } = createReplica("worktree", MACHINE);
@@ -357,7 +357,7 @@ describe("roaming seeding", () => {
       expect(largerSingleton).toBe(true);
       expect(db.prepare("SELECT count(*) AS n FROM roam_versions WHERE entity = 'runs'").get()).toEqual({ n: 6 });
     } finally { close(); }
-  }, 5000);
+  });
 
   it("finished run markers appended during seeding are found by existence readers", () => {
     const source = createReplica("worktree", MACHINE);
@@ -403,7 +403,7 @@ describe("roaming seeding", () => {
       expect(reportRunUsage(target.db, run, sink)).toBe(true);
       expect(reports).toBe(1);
     } finally { releaseShared(runId); target.close(); source.close(); }
-  }, 5000);
+  });
 
   it("first seed chunk installs store key and capture", () => {
     const { db, storeKey, close } = createReplica("worktree", MACHINE);
@@ -418,7 +418,7 @@ describe("roaming seeding", () => {
       ]);
       expect(result.through).toBe(1);
     } finally { close(); }
-  }, 5000);
+  });
 
   it("seed resumes while normal capture continues", () => {
     const { db, storeKey, close } = createReplica("worktree", MACHINE);
@@ -445,7 +445,7 @@ describe("roaming seeding", () => {
       ]);
       expect(seedSession(db, SESSION, 1, storeKey, 1)).toEqual(result);
     } finally { close(); }
-  }, 5000);
+  });
 
   it("seeded and live changes advance the durable clock when time goes backwards", () => {
     const { db, storeKey, close } = createReplica("worktree", MACHINE);
@@ -458,7 +458,7 @@ describe("roaming seeding", () => {
         { hlc_ms: 9007199254740990, hlc_count: 8 }, { hlc_ms: 9007199254740990, hlc_count: 9 },
       ]);
     } finally { close(); }
-  }, 5000);
+  });
 
   it("sequence overflow rolls back activation", () => {
     const { db, storeKey, close } = createReplica("worktree", MACHINE);
@@ -474,7 +474,7 @@ describe("roaming seeding", () => {
       expect(db.prepare("SELECT row_key FROM roam_changes").all()).toEqual([{ row_key: "earlier" }]);
       expect(db.prepare("SELECT count(*) AS n FROM roam_versions").get()).toEqual({ n: 0 });
     } finally { close(); }
-  }, 5000);
+  });
 
   it("invalid worktree store keys never enable capture", () => {
     const { db, close } = createReplica("worktree", MACHINE);
@@ -488,7 +488,7 @@ describe("roaming seeding", () => {
       expect(readSessionState(db, SESSION)).toBeNull();
       expect(db.prepare("SELECT count(*) AS n FROM roam_changes").get()).toEqual({ n: 0 });
     } finally { close(); }
-  }, 5000);
+  });
 
   it.each(["frozen", "retired"] as const)("seed refuses %s membership without reactivating it", state => {
     const { db, storeKey, close } = createReplica("worktree", MACHINE);
@@ -501,7 +501,7 @@ describe("roaming seeding", () => {
       expect(readSessionState(db, SESSION)).toMatchObject({ epoch: 2, state, freezeSeq: 42 });
       expect(db.prepare("SELECT count(*) AS n FROM roam_changes").get()).toEqual({ n: 0 });
     } finally { close(); }
-  }, 5000);
+  });
 
   it("seed refuses a stale membership epoch", () => {
     const { db, storeKey, close } = createReplica("worktree", MACHINE);
@@ -511,7 +511,7 @@ describe("roaming seeding", () => {
       expect(readSessionState(db, SESSION)).toMatchObject({ epoch: 2, state: "active" });
       expect(db.prepare("SELECT capture_enabled FROM roam_meta").get()).toEqual({ capture_enabled: 0 });
     } finally { close(); }
-  }, 5000);
+  });
 
   it("abort retains membership", () => {
     const { db, storeKey, close } = createReplica("worktree", MACHINE);
@@ -523,7 +523,7 @@ describe("roaming seeding", () => {
       db.prepare("INSERT INTO run_events(session_id,ts,type) VALUES (?,1,'after abort')").run(SESSION);
       expect(db.prepare("SELECT count(*) AS n FROM roam_changes WHERE entity = 'run_events'").get()).toEqual({ n: 1 });
     } finally { close(); }
-  }, 5000);
+  });
 
   it("seed preserves run-event order while a new event is captured", () => {
     const { db, storeKey, close } = createReplica("worktree", MACHINE);
@@ -540,7 +540,7 @@ describe("roaming seeding", () => {
       const events = db.prepare("SELECT json_extract(body_json, '$.summary') AS summary FROM roam_changes WHERE entity = 'run_events' ORDER BY seq").all();
       expect(events).toEqual([{ summary: "old first" }, { summary: "old second" }, { summary: "new third" }]);
     } finally { close(); }
-  }, 5000);
+  });
 
   it("bulk skips already versioned rows without duplicate changes", () => {
     const { db, storeKey, close } = createReplica("worktree", MACHINE);
@@ -555,7 +555,7 @@ describe("roaming seeding", () => {
         { row_key: "r1" }, { row_key: "r2" }, { row_key: "r3" }, { row_key: "r4" },
       ]);
     } finally { close(); }
-  }, 5000);
+  });
 
   it.each(["global", "repo", "worktree"] as const)("capture enable refuses an active import (%s)", scope => {
     const { db, storeKey, close } = createReplica(scope, MACHINE);
@@ -566,7 +566,7 @@ describe("roaming seeding", () => {
       expect(db.prepare("SELECT count(*) AS n FROM roam_changes").get()).toEqual({ n: 0 });
       if (scope === "worktree") expect(readSessionState(db, SESSION)).toBeNull();
     } finally { close(); }
-  }, 5000);
+  });
 
   it.each(["global", "repo", "worktree"] as const)("trigger drift prevents enable and persists its diagnosis (%s)", scope => {
     const { db, storeKey, close } = createReplica(scope, MACHINE);
@@ -577,7 +577,7 @@ describe("roaming seeding", () => {
       expect(db.prepare("SELECT capture_enabled, problem FROM roam_meta").get()).toEqual({ capture_enabled: 0, problem: expect.stringContaining("roam_meta_clock_bu") });
       expect(db.prepare("SELECT count(*) AS n FROM roam_changes").get()).toEqual({ n: 0 });
     } finally { close(); }
-  }, 5000);
+  });
 
   it("diagnoses trigger drift before a missing store proof", () => {
     const { db, storeKey, close } = createReplica("worktree", MACHINE);
@@ -604,7 +604,7 @@ describe("roaming seeding", () => {
       expect(db.prepare("SELECT row_key FROM roam_changes").all()).toEqual([{ row_key: "earlier" }]);
       expect(db.prepare("SELECT count(*) AS n FROM roam_versions").get()).toEqual({ n: 0 });
     } finally { close(); }
-  }, 5000);
+  });
 
   it.each(["global", "repo"] as const)("memory enable seeds atomically once (%s)", scope => {
     const { db, storeKey, close } = createReplica(scope, MACHINE);
@@ -625,5 +625,5 @@ describe("roaming seeding", () => {
       db.prepare(`UPDATE ${table} SET content = 'new' WHERE uuid = 'm1'`).run();
       expect(db.prepare("SELECT count(*) AS n FROM roam_changes").get()).toEqual({ n: 3 });
     } finally { close(); }
-  }, 5000);
+  });
 });

@@ -57,7 +57,7 @@ it("targeted release removes its artifact beyond the sweep page without deleting
     expect(pool.inspect("keep-0").current).not.toBeNull();
     expect(pool.inspect("keep-259").current).not.toBeNull();
   } finally { pool.close(); }
-}, 5000);
+});
 it("an acknowledged agent export releases files and quota exactly once", async () => {
   const f = network(); fixtures.push(f); f.seed(); const remote = f.remotes.get(BOX)!;
   const result = await handleAgentOperation({ id: "export-a", machineId: BOX, expectedEpoch: null, kind: "export",
@@ -72,4 +72,4 @@ it("an acknowledged agent export releases files and quota exactly once", async (
   staging = openOutgoingStaging(remote.ports.root, f.config.limits, false);
   expect(staging.inspect("export-a").current).toBeNull(); staging.close();
   expect((await handleAgentOperation(op, remote.ports)).code).toBe(0);
-}, 5000);
+});

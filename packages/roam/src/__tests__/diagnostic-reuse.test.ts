@@ -48,7 +48,7 @@ it("reuses verified discovery facts without retaining a private copy", () => {
   expect(f.read(file)).toEqual(["stored"]);
   expect(f.open).toHaveBeenCalledTimes(1);
   expect(readdirSync(f.tmp)).toEqual([]);
-}, 5000);
+});
 
 it("does not reuse a snapshot when only the WAL changes", () => {
   const f = fixture(), file = join(f.root, "frozen.db"), writer = openDb(join(f.root, "writer.db"));
@@ -70,7 +70,7 @@ it("does not reuse a snapshot when only the WAL changes", () => {
     expect(f.read(file)).toEqual(["unpublished", "visible"]);
   } finally { writer.close(); }
   expect(readdirSync(f.tmp)).toEqual([]);
-}, 5000);
+});
 
 it("does not reuse facts or an open copy after an unstamped SHM header change", () => {
   const f = fixture(), file = join(f.root, "frozen.db"), writer = openDb(join(f.root, "writer.db"));
@@ -96,7 +96,7 @@ it("does not reuse facts or an open copy after an unstamped SHM header change", 
     } finally { copy.close(); }
   } finally { writer.close(); }
   expect(readdirSync(f.tmp)).toEqual([]);
-}, 5000);
+});
 
 it.each([
   { name: "recent coarse", fraction: 0n, ageMs: 100, opens: 2 },
@@ -114,7 +114,7 @@ it.each([
   expect(f.read(file)).toEqual(["stored"]);
   expect(f.open).toHaveBeenCalledTimes(opens);
   expect(readdirSync(f.tmp)).toEqual([]);
-}, 5000);
+});
 
 it("does not cache facts inside the source timestamp window", () => {
   const f = fixture(), file = join(f.root, "store.db"), writer = openDb(file);
@@ -129,7 +129,7 @@ it("does not cache facts inside the source timestamp window", () => {
     expect(files.map(path => readFileSync(path))).toEqual(before);
   } finally { writer.close(); }
   expect(readdirSync(f.tmp)).toEqual([]);
-}, 5000);
+});
 
 it("can borrow an open verified copy only while its source is unchanged", () => {
   const f = fixture(), file = join(f.root, "store.db"), writer = openDb(file);
@@ -149,4 +149,4 @@ it("can borrow an open verified copy only while its source is unchanged", () => 
     } finally { db.close(); }
   } finally { writer.close(); }
   expect(readdirSync(f.tmp)).toEqual([]);
-}, 5000);
+});

@@ -95,4 +95,4 @@ test.each(['missing-removal', 'stalled-layout', 'stalled-command'] as const)('%s
       try { await panes.dispose(); } finally { await f.hc.dispose(); await f.close(); }
     }
   }
-}, 5000);
+});

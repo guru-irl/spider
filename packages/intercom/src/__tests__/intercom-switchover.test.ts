@@ -35,7 +35,7 @@ it('settings switch and release activation recover atomically', async () => {
   expect(JSON.parse(readFileSync(f.project, 'utf8'))).toEqual({ packages: ['npm:pi-intercom'] });
   const retry = await applyIntercomSwitchover(f.input, ports);
   expect(retry).toEqual(result);
-}, 5000);
+});
 it('a prepared journal survives failed rollback and recovers on retry', async () => {
   const f = fixture(), original = readFileSync(f.settings, 'utf8');
   f.input.settingsFiles.push(f.project);
@@ -51,14 +51,14 @@ it('a prepared journal survives failed rollback and recovers on retry', async ()
   await applyIntercomSwitchover(f.input, f.ports);
   expect(readFileSync(f.settings + '.intercom-fixture-switch.bak', 'utf8')).toBe(original);
   expect(JSON.parse(readFileSync(f.project, 'utf8'))).toEqual({ packages: [] });
-}, 5000);
+});
 it('an incomplete backup is never trusted', async () => {
   const f = fixture(), original = readFileSync(f.settings, 'utf8');
   writeFileSync(f.settings + '.intercom-fixture-switch.bak', 'partial backup');
   await expect(applyIntercomSwitchover(f.input, f.ports)).rejects.toThrow('Backup does not match original settings');
   expect(readFileSync(f.settings, 'utf8')).toBe(original);
   expect(await f.ports.activeRelease()).toBe('previous-release');
-}, 5000);
+});
 it('refuses a backup changed after a rolled-back attempt', async () => {
   const f = fixture(), original = readFileSync(f.settings, 'utf8');
   const ports = { ...f.ports, async activate() { throw new Error('fixture activation failed'); } };
@@ -66,7 +66,7 @@ it('refuses a backup changed after a rolled-back attempt', async () => {
   writeFileSync(f.settings + '.intercom-fixture-switch.bak', 'changed backup');
   await expect(applyIntercomSwitchover(f.input, f.ports)).rejects.toThrow('Backup does not match original settings');
   expect(readFileSync(f.settings, 'utf8')).toBe(original);
-}, 5000);
+});
 it('relative legacy resources are removed in their selected settings scope', async () => {
   const f = fixture();
   writeFileSync(f.settings, JSON.stringify({ packages: ['./npm/node_modules/pi-intercom'],
@@ -75,7 +75,7 @@ it('relative legacy resources are removed in their selected settings scope', asy
   await applyIntercomSwitchover(f.input, f.ports);
   expect(JSON.parse(readFileSync(f.settings, 'utf8'))).toEqual({ packages: [], extensions: [f.old + '/../other/index.ts'], skills: ['./other-skills'] });
   expect(JSON.parse(readFileSync(f.project, 'utf8'))).toEqual({ packages: ['npm:pi-intercom'] });
-}, 5000);
+});
 it('removes git and SSH declarations for the legacy package but keeps lookalikes', () => {
   const legacy = ['git:github.com/nicobailon/pi-intercom@v0.13.0', 'git:https://github.com/nicobailon/pi-intercom.git',
     'https://github.com/nicobailon/pi-intercom.git#v0.13.0', 'git@github.com:nicobailon/pi-intercom.git',
@@ -107,7 +107,7 @@ it('refuses a concurrent settings edit and retries from the new contents', async
   expect(await f.ports.activeRelease()).toBe('previous-release');
   await applyIntercomSwitchover(f.input, f.ports);
   expect(JSON.parse(readFileSync(f.settings, 'utf8'))).toMatchObject({ theme: 'concurrent-theme', retained: true, packages: ['npm:other'] });
-}, 5000);
+});
 
 it('refuses to roll back settings changed after the switchover write', async () => {
   const f = fixture();
@@ -122,7 +122,7 @@ it('refuses to roll back settings changed after the switchover write', async () 
   expect(JSON.parse(readFileSync(f.settings, 'utf8'))).toMatchObject({ theme: 'edited-after-write', packages: ['npm:other'] });
   expect(await f.ports.activeRelease()).toBe('previous-release');
   expect(JSON.parse(readFileSync(f.input.journalFile, 'utf8')).state).toBe('prepared');
-}, 5000);
+});
 
 it('does not write settings while the pi lock is held', async () => {
   const f = fixture(), before = readFileSync(f.settings, 'utf8');
@@ -133,13 +133,13 @@ it('does not write settings while the pi lock is held', async () => {
   expect(readFileSync(f.settings, 'utf8')).toBe(before);
   await applyIntercomSwitchover(f.input, f.ports);
   expect(JSON.parse(readFileSync(f.settings, 'utf8')).packages).toEqual(['npm:other']);
-}, 5000);
+});
 
 it('retains the old package files and settings backup', async () => {
   const f = fixture(); await applyIntercomSwitchover(f.input, f.ports);
   expect(readFileSync(join(f.old, 'index.ts'), 'utf8')).toBe('legacy reconnect fixture');
   expect(existsSync(f.settings + '.intercom-fixture-switch.bak')).toBe(true);
-}, 5000);
+});
 it('a crash between settings writes is rolled back before retry', async () => {
   const f = fixture(), first = readFileSync(f.settings, 'utf8'), second = readFileSync(f.project, 'utf8');
   f.input.settingsFiles.push(f.project);
@@ -150,4 +150,4 @@ it('a crash between settings writes is rolled back before retry', async () => {
   expect(readFileSync(f.project, 'utf8')).toBe(second);
   await applyIntercomSwitchover(f.input, f.ports);
   expect(JSON.parse(readFileSync(f.project, 'utf8'))).toEqual({ packages: [] });
-}, 5000);
+});

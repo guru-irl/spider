@@ -40,7 +40,7 @@ describe("machine identity publication", () => {
     const isolated = await import("../roam/machine");
     expect(() => isolated.loadMachineIdentity(root, { platform: "win32" })).toThrow("simulated crash after create");
     expect(existsSync(file)).toBe(false);
-  }, 5000);
+  });
 
   it("recovers after a Windows writer is killed immediately after creating its temp file", async () => {
     const root = fixtureRoot(), roam = join(root, "roam"), file = join(roam, "machine.json");
@@ -78,7 +78,7 @@ describe("machine identity publication", () => {
     const id = loadMachineIdentity(root, { platform: "win32" });
     expect(readMachineIdentity(root, { platform: "win32" })).toBe(id);
     expect(readdirSync(roam)).toEqual(["machine.json"]);
-  }, 5000);
+  });
 
   it("does not expose a Windows identity before a failed flush", async () => {
     const root = fixtureRoot(), file = join(root, "roam", "machine.json");
@@ -107,7 +107,7 @@ describe("machine identity publication", () => {
     vi.doUnmock("node:fs"); vi.resetModules();
     const id = loadMachineIdentity(root, { platform: "win32" });
     expect(readMachineIdentity(root, { platform: "win32" })).toBe(id);
-  }, 5000);
+  });
 
   it("preserves a concurrent winner when another Windows writer fails to flush", async () => {
     const root = fixtureRoot(), file = join(root, "roam", "machine.json");
@@ -134,7 +134,7 @@ describe("machine identity publication", () => {
     expect(existsSync(file)).toBe(true);
     expect(readMachineIdentity(root, { platform: "win32" })).toBe(winner);
     expect(loadMachineIdentity(root, { platform: "win32" })).toBe(winner);
-  }, 5000);
+  });
 
   it("uses the winner when publication loses the hard-link race", async () => {
     const root = fixtureRoot(), file = join(root, "roam", "machine.json");
@@ -149,7 +149,7 @@ describe("machine identity publication", () => {
     expect(isolated.loadMachineIdentity(root, { platform: "win32" })).toBe(winner);
     expect(readMachineIdentity(root, { platform: "win32" })).toBe(winner);
     expect(readdirSync(join(root, "roam"))).toEqual(["machine.json"]);
-  }, 5000);
+  });
 
   it("cleans the temp file and propagates a hard-link failure other than EEXIST", async () => {
     const root = fixtureRoot(), roam = join(root, "roam"), file = join(roam, "machine.json");
@@ -165,7 +165,7 @@ describe("machine identity publication", () => {
     vi.doUnmock("node:fs"); vi.resetModules();
     const id = loadMachineIdentity(root, { platform: "win32" });
     expect(readMachineIdentity(root, { platform: "win32" })).toBe(id);
-  }, 5000);
+  });
 
   it("propagates a missing-temp link error if no winner exists", async () => {
     const root = fixtureRoot(), roam = join(root, "roam"), file = join(roam, "machine.json");
@@ -178,7 +178,7 @@ describe("machine identity publication", () => {
     expect(() => isolated.loadMachineIdentity(root, { platform: "win32" })).toThrow("link missing");
     expect(existsSync(file)).toBe(false);
     expect(readdirSync(roam)).toEqual([]);
-  }, 5000);
+  });
 
   it("does not remove an old temp until a final identity is available", async () => {
     const root = fixtureRoot(), roam = join(root, "roam");
@@ -198,7 +198,7 @@ describe("machine identity publication", () => {
     expect(visibleBeforePublication).toBe(true);
     expect(readMachineIdentity(root, { platform: "win32" })).toBe(id);
     expect(existsSync(slow)).toBe(false);
-  }, 5000);
+  });
 
   it("uses the winner if cleanup removes a slow writer's temp before it links", async () => {
     const root = fixtureRoot(), file = join(root, "roam", "machine.json");
@@ -215,7 +215,7 @@ describe("machine identity publication", () => {
     expect(isolated.loadMachineIdentity(root, { platform: "win32" })).toBe(winner);
     expect(readMachineIdentity(root, { platform: "win32" })).toBe(winner);
     expect(readdirSync(join(root, "roam"))).toEqual(["machine.json"]);
-  }, 5000);
+  });
 
   it("removes stale own temp files but leaves recent and unrelated files alone", () => {
     const root = fixtureRoot(), roam = join(root, "roam");
@@ -242,7 +242,7 @@ describe("machine identity publication", () => {
     writeFileSync(stale, "unfinished"); utimesSync(stale, old, old);
     expect(loadMachineIdentity(root, { platform: "win32" })).toBe(id);
     expect(existsSync(stale)).toBe(false);
-  }, 5000);
+  });
 
   it.each(["linux", "win32"] as const)("returns the published %s identity even when temp cleanup is denied", async platform => {
     const root = fixtureRoot();
@@ -256,7 +256,7 @@ describe("machine identity publication", () => {
     const id = isolated.loadMachineIdentity(root, { platform });
     expect(readMachineIdentity(root, { platform })).toBe(id);
     expect(loadMachineIdentity(root, { platform })).toBe(id);
-  }, 5000);
+  });
 
   it("preserves a flush error when temp cleanup is also denied", async () => {
     const root = fixtureRoot(), file = join(root, "roam", "machine.json");
@@ -276,7 +276,7 @@ describe("machine identity publication", () => {
     expect(() => isolated.loadMachineIdentity(root, { platform: "win32" })).toThrow("flush failed");
     expect(existsSync(file)).toBe(false);
     expect(readdirSync(join(root, "roam"))).toHaveLength(1);
-  }, 5000);
+  });
 
   it("reports the path and repair for malformed files and symbolic links", () => {
     const root = fixtureRoot(), roam = join(root, "roam"), file = join(roam, "machine.json");
@@ -295,7 +295,7 @@ describe("machine identity publication", () => {
     expect(linkedDirectory).toContain(roam);
     expect(linkedDirectory).toMatch(/symlink|link/i);
     expect(linkedDirectory).toMatch(/remove|fix/i);
-  }, 5000);
+  });
 
   it("reports the path and repair for a foreign-owned identity root", () => {
     const root = fixtureRoot(), file = join(root, "roam", "machine.json");
@@ -305,7 +305,7 @@ describe("machine identity publication", () => {
     expect(message).toMatch(/foreign-owned/i);
     expect(message).toMatch(/fix.*ownership/i);
     expect(existsSync(file)).toBe(true);
-  }, 5000);
+  });
 
   it.each(["load", "read"] as const)("reports path and repair when the identity root cannot be traversed before %s", action => {
     const root = fixtureRoot(), notDirectory = join(root, "file");
@@ -317,7 +317,7 @@ describe("machine identity publication", () => {
     expect(message).toMatch(/link|regular/i);
     expect(message).toMatch(/remove|fix/i);
     expect(readFileSync(notDirectory, "utf8")).toBe("contents");
-  }, 5000);
+  });
 
   it.each(["load", "read"] as const)("reports path and repair for a looping identity root before %s", action => {
     const root = fixtureRoot(), loop = join(root, "loop");
@@ -328,7 +328,7 @@ describe("machine identity publication", () => {
     expect(message).toMatch(/link|regular/i);
     expect(message).toMatch(/remove|fix/i);
     expect(lstatSync(loop).isSymbolicLink()).toBe(true);
-  }, 5000);
+  });
 
   it.each(["ELOOP", "ENOTDIR"] as const)("turns Windows directory %s failures into path-specific repair advice", async code => {
     const root = fixtureRoot(), roam = join(root, "roam");
@@ -344,7 +344,7 @@ describe("machine identity publication", () => {
     expect(message).toContain(roam);
     expect(message).toMatch(/link|regular/i);
     expect(message).toMatch(/remove|fix/i);
-  }, 5000);
+  });
 
   it.each(["ELOOP", "ENOTDIR"] as const)("reports the path and repair for %s while creating a temp identity", async code => {
     const root = fixtureRoot(), roam = join(root, "roam");
@@ -360,7 +360,7 @@ describe("machine identity publication", () => {
     expect(message).toContain(".tmp");
     expect(message).toMatch(/remove|fix/i);
     expect(existsSync(join(roam, "machine.json"))).toBe(false);
-  }, 5000);
+  });
 
   it.each(["ELOOP", "ENOTDIR"] as const)("reports the path and repair for %s while linking an identity", async code => {
     const root = fixtureRoot(), roam = join(root, "roam"), file = join(roam, "machine.json");
@@ -373,7 +373,7 @@ describe("machine identity publication", () => {
     expect(message).toMatch(/remove|fix/i);
     expect(existsSync(file)).toBe(false);
     expect(readdirSync(roam)).toEqual([]);
-  }, 5000);
+  });
 
   it.each(["ELOOP", "ENOTDIR"] as const)("turns %s no-follow failures into path-specific repair advice", async code => {
     const root = fixtureRoot(), file = join(root, "roam", "machine.json");
@@ -390,5 +390,5 @@ describe("machine identity publication", () => {
     expect(message).toMatch(/link|regular/i);
     expect(message).toMatch(/remove|fix/i);
     expect(readFileSync(file, "utf8")).toBe("contents");
-  }, 5000);
+  });
 });

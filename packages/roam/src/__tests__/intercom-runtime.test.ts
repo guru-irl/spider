@@ -92,7 +92,7 @@ it("one bridge outlives all clients and stops once with the locked hub", async (
   expect(f.order).toEqual(["prepare", "bridge-start", "sync-start", "sync-stop", "drain", "bridge-stop", "close"]);
   expect(readFileSync(f.unit, "utf8")).toBe("unchanged core unit");
   expect(readFileSync(f.terminals, "utf8")).toBe("unrelated terminal");
-}, 5000);
+});
 
 it("hub status reports only intercom readiness and link metadata", async () => {
   const f = fixture(), service = await runHub({ ...f.ports, intercom: { ...f.bridge,
@@ -101,14 +101,14 @@ it("hub status reports only intercom readiness and link metadata", async () => {
   const status = await requestHubControl(f.ports.socketPath, { op: "status" });
   expect(status.value).toMatchObject({ intercom: { state: "pending", reason: "unsupported-broker", links: [{ peer: BOX, status: "down", since: 10, reason: "link-down" }] } });
   expect(JSON.stringify(status.value)).not.toMatch(/message|content|queue\.db|token/i);
-}, 5000);
+});
 
 it("a competing hub cannot start another bridge writer", async () => {
   const f = fixture(), first = await runHub(f.ports); resources.push(first);
   await expect(runHub(f.ports).then(service => { resources.push(service); return service; })).rejects.toThrow(/lock/i);
   expect(f.order.filter(event => event === "bridge-start")).toEqual(["bridge-start"]);
   await first.stop();
-}, 5000);
+});
 
 it("the supervisor owns exactly one bridge and drains it before releasing its lock", async () => {
   const root = mkdtempSync(join(resolve(".spider/scratch"), "ics-")); roots.push(root);
@@ -123,7 +123,7 @@ it("the supervisor owns exactly one bridge and drains it before releasing its lo
   expect(order).toEqual(["bridge-start", "supervisor-start"]);
   await Promise.all([first.stop(), first.stop()]);
   expect(order).toEqual(["bridge-start", "supervisor-start", "supervisor-stop", "bridge-stop"]);
-}, 5000);
+});
 
 it("settles local queued expiry without either session in the roster", async () => {
   const f = machineFixture(); let now = 1000;
@@ -136,7 +136,7 @@ it("settles local queued expiry without either session in the roster", async () 
   now += 24 * 60 * 60 * 1000;
   for (const timer of timers.filter(timer => !timer.cancelled && timer.at <= now)) { timer.cancelled = true; timer.fn(); }
   expect(f.broker.receipts).toMatchObject([{ to: from, receipt: { messageId: "local-expiry", status: "expired" } }]);
-}, 5000);
+});
 
 it("does not replay a locally observed receipt after the bridge restarts", async () => {
   const f = machineFixture(), from = { sessionId: "sender", scopeId: "scope" }, to = { sessionId: "recipient", scopeId: "scope" };
@@ -152,7 +152,7 @@ it("does not replay a locally observed receipt after the bridge restarts", async
   expect(f.broker.receipts).toHaveLength(1);
   f.broker.bridge!.receipt(to, evidence);
   expect(f.broker.receipts).toHaveLength(1);
-}, 5000);
+});
 
 it("redelivers a reconciled local message when a new recipient generation is already ready", async () => {
   const f = machineFixture(), from = { sessionId: "sender", scopeId: "scope" }, to = { sessionId: "recipient", scopeId: "scope" };
@@ -165,7 +165,7 @@ it("redelivers a reconciled local message when a new recipient generation is alr
     evidence: { kind: "absence", sessionId: to.sessionId, activationEpoch: "recipient-generation", excludedGeneration: "recipient-generation", complete: true } });
   for (let i = 0; i < 10; i++) await Promise.resolve();
   expect(f.broker.deliveries).toMatchObject([{ message: { id: "local-rebind" } }, { message: { id: "local-rebind" }, to: { activationEpoch: "new-generation" } }]);
-}, 5000);
+});
 
 it("does not deliver to a session until its process generation is durably recorded", async () => {
   const f = machineFixture(), from = { sessionId: "sender", scopeId: "scope" }, to = { sessionId: "recipient", scopeId: "scope" };
@@ -176,7 +176,7 @@ it("does not deliver to a session until its process generation is durably record
   recordIntercomGeneration(f.global.db, { sessionId: to.sessionId, generation: "recipient-generation", pid: process.pid });
   f.broker.emit("presence", [localPresence(to, "recipient-generation")]);
   expect(f.broker.deliveries).toMatchObject([{ message: { id: "record-first" } }]);
-}, 5000);
+});
 
 it("a restarted bridge delivers pre-adoption mail using durable adoption and preserves its receipt owner", async () => {
   const { recordFirstHomeAdoption } = await import("../intercom-first-home");
@@ -204,7 +204,7 @@ it("a restarted bridge delivers pre-adoption mail using durable adoption and pre
     expect(rows).toHaveLength(2);
     for (const row of rows) { expect(JSON.parse(row.endpoint_json)).toEqual(old); expect(row.state).toBe("injected"); expect(row.payload_json).toBeNull(); }
   } finally { db.close(); }
-}, 5000);
+});
 
 it("rebuilds first-home presence attestations from durable adoption after a bridge restart", async () => {
   const { recordFirstHomeAdoption } = await import("../intercom-first-home");
@@ -225,7 +225,7 @@ it("rebuilds first-home presence attestations from durable adoption after a brid
   const after = await f.broker.helper!(withHopRequest(helperRequest(BOX, HUB, "edge-1", 2)), new AbortController().signal) as { exchange: { presence: RemoteSessionInfo[] } };
   expect(after.exchange.presence).toMatchObject([{ address, activationEpoch: activation, homeEpoch: 1,
     firstHome: { activation, fromEpoch: null, toEpoch: 1 } }]);
-}, 5000);
+});
 
 it.each([
   { role: "hub" as const, local: OTHER, hub: OTHER, remote: BOX, opens: true },
@@ -240,7 +240,7 @@ it.each([
     async resolve(peer) { attempted.push(peer.machineId); throw new Error("synthetic transport outage"); } } });
   await service.start();
   expect(attempted).toEqual(opens ? [remote] : []);
-}, 5000);
+});
 
 it("a bridge startup failure drains and releases the hub lock", async () => {
   const f = fixture();
@@ -249,7 +249,7 @@ it("a bridge startup failure drains and releases the hub lock", async () => {
   expect(f.order).toEqual(["prepare", "bridge-start", "sync-stop", "drain", "bridge-stop", "close"]);
   const replacement = await runHub(f.ports); resources.push(replacement);
   expect(f.order.filter(event => event === "bridge-start")).toHaveLength(2);
-}, 5000);
+});
 
 class FakeBroker extends EventEmitter {
   registrations: Array<{ agentDir: string; machineId: string }> = [];
@@ -321,7 +321,7 @@ it("a live local presence can close its move intake without leaking roster field
   owns = false;
   await expect(service.move.intake.close(address, "move-a", 2, "closure-generation")).rejects.toMatchObject({
     blockers: [{ kind: "intercom-owner-unknown", id: address.sessionId }] });
-}, 5000);
+});
 
 it.each([null, 1])("delivers for a never-moved local session at initial epoch %s without a home row", async homeEpoch => {
   const f = machineFixture(), from = { sessionId: "never-moved-sender", scopeId: "scope" }, to = { sessionId: "never-moved-recipient", scopeId: "scope" };
@@ -331,7 +331,7 @@ it.each([null, 1])("delivers for a never-moved local session at initial epoch %s
   expect(await f.broker.bridge!.dispatch({ from, to: { ...destination(to), homeEpoch },
     message: { id: "never-moved-mail", timestamp: 1000, content: { text: "synthetic" } } })).toMatchObject({ delivery: "queued" });
   await vi.waitFor(() => expect(f.broker.deliveries).toMatchObject([{ to: { address: to, machineId: HUB, homeEpoch }, message: { id: "never-moved-mail" } }]));
-}, 5000);
+});
 
 it("selects the committed remote home without waking the stale local recipient", async () => {
   const f = machineFixture(), address = { sessionId: "moving-recipient", scopeId: "scope" }, from = { sessionId: "sender", scopeId: "scope" };
@@ -360,7 +360,7 @@ it("selects the committed remote home without waking the stale local recipient",
   f.broker.emit("presence", [localPresence(from, "sender-generation")]);
   expect(f.broker.published.at(-1)).toEqual([expect.objectContaining({ machineId: BOX, homeEpoch: 2 })]);
   expect(f.broker.deliveries).toEqual([]);
-}, 5000);
+});
 
 it.each(["unknown", "conflict"])("does not activate a local endpoint with %s committed ownership", async kind => {
   const f = machineFixture(), address = { sessionId: "unproved-recipient", scopeId: null };
@@ -369,7 +369,7 @@ it.each(["unknown", "conflict"])("does not activate a local endpoint with %s com
   f.broker.emit("presence", [{ ...localPresence(address, "source-generation"), homeEpoch: 2 }]);
   await expect(service.move.endpoint(address)).rejects.toThrow("intercom-endpoint-unproved");
   expect(f.broker.deliveries).toEqual([]);
-}, 5000);
+});
 
 it("a ready roaming bridge exposes strict move blocker snapshots", async () => {
   const f = machineFixture(), service = await makeMachine(f.options);
@@ -378,7 +378,7 @@ it("a ready roaming bridge exposes strict move blocker snapshots", async () => {
   expect(await service.move.bridge({ sessionId: "clean-session", scopeId: null })).toEqual({ asks: [], pendingDispatch: [], unknownOutcomes: [], unobservedReceipts: [] });
   await service.stop();
   await expect(service.move.bridge({ sessionId: "clean-session", scopeId: null })).rejects.toThrow("intercom-move-unavailable");
-}, 5000);
+});
 
 it("the service retries revocations periodically without overlapping sweeps and joins recovery on stop", async () => {
   const f = machineFixture(), timers: Array<{ ms: number; fn(): void; cancelled: boolean }> = [];
@@ -396,7 +396,7 @@ it("the service retries revocations periodically without overlapping sweeps and 
   let closed = false; const stop = service.stop().then(() => { closed = true; }); await Promise.resolve(); expect(closed).toBe(false);
   release!(); await stop; expect(closed).toBe(true); expect(timer.cancelled).toBe(true);
   timer.fn(); await Promise.resolve(); expect(calls).toBe(2);
-}, 5000);
+});
 
 it("runtime uses the configured agent directory and private queue", async () => {
   const f = machineFixture(), service = await makeMachine(f.options);
@@ -412,7 +412,7 @@ it("runtime uses the configured agent directory and private queue", async () => 
   expect(service.readiness()).toEqual({ state: "ready", reason: null });
   await service.stop(); await service.stop();
   expect(f.broker.closed).toBe(1);
-}, 5000);
+});
 
 it.each([
   { side: "connect" as const, state: "pending" }, { side: "connect" as const, state: "active" },
@@ -425,7 +425,7 @@ it.each([
   onTestFinished(() => { fixtureFlush.skip = false; scratchPath.mockRestore(); });
   helperCase = runHelperCase(side, state);
   await helperCase;
-}, 5000);
+});
 
 async function runHelperCase(side: "connect" | "host", state: string): Promise<void> {
   const pair = await scenario();
@@ -481,14 +481,14 @@ it.each(["mode", "symlink"] as const)("still refuses helper startup with a %s-un
   expect(service.readiness()).toEqual({ state: "pending", reason: "bridge-unavailable" });
   expect(f.broker.registrations).toEqual([]);
   expect(existsSync(join(local.globalRoot, "roam", "intercom", "helper.json"))).toBe(false);
-}, 5000);
+});
 
 it("does not activate a live edge without pair-scoped connector readiness", async () => {
   const f = machineFixture(), service = await makeMachine(f.options); await service.start();
   await expect(f.broker.helper!({ version: 1, action: "enroll-pair", machineId: HUB, peer: BOX, pairId: "pair-live", edgeEpoch: "edge-new",
     operationId: "op-live", graphDigest: "a".repeat(64), expectedFenceId: null }, new AbortController().signal)).rejects.toThrow("connector-not-pair-scoped");
   expect(f.broker.closed).toBe(0);
-}, 5000);
+});
 
 it("activates only a registered approved edge through the live authenticated helper", async () => {
   const f = machineFixture(), directory = join(f.global.root, "roam"), direct: ReturnType<typeof peer>[] = [];
@@ -517,7 +517,7 @@ it("activates only a registered approved edge through the live authenticated hel
   await f.broker.helper!({ version: 1, action: "revoke-pair", machineId: HUB, peer: BOX, edgeEpoch: "edge-new" }, new AbortController().signal);
   expect(await registry.get("pair-live")).toMatchObject({ state: "revoked", cleanupReason: "intercom-revocation-unconfirmed" });
   expect(f.broker.closed).toBe(0);
-}, 5000);
+});
 
 it("private setup and authenticated revocation serialize across the machine boundary", async () => {
   const { main } = await import("../cli"), { requestHelperRevoke } = await import("../intercom-helper");
@@ -589,7 +589,7 @@ it("private setup and authenticated revocation serialize across the machine boun
     cleanupPairScenarios();
   }
   async function provisionPair() { const { provisionIntercomEnrollment } = await import("../intercom-enrollment"); return provisionIntercomEnrollment(pair.request, pair.enrollment); }
-}, 5000);
+});
 
 it("restart opens the same private queue after all clients disconnect", async () => {
   const f = machineFixture(), first = await makeMachine(f.options); await first.start();
@@ -602,7 +602,7 @@ it("restart opens the same private queue after all clients disconnect", async ()
   const reopened = openIntercomStore({ file: join(f.global.root, "roam", "intercom", "queue.db"), machineId: HUB, clock: f.clock });
   try { expect(reopened.retained("outbound", "queued-id")).toMatchObject({ state: "queued", payloadRetained: true }); }
   finally { reopened.close(); }
-}, 5000);
+});
 
 function localPresence(address: SessionAddress, activationEpoch: string, status = "idle") {
   return { address, activationEpoch, homeEpoch: null, cwd: "/fixture", model: "fixture", startedAt: 1, lastActivity: 1, status };
@@ -621,7 +621,7 @@ it("binds broker presence, delivery and physical-entry receipts to the durable q
   const reopened = openIntercomStore({ file: join(f.global.root, "roam", "intercom", "queue.db"), machineId: HUB, clock: f.clock });
   try { expect(reopened.retained("inbound", "delivered-id")).toMatchObject({ state: "injected", payloadRetained: false }); }
   finally { reopened.close(); }
-}, 5000);
+});
 
 it("ignores unrelated or stale receipt evidence while preserving the bridge", async () => {
   const f = machineFixture(), service = await makeMachine(f.options); await service.start();
@@ -638,7 +638,7 @@ it("ignores unrelated or stale receipt evidence while preserving the bridge", as
   const reopened = openIntercomStore({ file: join(f.global.root, "roam", "intercom", "queue.db"), machineId: HUB, clock: f.clock });
   try { expect(reopened.retained("inbound", "fenced-receipt")).toMatchObject({ state: "unknown", payloadRetained: true }); }
   finally { reopened.close(); }
-}, 5000);
+});
 
 it("delivers accepted mail even when its remote sender has left the roster", async () => {
   const f = machineFixture(), target = peer(BOX, "box.invalid");
@@ -669,7 +669,7 @@ it("delivers accepted mail even when its remote sender has left the roster", asy
     source.settleReceipt({ queue: "outbound", peer: HUB, frame: result.exchange.receipts[0] });
     expect(source.retained("outbound", "departed-id")?.state).toBe("injected");
   } finally { source.close(); }
-}, 5000);
+});
 
 it("rejects an origin claim a direct peer is not authorized to relay", async () => {
   const f = machineFixture(), target = peer(BOX, "box.invalid");
@@ -688,7 +688,7 @@ it("rejects an origin claim a direct peer is not authorized to relay", async () 
       acknowledgements: [{ identity: frame.identity, kind: "message" }] } });
     expect(f.broker.deliveries).toEqual([]);
   } finally { source.close(); }
-}, 5000);
+});
 
 it("reload alone leaves an unobserved handoff unknown and never redispatches it", async () => {
   const f = machineFixture(), first = await makeMachine(f.options); await first.start();
@@ -704,7 +704,7 @@ it("reload alone leaves an unobserved handoff unknown and never redispatches it"
   const reopened = openIntercomStore({ file: join(f.global.root, "roam", "intercom", "queue.db"), machineId: HUB, clock: f.clock });
   try { expect(reopened.retained("inbound", "unknown-id")).toMatchObject({ state: "unknown", payloadRetained: true }); }
   finally { reopened.close(); }
-}, 5000);
+});
 
 it("the service-owned helper fences one live pair without restarting or affecting another", async () => {
   const f = machineFixture(), first = peer(BOX, "box-1.invalid"), second = peer(OTHER, "box-2.invalid");
@@ -727,7 +727,7 @@ it("the service-owned helper fences one live pair without restarting or affectin
   await expect(f.broker.helper!(withHopRequest(helperRequest(BOX, HUB, "edge-1", 1)), signal)).rejects.toMatchObject({ code: "peer-revoked" });
   expect(await f.broker.helper!(withHopRequest(helperRequest(OTHER, HUB, "edge-2", 1)), signal)).toMatchObject({ exchange: { senderMachine: HUB } });
   expect(service.readiness().state).toBe("ready"); expect(f.broker.closed).toBe(0);
-}, 5000);
+});
 
 it("the runtime keeps a revocation notice queued when broker delivery is unconfirmed", async () => {
   const f = machineFixture(), target = peer(BOX, "box.invalid"); f.broker.noticeConfirmed = false;
@@ -745,7 +745,7 @@ it("the runtime keeps a revocation notice queued when broker delivery is unconfi
   const reopened = openIntercomStore({ file: join(f.global.root, "roam", "intercom", "queue.db"), machineId: HUB, clock: f.clock });
   try { expect(reopened.pendingRevocationNotices()).toMatchObject([{ receipt: { messageId: "notice-unconfirmed" } }]); }
   finally { reopened.close(); }
-}, 5000);
+});
 
 it("configured peer edges preserve their full enrollment and shared epoch", async () => {
   const f = machineFixture(), target = peer(BOX, "box.invalid");
@@ -761,7 +761,7 @@ it("configured peer edges preserve their full enrollment and shared epoch", asyn
     generation: { edgeEpoch: "edge-1", channel: "push", generation: 1 }, frames: [], acknowledgements: [], receipts: [], controls: [], presence: [] }) }), signal);
   expect(reply).toMatchObject({ version: 1, exchange: { senderMachine: HUB, recipientMachine: BOX } });
   expect(resolved).toEqual([BOX]);
-}, 5000);
+});
 
 function helperRequest(from: string, to: string, edgeEpoch: string, generation: number, presence: RemoteSessionInfo[] = []) {
   return { version: 1, holdMs: 0, deadlineMs: 5000, exchange: withHopExchange({ protocol: 5, senderMachine: from, recipientMachine: to,
@@ -790,7 +790,7 @@ it("hub-only mode advertises and queues an enrolled box through the hub", async 
   const reopened = openIntercomStore({ file: join(f.global.root, "roam", "intercom", "queue.db"), machineId: BOX, clock: f.clock });
   try { expect(reopened.retained("outbound", "relayed-id")).toMatchObject({ state: "queued", peer: HUB, payloadRetained: true }); }
   finally { reopened.close(); }
-}, 5000);
+});
 
 it("peer mode starts direct box links even when the hub is offline", async () => {
   const f = machineFixture(BOX), config = parseConfig({ role: "box", machineId: BOX, hubMachineId: HUB, coreUnit: "fixture",
@@ -811,7 +811,7 @@ it("peer mode starts direct box links even when the hub is offline", async () =>
   const reopened = openIntercomStore({ file: join(f.global.root, "roam", "intercom", "queue.db"), machineId: BOX, clock: f.clock });
   try { expect(reopened.retained("outbound", "direct-id")).toMatchObject({ peer: OTHER, state: "queued" }); }
   finally { reopened.close(); }
-}, 5000);
+});
 
 it("hub-only mode advertises one enrolled box to another, but not a spoofed peer", async () => {
   const f = machineFixture(), config = parseConfig({ role: "hub", machineId: HUB, hubMachineId: HUB, coreUnit: "fixture",
@@ -826,7 +826,7 @@ it("hub-only mode advertises one enrolled box to another, but not a spoofed peer
   const reply = await f.broker.helper!(withHopRequest(helperRequest(OTHER, HUB, "hub-other", 1)), signal);
   expect(reply).toMatchObject({ exchange: { presence: [{ address, machineId: BOX }] } });
   await expect(f.broker.helper!(withHopRequest(helperRequest(BOX, HUB, "hub-box", 2, [remote(OTHER, "other.invalid", address)])), signal)).rejects.toThrow(/invalid-presence/);
-}, 5000);
+});
 
 it("persists one link outage, updates its reason, and clears it on a valid exchange", async () => {
   const f = machineFixture(), target = peer(BOX, "box.invalid");
@@ -848,7 +848,7 @@ it("persists one link outage, updates its reason, and clears it on a valid excha
   expect(second.diagnostics()).toEqual([{ peer: BOX, status: "down", since: 1000, reason: "needs_login" }]);
   await nextBroker.helper!(withHopRequest(helperRequest(BOX, HUB, "edge-1", 1)), new AbortController().signal);
   expect(second.diagnostics()).toEqual([]);
-}, 5000);
+});
 
 it("rejects dispatch against a stale authoritative home epoch", async () => {
   const f = machineFixture();
@@ -857,7 +857,7 @@ it("rejects dispatch against a stale authoritative home epoch", async () => {
   const from = { sessionId: "sender", scopeId: "scope" }, to = { sessionId: "recipient", scopeId: "scope" };
   const result = await f.broker.bridge!.dispatch({ from, to: destination(to), message: { id: "fenced-id", timestamp: 1, content: { text: "synthetic" } } });
   expect(result).toMatchObject({ delivery: "failed", reason: "stale-home-epoch", acceptance: { accepted: false } });
-}, 5000);
+});
 
 it("stopping during broker discovery cancels startup before any registration", async () => {
   const f = machineFixture();
@@ -871,7 +871,7 @@ it("stopping during broker discovery cancels startup before any registration", a
   expect(f.broker.registrations).toEqual([]);
   expect(f.timers.filter(timer => !timer.cancelled)).toEqual([]);
   expect(existsSync(join(f.global.root, "roam", "intercom", "helper.json"))).toBe(false);
-}, 5000);
+});
 
 it("waits for an in-flight local delivery before closing its queue", async () => {
   const f = machineFixture();
@@ -892,7 +892,7 @@ it("waits for an in-flight local delivery before closing its queue", async () =>
     await stopping;
   }
   expect(stopped).toBe(true);
-}, 5000);
+});
 
 it("backs off failed initialization for fifteen fake minutes without changing pending status", async () => {
   const f = machineFixture(); let now = 0, attempts = 0;
@@ -926,7 +926,7 @@ it("backs off failed initialization for fifteen fake minutes without changing pe
   await service.stop();
   expect(timers.filter(row => !row.cancelled)).toEqual([]);
   expect(f.broker.registrations).toEqual([]);
-}, 5000);
+});
 
 it("recovers initialization on a later successful setup without restarting the runtime", async () => {
   const f = machineFixture(); let now = 0, attempts = 0, unavailable = true;
@@ -963,7 +963,7 @@ it("recovers initialization on a later successful setup without restarting the r
   expect(attempts).toBe(6);
   expect(f.broker.registrations).toHaveLength(1);
   expect(timers.filter(row => !row.cancelled && row.at <= now + 30_000)).toEqual([]);
-}, 5000);
+});
 
 it("legacy broker blocks federation without forced replacement", async () => {
   const f = machineFixture(), directory = join(f.agentDir, "intercom"); mkdirSync(directory, { mode: 0o700 });
@@ -974,7 +974,7 @@ it("legacy broker blocks federation without forced replacement", async () => {
   expect(f.broker.registrations).toEqual([]);
   expect(readFileSync(pid, "utf8")).toBe("legacy-owner");
   await service.stop();
-}, 5000);
+});
 
 it("inherited child mode and disabled federation start no machine bridge", async () => {
   const f = machineFixture();
@@ -987,7 +987,7 @@ it("inherited child mode and disabled federation start no machine bridge", async
   expect(f.calls).toEqual([]);
   expect(f.broker.registrations).toEqual([]);
   expect(existsSync(join(f.global.root, "roam", "intercom"))).toBe(false);
-}, 5000);
+});
 
 it("refuses a symlinked broker directory before creating a queue", async () => {
   const f = machineFixture(), target = mkdtempSync(join(resolve(".spider/scratch"), "broker-target-")); roots.push(target);
@@ -998,7 +998,7 @@ it("refuses a symlinked broker directory before creating a queue", async () => {
   expect(f.calls).toEqual([]);
   expect(readFileSync(join(target, "sentinel"), "utf8")).toBe("untouched");
   expect(existsSync(join(f.global.root, "roam", "intercom"))).toBe(false);
-}, 5000);
+});
 
 it("refuses symlinked broker metadata before touching it", async () => {
   const f = machineFixture(), dir = join(f.agentDir, "intercom"); mkdirSync(dir, { mode: 0o700 });
@@ -1009,7 +1009,7 @@ it("refuses symlinked broker metadata before touching it", async () => {
   expect(f.calls).toEqual([]);
   expect(readFileSync(sentinel, "utf8")).toBe("untouched");
   expect(existsSync(join(f.global.root, "roam", "intercom"))).toBe(false);
-}, 5000);
+});
 
 it("refuses an overlong broker socket path before starting a broker", async () => {
   const f = machineFixture(), longDir = join(f.agentDir, "a".repeat(80)); mkdirSync(longDir, { mode: 0o700 });
@@ -1018,7 +1018,7 @@ it("refuses an overlong broker socket path before starting a broker", async () =
   expect(f.calls).toEqual([]);
   expect(f.broker.registrations).toEqual([]);
   expect(existsSync(join(f.global.root, "roam", "intercom"))).toBe(false);
-}, 5000);
+});
 
 
 it("resumes a hub switch, reports an unreachable box, and advertises only its own presence", async () => {
@@ -1051,7 +1051,7 @@ it("resumes a hub switch, reports an unreachable box, and advertises only its ow
   await service.stop(); const stored = queue();
   try { expect(stored.topology()).toMatchObject({ mode: "peers", transition: { state: "complete", boxes: { [BOX]: "switched", [OTHER]: "switched" } } }); }
   finally { stored.close(); }
-}, 5000);
+});
 
 it("applies only the enrolled hub's switch and keeps relay presence and origins fail-closed afterwards", async () => {
   const f = machineFixture(BOX), config = parseConfig({ role: "box", machineId: BOX, hubMachineId: HUB, coreUnit: "fixture",
@@ -1069,7 +1069,7 @@ it("applies only the enrolled hub's switch and keeps relay presence and origins 
   await service.stop();
   const stored = openIntercomStore({ file: join(f.global.root, "roam", "intercom", "queue.db"), machineId: BOX, clock: f.clock });
   try { expect(stored.topology()).toMatchObject({ mode: "peers", switched: id }); } finally { stored.close(); }
-}, 5000);
+});
 
 
 it("refuses an unapproved local request to activate the topology transition", async () => {
@@ -1078,7 +1078,7 @@ it("refuses an unapproved local request to activate the topology transition", as
   await expect(f.broker.helper!({ version: 1, action: "transition-topology", machineId: HUB,
     transitionId: "00000000-0000-4000-8000-000000000004", operationId: "unapproved", graphDigest: "a".repeat(64), from: "hub-only", to: "peers" }, new AbortController().signal))
     .rejects.toThrow("peer-consent-required");
-}, 5000);
+});
 
 
 it("the original running sessions send and receive after first-home presence is refreshed", async () => {
@@ -1099,7 +1099,7 @@ it("the original running sessions send and receive after first-home presence is 
     { address: addresses[1], homeEpoch: 1, activationEpoch: "original-generation-1" },
     { address: addresses[0], homeEpoch: 1, activationEpoch: "original-generation-0" },
   ]);
-}, 5000);
+});
 
 it.each(["different-machine", "epoch-bump"] as const)("keeps stale-home-epoch for %s on an original registration", async mode => {
   const f = machineFixture(), service = await makeMachine(f.options); await service.start();
@@ -1110,7 +1110,7 @@ it.each(["different-machine", "epoch-bump"] as const)("keeps stale-home-epoch fo
     message: { id: `must-refuse-${mode}`, timestamp: 1, content: { text: "synthetic" } } });
   expect(result).toMatchObject({ reason: "stale-home-epoch", acceptance: { accepted: false, durable: false } });
   expect(f.broker.deliveries).toEqual([]);
-}, 5000);
+});
 
 it.each(["session", "adoption", "generation", "box-origin", "version", "location-home", "past-home"])("keeps an offline session's durable %s ownership from being claimed by another box", async kind => {
   const { writeLocal } = await import("@spider/db-core/roam/local-state");
@@ -1130,7 +1130,7 @@ it.each(["session", "adoption", "generation", "box-origin", "version", "location
   expect(f.broker.published.at(-1)).toEqual([]);
   expect(service.diagnostics()).toContainEqual(expect.objectContaining({ reason: kind === "session"
     ? "intercom-presence-origin-mismatch" : "intercom-presence-ambiguous" }));
-}, 5000);
+});
 
 it("repairs a switched source copy when its approved direct pair is enrolled later", async () => {
   const f = machineFixture(BOX), target = peer(OTHER, "other.invalid"), source = { ...peer(BOX, "box.invalid"), globalRoot: f.global.root };
@@ -1159,7 +1159,7 @@ it("repairs a switched source copy when its approved direct pair is enrolled lat
     expect(stored.topologyAudit()).toMatchObject([{ id: "waiting-for-route", transitionId, oldNextHop: HUB, newNextHop: OTHER }]);
     expect(stored.hasPending(HUB)).toBe(false);
   } finally { stored.close(); }
-}, 5000);
+});
 
 
 it.each([[HUB, false], [HUB, true], [OTHER, false], [OTHER, true]] as const)(
@@ -1182,7 +1182,7 @@ it.each([[HUB, false], [HUB, true], [OTHER, false], [OTHER, true]] as const)(
     expect(service.diagnostics()).toContainEqual(expect.objectContaining({ reason: 'intercom-presence-origin-mismatch' }));
     await f.broker.helper!(withHopRequest(helperRequest(owner, receiver, 'edge-1', 2, [remote(owner, aliases.get(owner)!, address)])), signal);
     expect(f.broker.published.at(-1)).toMatchObject([{ address, machineId: owner }]);
-  }, 5000);
+  });
 
 it("requires a committed session row before publishing homeless remote presence", async () => {
   const f = machineFixture(), target = peer(BOX, "box.invalid"), address = { sessionId: "synced-origin", scopeId: "scope" };
@@ -1197,7 +1197,7 @@ it("requires a committed session row before publishing homeless remote presence"
   f.commitSession(address.sessionId, BOX);
   await f.broker.helper!(withHopRequest(helperRequest(BOX, HUB, "edge-1", 2, [remote(BOX, "box.invalid", address)])), signal);
   expect(f.broker.published.at(-1)).toMatchObject([{ address, machineId: BOX }]);
-}, 5000);
+});
 
 it("settlement refuses an injected-looking retained row with no dispatch attempt", async () => {
   const f = machineFixture(); let store: ReturnType<typeof openIntercomStore> | undefined;
@@ -1210,7 +1210,7 @@ it("settlement refuses an injected-looking retained row with no dispatch attempt
   const retained = store!.retained("outbound", "settlement-a")!;
   vi.spyOn(store!, "retained").mockImplementation((direction, id) => direction === "outbound" && id === "settlement-a" ? { ...retained, payloadRetained: false, state: "injected", latestAttempt: 0 } : null);
   expect(await service.move.settlement({ messageId: "settlement-a", fromSessionId: "sender", toSessionId: "recipient", scopeId: "scope" })).toBeNull();
-}, 5000);
+});
 
 
 it.each([OTHER, BOX])("rebinds a moved recipient through the shared hub-only route to %s", async destination => {
@@ -1237,7 +1237,7 @@ it.each([OTHER, BOX])("rebinds a moved recipient through the shared hub-only rou
   if (destination !== BOX) await f.broker.helper!(withHopRequest(helperRequest(HUB, BOX, "hub-box", 1, [entry])), AbortSignal.timeout(5000));
   await expect(service.move.intake.ready(fence, { address, machineId: destination, homeEpoch: 3, activationEpoch: "destination" })).resolves.toMatchObject({ intercomAddress: expect.stringContaining(destination === BOX ? "box.invalid" : "other.invalid") });
   expect(queue.retained("outbound", "relayed-move-mail")).toMatchObject({ peer: destination === BOX ? BOX : HUB, endpoint: { machineId: destination, homeEpoch: 3 }, payloadRetained: true });
-}, 5000);
+});
 
 
 it.each(["verified", "replaced"] as const)("intercom reads keyed session origins only from a %s locator", async mode => {

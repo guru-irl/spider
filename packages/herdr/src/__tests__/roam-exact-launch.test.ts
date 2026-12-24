@@ -85,7 +85,7 @@ it('a valid handoff nonce cannot adopt a different session file', async () => {
     bootId, handoff: { ...handoff, file: f.file },
   });
   await child.release();
-}, 5000);
+});
 
 it.each(['symlink', 'nonprivate'] as const)('unsafe handoff directory prevents launch: %s', async mode => {
   const f = await exactFixture();
@@ -98,7 +98,7 @@ it.each(['symlink', 'nonprivate'] as const)('unsafe handoff directory prevents l
     expect(f.spawned).toEqual([]);
     expect(await f.leases.get(f.file)).toBeNull();
   } finally { await f.releaseChild(); }
-}, 5000);
+});
 
 it('passes a private operation-named file to the child and removes it after adoption', async () => {
   const f = await exactFixture();
@@ -125,7 +125,7 @@ it('passes a private operation-named file to the child and removes it after adop
   expect(f.spawned[0].env.SPIDER_HERDR_HANDOFF_NONCE).toBeUndefined();
   expect(await lstat(observed!.path).catch(() => null)).toBeNull();
   await f.releaseChild();
-}, 5000);
+});
 
 it('the hc terminal command pins its configured Pi before exact ownership adoption', async () => {
   const { createLocalExactHc } = await import('../../../roam/src/launcher');
@@ -155,7 +155,7 @@ it('the hc terminal command pins its configured Pi before exact ownership adopti
     expect(result).toMatchObject({ ...firstChild, sessionId: 'session-1', sessionFile: f.file });
     expect(terminalEnvironment?.pi).toBe(f.pi);
   } finally { await f.releaseChild(); }
-}, 5000);
+});
 
 it('launches an exact session in the destination core after both locks are adopted', async () => {
   const module = await import('../sessions/launcher.js');
@@ -178,7 +178,7 @@ it('launches an exact session in the destination core after both locks are adopt
     labels: { 'spider.session': 'session-1', 'spider.machine': f.ports.machineId, 'spider.roam.epoch': '2', 'spider.roam.move': 'move-1', 'spider.roam.operation': result.operationId } });
   await expect(claimIdLock(f.stateRoot, 'session-1', secondChild, probe, { bootId })).rejects.toMatchObject({ code: 'session-id-owner' });
   await f.releaseChild();
-}, 5000);
+});
 
 it('carries the previous placement into the launched terminal without overriding roam identity', async () => {
   const f = await exactFixture();
@@ -194,7 +194,7 @@ it('carries the previous placement into the launched terminal without overriding
     'spider.kind': 'session', 'spider.session': 'session-1', 'spider.machine': ports.machineId, 'spider.roam.epoch': '2',
     'spider.roam.move': 'move-1', 'spider.roam.operation': result.operationId });
   await f.releaseChild();
-}, 5000);
+});
 
 it.each(['throws', 'hangs', 'is unsafe'] as const)('a placement lookup that %s still launches without placement labels', async mode => {
   const f = await exactFixture();
@@ -207,7 +207,7 @@ it.each(['throws', 'hangs', 'is unsafe'] as const)('a placement lookup that %s s
   expect(Object.keys(f.spawned[0].terminal!.labels).sort())
     .toEqual(['spider.kind', 'spider.machine', 'spider.roam.epoch', 'spider.roam.move', 'spider.roam.operation', 'spider.session']);
   await f.releaseChild();
-}, 5000);
+});
 
 it.each(['missing', 'empty', 'changed', 'replaced', 'symlink'] as const)('empty missing or replaced exact file never launches: %s', async mode => {
   const f = await exactFixture();
@@ -227,7 +227,7 @@ it.each(['missing', 'empty', 'changed', 'replaced', 'symlink'] as const)('empty 
   expect(f.spawned).toEqual([]);
   const { inspectIdLock } = await import('../sessions/id-lock.js');
   expect(await inspectIdLock(f.stateRoot, 'session-1')).toBeNull();
-}, 5000);
+});
 
 it('honors a configured lower session-artifact limit', async () => {
   const f = await exactFixture();
@@ -237,7 +237,7 @@ it('honors a configured lower session-artifact limit', async () => {
     expect(f.spawned).toEqual([]);
     expect(await f.leases.get(f.file)).toBeNull();
   } finally { await f.releaseChild(); }
-}, 5000);
+});
 
 it('allows a session artifact exactly at the configured limit', async () => {
   const f = await exactFixture();
@@ -245,7 +245,7 @@ it('allows a session artifact exactly at the configured limit', async () => {
   await expect(launchExactSession(f.request, f.ports)).resolves.toMatchObject(firstChild);
   expect(f.spawned).toHaveLength(1);
   await f.releaseChild();
-}, 5000);
+});
 
 it.each([1, 2])('accepts a legacy version %s persistent session header', async version => {
   const f = await exactFixture();
@@ -255,7 +255,7 @@ it.each([1, 2])('accepts a legacy version %s persistent session header', async v
   await expect(launchExactSession(f.request, f.ports)).resolves.toMatchObject(firstChild);
   expect(f.spawned).toHaveLength(1);
   await f.releaseChild();
-}, 5000);
+});
 
 it('refuses a session file readable by other users', async () => {
   const f = await exactFixture();
@@ -263,7 +263,7 @@ it('refuses a session file readable by other users', async () => {
   const outcome = await launchExactSession(f.request, f.ports).then(() => 'launched', error => error.code as string);
   expect(outcome).toBe('session-file-invalid');
   expect(f.spawned).toEqual([]);
-}, 5000);
+});
 
 it('refuses a same-content file replacement between validation and launch', async () => {
   const f = await exactFixture();
@@ -276,7 +276,7 @@ it('refuses a same-content file replacement between validation and launch', asyn
   await expect(launchExactSession(f.request, f.ports)).rejects.toMatchObject({ code: 'session-file-invalid' });
   expect(f.spawned).toEqual([]);
   expect(await f.leases.get(f.file)).toBeNull();
-}, 5000);
+});
 
 it.each([
   [1024, 100_000, '65536'],
@@ -291,7 +291,7 @@ it.each([
   expect(f.spawned[0].argv[4]).toBe(expected);
   expect(f.spawned[0].argv.slice(-3)).toEqual([f.pi, '--session', f.file]);
   await f.releaseChild();
-}, 5000);
+});
 
 it.each(['unknown', 'reused'] as const)('an unreadable owner or recorded live replacement blocks: %s', async mode => {
   const f = await exactFixture();
@@ -306,7 +306,7 @@ it.each(['unknown', 'reused'] as const)('an unreadable owner or recorded live re
   await expect(launchExactSession(f.request, f.ports)).rejects.toMatchObject({ code: 'session-may-be-live' });
   expect(f.spawned).toEqual([]);
   expect(await f.leases.get(f.file)).toMatchObject(prior);
-}, 5000);
+});
 
 it('launches an exact session when an unrecorded pi does not hold its file', async () => {
   const f = await exactFixture();
@@ -315,7 +315,7 @@ it('launches an exact session when an unrecorded pi does not hold its file', asy
     await expect(launchExactSession(f.request, f.ports)).resolves.toMatchObject(firstChild);
     expect(f.spawned).toHaveLength(1);
   } finally { await f.releaseChild(); }
-}, 5000);
+});
 
 it('reclaims a reused file-lease PID only when its live replacement is registered to another session', async () => {
   const f = await exactFixture(), prior = { pid: 500, startIdentity: 'old-start' };
@@ -333,7 +333,7 @@ it('reclaims a reused file-lease PID only when its live replacement is registere
     expect(await f.leases.get(f.file)).toMatchObject(firstChild);
     expect(await f.inventory.presence.list()).toMatchObject([{ ...replacement, sessionId: 'other-session', sessionFile: otherFile }]);
   } finally { await f.releaseChild(); }
-}, 5000);
+});
 
 it('reclaims a file lease only after its owner is proved absent', async () => {
   const f = await exactFixture();
@@ -343,7 +343,7 @@ it('reclaims a file lease only after its owner is proved absent', async () => {
   await expect(launchExactSession(f.request, f.ports)).resolves.toMatchObject(firstChild);
   expect(await f.leases.get(f.file)).toMatchObject(firstChild);
   await f.releaseChild();
-}, 5000);
+});
 
 it('does not infer a legacy file lease boot identity from a different lock', async () => {
   const f = await exactFixture();
@@ -356,7 +356,7 @@ it('does not infer a legacy file lease boot identity from a different lock', asy
   await expect(launchExactSession(f.request, f.ports)).rejects.toMatchObject({ code: 'session-may-be-live' });
   expect(f.spawned).toEqual([]);
   expect(await f.leases.get(f.file)).toMatchObject(old);
-}, 5000);
+});
 
 it('a changed boot ID reclaims a stale file lease even when PID and start ticks repeat', async () => {
   const f = await exactFixture();
@@ -371,7 +371,7 @@ it('a changed boot ID reclaims a stale file lease even when PID and start ticks 
   expect(await f.leases.get(f.file)).toMatchObject(firstChild);
   await oldId.release();
   await f.releaseChild();
-}, 5000);
+});
 
 it.each(['empty', 'unavailable'] as const)('unknown boot identity prevents launch: %s', async mode => {
   const f = await exactFixture();
@@ -380,7 +380,7 @@ it.each(['empty', 'unavailable'] as const)('unknown boot identity prevents launc
   expect(error).toMatchObject({ code: 'process-identity-unavailable' });
   expect(String(error)).not.toContain('private boot detail');
   expect(f.spawned).toEqual([]);
-}, 5000);
+});
 
 it('a failed limit probe releases the reservation without exposing probe details', async () => {
   const f = await exactFixture();
@@ -392,7 +392,7 @@ it('a failed limit probe releases the reservation without exposing probe details
   expect(await f.leases.get(f.file)).toBeNull();
   const { inspectIdLock } = await import('../sessions/id-lock.js');
   expect(await inspectIdLock(f.stateRoot, 'session-1')).toBeNull();
-}, 5000);
+});
 
 it.each([[65_536, 1024], [-1, 1024], [NaN, 1024], [Infinity, 65_536]])('invalid file limits are refused: %s, %s', async (soft, hard) => {
   const f = await exactFixture();
@@ -400,7 +400,7 @@ it.each([[65_536, 1024], [-1, 1024], [NaN, 1024], [Infinity, 65_536]])('invalid 
   await expect(launchExactSession(f.request, f.ports)).rejects.toMatchObject({ code: 'launch-limits-invalid' });
   expect(f.spawned).toEqual([]);
   expect(await f.leases.get(f.file)).toBeNull();
-}, 5000);
+});
 
 it.each([-1, 0, Infinity, NaN])('invalid launch deadline is refused: %s', async value => {
   const f = await exactFixture();
@@ -409,7 +409,7 @@ it.each([-1, 0, Infinity, NaN])('invalid launch deadline is refused: %s', async 
   await expect(launchExactSession(f.request, f.ports)).rejects.toMatchObject({ code: 'launch-deadline-invalid' });
   expect(f.spawned).toEqual([]);
   expect(await f.leases.get(f.file)).toBeNull();
-}, 5000);
+});
 
 it('refuses file leases from a different destination ownership root', async () => {
   const f = await exactFixture();
@@ -419,7 +419,7 @@ it('refuses file leases from a different destination ownership root', async () =
   expect(f.spawned).toEqual([]);
   const { inspectIdLock } = await import('../sessions/id-lock.js');
   expect(await inspectIdLock(f.stateRoot, 'session-1')).toBeNull();
-}, 5000);
+});
 
 it('both locks prevent duplicate local ID while the first spawn is pending', async () => {
   const f = await exactFixture();
@@ -437,7 +437,7 @@ it('both locks prevent duplicate local ID while the first spawn is pending', asy
   } finally { finish(); }
   await expect(first).resolves.toMatchObject(firstChild);
   await f.releaseChild();
-}, 5000);
+});
 
 it('a competing launch cannot release another launch reservation before handoff', async () => {
   const f = await exactFixture();
@@ -452,7 +452,7 @@ it('a competing launch cannot release another launch reservation before handoff'
   await expect(first).resolves.toMatchObject(firstChild);
   expect(f.spawned).toHaveLength(1);
   await f.releaseChild();
-}, 5000);
+});
 
 it.each([
   ['finishes after child adoption even when the spawn reply never arrives', 'pending'],
@@ -468,7 +468,7 @@ it.each([
   await expect(launchExactSession(f.request, f.ports)).resolves.toMatchObject(firstChild);
   expect(f.spawned).toHaveLength(1);
   await f.releaseChild();
-}, 5000);
+});
 
 it.each([
   { errorCode: 'core-unavailable' as const }, { errorCode: 'core-mismatch' as const },
@@ -481,7 +481,7 @@ it.each([
   await expect(launchExactSession(f.request, f.ports)).rejects.toMatchObject({ code: 'launch-not-started' });
   expect(await f.leases.get(f.file)).toBeNull();
   expect(await lstat(join(f.stateRoot, 'handoffs', `${launchOperation(f.spawned[0])}.json`)).catch(() => null)).toBeNull();
-}, 5000);
+});
 
 it.each(['wrong-operation', 'changed-before', 'changed-first', 'changed-second', 'first-before-exit',
   'second-too-soon', 'first-present', 'second-present', 'zero-bound', 'current-terminal-present'] as const)
@@ -505,7 +505,7 @@ it.each(['wrong-operation', 'changed-before', 'changed-first', 'changed-second',
   await expect(launchExactSession(f.request, f.ports)).rejects.toMatchObject({ code: 'launch-pending' });
   expect(f.spawned).toHaveLength(1);
   expect(await f.leases.get(f.file)).toMatchObject(launcher);
-}, 5000);
+});
 
 it('started-then-ended evidence does not clear or retry an ordinary exact launch', async () => {
   const f = await exactFixture();
@@ -520,7 +520,7 @@ it('started-then-ended evidence does not clear or retry an ordinary exact launch
   expect(f.spawned).toHaveLength(1);
   expect(await f.leases.get(f.file)).toMatchObject(launcher);
   expect(await readLaunchHandoff(f.stateRoot, join(f.stateRoot, 'handoffs', `${launchOperation(f.spawned[0])}.json`), 'session-1', f.file)).not.toBeNull();
-}, 5000);
+});
 
 it.each([
   ['a core-mismatch error with launch details is not a pre-call proof', 'unknown', 'unknown',
@@ -536,7 +536,7 @@ it.each([
     proof: { kind: 'prelaunch-error', operationId, ...proof } as unknown as LaunchNoStartProof });
   await expect(launchExactSession(f.request, f.ports)).rejects.toMatchObject({ code: 'launch-pending' });
   expect(await f.leases.get(f.file)).toMatchObject(launcher);
-}, 5000);
+});
 
 it('clears a handoff when its observed terminal exited without adoption', async () => {
   const f = await exactFixture();
@@ -548,7 +548,7 @@ it('clears a handoff when its observed terminal exited without adoption', async 
   expect(await inspectIdLock(f.stateRoot, 'session-1')).toBeNull();
   expect(await f.leases.get(f.file)).toBeNull();
   expect(await lstat(join(f.stateRoot, 'handoffs', `${launchOperation(f.spawned[0])}.json`)).catch(() => null)).toBeNull();
-}, 5000);
+});
 
 it.each(['wrong-operation', 'changed-core', 'missing-terminal', 'remote-terminal', 'still-live', 'adoption-seen'] as const)
 ('incomplete terminal-exit proof stays fenced: %s', async mode => {
@@ -561,7 +561,7 @@ it.each(['wrong-operation', 'changed-core', 'missing-terminal', 'remote-terminal
   } as unknown as LaunchNoStartProof });
   await expect(launchExactSession(f.request, f.ports)).rejects.toMatchObject({ code: 'launch-pending' });
   expect(await f.leases.get(f.file)).toMatchObject(launcher);
-}, 5000);
+});
 
 it('accepts a proved terminal exit even if the local spawn reply never arrives', async () => {
   const f = await exactFixture();
@@ -570,7 +570,7 @@ it('accepts a proved terminal exit even if the local spawn reply never arrives',
     proof: { kind: 'terminal-exited-without-adoption', operationId, coreId: 'destination-core', terminalId: 't7', terminalExited: true, lockNeverAdopted: true } });
   await expect(launchExactSession(f.request, f.ports)).rejects.toMatchObject({ code: 'launch-not-started' });
   expect(await f.leases.get(f.file)).toBeNull();
-}, 5000);
+});
 
 it('reconciles a lost reply and releases both locks only when no start is proved', async () => {
   const f = await exactFixture();
@@ -582,7 +582,7 @@ it('reconciles a lost reply and releases both locks only when no start is proved
   const { inspectIdLock } = await import('../sessions/id-lock.js');
   expect(await inspectIdLock(f.stateRoot, 'session-1')).toBeNull();
   expect(await f.leases.get(f.file)).toBeNull();
-}, 5000);
+});
 
 it('does not release or respawn when a lost reply has start evidence', async () => {
   const f = await exactFixture();
@@ -594,7 +594,7 @@ it('does not release or respawn when a lost reply has start evidence', async () 
   const { inspectIdLock } = await import('../sessions/id-lock.js');
   expect(await inspectIdLock(f.stateRoot, 'session-1')).toMatchObject({ pendingOperationId: launchOperation(f.spawned[0]) });
   expect(await f.leases.get(f.file)).toMatchObject(launcher);
-}, 5000);
+});
 
 it('reconciles a dead launcher handoff before allowing another child', async () => {
   const f = await exactFixture();
@@ -616,7 +616,7 @@ it('reconciles a dead launcher handoff before allowing another child', async () 
   const { inspectIdLock } = await import('../sessions/id-lock.js');
   expect(await inspectIdLock(f.stateRoot, 'session-1')).toMatchObject({ identity: firstChild, operationId: firstOperation });
   await f.releaseChild();
-}, 5000);
+});
 
 it('a replacement launcher retries only after both start records are absent', async () => {
   const f = await exactFixture();
@@ -637,7 +637,7 @@ it('a replacement launcher retries only after both start records are absent', as
   expect(f.spawned).toHaveLength(2);
   expect(launchOperation(f.spawned[1])).not.toBe(firstOperation);
   await f.releaseChild();
-}, 5000);
+});
 
 it.each([
   { receipt: 'started', terminal: 'absent' }, { receipt: 'finished', terminal: 'absent' },
@@ -650,7 +650,7 @@ it.each([
   await expect(launchExactSession(f.request, f.ports)).rejects.toMatchObject({ code: 'launch-pending' });
   expect(f.spawned).toHaveLength(1);
   expect(await f.leases.get(f.file)).toMatchObject(launcher);
-}, 5000);
+});
 
 it('absence snapshots alone do not prove an uncertain launch cannot start later', async () => {
   const f = await exactFixture();
@@ -662,7 +662,7 @@ it('absence snapshots alone do not prove an uncertain launch cannot start later'
   const { inspectIdLock } = await import('../sessions/id-lock.js');
   expect((await inspectIdLock(f.stateRoot, 'session-1'))?.pendingOperationId).toBe(launchOperation(f.spawned[0]));
   expect(await lstat(join(f.stateRoot, 'handoffs', `${launchOperation(f.spawned[0])}.json`)).catch(() => null)).not.toBeNull();
-}, 5000);
+});
 
 it('does not replace a pending handoff while the spawn request can still start a child', async () => {
   const f = await exactFixture();
@@ -675,7 +675,7 @@ it('does not replace a pending handoff while the spawn request can still start a
     await expect(launchExactSession(f.request, f.ports)).rejects.toMatchObject({ code: 'launch-pending' });
     expect(f.spawned).toHaveLength(1);
   } finally { finish(); }
-}, 5000);
+});
 
 it('a new core cannot prove absence for an operation started on the old core', async () => {
   const f = await exactFixture();
@@ -696,7 +696,7 @@ it('a new core cannot prove absence for an operation started on the old core', a
     await expect(launchExactSession(f.request, f.ports)).rejects.toMatchObject({ code: 'launch-pending' });
     expect(f.spawned).toHaveLength(1);
   } finally { await f.releaseChild(); }
-}, 5000);
+});
 
 it('reconciles an old handoff even if the next requested file is missing', async () => {
   const f = await exactFixture();
@@ -714,7 +714,7 @@ it('reconciles an old handoff even if the next requested file is missing', async
   expect(await f.leases.get(f.file)).toBeNull();
   expect(await lstat(join(f.stateRoot, 'handoffs', `${oldOperation}.json`)).catch(() => null)).toBeNull();
   expect(f.spawned).toHaveLength(1);
-}, 5000);
+});
 
 it('only one same-process retry can reconcile a pending handoff', async () => {
   const f = await exactFixture();
@@ -735,7 +735,7 @@ it('only one same-process retry can reconcile a pending handoff', async () => {
   await expect(firstRetry).resolves.toMatchObject(firstChild);
   expect(f.spawned).toHaveLength(2);
   await f.releaseChild();
-}, 5000);
+});
 
 it('the same launcher can reconcile a pending no-start and retry without leaving the old file leased', async () => {
   const f = await exactFixture();
@@ -766,7 +766,7 @@ it('the same launcher can reconcile a pending no-start and retry without leaving
   expect(await f.leases.get(f.file)).toBeNull();
   expect(await f.leases.get(otherFile)).toMatchObject(firstChild);
   await f.releaseChild();
-}, 5000);
+});
 
 it('an unknown child process cannot complete adoption', async () => {
   const f = await exactFixture();
@@ -776,7 +776,7 @@ it('an unknown child process cannot complete adoption', async () => {
     await expect(launchExactSession(f.request, f.ports)).rejects.toMatchObject({ code: 'launch-pending' });
     expect(await f.leases.get(f.file)).toMatchObject(firstChild);
   } finally { await f.releaseChild(); }
-}, 5000);
+});
 
 it('an unavailable child identity probe stays pending without exposing probe details', async () => {
   const f = await exactFixture();
@@ -788,7 +788,7 @@ it('an unavailable child identity probe stays pending without exposing probe det
     expect(String(error)).not.toContain('private probe detail');
     expect(await f.leases.get(f.file)).toMatchObject(firstChild);
   } finally { await f.releaseChild(); }
-}, 5000);
+});
 
 it('an overdue reconciliation is aborted and leaves the operation pending', async () => {
   const f = await exactFixture();
@@ -802,7 +802,7 @@ it('an overdue reconciliation is aborted and leaves the operation pending', asyn
   await expect(launchExactSession(f.request, f.ports)).rejects.toMatchObject({ code: 'launch-pending' });
   expect(aborted).toBe(true);
   expect(await f.leases.get(f.file)).toMatchObject(launcher);
-}, 5000);
+});
 
 it('a no-start result arriving after the reconciliation deadline cannot clear the handoff', async () => {
   const f = await exactFixture();
@@ -816,7 +816,7 @@ it('a no-start result arriving after the reconciliation deadline cannot clear th
   const { inspectIdLock } = await import('../sessions/id-lock.js');
   expect(await inspectIdLock(f.stateRoot, 'session-1')).toMatchObject({ pendingOperationId: launchOperation(f.spawned[0]) });
   expect(await f.leases.get(f.file)).toMatchObject(launcher);
-}, 5000);
+});
 
 it('keeps ownership and redacts reconciliation failures', async () => {
   const f = await exactFixture();
@@ -828,7 +828,7 @@ it('keeps ownership and redacts reconciliation failures', async () => {
   const { inspectIdLock } = await import('../sessions/id-lock.js');
   expect(await inspectIdLock(f.stateRoot, 'session-1')).toMatchObject({ pendingOperationId: launchOperation(f.spawned[0]) });
   expect(await f.leases.get(f.file)).toMatchObject(launcher);
-}, 5000);
+});
 
 it('does not cancel when a child adopts during no-start reconciliation', async () => {
   const f = await exactFixture();
@@ -837,7 +837,7 @@ it('does not cancel when a child adopts during no-start reconciliation', async (
   await expect(launchExactSession(f.request, f.ports)).resolves.toMatchObject(firstChild);
   expect(await f.leases.get(f.file)).toMatchObject(firstChild);
   await f.releaseChild();
-}, 5000);
+});
 
 it('observes the adopting operation without exposing handoff secrets', async () => {
   const { inspectIdLock } = await import('../sessions/id-lock.js');
@@ -853,7 +853,7 @@ it('observes the adopting operation without exposing handoff secrets', async () 
   await owner.release();
   await child.release();
   expect(await inspectIdLock(root, 'session-1')).toBeNull();
-}, 5000);
+});
 
 it('keeps a pending handoff until its operation is explicitly cancelled', async () => {
   const { inspectIdLock } = await import('../sessions/id-lock.js');
@@ -865,7 +865,7 @@ it('keeps a pending handoff until its operation is explicitly cancelled', async 
   expect(await owner.cancelHandoff('launch-1')).toBe(true);
   expect(await inspectIdLock(root, 'session-1')).toBeNull();
   await expect(claim(firstChild, handoff)).rejects.toMatchObject({ code: 'session-id-owner' });
-}, 5000);
+});
 
 it('a no-start cancellation cannot remove an already adopted owner', async () => {
   const owner = await claim(launcher);
@@ -874,7 +874,7 @@ it('a no-start cancellation cannot remove an already adopted owner', async () =>
   expect(await owner.cancelHandoff('launch-1')).toBe(false);
   await expect(claim(secondChild)).rejects.toMatchObject({ code: 'session-id-owner' });
   await child.release();
-}, 5000);
+});
 
 it('allows the intended child to adopt before the spawn reply', async () => {
   const owner = await claim(launcher);
@@ -885,7 +885,7 @@ it('allows the intended child to adopt before the spawn reply', async () => {
   await child.release();
   const replacement = await claim(secondChild);
   await replacement.release();
-}, 5000);
+});
 
 it('refuses a wrong handoff nonce without consuming the intended handoff', async () => {
   const owner = await claim(launcher);
@@ -895,7 +895,7 @@ it('refuses a wrong handoff nonce without consuming the intended handoff', async
   await owner.release();
   await expect(claim(secondChild)).rejects.toMatchObject({ code: 'session-id-owner' });
   await child.release();
-}, 5000);
+});
 
 it('allows only one of two children to adopt the same nonce', async () => {
   const owner = await claim(launcher);
@@ -906,7 +906,7 @@ it('allows only one of two children to adopt the same nonce', async () => {
   await owner.release();
   const winner = results.find(result => result.status === 'fulfilled');
   if (winner?.status === 'fulfilled') await winner.value.release();
-}, 5000);
+});
 
 it('allows the intended child to adopt after the launcher dies', async () => {
   const owner = await claim(launcher);
@@ -916,7 +916,7 @@ it('allows the intended child to adopt after the launcher dies', async () => {
   await owner.release();
   await expect(claim(secondChild)).rejects.toMatchObject({ code: 'session-id-owner' });
   await child.release();
-}, 5000);
+});
 
 it('a dead launcher alone cannot clear a pending handoff', async () => {
   const owner = await claim(launcher);
@@ -928,7 +928,7 @@ it('a dead launcher alone cannot clear a pending handoff', async () => {
   await owner.release();
   await expect(claim(secondChild)).rejects.toMatchObject({ code: 'session-id-owner' });
   await child.release();
-}, 5000);
+});
 
 it('launches a resident with its exact selected router model in a cwd with spaces', async () => {
   const f = await exactFixture({ spaces: true });
@@ -942,4 +942,4 @@ it('launches a resident with its exact selected router model in a cwd with space
     expect(f.spawned[0].env.SPIDER_DEPLOY_LAUNCH_FILE).toBeUndefined();
     expect(f.spawned[0].terminal!.labels).not.toHaveProperty('spider.roam.epoch');
   } finally { await f.releaseChild(); }
-}, 5000);
+});

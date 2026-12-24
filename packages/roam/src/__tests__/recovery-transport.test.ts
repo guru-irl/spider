@@ -47,4 +47,4 @@ it("production mirror sync copies zero unchanged bytes, only an appended tail, a
   expect(copied).toBe(Buffer.byteLength(rewritten)); expect(readFileSync(replacement.file, "utf8")).toBe(rewritten);
   expect(replacement).toMatchObject({ transfer: { mode: "full", reason: "mirror-source-rewritten", bytes: Buffer.byteLength(rewritten) } });
   expect(readLocal(hub.db, "mirror-transfer", "session-a")).toMatchObject({ mode: "full", reason: "mirror-source-rewritten", bytes: Buffer.byteLength(rewritten) });
-}, 5000);
+});

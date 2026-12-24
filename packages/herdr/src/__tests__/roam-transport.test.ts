@@ -76,7 +76,7 @@ test('workspace transport subpaths resolve in bundled fixtures', async () => {
   const inputs = Object.keys(bundle.metafile.inputs);
   expect(inputs.some(path => path.endsWith('/packages/roam/src/transport.ts'))).toBe(true);
   expect(inputs.some(path => path.endsWith('/packages/herdr/src/client/argv-client.ts'))).toBe(true);
-}, 5000);
+});
 
 test('roaming transport refuses an implicit default core before any invocation', async () => {
   const fixture = await createClientFixture();
@@ -86,7 +86,7 @@ test('roaming transport refuses an implicit default core before any invocation',
     expect(() => createTransport({ binary: fixture.hcBinary, env, enrolled: [peer] })).toThrow(/Tests must use a socket/);
     expect(await fixture.calls()).toEqual([]);
   } finally { await fixture.close(); }
-}, 5000);
+});
 
 test('binary read never passes through JSON or UTF8', async () => {
   const fixture = await createClientFixture();
@@ -97,7 +97,7 @@ test('binary read never passes through JSON or UTF8', async () => {
   } finally {
     await fixture.close();
   }
-}, 5000);
+});
 
 test('raw stdin is captured before the caller can reuse its buffer', async () => {
   const fixture = await createClientFixture();
@@ -113,7 +113,7 @@ test('raw stdin is captured before the caller can reuse its buffer', async () =>
   } finally {
     await fixture.close();
   }
-}, 5000);
+});
 
 test('raw stdin failure is not reported as a successful byte transfer', async () => {
   const fixture = await createClientFixture();
@@ -125,7 +125,7 @@ test('raw stdin failure is not reported as a successful byte transfer', async ()
   } finally {
     await fixture.close();
   }
-}, 5000);
+});
 
 test.each([
   [1, ['roam', 'agent', '{}']],
@@ -140,7 +140,7 @@ test.each([
   const resolved = await transport.resolve(peer);
   await expect(transport.exec(resolved, argv, { timeoutMs: 1000, maxBytes: 1024 }))
     .rejects.toMatchObject({ code: 'cli-exit', details: { exitCode } });
-}, 5000);
+});
 
 test.each(['needs_login', 'spawn_failed'])('raw hc failure preserves its %s kind without exposing its message', async kind => {
   const fixture = await createClientFixture();
@@ -151,7 +151,7 @@ test.each(['needs_login', 'spawn_failed'])('raw hc failure preserves its %s kind
     expect(error).toMatchObject({ code: kind, details: { exitCode: 3 } });
     expect(JSON.stringify(error)).not.toContain('private fixture value');
   } finally { await fixture.close(); }
-}, 5000);
+});
 
 test('raw program failure keeps bounded stderr and never accepts its stdout', async () => {
   const fixture = await createClientFixture();
@@ -162,7 +162,7 @@ test('raw program failure keeps bounded stderr and never accepts its stdout', as
     expect(Buffer.byteLength(error.details.stderr)).toBeLessThanOrEqual(4096);
     expect(JSON.stringify(error)).not.toContain('{\\"code\\":0}');
   } finally { await fixture.close(); }
-}, 5000);
+});
 
 test('raw errors do not expose output or consume the reply budget', async () => {
   const fixture = await createClientFixture();
@@ -174,7 +174,7 @@ test('raw errors do not expose output or consume the reply budget', async () => 
   } finally {
     await fixture.close();
   }
-}, 5000);
+});
 
 test('remote exec sends its remaining deadline before the payload without stdin', async () => {
   const fixture = await createClientFixture();
@@ -193,7 +193,7 @@ test('remote exec sends its remaining deadline before the payload without stdin'
   } finally {
     await fixture.close();
   }
-}, 5000);
+});
 
 test('remote exec forwards binary stdin only with the native stdin flag', async () => {
   const fixture = await createClientFixture();
@@ -214,7 +214,7 @@ test('remote exec forwards binary stdin only with the native stdin flag', async 
   } finally {
     await fixture.close();
   }
-}, 5000);
+});
 
 test('the argv client snapshots per-call limits and stdin before probing the core', async () => {
   const fixture = await createClientFixture();
@@ -232,7 +232,7 @@ test('the argv client snapshots per-call limits and stdin before probing the cor
   } finally {
     await fixture.close();
   }
-}, 5000);
+});
 
 test('the argv client snapshots its binary and core environment', async () => {
   const fixture = await createClientFixture();
@@ -247,7 +247,7 @@ test('the argv client snapshots its binary and core environment', async () => {
   } finally {
     await fixture.close();
   }
-}, 5000);
+});
 
 test('remote argv cannot fall back locally', async () => {
   const fixture = await createClientFixture();
@@ -265,7 +265,7 @@ test('remote argv cannot fall back locally', async () => {
   } finally {
     await fixture.close();
   }
-}, 5000);
+});
 
 test.each([['--on=other.invalid'], ['--on', 'other.invalid']])('ordinary fake runs do not interpret payload flags %s as routing options', async (...args) => {
   const fixture = await createClientFixture();
@@ -275,7 +275,7 @@ test.each([['--on=other.invalid'], ['--on', 'other.invalid']])('ordinary fake ru
   } finally {
     await fixture.close();
   }
-}, 5000);
+});
 
 test('leading-dash aliases with punctuation remain one remote routing argument', async () => {
   const fixture = await createClientFixture();
@@ -290,7 +290,7 @@ test('leading-dash aliases with punctuation remain one remote routing argument',
   } finally {
     await fixture.close();
   }
-}, 5000);
+});
 
 test('direct execution above 600 seconds refuses instead of starting a payload', async () => {
   const fixture = await createClientFixture();
@@ -302,7 +302,7 @@ test('direct execution above 600 seconds refuses instead of starting a payload',
   } finally {
     await fixture.close();
   }
-}, 5000);
+});
 
 test('background launch errors preserve their code without leaking hc output', async () => {
   const fixture = await createClientFixture();
@@ -316,7 +316,7 @@ test('background launch errors preserve their code without leaking hc output', a
   } finally {
     await fixture.close();
   }
-}, 5000);
+});
 
 test('background launch receipt is not completion', async () => {
   const fixture = await createClientFixture();
@@ -336,7 +336,7 @@ test('background launch receipt is not completion', async () => {
   } finally {
     await fixture.close();
   }
-}, 5000);
+});
 
 test('roaming launch tags the operation and machine without polling for completion', async () => {
   const fixture = await createClientFixture();
@@ -354,7 +354,7 @@ test('roaming launch tags the operation and machine without polling for completi
   } finally {
     await fixture.close();
   }
-}, 5000);
+});
 
 test('daemon-backed fake hc routes binary transfers without text conversion', async () => {
   const fixture = await createByteDaemonFixture();
@@ -370,7 +370,7 @@ test('daemon-backed fake hc routes binary transfers without text conversion', as
   } finally {
     await fixture.close();
   }
-}, 5000);
+});
 
 test('daemon-backed fake exec forwards binary stdin without executing the payload locally', async () => {
   const fixture = await createByteDaemonFixture();
@@ -383,7 +383,7 @@ test('daemon-backed fake exec forwards binary stdin without executing the payloa
   } finally {
     await fixture.close();
   }
-}, 5000);
+});
 
 test.each([
   ['host', 'HOST.EXAMPLE.INVALID.'],
@@ -400,7 +400,7 @@ test.each([
     expect(await transport.exec(resolved, ['inspect'], { timeoutMs: 30_000, maxBytes: 16 })).toEqual(Buffer.from([1]));
     expect((await fixture.calls()).find(call => call.argv.includes('inspect'))?.argv).toContain(alias);
   } finally { await fixture.close(); }
-}, 5000);
+});
 
 test('an opaque via target is not accepted as a machine alias', async () => {
   const fixture = await createClientFixture();
@@ -412,7 +412,7 @@ test('an opaque via target is not accepted as a machine alias', async () => {
     await expect(transport.resolve(enrolled)).rejects.toMatchObject({ code: 'machine-not-found' });
     expect((await fixture.calls()).some(call => call.argv[0] === 'exec')).toBe(false);
   } finally { await fixture.close(); }
-}, 5000);
+});
 
 test('an unknown enrolled alias reports machine-not-found before executing a payload', async () => {
   const fixture = await createClientFixture();
@@ -422,7 +422,7 @@ test('an unknown enrolled alias reports machine-not-found before executing a pay
     await expect(transport.resolve(peer)).rejects.toMatchObject({ code: 'machine-not-found', retryable: true });
     expect((await fixture.calls()).some(call => call.argv[0] === 'exec')).toBe(false);
   } finally { await fixture.close(); }
-}, 5000);
+});
 
 test('an exact machine name wins over another machine host alias', async () => {
   const fixture = await createClientFixture();
@@ -438,7 +438,7 @@ test('an exact machine name wins over another machine host alias', async () => {
     await fixture.configure({ machines: [other, { ...named, id: 'replaced-named-core' }] });
     await expect(transport.exec(resolved, ['inspect'], { timeoutMs: 30_000, maxBytes: 16 })).rejects.toMatchObject({ code: 'core-changed' });
   } finally { await fixture.close(); }
-}, 5000);
+});
 
 test('an ambiguous host alias refuses before executing a payload', async () => {
   const fixture = await createClientFixture();
@@ -449,7 +449,7 @@ test('an ambiguous host alias refuses before executing a payload', async () => {
     await expect(transport.resolve(peer)).rejects.toMatchObject({ code: 'machine-ambiguous' });
     expect((await fixture.calls()).some(call => call.argv[0] === 'exec')).toBe(false);
   } finally { await fixture.close(); }
-}, 5000);
+});
 
 test('a stopped core reports core-unavailable and invalidates the old handle without calling hc', async () => {
   const fixture = await createClientFixture();
@@ -466,7 +466,7 @@ test('a stopped core reports core-unavailable and invalidates the old handle wit
       .rejects.toMatchObject({ code: 'peer-invalidated', retryable: true });
     expect((await fixture.calls()).length).toBe(before);
   } finally { await fixture.close(); }
-}, 5000);
+});
 
 test('a foreign terminal socket stays core-mismatch instead of core-changed', async () => {
   const fixture = await createClientFixture();
@@ -477,7 +477,7 @@ test('a foreign terminal socket stays core-mismatch instead of core-changed', as
     await expect(transport.resolve(peer)).rejects.toMatchObject({ code: 'core-mismatch' });
     expect(await fixture.calls()).toEqual([]);
   } finally { await fixture.close(); }
-}, 5000);
+});
 
 test('resolves one machine identity per transfer', async () => {
   const fixture = await createClientFixture();
@@ -502,7 +502,7 @@ test('resolves one machine identity per transfer', async () => {
   } finally {
     await fixture.close();
   }
-}, 5000);
+});
 
 test('agent refusal retains its bounded JSON reply on exit zero and uses the enrolled root', async () => {
   const fixture = await createClientFixture();
@@ -517,7 +517,7 @@ test('agent refusal retains its bounded JSON reply on exit zero and uses the enr
     '--global-root', peer.globalRoot, 'roam', 'agent', '{}']);
   fake.setExitCode(1);
   await expect(transport.exec(resolved, ['inspect'], { timeoutMs: 1000, maxBytes: 1024 })).rejects.toMatchObject({ code: 'cli-exit' });
-}, 5000);
+});
 
 test.each(['agent', 'intercom'] as const)('%s helper receives configured pi and agent directory in its child environment', async kind => {
   const fixture = await createClientFixture();
@@ -570,7 +570,7 @@ syncBuiltinESMExports();
     });
     expect(JSON.parse(reply.toString('utf8'))).toEqual({ pi: "/fixture/pi with ' literal", agentDir, globalRoot });
   } finally { await fixture.close(); }
-}, 5000);
+});
 
 test('file control export and import use their distinct native deadlines', async () => {
   const fixture = await createClientFixture();
@@ -595,7 +595,7 @@ test('file control export and import use their distinct native deadlines', async
   } finally {
     await fixture.close();
   }
-}, 5000);
+});
 
 test.each(['exec', 'read'] as const)('snapshots %s call limits before waiting for core observations', async kind => {
   const fixture = await createClientFixture();
@@ -617,7 +617,7 @@ test.each(['exec', 'read'] as const)('snapshots %s call limits before waiting fo
   } finally {
     await fixture.close();
   }
-}, 5000);
+});
 
 test.each(['', 'operation\n7'])('background launch refuses invalid operation ID %j before execution', async id => {
   const fixture = await createClientFixture();
@@ -631,7 +631,7 @@ test.each(['', 'operation\n7'])('background launch refuses invalid operation ID 
   } finally {
     await fixture.close();
   }
-}, 5000);
+});
 
 test.each(['before', 'during'] as const)('a remote restart %s execution fails the call and keeps core identity', async when => {
   const fixture = await createClientFixture();
@@ -649,7 +649,7 @@ test.each(['before', 'during'] as const)('a remote restart %s execution fails th
     expect(state.roamRestarts).toEqual([{ target: 'remote', on: peer.alias }]);
     expect(await transport.exec(resolved, ['inspect'], { timeoutMs: 60_000, maxBytes: 16 })).toEqual(Buffer.from([1, 2, 3]));
   } finally { await fixture.close(); }
-}, 5000);
+});
 
 test.each(['read', 'write', 'run'] as const)('a restart during %s fails the call without rotating IDs', async kind => {
   const fixture = await createClientFixture();
@@ -679,7 +679,7 @@ test.each(['read', 'write', 'run'] as const)('a restart during %s fails the call
     if (kind === 'run') expect(state.terminals.find((terminal: { address: string }) => terminal.address === 'box-1.invalid/t2'))
       .toMatchObject({ state: 'live', labels: { 'spider.operation': 'operation-7' } });
   } finally { await fixture.close(); }
-}, 5000);
+});
 
 test('a removed machine after a call reports machine-not-found and discards the result', async () => {
   const fixture = await createClientFixture();
@@ -696,7 +696,7 @@ test('a removed machine after a call reports machine-not-found and discards the 
   } finally {
     await fixture.close();
   }
-}, 5000);
+});
 
 test('a local core restart fails the call but leaves its permanent identity intact', async () => {
   const fixture = await createClientFixture();
@@ -714,7 +714,7 @@ test('a local core restart fails the call but leaves its permanent identity inta
     expect(after.uptime_ms).toBe(0);
     expect(await transport.exec(resolved, ['inspect'], { timeoutMs: 60_000, maxBytes: 16 })).toEqual(Buffer.from([1]));
   } finally { await fixture.close(); }
-}, 5000);
+});
 
 test.each([
   ['local core state wipe', 'local'],
@@ -737,7 +737,7 @@ test.each([
     const renewed = await transport.resolve(peer);
     expect(await transport.exec(renewed, ['inspect'], { timeoutMs: 60_000, maxBytes: 16 })).toEqual(Buffer.from([1]));
   } finally { await fixture.close(); }
-}, 5000);
+});
 
 test.each([
   ['before dispatch', 'before'],
@@ -789,7 +789,7 @@ test.each([
     expect(state.coreId).toBe('local-core');
     expect(state.machines[0].id).toBe(machine.id);
   } finally { db?.close(); await fixture.close(); }
-}, 5000);
+});
 
 test('file write refuses a success reply when stdin closes early', async () => {
   const fixture = await createClientFixture();
@@ -805,7 +805,7 @@ test('file write refuses a success reply when stdin closes early', async () => {
   } finally {
     await fixture.close();
   }
-}, 5000);
+});
 
 test('file write errors preserve their code without leaking hc output', async () => {
   const fixture = await createClientFixture();
@@ -822,7 +822,7 @@ test('file write errors preserve their code without leaking hc output', async ()
   } finally {
     await fixture.close();
   }
-}, 5000);
+});
 
 test('a mismatched machine UUID refuses before launching the remote CLI', async () => {
   const fixture = await createClientFixture();
@@ -835,7 +835,7 @@ test('a mismatched machine UUID refuses before launching the remote CLI', async 
   } finally {
     await fixture.close();
   }
-}, 5000);
+});
 
 test.each([
   ['malformed JSON', Buffer.from('{')],
@@ -852,7 +852,7 @@ test.each([
   } finally {
     await fixture.close();
   }
-}, 5000);
+});
 
 test('an unreadable identity invalidates an earlier handle', async () => {
   const fixture = await createClientFixture();
@@ -869,7 +869,7 @@ test('an unreadable identity invalidates an earlier handle', async () => {
   } finally {
     await fixture.close();
   }
-}, 5000);
+});
 
 test('a peer without a resolved handle cannot launch a payload', async () => {
   const fixture = await createClientFixture();
@@ -880,7 +880,7 @@ test('a peer without a resolved handle cannot launch a payload', async () => {
   } finally {
     await fixture.close();
   }
-}, 5000);
+});
 
 test('a copied peer cannot impersonate an existing resolved handle', async () => {
   const fixture = await createClientFixture();
@@ -894,7 +894,7 @@ test('a copied peer cannot impersonate an existing resolved handle', async () =>
   } finally {
     await fixture.close();
   }
-}, 5000);
+});
 
 test('unknown or revoked aliases refuse before payload launch', async () => {
   const fixture = await createClientFixture();
@@ -908,7 +908,7 @@ test('unknown or revoked aliases refuse before payload launch', async () => {
   } finally {
     await fixture.close();
   }
-}, 5000);
+});
 
 test('revoking an enrolled peer refuses existing handles and future handshakes', async () => {
   const fixture = await createClientFixture();
@@ -926,7 +926,7 @@ test('revoking an enrolled peer refuses existing handles and future handshakes',
   } finally {
     await fixture.close();
   }
-}, 5000);
+});
 
 test('revocation during the first core observation prevents payload launch', async () => {
   const fixture = await createClientFixture();
@@ -943,7 +943,7 @@ test('revocation during the first core observation prevents payload launch', asy
   } finally {
     await fixture.close();
   }
-}, 5000);
+});
 
 test('a restart during re-resolution invalidates earlier handles without another hc call', async () => {
   const fixture = await createClientFixture();
@@ -962,7 +962,7 @@ test('a restart during re-resolution invalidates earlier handles without another
     expect(state.machines[0].id).toBe(machine.id);
     expect((await transport.resolve(peer)).machineId).toBe(peer.machineId);
   } finally { await fixture.close(); }
-}, 5000);
+});
 
 test('re-enrollment replaces old paths even when the core has not changed', async () => {
   const fixture = await createClientFixture();
@@ -981,7 +981,7 @@ test('re-enrollment replaces old paths even when the core has not changed', asyn
   } finally {
     await fixture.close();
   }
-}, 5000);
+});
 
 test('changed core invalidates the old handle without changing enrollment', async () => {
   const fixture = await createClientFixture();
@@ -1001,7 +1001,7 @@ test('changed core invalidates the old handle without changing enrollment', asyn
   } finally {
     await fixture.close();
   }
-}, 5000);
+});
 
 test.each(['', '\n', ' box-1.invalid '])('refuses invalid remote destination %j before execution', async on => {
   const fixture = await createClientFixture();
@@ -1013,7 +1013,7 @@ test.each(['', '\n', ' box-1.invalid '])('refuses invalid remote destination %j 
   } finally {
     await fixture.close();
   }
-}, 5000);
+});
 
 test('a one-MiB reply is accepted and a larger reply is refused', async () => {
   const fixture = await createClientFixture();
@@ -1029,7 +1029,7 @@ test('a one-MiB reply is accepted and a larger reply is refused', async () => {
   } finally {
     await fixture.close();
   }
-}, 5000);
+});
 
 /** Byte-exact check that reports lengths and the first differing offset instead of dumping both buffers. */
 function expectSameBytes(actual: Buffer, expected: Buffer): void {
@@ -1055,7 +1055,7 @@ test('raw stdout above the configured limit is refused instead of truncated', as
   } finally {
     await fixture.close();
   }
-}, 5000);
+});
 
 test.each([-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY])('rejects invalid byte limit %s before starting hc', async maxBytes => {
   const fixture = await createClientFixture();
@@ -1067,4 +1067,4 @@ test.each([-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY])('rejects invalid byte
   } finally {
     await fixture.close();
   }
-}, 5000);
+});

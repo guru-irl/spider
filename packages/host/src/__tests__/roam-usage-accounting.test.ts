@@ -49,7 +49,7 @@ it("legacy run backfilled by migration is accounted locally", () => {
   accounting.restore(replica.db, "owner");
   expect(appended.map(item => item.model)).toEqual(["legacy"]);
   expect(markers(row.id)).toEqual({ n: 1 });
-}, 5000);
+});
 
 it("participant state does not change run-origin accounting", () => {
   const legacy = legacyRun();
@@ -62,7 +62,7 @@ it("participant state does not change run-origin accounting", () => {
   expect(markers(legacy.id)).toEqual({ n: 1 });
   expect(markers(local.id)).toEqual({ n: 1 });
   expect(markers(foreign.id)).toEqual({ n: 0 });
-}, 5000);
+});
 
 // Startup restore must not append or mark any foreign run, even with no usage event.
 it("startup restore ignores foreign runs", () => {
@@ -75,7 +75,7 @@ it("startup restore ignores foreign runs", () => {
   expect(markers(legacyForeign.id)).toEqual({ n: 0 });
   accounting.restore(replica.db, "owner");
   expect(appended.map(item => item.model)).toEqual(["local"]);
-}, 5000);
+});
 
 // Direct completion reporting cannot bypass the local-origin check.
 it("direct reporting ignores foreign runs", () => {
@@ -84,7 +84,7 @@ it("direct reporting ignores foreign runs", () => {
   expect(appended.map(item => item.model)).toEqual(["local"]);
   expect(markers(foreign.id)).toEqual({ n: 0 });
   expect(markers(local.id)).toEqual({ n: 1 });
-}, 5000);
+});
 
 // A colliding live PID and owner do not authorize a foreign run's child sink.
 it("child usage recording requires the local run origin", () => {
@@ -99,4 +99,4 @@ it("child usage recording requires the local run origin", () => {
   accounting.factory("owner")("learner")!({ provider: "fixture", model: "local", usage });
   const events = replica.db.prepare("SELECT run_id AS id FROM run_events WHERE type='spider_usage' ORDER BY id").all();
   expect(events).toEqual([{ id: local.id }]);
-}, 5000);
+});

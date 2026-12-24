@@ -938,7 +938,7 @@ it("rejects a reply to a delivered local send and accepts a reply to a live loca
   expect(await receiver.send("sender", { text: "an answer", replyTo: "ask" })).toMatchObject({ delivered: true });
   await replyReceipt;
   expect(returned).toMatchObject([{ replyTo: "ask", content: { text: "an answer" } }]);
-}, 5000);
+});
 
 test("broker disconnects a connection that exceeds the local rate limit", { concurrency: false }, async () => {
   const { cleanup } = await setupClients();

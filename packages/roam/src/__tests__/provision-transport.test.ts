@@ -182,7 +182,7 @@ it("checks the target agent directory read-only before enrollment and rejects un
   expect(f.calls).toHaveLength(before);
   f.state.agentDirectoryReply = { version: 1, kind: "agent-directory", value: "default" }; f.state.replaceDuringCall = true;
   await expect(port.probeAgentDirectory(bootstrapPeer, "/home/fixture")).rejects.toMatchObject({ code: "core-changed" });
-}, 5000);
+});
 
 it("preserves safe configured-root owner refusals", async () => {
   const peer = { ...bootstrapPeer, agentDir: "/home/fixture/custom-agent" }, f = fixture(peer), port = create!(f.options, f.journal);
@@ -200,7 +200,7 @@ it("validates configured agent-directory permission errors", async () => {
     code: "destination-permissions-unsafe", details: { path: "/home/fixture/custom-agent" } });
   f.state.agentDirectoryReply = { version: 1, kind: "agent-directory", error: "destination-permissions-unsafe", path: "/etc/fixture" };
   await expect(port.probeAgentDirectory(peer, "/home/fixture")).rejects.toMatchObject({ code: "invalid-bootstrap-reply" });
-}, 5000);
+});
 
 it("does not send source settings value digests to the box before consent", async () => {
   const f = fixture(), port = create!(f.options, f.journal), entries = [{ path: ["theme"], sha256: "c".repeat(64) }];
@@ -208,7 +208,7 @@ it("does not send source settings value digests to the box before consent", asyn
   await port.previewSettings(bootstrapPeer, "/home/fixture", entries, 1024, { local: "local-core", remote: "remote-core" });
   const request = f.calls.find(call => call.argv.includes(BOOTSTRAP_SETTINGS_SCRIPT));
   expect(request).toBeTruthy(); expect(request!.stdin!.toString("utf8")).not.toContain(entries[0].sha256);
-}, 5000);
+});
 
 it("runs the actual settings probe through transport without sending source-value hashes", async () => {
   const scratch = join(process.cwd(), ".spider", "scratch"); mkdirSync(scratch, { recursive: true });
@@ -228,7 +228,7 @@ it("runs the actual settings probe through transport without sending source-valu
     expect(preview.changedKeys).toEqual(["theme"]); expect(preview.fingerprint).toMatch(/^[a-f0-9]{64}$/);
     expect(request).not.toContain("source-value"); for (const entry of entries) expect(request).not.toContain(entry.sha256);
   } finally { rmSync(root, { recursive: true, force: true }); }
-}, 5000);
+});
 
 it("plans an agent directory repair read-only but refuses a writable shared parent", async () => {
   const root = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, "settings-mode-")), home = join(root, "home"), agent = join(home, ".pi", "agent");
@@ -251,7 +251,7 @@ it("plans an agent directory repair read-only but refuses a writable shared pare
     await expect(port.previewSettings(bootstrapPeer, home, [], 1024 * 1024, coreFence))
       .rejects.toMatchObject({ code: "destination-permissions-unsafe", details: { path: join(home, ".pi") } });
   } finally { rmSync(root, { recursive: true, force: true }); }
-}, 5000);
+});
 
 it.each(["extensions", "themes", "skills/sample"])("discovers writable %s in the real read-only preview", async relative => {
   const root = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, "preview-parent-")), home = join(root, "home"), agent = join(home, ".pi", "agent");
@@ -318,7 +318,7 @@ it("accepts only a bounded, path-free permission-tightening count from the box",
     f.state.provisionReply = { version: 1, kind: "provision", value };
     await expect(port.executeProvision(handle, request)).rejects.toMatchObject({ code: "invalid-provision-reply" });
   }
-}, 5000);
+});
 
 it("validates destination permission paths from provisioning replies", async () => {
   const f = fixture(); f.consent(); const port = create!(f.options, f.journal), handle = await port.transport.resolve(bootstrapPeer);
@@ -335,7 +335,7 @@ it("validates destination permission paths from provisioning replies", async () 
   f.state.provisionReply = { version: 1, kind: "provision", error: "destination-permissions-unsafe", path: "/home/fixture/.local/spider-releases/abc" };
   await expect(port.executeProvision(handle, { ...request, action: "release-observe" })).rejects.toMatchObject({
     code: "destination-permissions-unsafe", details: { path: "/home/fixture/.local/spider-releases/abc" } });
-}, 5000);
+});
 
 it("core-fences the read-only settings preview and sends only key paths", async () => {
   const f = fixture(), port = create!(f.options, f.journal);
@@ -358,7 +358,7 @@ it("core-fences the read-only settings preview and sends only key paths", async 
   expect(await port.previewSettings(bootstrapPeer, "/home/fixture", entries, 1024 * 1024, coreFence)).toEqual({ fingerprint: "a".repeat(64), changedKeys: [] });
   f.state.replaceDuringCall = true;
   await expect(port.previewSettings(bootstrapPeer, "/home/fixture", entries, 1024 * 1024, coreFence)).rejects.toMatchObject({ code: "core-changed" });
-}, 5000);
+});
 
 it("refuses a core replacement between the directory probe, inventory, and identity claim", async () => {
   const f = fixture(), port = create!(f.options, f.journal), probe = await port.probeAgentDirectory(bootstrapPeer, "/home/fixture");
@@ -368,7 +368,7 @@ it("refuses a core replacement between the directory probe, inventory, and ident
   await expect(port.claimIdentity(bootstrapPeer, "op-1", probe.core)).rejects.toMatchObject({ code: "core-changed" });
   await expect(port.transport.bootstrapProbe(bootstrapPeer, "inventory", { timeoutMs: 1000, maxBytes: 65536, expectedCore: probe.core })).rejects.toMatchObject({ code: "core-changed" });
   expect(f.calls).toHaveLength(before);
-}, 5000);
+});
 
 it("pins an enrolled intercom peer to its observed machine and permanent core", async () => {
   const f = fixture(), port = create!(f.options, f.journal) as ProvisionTransport & { pinIntercomPeer?: (peer: Peer) => Promise<{ handle: Peer; machineId: string; coreId: string }> };
@@ -378,7 +378,7 @@ it("pins an enrolled intercom peer to its observed machine and permanent core", 
   expect(pin.handle).not.toBe(bootstrapPeer);
   f.state.remoteCore = "replacement-core";
   await expect(port.transport.exec(pin.handle, ["roam", "observe", "doctor"], { timeoutMs: 1000, maxBytes: 4096 })).rejects.toMatchObject({ code: "core-changed" });
-}, 5000);
+});
 
 it("does not resolve a different core after claiming an identity", async () => {
   const f = fixture(); f.consent(); const port = create!(f.options, f.journal);
@@ -388,7 +388,7 @@ it("does not resolve a different core after claiming an identity", async () => {
   const before = f.calls.length;
   await expect(port.transport.bootstrapProbe(bootstrapPeer, "inventory")).rejects.toMatchObject({ code: "core-changed" });
   expect(f.calls).toHaveLength(before);
-}, 5000);
+});
 
 it("launches both provisioning paths as JavaScript modules", async () => {
   const f = fixture(); f.consent();
@@ -420,7 +420,7 @@ it("launches only a consented release in a labelled outliving background termina
   await expect(port.launchRelease(handle, "op-1", `${request}-other`)).rejects.toMatchObject({ code: "invalid-provision-request" });
   await expect(port.executeProvision(handle, { action: "release", operationId: "op-1", machineId: bootstrapPeer.machineId,
     globalRoot: bootstrapPeer.globalRoot, node: bootstrapPeer.node, cli: bootstrapPeer.cli, pi: bootstrapPeer.pi })).rejects.toMatchObject({ code: "invalid-provision-request" });
-}, 5000);
+});
 
 it("reconciles an uncertain launch using a validated core-fenced receipt", async () => {
   const f = fixture(); f.consent(); const port = create!(f.options, f.journal), handle = await port.transport.resolve(bootstrapPeer);
@@ -436,7 +436,7 @@ it("reconciles an uncertain launch using a validated core-fenced receipt", async
   expect(f.events.slice(-5)).toEqual(["server", "machine", "identity", "server", "machine"]);
   f.state.provisionReply = { version: 1, kind: "provision", value: { state: "finished", value: { ...value, cli: "/different" } } };
   await expect(port.executeProvision(handle, request)).rejects.toMatchObject({ code: "invalid-provision-reply" });
-}, 5000);
+});
 
 it.each(["core-pin-required", "core-pin-invalid", "core-pin-conflict", "core-pin-changed", "core-pin-in-use", "core-pin-busy"])("reports %s without invalidating the resolved peer", async reason => {
   const f = fixture(); f.consent(); const port = create!(f.options, f.journal), handle = await port.transport.resolve(bootstrapPeer);
@@ -454,7 +454,7 @@ it("reports unfiltered release evidence from the destination", async () => {
     globalRoot: bootstrapPeer.globalRoot, node: bootstrapPeer.node, cli: bootstrapPeer.cli, pi: bootstrapPeer.pi };
   f.state.provisionReply = { version: 1, kind: "provision", error: "release-evidence-unfiltered" };
   await expect(port.executeProvision(handle, request)).rejects.toMatchObject({ code: "release-evidence-unfiltered" });
-}, 5000);
+});
 
 it("accepts a missing adjacent npm release receipt", async () => {
   const f = fixture(); f.consent(); const port = create!(f.options, f.journal), handle = await port.transport.resolve(bootstrapPeer);
@@ -462,7 +462,7 @@ it("accepts a missing adjacent npm release receipt", async () => {
     globalRoot: bootstrapPeer.globalRoot, node: bootstrapPeer.node, cli: bootstrapPeer.cli, pi: bootstrapPeer.pi };
   f.state.provisionReply = { version: 1, kind: "provision", value: { state: "failed", reason: "npm-not-found" } };
   expect(await port.executeProvision(handle, request)).toEqual({ state: "failed", reason: "npm-not-found" });
-}, 5000);
+});
 
 it("accepts npm installation failure without admitting stderr into the reply", async () => {
   const f = fixture(); f.consent(); const port = create!(f.options, f.journal), handle = await port.transport.resolve(bootstrapPeer);
@@ -475,7 +475,7 @@ it("accepts npm installation failure without admitting stderr into the reply", a
   f.state.provisionReply = { version: 1, kind: "provision", value: { state: "failed", reason: "npm-install-failed",
     diagnostic: { step: "pi", exitCode: 1, signal: null, npmCode: "E404", packageName: "sample" } } };
   await expect(port.executeProvision(handle, request)).rejects.toMatchObject({ code: "invalid-provision-reply" });
-}, 5000);
+});
 
 it("accepts legacy provision failures and carries only validated cause details", async () => {
   const f = fixture(); f.consent(); const port = create!(f.options, f.journal), handle = await port.transport.resolve(bootstrapPeer);
@@ -523,7 +523,7 @@ it("reports only a valid blocking operation from a release-in-progress reply", a
   await expect(port.executeProvision(handle, request)).rejects.toMatchObject({ code: "invalid-provision-reply" });
   f.state.provisionReply = { version: 1, kind: "provision", error: "command-failed", operationId: "previous-op" };
   await expect(port.executeProvision(handle, request)).rejects.toMatchObject({ code: "invalid-provision-reply" });
-}, 5000);
+});
 
 it("accepts only coherent named intercom evidence from remote verification", async () => {
   const f = fixture(); f.consent(); const port = create!(f.options, f.journal), handle = await port.transport.resolve(bootstrapPeer);
@@ -547,7 +547,7 @@ it("accepts only coherent named intercom evidence from remote verification", asy
     f.state.provisionReply = { version: 1, kind: "provision", value: invalid };
     await expect(port.executeProvision(handle, request)).rejects.toMatchObject({ code: "invalid-provision-reply" });
   }
-}, 5000);
+});
 
 it("fences an enrolled installer and sends sensitive request data only on stdin", async () => {
   const f = fixture(), port = create!(f.options, f.journal), handle = await port.transport.resolve(bootstrapPeer);
@@ -564,7 +564,7 @@ it("fences an enrolled installer and sends sensitive request data only on stdin"
   expect(JSON.stringify(call.argv)).not.toContain("fixture-secret");
   expect(JSON.stringify(call.argv)).not.toContain(request.data);
   expect(f.events.slice(-5)).toEqual(["server", "machine", "identity", "server", "machine"]);
-}, 5000);
+});
 
 it("refuses credential chunks and files for an unconsented provider before sending bytes", async () => {
   const f = fixture();
@@ -585,7 +585,7 @@ it("refuses credential chunks and files for an unconsented provider before sendi
   expect(await port.executeProvision(handle, { ...base, action: "auth-install", providers: ["github-copilot"] })).toBe(true);
   expect(f.calls.length).toBeGreaterThan(before);
   expect(JSON.stringify(f.calls.at(-1)!.argv)).not.toContain("fixture-secret");
-}, 5000);
+});
 
 it("admits a consented enrollment action through the real transport policy", async () => {
   const f = fixture(), port = create!(f.options, f.journal), handle = await port.transport.resolve(bootstrapPeer);
@@ -601,14 +601,14 @@ it("admits a consented enrollment action through the real transport policy", asy
   f.state.provisionReply = { version: 1, kind: "provision", value: "already-enrolled" };
   expect(await port.executeProvision(handle, request)).toBe("already-enrolled"); f.state.replaceDuringCall = true;
   await expect(port.executeProvision(handle, request)).rejects.toMatchObject({ code: "core-changed" });
-}, 5000);
+});
 
 it.each(["invalid-enrollment", "unsafe-enrollment", "enrollment-identity-mismatch", "enrollment-conflict", "enrollment-publication-pending"])("retains the named %s enrollment refusal", async reason => {
   const f = fixture(); f.consent(); const port = create!(f.options, f.journal), handle = await port.transport.resolve(bootstrapPeer);
   f.state.provisionReply = { version: 1, kind: "provision", error: reason };
   await expect(port.executeProvision(handle, { action: "enrollment", operationId: "op-1", machineId: bootstrapPeer.machineId, globalRoot: bootstrapPeer.globalRoot,
     node: bootstrapPeer.node, cli: bootstrapPeer.cli, pi: bootstrapPeer.pi })).rejects.toMatchObject({ code: reason });
-}, 5000);
+});
 
 it.each(["invalid-destination-settings", "settings-preview-changed", "invalid-settings-preview", "credential-file-requires-consent", "provider-consent-required"])("preserves the named %s settings refusal", async reason => {
   const f = fixture(); f.consent(); const port = create!(f.options, f.journal), handle = await port.transport.resolve(bootstrapPeer);
@@ -616,7 +616,7 @@ it.each(["invalid-destination-settings", "settings-preview-changed", "invalid-se
   await expect(port.executeProvision(handle, { action: "install-files", operationId: "op-1", machineId: bootstrapPeer.machineId,
     globalRoot: bootstrapPeer.globalRoot, node: bootstrapPeer.node, cli: bootstrapPeer.cli, pi: bootstrapPeer.pi }))
     .rejects.toMatchObject({ code: reason });
-}, 5000);
+});
 
 it("preserves cli-timeout for a bounded provisioning write", async () => {
   const f = fixture(); f.consent(); const port = create!(f.options, f.journal), handle = await port.transport.resolve(bootstrapPeer);
@@ -624,7 +624,7 @@ it("preserves cli-timeout for a bounded provisioning write", async () => {
   await expect(port.executeProvision(handle, { action: "secret-chunk", operationId: "op-1", machineId: bootstrapPeer.machineId,
     globalRoot: bootstrapPeer.globalRoot, node: bootstrapPeer.node, cli: bootstrapPeer.cli, pi: bootstrapPeer.pi, providers: ["github-copilot"] }))
     .rejects.toMatchObject({ code: "cli-timeout" });
-}, 5000);
+});
 
 it("redacts untrusted transport error codes and details", async () => {
   const f = fixture(); f.consent(); const port = create!(f.options, f.journal), handle = await port.transport.resolve(bootstrapPeer);
@@ -635,7 +635,7 @@ it("redacts untrusted transport error codes and details", async () => {
   expect(caught).toMatchObject({ code: "provision-transport-failed" });
   expect(String(caught)).not.toContain("fixture-secret");
   expect(JSON.stringify(caught)).not.toContain("fixture-secret");
-}, 5000);
+});
 
 it("invalidates a handle when a destination core self-check changes", async () => {
   const f = fixture(); f.consent(); const port = create!(f.options, f.journal), handle = await port.transport.resolve(bootstrapPeer);
@@ -646,14 +646,14 @@ it("invalidates a handle when a destination core self-check changes", async () =
   const count = f.calls.length;
   await expect(port.executeProvision(handle, request)).rejects.toMatchObject({ code: "core-changed" });
   expect(f.calls).toHaveLength(count);
-}, 5000);
+});
 
 it("discards installer results when the permanent core changes", async () => {
   const f = fixture(); f.consent(); const port = create!(f.options, f.journal), handle = await port.transport.resolve(bootstrapPeer);
   f.state.replaceDuringCall = true;
   await expect(port.executeProvision(handle, { action: "cleanup", operationId: "op-1", machineId: bootstrapPeer.machineId,
     globalRoot: bootstrapPeer.globalRoot, node: bootstrapPeer.node, cli: bootstrapPeer.cli, pi: bootstrapPeer.pi })).rejects.toMatchObject({ code: "core-changed" });
-}, 5000);
+});
 
 it("never contacts hc without consent recorded for this identity and target", async () => {
   expect(create).toBeTypeOf("function");
@@ -663,7 +663,7 @@ it("never contacts hc without consent recorded for this identity and target", as
   await expect(port.claimIdentity(bootstrapPeer, "op-1", coreFence)).rejects.toMatchObject({ code: "consent-required" });
   expect(f.events).toEqual([]);
   expect(f.calls).toEqual([]);
-}, 5000);
+});
 
 it("pins the core ID in the request and verifies the returned identity", async () => {
   expect(create).toBeTypeOf("function");
@@ -678,7 +678,7 @@ it("pins the core ID in the request and verifies the returned identity", async (
   expect(program).not.toContain(bootstrapPeer.alias);
   expect(program).not.toContain(bootstrapPeer.globalRoot);
   await expect(port.transport.exec(bootstrapPeer, ["status"], { timeoutMs: 1000, maxBytes: 1024 })).rejects.toMatchObject({ code: "unresolved-peer" });
-}, 5000);
+});
 
 it("discards a reply for a different core or machine identity", async () => {
   expect(create).toBeTypeOf("function");
@@ -687,21 +687,21 @@ it("discards a reply for a different core or machine identity", async () => {
   await expect(port.claimIdentity(bootstrapPeer, "op-1", coreFence)).rejects.toMatchObject({ code: "core-changed" });
   f.state.reply.coreId = "remote-core"; f.state.reply.machineId = "22222222-2222-4222-8222-222222222222";
   await expect(port.claimIdentity(bootstrapPeer, "op-1", coreFence)).rejects.toMatchObject({ code: "machine-mismatch" });
-}, 5000);
+});
 
 it("discards the receipt if the core changes during the call", async () => {
   expect(create).toBeTypeOf("function");
   const f = fixture(); f.consent(); f.state.replaceDuringCall = true;
   await expect(create!(f.options, f.journal).claimIdentity(bootstrapPeer, "op-1", coreFence)).rejects.toMatchObject({ code: "core-changed" });
   expect(f.events).toEqual(["server", "machine", "identity", "server", "machine"]);
-}, 5000);
+});
 
 it("returns a named identity conflict without leaking remote details", async () => {
   expect(create).toBeTypeOf("function");
   const f = fixture(); f.consent(); f.state.reply = { version: 1, kind: "identity", error: "machine-mismatch" };
   await expect(create!(f.options, f.journal).claimIdentity(bootstrapPeer, "op-1", coreFence)).rejects.toMatchObject({ code: "machine-mismatch" });
   expect(JSON.stringify(f.events)).not.toContain("fixture-secret");
-}, 5000);
+});
 
 it("does not enable roaming from installation consent without enablesRoaming", async () => {
   const f = fixture(), port = create!(f.options, f.journal), handle = await port.transport.resolve(bootstrapPeer);
@@ -713,7 +713,7 @@ it("does not enable roaming from installation consent without enablesRoaming", a
   f.actions[0].result.enablesRoaming = true;
   f.state.provisionReply = { version: 1, kind: "provision", value: { enabled: true } };
   expect(await port.executeProvision(handle, request)).toEqual({ enabled: true });
-}, 5000);
+});
 
 it.each([
   { action: "unit-write", unit: "spider-roam-supervisor.service", contents: "replacement" },
@@ -731,7 +731,7 @@ it.each([
     node: bootstrapPeer.node, cli: bootstrapPeer.cli, pi: bootstrapPeer.pi, hubMachineId: "00000000-0000-4000-8000-000000000001" }))
     .rejects.toMatchObject({ code: "invalid-provision-request" });
   expect(f.calls).toHaveLength(before);
-}, 5000);
+});
 
 it("explicit flag consent accepts only the exact authenticated enabled reply", async () => {
   const f = fixture(), port = create!(f.options, f.journal), handle = await port.transport.resolve(bootstrapPeer);
@@ -746,7 +746,7 @@ it("explicit flag consent accepts only the exact authenticated enabled reply", a
   const count = f.calls.length;
   await expect(port.executeProvision(handle, { ...request, enabled: false })).rejects.toMatchObject({ code: "consent-required" });
   expect(f.calls).toHaveLength(count);
-}, 5000);
+});
 
 
 it("uses configured agent paths for directory, inventory and settings probes", async () => {
@@ -759,7 +759,7 @@ it("uses configured agent paths for directory, inventory and settings probes", a
   expect(JSON.parse(f.calls.at(-1)!.stdin!.toString())).toMatchObject({ agentDir: peer.agentDir });
   await port.previewSettings(peer, "/home/fixture", [{ path: ["theme"], sha256: "b".repeat(64) }], 1024, coreFence);
   expect(JSON.parse(f.calls.at(-1)!.stdin!.toString())).toMatchObject({ agentDir: peer.agentDir });
-}, 5000);
+});
 
 it("does not claim or resolve an identity after the reserved exact route changes core", async () => {
   const f = fixture(); f.consent();

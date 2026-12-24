@@ -73,7 +73,7 @@ describe("roaming merge", () => {
     for (const root of worktrees) {
       expect(root.db.prepare("SELECT state FROM roam_sessions WHERE session_id = ?").get(SESSION)).toEqual({ state: "active" });
     }
-  }, 5000);
+  });
 
   it("old puts cannot revive tombstones", async () => {
     const root = replica();
@@ -86,7 +86,7 @@ describe("roaming merge", () => {
     expect(root.db.prepare("SELECT deleted FROM roam_versions WHERE entity = 'run_events' AND row_key = 'note-1'").get()).toEqual({ deleted: 1 });
     expect(rows(root, "roam_changes")).toHaveLength(2);
     expect(handlers.notices).toEqual([root.storeKey]);
-  }, 5000);
+  });
 
   it("idle forwarding stops log growth", async () => {
     const roots = [replica("repo", A), replica("repo", B), replica("repo", C)];
@@ -109,7 +109,7 @@ describe("roaming merge", () => {
     }
     expect(roots.map(root => rows(root, "roam_changes").length)).toEqual(before);
     expect(handlers.map(handler => handler.notices.length)).toEqual(noticeCounts);
-  }, 5000);
+  });
 
   it("foreign first row creates retired membership atomically", async () => {
     const root = replica();
@@ -137,7 +137,7 @@ describe("roaming merge", () => {
     expect(rows(failed, "roam_receipts")).toEqual([]);
     expect(failed.db.prepare("SELECT importing FROM roam_meta").get()).toEqual({ importing: 0 });
     expect(observer.notices).toEqual([]);
-  }, 5000);
+  });
 
   it("home updates require hub origin and monotone epoch", async () => {
     const root = replica("global");
@@ -160,7 +160,7 @@ describe("roaming merge", () => {
     const marker = replica("global", C);
     apply(marker, await batch(marker, [home("", 1, clock(100), null, "conflict")]));
     expect(marker.db.prepare("SELECT machine_id, epoch, move_id FROM session_homes").get()).toEqual({ machine_id: "", epoch: 1, move_id: null });
-  }, 5000);
+  });
 
   it("home epochs cannot advance on an older clock or delete an assignment", async () => {
     const root = replica("global");
@@ -175,7 +175,7 @@ describe("roaming merge", () => {
       expect(rows(root, "session_homes")).toEqual(before);
       expect(rows(root, "roam_receipts")).toHaveLength(1);
     }
-  }, 5000);
+  });
 
   it("apply owns base rows and passes deleted rowid to effects", async () => {
     const root = replica();
@@ -189,7 +189,7 @@ describe("roaming merge", () => {
     expect(last.before?.body.summary).toBe("oldtext");
     expect(last.after).toBeNull();
     expect(rows(root, "run_events")).toEqual([]);
-  }, 5000);
+  });
 
   it("effects receive the allocated rowid after a put and update", async () => {
     const root = replica();
@@ -208,7 +208,7 @@ describe("roaming merge", () => {
     expect(handlers.calls[1].before?.rowid).toBe(inserted.id);
     expect(handlers.calls[1].after).toEqual({ rowid: inserted.id });
     expect(root.db.prepare("SELECT summary AS text FROM run_events WHERE id = ?").get(inserted.id)).toEqual({ text: "updated" });
-  }, 5000);
+  });
 
   it("new imported runs have no process identity and preserve event order", async () => {
     const root = replica("worktree", A);
@@ -221,7 +221,7 @@ describe("roaming merge", () => {
     expect(root.db.prepare("SELECT pid, host_pid, pid_start_time, intercom_session FROM runs WHERE id = 'run-1'").get())
       .toEqual({ pid: null, host_pid: null, pid_start_time: null, intercom_session: null });
     expect(root.db.prepare("SELECT uuid FROM run_events ORDER BY id").all()).toEqual([{ uuid: "event-1" }, { uuid: "event-2" }]);
-  }, 5000);
+  });
 
   it("forwarding through the hub preserves per-run event order", async () => {
     const source = replica("worktree", B);
@@ -239,7 +239,7 @@ describe("roaming merge", () => {
     expect(destination.db.prepare("SELECT uuid FROM run_events ORDER BY id").all()).toEqual(expected);
     expect(destination.db.prepare("SELECT row_key FROM roam_changes WHERE entity = 'run_events' ORDER BY seq").all())
       .toEqual([{ row_key: "event-1" }, { row_key: "event-2" }]);
-  }, 5000);
+  });
 
   it.each([
     ["foreign", B, { pid: null, host_pid: null, pid_start_time: null, intercom_session: null }],
@@ -253,7 +253,7 @@ describe("roaming merge", () => {
     apply(root, await batch(root, [runRecord(A, clock(100, 0, sender, stream))], { sender, stream }), effects(), () => assigned(B));
     expect(root.db.prepare("SELECT status, pid, host_pid, pid_start_time, intercom_session FROM runs WHERE id = 'run-1'").get())
       .toEqual({ status: "running", ...expected });
-  }, 5000);
+  });
 
   it("applies global memory and home changes with one committed notice", async () => {
     const root = replica("global");
@@ -270,7 +270,7 @@ describe("roaming merge", () => {
     apply(root, await batch(root, [deleted(globalMemory, clock(102), "global-delete")], { after: 2, id: "delete-global" }), handlers);
     expect(rows(root, "global_memory")).toEqual([]);
     expect(root.db.prepare("SELECT deleted FROM roam_versions WHERE entity = 'global_memory' AND row_key = 'global-1'").get()).toEqual({ deleted: 1 });
-  }, 5000);
+  });
 
   it("losing memory edits do not merge fields into the winning row", async () => {
     const root = replica("repo");
@@ -283,7 +283,7 @@ describe("roaming merge", () => {
     expect(root.db.prepare("SELECT content, status, link, justification, evidence FROM memory WHERE uuid = 'memory-1'").get())
       .toEqual({ content: "winning", status: "archived", link: "winning-link", justification: null, evidence: "winning-evidence" });
     expect(rows(root, "roam_changes")).toHaveLength(2);
-  }, 5000);
+  });
 
   it("memory cap diagnostic counts active characters across rows", async () => {
     const root = replica("repo");
@@ -299,7 +299,7 @@ describe("roaming merge", () => {
       expect(warn).toHaveBeenCalledTimes(1);
       expect(root.db.prepare("SELECT uuid FROM memory ORDER BY uuid").all()).toEqual([{ uuid: "archived" }, { uuid: "extra" }, { uuid: "full" }]);
     } finally { warn.mockRestore(); }
-  }, 5000);
+  });
 
   it("memory cap overflow reports a diagnostic without deleting accepted rows", async () => {
     const root = replica("repo");
@@ -310,5 +310,5 @@ describe("roaming merge", () => {
       expect(warn.mock.calls.flat().join(" ")).toMatch(/memory.*cap/i);
       expect(warn.mock.calls.flat().join(" ")).not.toContain("x".repeat(100));
     } finally { warn.mockRestore(); }
-  }, 5000);
+  });
 });

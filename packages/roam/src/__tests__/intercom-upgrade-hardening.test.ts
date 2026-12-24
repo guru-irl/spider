@@ -106,7 +106,7 @@ it.each([false, true])('migrates exact e1304471 schema, populated=%s, with recov
     { severity: 'warning', reason: 'intercom-migration-discard: origin-less-revocation-notices=1', repairCommand: null },
   ] : []);
   expect(snapshot(file)).toEqual(migrated);
-}, 5000);
+});
 
 it('records refused original positions only inside the receiver window', () => {
   const f = fixture({ queueMessages: 2 });
@@ -115,7 +115,7 @@ it('records refused original positions only inside the receiver window', () => {
     f.store.rejectFrame({ peer: B, origin: B, identity: frame.identity, reason: 'sender-unauthorized' });
   }
   expect(rows(f.file, 'SELECT sequence FROM intercom_refused_slots')).toEqual([{ sequence: 2 }]);
-}, 5000);
+});
 
 it('bounds refusal metadata across arbitrary sender streams and ages it out', () => {
   const f = fixture({ machineMessages: 3 });
@@ -126,7 +126,7 @@ it('bounds refusal metadata across arbitrary sender streams and ages it out', ()
   expect(rows(f.file, 'SELECT count(*) AS n FROM intercom_refused_slots')).toEqual([{ n: 3 }]);
   f.advance(2 * INTERCOM_PAYLOAD_MS + 1); f.store.expire();
   expect(rows(f.file, 'SELECT count(*) AS n FROM intercom_refused_slots')).toEqual([{ n: 0 }]);
-}, 5000);
+});
 
 it('ages physical refusal history without clearing a live unknown outcome', () => {
   const f = fixture(), bad = f.frame('bad'); f.store.openHop(B, 'edge');
@@ -136,7 +136,7 @@ it('ages physical refusal history without clearing a live unknown outcome', () =
   f.advance(2 * INTERCOM_PAYLOAD_MS + 1); f.store.expire();
   expect(rows(f.file, 'SELECT count(*) AS n FROM intercom_hop_slots WHERE reason IS NOT NULL')).toEqual([{ n: 0 }]);
   expect(f.store.inspectBlockers(from).unknownOutcomes).toEqual(['live']);
-}, 5000);
+});
 
 it.each(['intercom_receipts', 'intercom_revocation_notices'] as const)('drops unverifiable legacy entries in %s without guessing an origin or outcome', table => {
   const f = fixture();
@@ -160,7 +160,7 @@ it.each(['intercom_receipts', 'intercom_revocation_notices'] as const)('drops un
   expect(store.inspectBlockers(from).unknownOutcomes).toEqual(['legacy']);
   expect(store.retained(table === 'intercom_receipts' ? 'inbound' : 'outbound', 'legacy')?.originMachineId).toBeUndefined();
   expect(store.retained('outbound', 'valid')).toMatchObject({ state: 'queued', payloadRetained: true, originMachineId: A });
-}, 5000);
+});
 
 it('rolls back the schema version and preserves legacy state if receipt evidence cannot rebuild', () => {
   const f = fixture(), remote = { ...endpoint, machineId: B };
@@ -179,7 +179,7 @@ it('rolls back the schema version and preserves legacy state if receipt evidence
   const store = f.open();
   expect(store.retained('outbound', 'pending')).toMatchObject({ state: 'queued', payloadRetained: true });
   expect(rows(f.file, 'SELECT sequence FROM intercom_receipt_positions')).toEqual([{ sequence: 2 }]);
-}, 5000);
+});
 
 it('refuses a hop ledger whose accepted-identity retention constraint is missing', () => {
   const f = fixture(); f.store.close(); const db = openDb(f.file);
@@ -188,4 +188,4 @@ it('refuses a hop ledger whose accepted-identity retention constraint is missing
       identity_key TEXT NOT NULL,id TEXT,reason TEXT,at INTEGER NOT NULL,PRIMARY KEY(direction,peer,edge_epoch,sequence),UNIQUE(direction,peer,edge_epoch,id));
     DROP TABLE fixture_hops;`); } finally { db.close(); }
   expect(() => f.open()).toThrow('Invalid intercom store identity constraints');
-}, 5000);
+});

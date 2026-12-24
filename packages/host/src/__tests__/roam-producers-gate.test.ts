@@ -22,7 +22,7 @@ it("does not open a session DB for refused organism setup or resolution", () => 
   expect(open).not.toHaveBeenCalled();
   expect(() => runtime.fromContext(ctx)).toThrow(/ownership/i);
   runtime.dispose();
-}, 5000);
+});
 
 it("refused usage registration and embedding startup do not read configuration or context", async () => {
   vi.stubEnv("PI_SUBAGENT_CHILD", "0");
@@ -37,7 +37,7 @@ it("refused usage registration and embedding startup do not read configuration o
   await embeddings.stop();
   expect(config).not.toHaveBeenCalled();
   expect(context).not.toHaveBeenCalled();
-}, 5000);
+});
 
 it("refused usage startup can retry after admission reopens", async () => {
   vi.useFakeTimers();
@@ -55,7 +55,7 @@ it("refused usage startup can retry after admission reopens", async () => {
     await vi.runAllTimersAsync();
     expect(worker).toHaveBeenCalledOnce();
   } finally { await runtime.stop(); vi.useRealTimers(); }
-}, 5000);
+});
 
 it("usage worker is not launched if admission closes before its deferred startup", async () => {
   vi.useFakeTimers();
@@ -70,7 +70,7 @@ it("usage worker is not launched if admission closes before its deferred startup
     await vi.runAllTimersAsync();
     expect(worker).not.toHaveBeenCalled();
   } finally { await runtime.stop(); vi.useRealTimers(); }
-}, 5000);
+});
 
 it("frozen shutdown and compaction do not start organism work", async () => {
   vi.stubEnv("PI_SUBAGENT_CHILD", "0");
@@ -85,7 +85,7 @@ it("frozen shutdown and compaction do not start organism work", async () => {
   await hooks.get("session_shutdown")!({}, ctx);
   expect(resolveWorker).not.toHaveBeenCalled();
   expect(branch).not.toHaveBeenCalled();
-}, 5000);
+});
 
 it("an already mounted agents UI cannot dispatch after admission closes", async () => {
   let admitted = true;
@@ -101,4 +101,4 @@ it("an already mounted agents UI cannot dispatch after admission closes", async 
   expect(actions.kill).toBeDefined();
   await expect(actions.kill!("run-1")).rejects.toThrow(/Session ownership is not available/);
   expect(dispatch).not.toHaveBeenCalled();
-}, 5000);
+});

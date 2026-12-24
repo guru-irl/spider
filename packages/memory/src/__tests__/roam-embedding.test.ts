@@ -20,7 +20,7 @@ it("replica replacement survives stale embedding completion", async () => {
   expect(await draining).toBe(0);
   expect(root.db.prepare("SELECT text FROM embed_queue WHERE owner_id='mem-1'").all()).toEqual([{ text: "new text" }]);
   expect(root.db.prepare("SELECT * FROM vector_map WHERE owner_id='mem-1'").all()).toEqual([]);
-}, 5000);
+});
 
 it("same-text replacement is distinct from an in-flight queue entry", async () => {
   const now = vi.spyOn(Date, "now").mockReturnValue(12345);
@@ -38,4 +38,4 @@ it("same-text replacement is distinct from an in-flight queue entry", async () =
     expect(root.db.prepare("SELECT text FROM embed_queue WHERE owner_id='mem-1'").all()).toEqual([{ text: "same text" }]);
     expect(root.db.prepare("SELECT * FROM vector_map WHERE owner_id='mem-1'").all()).toEqual([]);
   } finally { now.mockRestore(); }
-}, 5000);
+});

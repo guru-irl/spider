@@ -23,12 +23,12 @@ it("disabled forget refuses enabled state before opening recovery or taking effe
   const f = await fixture(); f.ports.config.enabled = true;
   expect(await runDisabledForget({ machine: OTHER, confirmed: true })).toEqual({ ok: false, reason: "not-disabled" });
   expect(runtime.openLocalCore).not.toHaveBeenCalled();
-}, 5000);
+});
 it("disabled forget uses the hub single-instance lock before opening recovery", async () => {
   const f = await fixture();
   expect(await withProcessLock(join(f.root, "roam"), "roam-hub", () => runDisabledForget({ machine: OTHER, confirmed: true }))).toEqual({ ok: false, reason: "hub-running" });
   expect(runtime.openLocalCore).not.toHaveBeenCalled();
-}, 5000);
+});
 it("disabled forget passes the shared engine's pending presentation result through unchanged", async () => {
   const f = await fixture(), home = { ...f.oldHome!, machineId: f.ports.config.machineId, epoch: 2 };
   const pending: DisabledForgetResult = { ok: true, code: 0, reason: "destroyed-machine-recovered", operationId: "forget-a", presentation: "pending", value: [home],
@@ -38,9 +38,9 @@ it("disabled forget passes the shared engine's pending presentation result throu
   expect(await runDisabledForget({ machine: "box-2.invalid", confirmed: true })).toBe(pending);
   expect(engine).toHaveBeenCalledWith(expect.objectContaining({ config: expect.objectContaining({ enabled: false }) }), expect.any(Function), { machine: "box-2.invalid", confirmation: `destroyed ${OTHER}` });
   expect(f.ports.config.enabled).toBe(false);
-}, 5000);
+});
 it("disabled forget rechecks configuration under the lock before opening recovery", async () => {
   const f = await fixture(); vi.mocked(runtime.readLocalIdentity).mockReturnValueOnce(f.ports.config).mockReturnValueOnce({ ...f.ports.config, enabled: true });
   expect(await runDisabledForget({ machine: OTHER, confirmed: true })).toEqual({ ok: false, reason: "not-disabled" });
   expect(runtime.openLocalCore).not.toHaveBeenCalled();
-}, 5000);
+});

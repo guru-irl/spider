@@ -20,7 +20,7 @@ it("move barriers wait for every store", async () => {
   expect(await sync.barriers(peerId, [{ ...required[0] }, { ...required[1], through: 2 }])).toBe(true);
   f.unavailable.add(BOX);
   expect(await sync.barriers(peerId, required.slice(0, 1))).toBe(false);
-}, 5000);
+});
 it("satisfied move barriers only request live cursor proofs", async () => {
   const f = fixture(); f.seed();
   const sync = createSync({ config: f.config, globalDb: f.global.db, transport: f.transport, journal: f.journal, clock: f.clock, stores: f.stores });
@@ -32,7 +32,7 @@ it("satisfied move barriers only request live cursor proofs", async () => {
   expect(f.calls.map(call => ({ kind: call.operation.kind, storeKey: call.operation.args.storeKey }))).toEqual([
     { kind: "cursor", storeKey: "global" }, { kind: "cursor", storeKey: key },
   ]);
-}, 5000);
+});
 it("move barriers synchronize a missing watermark and prove it again", async () => {
   const f = fixture(); f.seed();
   const sync = createSync({ config: f.config, globalDb: f.global.db, transport: f.transport, journal: f.journal, clock: f.clock, stores: f.stores });
@@ -44,7 +44,7 @@ it("move barriers synchronize a missing watermark and prove it again", async () 
   f.calls.length = 0;
   expect(await sync.barriers(BOX, required)).toBe(true);
   expect(f.calls.map(call => call.operation.kind)).toEqual(["cursor"]);
-}, 5000);
+});
 it("synchronizes after the initial remote cursor check fails transiently", async () => {
   const f = fixture(); f.seed();
   const sync = createSync({ config: f.config, globalDb: f.global.db, transport: f.transport, journal: f.journal, clock: f.clock, stores: f.stores });
@@ -56,7 +56,7 @@ it("synchronizes after the initial remote cursor check fails transiently", async
   expect(await sync.barriers(BOX, required)).toBe(true);
   expect(failed).toBe(true);
   expect(f.remotes.get(BOX)!.global.db.prepare("SELECT machine_id,epoch FROM session_homes WHERE session_id=?").get("session-b")).toEqual({ machine_id: HUB, epoch: 1 });
-}, 5000);
+});
 
 it("barrier watermarks read the store head without writing snapshot batches", async () => {
   const f = fixture(); f.seed();
@@ -69,7 +69,7 @@ it("barrier watermarks read the store head without writing snapshot batches", as
     { storeKey: key, stream: hubStream, through: 2 },
   ]);
   expect(await barrierWatermarks(f.stores, f.config, [{ storeKey: key, stream: sourceStream, through: 3 }])).toBeNull();
-}, 5000);
+});
 it("relayed barriers prove the source cursor before sending a hub watermark", async () => {
   const f = fixture(); f.seed();
   const sync = createSync({ config: f.config, globalDb: f.global.db, transport: f.transport, journal: f.journal, clock: f.clock, stores: f.stores });
@@ -78,4 +78,4 @@ it("relayed barriers prove the source cursor before sending a hub watermark", as
   expect(await sync.barriers(BOX, [{ storeKey: worktree.storeKey, stream, through: 2 }])).toBe(true);
   expect(await sync.barriers(BOX, [{ storeKey: worktree.storeKey, stream, through: 999 }])).toBe(false);
   expect(await sync.barriers(BOX, [{ storeKey: worktree.storeKey, stream: "mapping-fence", through: 0 }])).toBe(false);
-}, 5000);
+});

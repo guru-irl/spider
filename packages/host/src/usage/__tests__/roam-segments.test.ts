@@ -77,7 +77,7 @@ it("skips unchanged managed sources but diagnoses changed participation", async 
   await scan(item, [source(s.path, B)]);
   expect(item.ledger.getSourceErrors().map(e => e.code)).toContain("roam-machine-changed");
   expect(callIds(item.file)).toEqual(["a1"]);
-}, 5000);
+});
 
 // A and B may see the same history, but each must bill only its own execution.
 it("round trip bills each local entry once", async () => {
@@ -103,7 +103,7 @@ it("round trip bills each local entry once", async () => {
   expect(oldRowsAfter.map(selectionCaches)).toEqual(oldRowsBefore.map(selectionCaches));
   expect(rows(a.file).find(row => row.entry_id === "a2")?.managed_entry_key).toBe(JSON.stringify([A, "session", "a2"]));
   expect(rows(a.file).find(row => row.entry_id === "a1")?.managed_entry_key).toBeNull();
-}, 5000);
+});
 
 // Parent links select display ancestry; they never move a physical billing boundary.
 it("physical segments ignore selected branch navigation", async () => {
@@ -113,7 +113,7 @@ it("physical segments ignore selected branch navigation", async () => {
   await scan(item, [s]);
   expect(callIds(item.file)).toEqual(["b1"]);
   expect(rows(item.file)[0]).toMatchObject({ entry_id: "b1", execution_machine: B, managed_entry_key: JSON.stringify([B, "session", "b1"]) });
-}, 5000);
+});
 
 // A marker later than the current slice must be found before any history is billed.
 it("first marker beyond a slice cannot charge foreign history", async () => {
@@ -128,7 +128,7 @@ it("first marker beyond a slice cannot charge foreign history", async () => {
   for (let i = 0; i < 80 && !callIds(item.file).includes("b1"); i++) await scan(item, [s], 128);
   expect(callIds(item.file)).toEqual(["b1"]);
   expect(item.ledger.getImportState(s.path)?.offset).toBe(statSync(s.path).size);
-}, 5000);
+});
 
 // Replacing a file resets cursors and ancestry, not its committed usage facts.
 it("reset caches do not reset managed facts", async () => {
@@ -145,7 +145,7 @@ it("reset caches do not reset managed facts", async () => {
   expect(oldRowsAfter.map(withoutSelectionCaches)).toEqual(oldRowsBefore.map(withoutSelectionCaches));
   expect(oldRowsAfter.map(selectionCaches)).toEqual(oldRowsBefore.map(selectionCaches));
   expect(callIds(item.file)).toEqual(["a1", "a2", "warm-a"]);
-}, 5000);
+});
 
 // Malformed recognized markers cannot be treated as ordinary unknown entries.
 it("malformed recognized markers refuse managed ingest", async () => {
@@ -155,7 +155,7 @@ it("malformed recognized markers refuse managed ingest", async () => {
   await scan(item, [s]);
   expect(callIds(item.file)).toEqual([]);
   expect(item.ledger.getSourceErrors().map(error => error.code)).toContain("invalid-roam-segment");
-}, 5000);
+});
 
 it.each(["before first marker", "after first marker"])("invalid segment JSON refuses attribution %s", async position => {
   const item = openLedger(position), s = source(join(root, position, "session.jsonl"), B);
@@ -167,7 +167,7 @@ it.each(["before first marker", "after first marker"])("invalid segment JSON ref
   await scan(item, [s]);
   expect(callIds(item.file)).toEqual([]);
   expect(item.ledger.getSourceErrors().map(error => error.code)).toContain("invalid-roam-entry");
-}, 5000);
+});
 
 // Unknown extension data may be large and cannot prevent following local usage.
 it("unknown entries preserve parser progress", async () => {
@@ -178,7 +178,7 @@ it("unknown entries preserve parser progress", async () => {
   expect(callIds(item.file)).toEqual(["b1"]);
   expect(item.ledger.getImportState(s.path)?.offset).toBe(statSync(s.path).size);
   expect(item.ledger.getImportState(s.path)?.parseErrors).toBe(0);
-}, 5000);
+});
 
 // Distinct child entries can share one accounting owner without colliding.
 it("child transcripts sharing parent accounting session do not collide", async () => {
@@ -202,7 +202,7 @@ it("child transcripts sharing parent accounting session do not collide", async (
   ]);
   expect(rows(item.file, "SELECT COUNT(*) AS calls, COALESCE(SUM(aic),0) AS aic FROM counted_calls WHERE session_id='parent'"))
     .toEqual([{ calls: 2, aic: 0.5 }]);
-}, 5000);
+});
 
 // An identical entry in a second child is a copy, not a second billable call.
 it("identical entry copied into a second child transcript bills once", async () => {
@@ -221,7 +221,7 @@ it("identical entry copied into a second child transcript bills once", async () 
   expect(rows(item.file, "SELECT entry_id FROM counted_calls")).toHaveLength(1);
   expect(rows(item.file, "SELECT COUNT(*) AS calls, COALESCE(SUM(aic),0) AS aic FROM counted_calls WHERE session_id='parent'"))
     .toEqual([{ calls: 1, aic: 0.25 }]);
-}, 5000);
+});
 
 it("relocated child uses its historical header rather than its parent accounting identity", async () => {
   const item = openLedger("historical-child");
@@ -246,7 +246,7 @@ it("relocated child uses its historical header rather than its parent accounting
     { entry_id: "new", session_id: "parent", managed_entry_key: JSON.stringify([A, "child-one", "new"]) },
   ]);
   expect(after.some(row => row.entry_id === "foreign")).toBe(false);
-}, 5000);
+});
 
 // Existing duplicates are facts, while a relocated managed copy adds only new entries.
 it("same transcript at two paths preserves old duplicates and reingests once", async () => {
@@ -268,7 +268,7 @@ it("same transcript at two paths preserves old duplicates and reingests once", a
   expect(newManagedCharges).toHaveLength(1);
   expect(newManagedCharges[0]).toMatchObject({ entry_id: "new", execution_machine: A, managed_entry_key: JSON.stringify([A, "session", "new"]) });
   expect(item.ledger.getSourceErrors().filter(error => error.code === "duplicate-managed-entry")).toHaveLength(1);
-}, 5000);
+});
 
 it("reingest preserves historical selection when a response repeats", async () => {
   const item = openLedger("repeated-response"), old = source(join(root, "repeated-response", "z.jsonl"));
@@ -315,7 +315,7 @@ it("reingest preserves historical selection when a response repeats", async () =
     try { expect(totals(reader)).toEqual(totals(reference)); expect(totals(reader)).toEqual(beforeTotals); }
     finally { reader.close(); }
   } finally { reference.close(); }
-}, 5000);
+});
 
 it("a second managed path keeps the first fact and emits one diagnostic", async () => {
   const item = openLedger("managed-duplicate"), first = source(join(root, "managed-duplicate", "first.jsonl"), A);
@@ -333,7 +333,7 @@ it("a second managed path keeps the first fact and emits one diagnostic", async 
   expect(rows(item.file, "SELECT COUNT(*) AS calls, COALESCE(SUM(aic),0) AS aic FROM counted_calls"))
     .toEqual([{ calls: 1, aic: 0.25 }]);
   expect(item.ledger.getSourceErrors().filter(error => error.path === second.path && error.code === "duplicate-managed-entry")).toHaveLength(1);
-}, 5000);
+});
 
 it("a concurrent managed insert keeps its duplicate diagnostic", async () => {
   const item = openLedger("race"), first = source(join(root, "race", "first.jsonl"), A), second = source(join(root, "race", "second.jsonl"), A);
@@ -347,7 +347,7 @@ it("a concurrent managed insert keeps its duplicate diagnostic", async () => {
   expect(oldRowsAfter.map(withoutSelectionCaches)).toEqual(oldRowsBefore.map(withoutSelectionCaches));
   expect(oldRowsAfter.map(selectionCaches)).toEqual(oldRowsBefore.map(selectionCaches));
   expect(item.ledger.getSourceErrors().filter(error => error.path === second.path && error.code === "duplicate-managed-entry")).toHaveLength(1);
-}, 5000);
+});
 
 // A nonparticipating transcript keeps the shipped path-based behavior.
 it("unmanaged ingestion leaves the new attribution columns null", async () => {
@@ -355,4 +355,4 @@ it("unmanaged ingestion leaves the new attribution columns null", async () => {
   write(s.path, [header(), message("local")]); await scan(item, [s]);
   expect(rows(item.file)).toHaveLength(1);
   expect(rows(item.file)[0]).toMatchObject({ entry_id: "local", execution_machine: null, managed_entry_key: null });
-}, 5000);
+});

@@ -119,7 +119,7 @@ it("the packaged agent waits for an explicit release before exiting", async () =
   const cacheDir = join(built, "compile-cache");
   const childCache = readFileSync(cacheMarker, "utf8");
   expect(childCache === cacheDir || childCache.startsWith(cacheDir + sep)).toBe(true);
-}, 5000);
+});
 
 it.each([
   ["agent", ["roam", "agent", "{}"]],
@@ -129,7 +129,7 @@ it.each([
   const result = await f.invoke(argv);
   expect(JSON.parse(result.stdout)).toMatchObject({ code: 2 });
   expect(result.status, result.stderr).toBe(0);
-}, 5000);
+});
 
 it("the packaged agent enables global capture and replays its durable result", async () => {
   const f = fixture();
@@ -147,7 +147,7 @@ it("the packaged agent enables global capture and replays its durable result", a
   expect(changed.status).toBe(0);
   expect(JSON.parse(changed.stdout)).toMatchObject({ code: 2, operationId: "enable-1" });
   expect(f.db.prepare("SELECT count(*) AS count FROM roam_changes").get()).toEqual({ count: 1 });
-}, 5000);
+});
 
 it("the packaged agent receives verified raw batch chunks from the hub", async () => {
   const f = fixture();
@@ -178,7 +178,7 @@ it("the packaged agent receives verified raw batch chunks from the hub", async (
   expect(createHash("sha256").update(received).digest("hex")).toBe(manifest.sha256);
   const repeated = await transferArtifact(peer, manifest, { transport, journal, limits, root: staging, operationId: "transfer-1" });
   expect(repeated).toEqual(result);
-}, 5000);
+});
 
 it("the packaged agent reports a corrupt mapped store without refusing readable stores", async () => {
   const f = fixture();
@@ -191,7 +191,7 @@ it("the packaged agent reports a corrupt mapped store without refusing readable 
   expect(result.status).toBe(0);
   expect(JSON.parse(result.stdout)).toMatchObject({ code: 0, operationId: "stores-1", value: { stores: ["global"], ungathered: [expect.objectContaining({ key: "repo:corrupt-repo", code: "corrupt" })] } });
   expect(f.db.prepare("SELECT capture_enabled FROM roam_meta").get()).toEqual({ capture_enabled: 0 });
-}, 5000);
+});
 
 it("the packaged agent omits a missing mapped store without changing capture", async () => {
   const f = fixture();
@@ -200,7 +200,7 @@ it("the packaged agent omits a missing mapped store without changing capture", a
   expect(result.status).toBe(0);
   expect(JSON.parse(result.stdout)).toMatchObject({ code: 0, operationId: "stores-1", value: { stores: ["global"] } });
   expect(f.db.prepare("SELECT capture_enabled FROM roam_meta").get()).toEqual({ capture_enabled: 0 });
-}, 5000);
+});
 
 it("the packaged diagnostic entry inspects consumers and doctor state without writes", async () => {
   const f = fixture();
@@ -217,7 +217,7 @@ it("the packaged diagnostic entry inspects consumers and doctor state without wr
   expect(JSON.parse(doctor.stdout)).toMatchObject({ version: 1, machineId: BOX, kind: "doctor", value: { enabled: false } });
   expect(f.db.prepare("SELECT * FROM roam_meta").get()).toEqual(before);
   expect(existsSync(join(f.root, "roam", "journal.db"))).toBe(false);
-}, 5000);
+});
 
 it("the packaged CLI links a private snapshot of an explicitly approved repo DB", async () => {
   const f = fixture(BOX, true, "box", true);
@@ -233,7 +233,7 @@ it("the packaged CLI links a private snapshot of an explicitly approved repo DB"
   expect(link.file).not.toBe(file);
   expect(readFileSync(file)).toEqual(before);
   expect(f.db.prepare("SELECT repo_key FROM roam_repo_maps").all()).toEqual([]);
-}, 5000);
+});
 
 it("the packaged CLI tags memory with enrolled identities without changing its prose", async () => {
   const f = fixture(HUB, true, "hub", true);
@@ -246,7 +246,7 @@ it("the packaged CLI tags memory with enrolled identities without changing its p
   expect(f.db.prepare("SELECT content,machine_id FROM global_memory WHERE uuid='memory-a'").get()).toEqual(before);
   expect((await f.invoke(["roam", "memory", "tag", "global", "memory-a", "unknown"])).status).toBe(2);
   expect(f.db.prepare("SELECT content,machine_id FROM global_memory WHERE uuid='memory-a'").get()).toEqual(before);
-}, 5000);
+});
 
 it("the packaged agent seeds a newly migrated unassigned global store", async () => {
   const f = fixture(BOX, false);
@@ -255,7 +255,7 @@ it("the packaged agent seeds a newly migrated unassigned global store", async ()
   expect(result.status, result.stderr).toBe(0);
   expect(f.db.prepare("SELECT store_key,capture_enabled FROM roam_meta").get()).toEqual({ store_key: "global", capture_enabled: 1 });
   expect(f.db.prepare("SELECT entity,row_key FROM roam_changes").all()).toEqual([{ entity: "global_memory", row_key: "memory-a" }]);
-}, 5000);
+});
 
 it("the packaged agent refuses a mismatched local machine before journal or capture", async () => {
   const f = fixture(HUB);
@@ -264,7 +264,7 @@ it("the packaged agent refuses a mismatched local machine before journal or capt
   expect(result.status).toBe(1);
   expect(f.db.prepare("SELECT capture_enabled FROM roam_meta").get()).toEqual({ capture_enabled: 0 });
   expect(existsSync(join(f.root, "roam", "journal.db"))).toBe(false);
-}, 5000);
+});
 
 it("the packaged agent rejects malformed JSON without opening its journal", async () => {
   const f = fixture();
@@ -272,4 +272,4 @@ it("the packaged agent rejects malformed JSON without opening its journal", asyn
   expect(result.status).toBe(2);
   expect(existsSync(join(f.root, "roam", "journal.db"))).toBe(false);
   expect(f.db.prepare("SELECT capture_enabled FROM roam_meta").get()).toEqual({ capture_enabled: 0 });
-}, 5000);
+});

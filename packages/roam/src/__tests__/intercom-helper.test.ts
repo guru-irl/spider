@@ -12,8 +12,8 @@ import { createMessageReader, writeMessage } from "../../../intercom/src/broker/
 const A = "00000000-0000-4000-8000-000000000001", B = "00000000-0000-4000-8000-000000000002";
 const roots: string[] = [];
 let built: string;
-beforeAll(async () => { built = mkdtempSync(join(paths.scratch("worktree", process.cwd()), "ih-build-")); await buildRoamEntries(join(built, "roam")); }, 5000);
-afterAll(() => { if (built) rmSync(built, { recursive: true, force: true }); }, 5000);
+beforeAll(async () => { built = mkdtempSync(join(paths.scratch("worktree", process.cwd()), "ih-build-")); await buildRoamEntries(join(built, "roam")); });
+afterAll(() => { if (built) rmSync(built, { recursive: true, force: true }); });
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 
 function fixture() {
@@ -65,7 +65,7 @@ it("an upstream-style broker without the capability returns unsupported-broker p
     expect(result.err).toBe("");
     expect(seen).toEqual(["health"]);
   } finally { await closeServer(stub); }
-}, 5000);
+});
 
 it("the helper uses the configured private route and returns a complete exchange envelope", async () => {
   const f = fixture(), seen: Record<string, unknown>[] = [];
@@ -86,4 +86,4 @@ it("the helper uses the configured private route and returns a complete exchange
     expect(seen[2]?.input).toEqual(input);
     expect(JSON.stringify(result.args)).not.toContain(f.token);
   } finally { await closeServer(stub); }
-}, 5000);
+});

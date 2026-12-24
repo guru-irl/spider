@@ -30,4 +30,4 @@ it.each([320, 1100])("paces %s pending receipts below the broker frame limit", a
   }
   expect(client.isConnected()).toBe(true);
   expect(acknowledged.size).toBe(count);
-}, 5000);
+});

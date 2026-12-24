@@ -63,7 +63,7 @@ it("the remote doctor observes the recorded pair unit and never starts, stops or
   expect(report.diagnostics.some(row => row.reason.includes("intercom-pair-unit-unavailable"))).toBe(false);
   expect(report.diagnostics.some(row => row.reason.includes("intercom-feature-missing"))).toBe(false);
   expect(readFileSync(join(f.target.globalRoot, "roam", "intercom", "enrollments", "pair-1.json"), "utf8")).toBe(before);
-}, 5000);
+});
 
 it("read-only doctor names the queue-to-registry revocation gap without changing either", async () => {
   const f = await scenario(); expect((await provisionIntercomEnrollment(f.request, f.enrollment)).code).toBe(0);
@@ -73,4 +73,4 @@ it("read-only doctor names the queue-to-registry revocation gap without changing
   const report = await runLocalDoctor({ root: f.target.globalRoot });
   expect(report.diagnostics).toContainEqual(expect.objectContaining({ severity: "block", reason: expect.stringContaining("intercom-revocation-unconfirmed") }));
   expect(readFileSync(file, "utf8")).toBe(before); expect(queue.pairFence(f.source.machineId)).not.toBeNull();
-}, 5000);
+});

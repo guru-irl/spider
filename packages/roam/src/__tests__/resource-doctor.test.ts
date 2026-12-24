@@ -51,7 +51,7 @@ it("inventory refuses missing prerequisites without sudo", async () => {
     expect(test.adminRepairCalls).toEqual([]);
     expect(test.probeCalls).toEqual(["inventory"]);
   }
-}, 5000);
+});
 
 it("does not run enrolled roaming resolution while taking inventory", async () => {
   const inventory = (inventoryModule as { inventory?: InventoryFn }).inventory;
@@ -60,7 +60,7 @@ it("does not run enrolled roaming resolution while taking inventory", async () =
   test.ports.transport.resolve = async () => { throw new Error("must not resolve roaming identity"); };
   await expect(inventory!(bootstrapPeer, test.ports.transport)).resolves.toEqual(healthyInventory());
   expect(test.probeCalls).toEqual(["inventory"]);
-}, 5000);
+});
 
 it("sanitizes a bootstrap failure before it reaches inventory callers", async () => {
   const inventory = (inventoryModule as { inventory?: InventoryFn }).inventory;
@@ -71,7 +71,7 @@ it("sanitizes a bootstrap failure before it reaches inventory callers", async ()
   expect(error).toMatchObject({ code: "cli-exit" });
   expect(String(error)).not.toContain("fixture-secret");
   expect(JSON.stringify(error)).not.toContain("fixture-secret");
-}, 5000);
+});
 
 it("doctor reports low resources and missing CLI auth", async () => {
   const doctor = (doctorModule as { doctorPeer?: DoctorFn }).doctorPeer;
@@ -89,7 +89,7 @@ it("doctor reports low resources and missing CLI auth", async () => {
   expect(report.some(item => item.severity === "warning" && /inotify.*watches/i.test(item.reason) && item.repairCommand?.includes("max_user_watches"))).toBe(true);
   expect(report.some(item => item.severity === "warning" && /gh.*auth/i.test(item.reason))).toBe(true);
   expect(test.adminRepairCalls).toEqual([]);
-}, 5000);
+});
 
 it("absolute pi path is recorded for minimal PATH", async () => {
   const inventory = (inventoryModule as { inventory?: InventoryFn }).inventory;
@@ -100,7 +100,7 @@ it("absolute pi path is recorded for minimal PATH", async () => {
   expect(result.pi!.startsWith("/")).toBe(true);
   expect(result.piVersion).toBe("1.2.0");
   expect(test.probeCalls).toEqual(["inventory"]);
-}, 5000);
+});
 
 it.each([
   ["missing pi", (value: Inventory) => { value.pi = null; value.piVersion = null; }, /pi executable.*unavailable/i],
@@ -115,7 +115,7 @@ it.each([
   const report = await doctor!(bootstrapPeer, test.ports);
   expect(report.some(item => item.severity === "block" && reason.test(item.reason))).toBe(true);
   expect(test.adminRepairCalls).toEqual([]);
-}, 5000);
+});
 
 it("reports the release's expected pi version when the box runs an older version", async () => {
   const { ports } = fixture();
@@ -132,7 +132,7 @@ it("reports disabled lingering without enabling it", async () => {
   const test = fixture(value), report = await doctor!(bootstrapPeer, test.ports);
   expect(report.some(item => item.severity === "warning" && /lingering.*disabled/i.test(item.reason) && item.repairCommand === "loginctl enable-linger")).toBe(true);
   expect(test.adminRepairCalls).toEqual([]);
-}, 5000);
+});
 
 it("blocks missing pi auth but only warns about missing tool auth", async () => {
   const doctor = (doctorModule as { doctorPeer?: DoctorFn }).doctorPeer;
@@ -143,7 +143,7 @@ it("blocks missing pi auth but only warns about missing tool auth", async () => 
   const report = await doctor!(bootstrapPeer, fixture(value).ports);
   expect(report.some(item => item.severity === "block" && /pi auth file.*unsafe/i.test(item.reason))).toBe(true);
   expect(report.some(item => item.severity === "warning" && /gh.*auth/i.test(item.reason))).toBe(true);
-}, 5000);
+});
 
 it("reports configured CLI and auth status without exposing their paths", async () => {
   const doctor = (doctorModule as { doctorPeer?: DoctorFn }).doctorPeer;
@@ -158,14 +158,14 @@ it("reports configured CLI and auth status without exposing their paths", async 
   expect(JSON.stringify(report)).not.toContain("/home/fixture");
   expect(test.probeOptions[0]).toMatchObject({ configuredClis: test.ports.configuredClis });
   expect(test.adminRepairCalls).toEqual([]);
-}, 5000);
+});
 
 it("does not treat safe auth-file metadata as proof of pi sign-in", async () => {
   const doctor = (doctorModule as { doctorPeer?: DoctorFn }).doctorPeer;
   expect(typeof doctor).toBe("function");
   const report = await doctor!(bootstrapPeer, fixture().ports);
   expect(report.some(item => item.severity === "block" && /pi.*sign.in.*unverified/i.test(item.reason))).toBe(true);
-}, 5000);
+});
 
 it("treats unlimited limits as sufficient and unknown measurements as warnings", async () => {
   const doctor = (doctorModule as { doctorPeer?: DoctorFn }).doctorPeer;
@@ -176,7 +176,7 @@ it("treats unlimited limits as sufficient and unknown measurements as warnings",
   const unknown: Inventory = { ...healthyInventory(), softNofile: null, hardNofile: null, inotifyInstances: null, inotifyWatches: null, linger: null };
   const missing = await doctor!(bootstrapPeer, fixture(unknown).ports);
   expect(missing.filter(item => item.severity === "warning" && /unknown|could not/i.test(item.reason)).length).toBeGreaterThanOrEqual(4);
-}, 5000);
+});
 
 it("reports a named transport failure without copying stderr", async () => {
   const doctor = (doctorModule as { doctorPeer?: DoctorFn }).doctorPeer;
@@ -186,7 +186,7 @@ it("reports a named transport failure without copying stderr", async () => {
   const report = await doctor!(bootstrapPeer, test.ports);
   expect(report).toEqual([expect.objectContaining({ severity: "block", reason: expect.stringContaining("needs_login") })]);
   expect(JSON.stringify(report)).not.toContain("fixture-secret");
-}, 5000);
+});
 
 it("blocks an unsafe roaming root and an unreadable existing identity", async () => {
   const doctor = (doctorModule as { doctorPeer?: DoctorFn }).doctorPeer;
@@ -201,7 +201,7 @@ it("blocks an unsafe roaming root and an unreadable existing identity", async ()
   const second = fixture(malformed), report2 = await doctor!(bootstrapPeer, second.ports);
   expect(report2.some(item => item.severity === "block" && /machine identity.*invalid/i.test(item.reason))).toBe(true);
   expect(second.adminRepairCalls).toEqual([]);
-}, 5000);
+});
 
 it("reports a missing diagnostic core unit as information when the owned core socket exists", async () => {
   const doctor = (doctorModule as { doctorPeer?: DoctorFn }).doctorPeer;
@@ -212,7 +212,7 @@ it("reports a missing diagnostic core unit as information when the owned core so
   const report = await doctor!(bootstrapPeer, test.ports);
   expect(report.some(item => item.severity === "info" && /core unit.*missing/i.test(item.reason))).toBe(true);
   expect(test.adminRepairCalls).toEqual([]);
-}, 5000);
+});
 
 it("inventory does not require the recorded diagnostic unit to survive a core restart", async () => {
   const value = healthyInventory();
@@ -267,7 +267,7 @@ it("doctor never installs or logs in and reports named intercom problems", async
   expect(report.find(item => item.reason.includes("host-key-changed"))?.reason).toMatch(/re.enroll/i);
   expect(report.find(item => item.reason.includes("intercom-connector-sign-in-required"))?.reason).toMatch(/sign in/i);
   expect(test.adminRepairCalls).toEqual([]); expect(test.probeCalls).toEqual(["inventory"]); expect(effects).toEqual([]);
-}, 5000);
+});
 
 it("accepts intercom hosting readiness only when all three checks are proved", async () => {
   const test = fixture();
@@ -303,4 +303,4 @@ it("refuses an unowned core without modifying its service", async () => {
   const report = await doctor!(bootstrapPeer, test.ports);
   expect(report.some(item => item.severity === "block" && /core.*owned/i.test(item.reason))).toBe(true);
   expect(test.adminRepairCalls).toEqual([]);
-}, 5000);
+});

@@ -12,13 +12,13 @@ it("incoming headers and peer lists show the remote machine", () => {
   const list = new SessionListOverlay(theme as any, { getKeys: () => [] } as any, local, [remote], () => undefined).render(120).join("\n");
   expect(list).toContain("box-1.invalid/helper");
   expect(list).not.toContain("same cwd");
-}, 5000);
+});
 it("unqualified cwd-only targeting remains local", () => {
   expect(resolveTargetInCwd({ sessions: [local, remote], currentSessionId: "local", targetCwd: "/workspace" }).kind).toBe("missing");
-}, 5000);
+});
 it("qualifier separators are encoded and duplicate names remain ambiguous", () => {
   const renamed = { ...remote, name: "helper/part", machineAlias: "box/part.invalid" };
   expect(qualifiedName(renamed)).toBe("box%2Fpart.invalid/helper%2Fpart");
   expect(resolveSessionTarget("box%2Fpart.invalid/helper%2Fpart", [renamed])).toEqual(renamed);
   expect(() => resolveSessionTarget("helper", [remote, { ...local, name: "helper" }])).toThrow(/ambiguous/);
-}, 5000);
+});

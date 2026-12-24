@@ -378,7 +378,7 @@ describe("reviewed remember", () => {
     await new Promise(resolve => setTimeout(resolve, 200));
     expect(getMemory(dbs.repo, "repo", old.uuid!)?.status).toBe("active");
     expect(dbs.repo.prepare("SELECT count(*) n FROM memory").get()).toMatchObject({ n: 2 });
-  }, 5000);
+  });
   it("timeout aborts the reviewer signal and ignores a late supersedes verdict", async () => {
     const dbs = setup();
     const old = stageWrite(dbs.repo, "repo", { ...fact, content: "old reproducible build flags" });

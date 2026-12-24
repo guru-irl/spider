@@ -29,7 +29,7 @@ it("migrates a version-1 queue without losing payload or pair ordering", () => {
     expect(store.edgeState(B, "edge-1")).toMatchObject({ inbound: { poll: 0, push: 0 }, outbound: { poll: 0, push: 0 } });
   } finally { store.close(); }
   const verify = openDb(file); try { expect(verify.prepare("SELECT version FROM intercom_meta WHERE id=1").get()).toEqual({ version: 9 }); } finally { verify.close(); }
-}, 5000);
+});
 
 it("migrates a version-2 queue while preserving existing edge state", () => {
   const root = mkdtempSync(join(paths.scratch("worktree", process.cwd()), "migration-v2-")); roots.push(root);
@@ -41,7 +41,7 @@ it("migrates a version-2 queue while preserving existing edge state", () => {
   store = openIntercomStore({ file, machineId: A, clock });
   try { expect(store.edgeState(B, "edge-1").outbound.push).toBe(7); expect(store.pairFence(B)).toBeNull(); }
   finally { store.close(); }
-}, 5000);
+});
 
 it("reconstructs every origin's cursor when a shared-counter queue is upgraded", () => {
   const root = mkdtempSync(join(paths.scratch("worktree", process.cwd()), "migration-origins-")); roots.push(root);
@@ -70,4 +70,4 @@ it("reconstructs every origin's cursor when a shared-counter queue is upgraded",
     expect(store.retained("outbound", "local-before")).toMatchObject({ originMachineId: A, payloadRetained: true });
     expect(store.retained("inbound", "remote-before")).toMatchObject({ originMachineId: C, payloadRetained: true });
   } finally { store.close(); }
-}, 5000);
+});

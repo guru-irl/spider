@@ -51,7 +51,7 @@ it.each(["", "stale\n", "123garbage\n", "1\n"])("checks startup rather than refu
   mkdirSync(intercomDir, { mode: 0o700 });
   writeFileSync(path.join(intercomDir, "broker.pid"), contents, { mode: 0o600 });
   await assert.rejects(() => spawnBrokerIfNeeded("/nonexistent-fixture-command", [], { agentDir }), /Failed to spawn.*ENOENT/);
-}, 5000);
+});
 
 it("claims only a whole PID record that names a live broker process", () => {
   const dir = mkdtempSync(path.join(testTmpDir(), "runtime-claim-"));
@@ -78,7 +78,7 @@ for (const first of ["slow", "close"] as const) it(`an inconclusive ${first} hea
   const broker = await fakeBroker(false, first);
   try { await spawnBrokerIfNeeded("/nonexistent-fixture-command", [], { agentDir: broker.agentDir }); }
   finally { await broker.close(); }
-}, 5000);
+});
 for (const permission of [false, true]) it(`an aged spawn lock is reclaimed even with a live or inaccessible pid (${permission})`, async () => {
   const agentDir = mkdtempSync(path.join(path.resolve(".spider/scratch"), "spawn-agent-"));
   mkdirSync(path.join(agentDir, "intercom"), { mode: 0o700 });
@@ -91,7 +91,7 @@ for (const permission of [false, true]) it(`an aged spawn lock is reclaimed even
   const abort = new AbortController(), timer = setTimeout(() => abort.abort(), 150);
   try { await assert.rejects(() => spawnBrokerIfNeeded("/nonexistent-fixture-command", [], { agentDir, signal: abort.signal }), /Failed to spawn|ENOENT/); }
   finally { clearTimeout(timer); spy?.mockRestore(); rmSync(agentDir, { recursive: true, force: true }); }
-}, 5000);
+});
 
 it("an aged unreadable spawn lock uses its filesystem timestamp", async () => {
   const agentDir = mkdtempSync(path.join(path.resolve(".spider/scratch"), "spawn-agent-"));
@@ -107,4 +107,4 @@ it("an aged unreadable spawn lock uses its filesystem timestamp", async () => {
   const abort = new AbortController(), timer = setTimeout(() => abort.abort(), 150);
   try { await assert.rejects(() => spawnBrokerIfNeeded("/nonexistent-fixture-command", [], { agentDir, signal: abort.signal }), /Failed to spawn|ENOENT/); }
   finally { clearTimeout(timer); spy.mockRestore(); syncBuiltinESMExports(); rmSync(agentDir, { recursive: true, force: true }); }
-}, 5000);
+});

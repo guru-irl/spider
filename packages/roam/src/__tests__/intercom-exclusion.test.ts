@@ -21,7 +21,7 @@ it("unconfirmed or failed stops never create exclusion proof", async () => {
   await expect(stopParticipantWithExclusion(db, "own", live, async () => { throw new Error("stop failed"); }, async () => true)).rejects.toThrow("stop failed");
   expect(readLocal(db, "intercom-supervisor-exit", key)).toBeUndefined();
   expect(intercomExclusion(db, owner, same)).toBeUndefined();
-}, 5000);
+});
 it("confirmed supervisor exit is exact, idempotent, and authorizes exclusion", async () => {
   const db = fixture();
   await stopParticipantWithExclusion(db, "own", live, async () => ({ kind: "absent" }), async () => true);
@@ -30,7 +30,7 @@ it("confirmed supervisor exit is exact, idempotent, and authorizes exclusion", a
   await stopParticipantWithExclusion(db, "own", live, async () => ({ kind: "absent" }), async () => true);
   expect(JSON.stringify(readLocal(db, "intercom-supervisor-exit", key))).toBe(stored);
   expect(intercomExclusion(db, owner, same)).toMatchObject({ kind: "owner-exited", excludedGeneration: "old" });
-}, 5000);
+});
 it("malformed and conflicting persisted proofs are refused by name", () => {
   const db = fixture();
   db.raw.transaction(() => writeLocal(db, "intercom-supervisor-exit", key, { version: 1, sessionId: "own", generation: "old", pid: 12345, startIdentity: "wrong", confirmed: "stop-exited" })).immediate();
@@ -38,7 +38,7 @@ it("malformed and conflicting persisted proofs are refused by name", () => {
   expect(() => intercomExclusion(db, owner, same)).toThrow("intercom-exclusion-conflict");
   db.raw.transaction(() => writeLocal(db, "intercom-supervisor-exit", key, { malformed: true })).immediate();
   expect(() => intercomExclusion(db, owner, same)).toThrow("intercom-exclusion-invalid");
-}, 5000);
+});
 
 it("prunes exited unreferenced process history but retains compact ownership and live evidence", async () => {
   const { localEntries, writeLocal } = await import("@spider/db-core/roam/local-state");
@@ -52,4 +52,4 @@ it("prunes exited unreferenced process history but retains compact ownership and
   expect(localEntries<{ generation: string }>(f.db, "intercom-generation").map(row => row.value.generation).sort()).toEqual(["live", "referenced"]);
   expect(localEntries<{ activation: string }>(f.db, "intercom-first-home").map(row => row.value.activation).sort()).toEqual(["live", "referenced"]);
   expect(localEntries(f.db, "intercom-owner").map(row => row.value)).toContainEqual({ sessionId: "owner", machine: A });
-}, 5000);
+});

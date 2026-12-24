@@ -147,7 +147,7 @@ it.each(["unknown", undefined] as const)("refuses an unproven systemd kill mode 
   const f = fixture(); f.state.allow = true; expect((await run(f.request, f.ports)).code).toBe(0); f.state.killMode = mode;
   expect(await revoke("pair-1", f.ports)).toMatchObject({ code: 3, reason: "intercom-revocation-unconfirmed" });
   expect(f.state.authorized.has("pair-1")).toBe(true); expect(f.state.effects).not.toContain("remove-key");
-}, 5000);
+});
 
 it.each([["filesystem", "ENOENT"], ["transport", "cli-timeout"], ["unknown", "unexpected-notify-peers"]] as const)
 ("reports a bounded %s cause if peer notification fails after consent", async (kind, expected) => {
@@ -163,7 +163,7 @@ it.each([["filesystem", "ENOENT"], ["transport", "cli-timeout"], ["unknown", "un
   expect(JSON.stringify(result)).not.toContain("private notification details");
   expect(f.journal.read("approval-1").some(row => row.action === "intercom-peer-consent")).toBe(true);
   expect(f.state.effects).not.toContain("register");
-}, 5000);
+});
 
 it("reports a bounded cause if the final enrollment receipt cannot be written", async () => {
   const f = fixture(); f.state.allow = true; const record = f.journal.record.bind(f.journal);
@@ -176,7 +176,7 @@ it("reports a bounded cause if the final enrollment receipt cannot be written", 
   expect(JSON.stringify(result)).not.toContain("private receipt details");
   expect(f.state.effects).toContain("verify");
   expect(f.journal.read("approval-1").some(row => row.action === "done")).toBe(false);
-}, 5000);
+});
 
 it("auth consent does not approve peer execution", async () => {
   const f = fixture();
@@ -185,7 +185,7 @@ it("auth consent does not approve peer execution", async () => {
   const outcome = await run(f.request, f.ports);
   expect(outcome).toMatchObject({ code: 1, reason: "peer-consent-required", value: null });
   expect(f.state.effects).toEqual([]);
-}, 5000);
+});
 
 it("consent states full peer command access and shows the exact directed identities", async () => {
   const f = fixture();
@@ -193,7 +193,7 @@ it("consent states full peer command access and shows the exact directed identit
   expect(f.state.preview).toEqual({ consent: CONSENT, pairs: [{ pairId: "pair-1", source: { machineId: FIRST, alias: "box-1.invalid" },
     target: { machineId: SECOND, alias: "box-2.invalid" }, edgeEpoch: "edge-1", connector: { tunnelId: "tunnel-1", remotePort: 2222, session: "default" } }] });
   expect(f.state.effects).toEqual([]);
-}, 5000);
+});
 
 it("no graph approval has zero transport effects", async () => {
   const f = fixture();
@@ -201,7 +201,7 @@ it("no graph approval has zero transport effects", async () => {
   expect(result).toMatchObject({ code: 1, reason: "peer-consent-required" });
   expect(f.state.effects).toEqual([]);
   expect(f.journal.read("approval-1").some(row => row.action === "intercom-peer-consent")).toBe(false);
-}, 5000);
+});
 
 it("one restricted key exists per pair", async () => {
   const f = fixture(); f.state.allow = true;
@@ -219,7 +219,7 @@ it("one restricted key exists per pair", async () => {
     "/home/fixture/.pi/agent/spider/roam/intercom/pairs/pair-1/edge-1/via", "--name", "spider-pair-pair-1", "--session", "default", "--json"]);
   expect(f.state.effects.indexOf("notify")).toBeLessThan(f.state.effects.indexOf(`check:${FIRST}`));
   expect(f.journal.read("approval-1").filter(row => row.action === "intercom-peer-consent")).toHaveLength(1);
-}, 5000);
+});
 
 it("pins the target's observed SSH user and host key to a pair-specific alias", async () => {
   const f = fixture(); f.state.allow = true;
@@ -231,7 +231,7 @@ it("pins the target's observed SSH user and host key to a pair-specific alias", 
   expect(f.state.effects.indexOf("notify")).toBeLessThan(f.state.effects.indexOf("inspect-ssh"));
   expect(f.state.effects.indexOf("inspect-ssh")).toBeLessThan(f.state.effects.indexOf("known-host"));
   expect(f.state.effects.indexOf("known-host")).toBeLessThan(f.state.effects.indexOf("machine"));
-}, 5000);
+});
 
 it("keeps the original pin when a preferred host key appears on retry", async () => {
   const f = fixture(); f.state.allow = true; f.state.failAfter = "known-host";
@@ -247,7 +247,7 @@ it("keeps the original pin when a preferred host key appears on retry", async ()
   expect(await run(f.request, f.ports)).toMatchObject({ code: 0, reason: "intercom-enrolled" });
   expect(f.state.knownHosts.get("pair-1")).toEqual(previous);
   expect(f.state.registered.get("pair-1")?.hostKey).toEqual(rsa);
-}, 5000);
+});
 
 it("reports an unavailable pin when its key type does not answer on retry", async () => {
   const f = fixture(); f.state.allow = true; f.state.failAfter = "known-host";
@@ -259,7 +259,7 @@ it("reports an unavailable pin when its key type does not answer on retry", asyn
   expect(await run(f.request, f.ports)).toMatchObject({ code: 3, reason: "intercom-ssh-host-unavailable" });
   expect(f.state.knownHosts.get("pair-1")).toEqual(previous);
   expect(f.state.machines.size).toBe(0);
-}, 5000);
+});
 
 it("does not silently repin a changed host key on an interrupted enrollment", async () => {
   const f = fixture(); f.state.allow = true; f.state.failAfter = "known-host";
@@ -273,7 +273,7 @@ it("does not silently repin a changed host key on an interrupted enrollment", as
   const fresh = structuredClone(f.request); fresh.operation.id = "approval-new-key"; fresh.pairs[0].edgeEpoch = "edge-new";
   expect(await run(fresh, f.ports)).toMatchObject({ code: 0 });
   expect(f.state.knownHosts.get("pair-1")).toMatchObject({ base64: f.state.hostKey.base64 });
-}, 5000);
+});
 
 it.each([
   ["missing", "intercom-connector-missing"], ["not-signed-in", "intercom-connector-sign-in-required"],
@@ -283,7 +283,7 @@ it.each([
   expect(await run(f.request, f.ports)).toMatchObject({ code: 3, reason });
   expect(f.state.effects.some(effect => effect.startsWith("install:") || effect.startsWith("login:"))).toBe(false);
   expect(f.state.machines.size).toBe(0);
-}, 5000);
+});
 
 it("a pending connector on one pair does not prevent another approved pair from enrolling", async () => {
   const f = fixture(); f.state.allow = true; f.state.connectorMissingMachine = SECOND;
@@ -296,14 +296,14 @@ it("a pending connector on one pair does not prevent another approved pair from 
   f.state.connectorMissingMachine = null; f.state.allow = false;
   expect(await run(f.request, f.ports)).toMatchObject({ code: 0, value: { pairs: ["pair-1", "pair-2"] } });
   expect(f.state.routes.has("pair-1")).toBe(true); expect(f.state.routes.has("pair-2")).toBe(true);
-}, 5000);
+});
 
 it.each(["intercom-pair-revocation-incomplete", "intercom-pair-fence-conflict"])("retains the named %s refusal if the fence changes after consent", async reason => {
   const f = fixture(); f.state.allow = true; let observations = 0;
   const ports = { ...f.ports, async readPairFences() { return { "pair-1": observations++ === 0 ? null : reason }; } };
   expect(await run(f.request, ports)).toMatchObject({ code: 3, reason, value: { pairs: [], pending: [{ pairId: "pair-1", reason }] } });
   expect(f.state.registered.size).toBe(0); expect(f.state.keys.size).toBe(0);
-}, 5000);
+});
 
 it("an unavailable authoritative fence does not block an independent pair", async () => {
   const f = fixture(); f.state.allow = true;
@@ -314,7 +314,7 @@ it("an unavailable authoritative fence does not block an independent pair", asyn
   } };
   expect(await run(f.request, ports)).toMatchObject({ code: 3, value: { pairs: ["pair-2"], pending: [{ pairId: "pair-1", reason: "intercom-fence-unavailable" }] } });
   expect(f.state.registered.has("pair-1")).toBe(false); expect(f.state.routes.has("pair-2")).toBe(true);
-}, 5000);
+});
 
 it.each(["intercom-pair-revocation-incomplete", "intercom-pair-fence-conflict"])("a named %s refusal does not block an independent pair or lose its fence consent", async reason => {
   const f = fixture(); f.state.allow = true; let blocked = true;
@@ -329,14 +329,14 @@ it.each(["intercom-pair-revocation-incomplete", "intercom-pair-fence-conflict"])
   blocked = false;
   expect(await run(f.request, ports)).toMatchObject({ code: 0, value: { pairs: ["pair-1", "pair-2"] } });
   expect(f.journal.read("approval-1").filter(row => row.action === "intercom-peer-consent").at(-1)?.result.fences).toEqual({ "pair-1": null, "pair-2": "predecessor-fence" });
-}, 5000);
+});
 
 it("approves fresh pair commands after authorization and before adding the route", async () => {
   const f = fixture(); f.state.allow = true;
   expect(await run(f.request, f.ports)).toMatchObject({ code: 0, reason: "intercom-enrolled" });
   const order = f.state.effects.filter(name => ["authorize", "approve-pair", "machine", "verify-transport"].includes(name));
   expect(order).toEqual(["authorize", "approve-pair", "machine", "verify-transport"]);
-}, 5000);
+});
 
 it.each([
   ["transport", "cli-timeout"],
@@ -359,7 +359,7 @@ it.each([
   expect(JSON.stringify(result)).not.toContain("private exception details");
   expect(JSON.stringify(result)).not.toContain("missing-private-file");
   expect(JSON.stringify(result)).not.toContain("private-secret");
-}, 5000);
+});
 
 it("rerun converges after each interrupted step", async () => {
   for (const stage of ["register", `check:${FIRST}`, "inspect-ssh", "bind-pair", "host", "connect", "key", "known-host", "authorize", "approve-pair", "machine", "publish", "verify"]) {
@@ -374,7 +374,7 @@ it("rerun converges after each interrupted step", async () => {
     expect(f.state.routes.size, stage).toBe(1);
     expect(f.journal.read("approval-1").filter(row => row.action === "intercom-peer-consent"), stage).toHaveLength(1);
   }
-}, 5000);
+});
 
 it("binds approval to the exact machine UUIDs and refuses changed arguments", async () => {
   const f = fixture(); f.state.allow = true; f.state.failAfter = "key";
@@ -383,7 +383,7 @@ it("binds approval to the exact machine UUIDs and refuses changed arguments", as
   f.request.pairs[0].target = peer(THIRD, "box-3.invalid");
   expect(await run(f.request, f.ports)).toMatchObject({ code: 1, reason: "operation-arguments-changed" });
   expect(f.state.effects).toHaveLength(count);
-}, 5000);
+});
 
 it("only consent to the current fence generation can re-enroll a revoked pair", async () => {
   const f = fixture(); f.state.allow = true; f.state.failAfter = "key";
@@ -399,7 +399,7 @@ it("only consent to the current fence generation can re-enroll a revoked pair", 
   f.state.allow = true;
   expect(await run(fresh, f.ports)).toMatchObject({ code: 0, reason: "intercom-enrolled" });
   expect(f.state.fences.has("pair-1")).toBe(false);
-}, 5000);
+});
 
 it("refuses a changed machine identity before connector or key effects", async () => {
   const f = fixture(); f.state.allow = true; f.state.changedMachine = SECOND;
@@ -407,7 +407,7 @@ it("refuses a changed machine identity before connector or key effects", async (
   expect(f.state.connectors.size).toBe(0);
   expect(f.state.keys.size).toBe(0);
   expect(f.state.authorized.size).toBe(0);
-}, 5000);
+});
 
 it("refuses unsafe private key modes before authorizing a peer", async () => {
   const f = fixture(); f.state.allow = true;
@@ -416,13 +416,13 @@ it("refuses unsafe private key modes before authorizing a peer", async () => {
   expect(await run(f.request, f.ports)).toMatchObject({ code: 3, reason: "unsafe-pair-key" });
   expect(f.state.authorized.size).toBe(0);
   expect(f.state.machines.size).toBe(0);
-}, 5000);
+});
 
 it("does not publish an edge until the route reaches the approved target", async () => {
   const f = fixture(); f.state.allow = true; f.state.wrongTarget = true;
   expect(await run(f.request, f.ports)).toMatchObject({ code: 3, reason: "intercom-verification-pending" });
   expect(f.state.routes.size).toBe(0);
-}, 5000);
+});
 
 it("offline box stays pending without repeated warnings", async () => {
   const f = fixture(); f.state.allow = true; f.state.offline = true;
@@ -432,7 +432,7 @@ it("offline box stays pending without repeated warnings", async () => {
   expect(f.state.authorized.size).toBe(0);
   f.state.offline = false;
   expect(await run(f.request, f.ports)).toMatchObject({ code: 0, reason: "intercom-enrolled" });
-}, 5000);
+});
 
 it("keeps revocation unconfirmed while a pair host cgroup has a straggler", async () => {
   const f = fixture(); f.state.allow = true; expect((await run(f.request, f.ports)).code).toBe(0);
@@ -443,7 +443,7 @@ it("keeps revocation unconfirmed while a pair host cgroup has a straggler", asyn
   expect(await revoke("pair-1", ports)).toMatchObject({ code: 3, reason: "intercom-revocation-unconfirmed" });
   expect(f.state.authorized.get("pair-1")).toBe(before);
   expect(f.state.pendingCleanup.get("pair-1")).toBe("intercom-revocation-unconfirmed");
-}, 5000);
+});
 
 it("revocation removes only that pair", async () => {
   const f = fixture(); f.state.allow = true;
@@ -462,7 +462,7 @@ it("revocation removes only that pair", async () => {
   expect(f.state.effects.indexOf("fence")).toBeLessThan(f.state.effects.indexOf("fence-remote"));
   expect(f.state.effects.indexOf("fence-remote")).toBeLessThan(f.state.effects.indexOf("remove-key"));
   expect(f.state.effects.indexOf("remove-key")).toBeLessThan(f.state.effects.indexOf("remove-machine"));
-}, 5000);
+});
 
 it("live shared jobs leave named cleanup pending without undoing local revocation", async () => {
   const f = fixture(); f.state.allow = true;
@@ -477,7 +477,7 @@ it("live shared jobs leave named cleanup pending without undoing local revocatio
   f.state.sharedJobs = false; f.state.activeAccess = false;
   expect(await revoke("pair-1", f.ports)).toMatchObject({ code: 0, reason: "intercom-revoked", value: { cleanupReason: null } });
   expect(f.state.machines.has("pair-1")).toBe(false);
-}, 5000);
+});
 
 it("revocation reconciles lost replies without restoring access", async () => {
   for (const stage of ["fence", "begin-revoke", "finish-revoke"]) {
@@ -490,7 +490,7 @@ it("revocation reconciles lost replies without restoring access", async () => {
     expect(f.state.machines.has("pair-1"), stage).toBe(false);
     expect(f.state.routes.has("pair-1"), stage).toBe(false);
   }
-}, 5000);
+});
 
 it("leaves revocation unconfirmed when B is unreachable and retries after it returns", async () => {
   const f = fixture(); f.state.allow = true; expect((await run(f.request, f.ports)).code).toBe(0);
@@ -504,7 +504,7 @@ it("leaves revocation unconfirmed when B is unreachable and retries after it ret
   f.state.revokeOffline = null;
   expect(await revoke("pair-1", f.ports)).toMatchObject({ code: 0, value: { cleanupReason: null } });
   expect(f.state.pendingCleanup.has("pair-1")).toBe(false);
-}, 5000);
+});
 
 it("never removes credentials without proof that the fenced exchange has closed", async () => {
   const f = fixture(); f.state.allow = true; expect((await run(f.request, f.ports)).code).toBe(0);
@@ -514,7 +514,7 @@ it("never removes credentials without proof that the fenced exchange has closed"
   expect(f.state.effects.slice(before)).not.toContain("remove-key");
   expect(f.state.effects.slice(before)).not.toContain("remove-machine");
   expect(f.state.revoked.has("pair-1")).toBe(false);
-}, 5000);
+});
 
 it("keeps remote cleanup pending if the reachable peer cannot prove its exchange closed", async () => {
   const f = fixture(); f.state.allow = true; expect((await run(f.request, f.ports)).code).toBe(0);
@@ -523,7 +523,7 @@ it("keeps remote cleanup pending if the reachable peer cannot prove its exchange
   expect(f.state.fences.has("pair-1")).toBe(true);
   expect(f.state.effects.slice(before)).not.toContain("remove-key"); expect(f.state.effects.slice(before)).not.toContain("remove-machine");
   expect(f.state.pendingCleanup.get("pair-1")).toBe("intercom-revocation-unconfirmed");
-}, 5000);
+});
 
 it("retries named pending cleanup after a lost cleanup reply", async () => {
   for (const stage of ["remove-key", "remove-machine"]) {
@@ -535,7 +535,7 @@ it("retries named pending cleanup after a lost cleanup reply", async () => {
     expect(await revoke("pair-1", f.ports), stage).toMatchObject({ code: 0, value: { cleanupReason: null } });
     expect(f.state.machines.has("pair-1"), stage).toBe(false);
   }
-}, 5000);
+});
 
 it("never reports revocation success when authorized-key removal has no confirmation", async () => {
   const f = fixture(); f.state.allow = true; expect((await run(f.request, f.ports)).code).toBe(0);
@@ -547,7 +547,7 @@ it("never reports revocation success when authorized-key removal has no confirma
   f.ports.removeAuthorizedKey = remove;
   expect(await revoke("pair-1", f.ports)).toMatchObject({ code: 0, reason: "intercom-revoked" });
   expect(f.state.authorized.has("pair-1")).toBe(false);
-}, 5000);
+});
 
 it("keeps revocation unconfirmed when key verification fails alongside route verification", async () => {
   const f = fixture(); f.state.allow = true; expect((await run(f.request, f.ports)).code).toBe(0);
@@ -555,7 +555,7 @@ it("keeps revocation unconfirmed when key verification fails alongside route ver
   f.ports.verifyRevocation = async pair => ({ ...await verify(pair), keyAbsent: false, routeAbsent: false });
   expect(await revoke("pair-1", f.ports)).toMatchObject({ code: 3, reason: "intercom-revocation-unconfirmed" });
   expect(f.state.pendingCleanup.get("pair-1")).toBe("intercom-revocation-unconfirmed");
-}, 5000);
+});
 
 
 it("refreshes unavailable consent fences and asks again before setup", async () => {
@@ -570,7 +570,7 @@ it("refreshes unavailable consent fences and asks again before setup", async () 
   f.state.allow = true;
   expect(await run(f.request, ports)).toMatchObject({ code: 0, reason: "intercom-enrolled" });
   expect(f.journal.read("approval-1").filter(row => row.action === "intercom-peer-consent").at(-1)?.result.fences).toEqual({ "pair-1": null });
-}, 5000);
+});
 
 
 it("retains completed fence consent while refreshing only unavailable pairs", async () => {
@@ -585,4 +585,4 @@ it("retains completed fence consent while refreshing only unavailable pairs", as
   available = true;
   expect(await run(f.request, ports)).toMatchObject({ code: 0, value: { pairs: ["pair-1", "pair-2"] } });
   expect(f.journal.read("approval-1").filter(row => row.action === "intercom-peer-consent").at(-1)?.result.fences).toEqual({ "pair-1": null, "pair-2": "predecessor-fence" });
-}, 5000);
+});

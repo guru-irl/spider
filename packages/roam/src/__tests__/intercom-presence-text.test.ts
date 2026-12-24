@@ -12,7 +12,7 @@ it.each([["name", 256], ["machineAlias", 255], ["cwd", 4096], ["model", 256], ["
   expect(isRemoteSessionInfo({ ...entry, [field]: "x".repeat(max) })).toBe(true);
   expect(() => decodeExchange(Buffer.from(JSON.stringify(exchange({ ...entry, [field]: "x".repeat(max + 1) }))))).toThrow();
   expect(isRemoteSessionInfo({ ...entry, [field]: "x".repeat(max + 1) })).toBe(false);
-}, 5000);
+});
 it.each(["name", "machineAlias", "cwd", "model", "status"])("strips ANSI and C0/C1 escapes from peer %s before it reaches a broker", field => {
   const unsafe = { ...entry, [field]: "safe\u001b[31mred\u001b[0m\u0007\u0085" };
   const decoded = decodeExchange(Buffer.from(JSON.stringify(exchange(unsafe))));
@@ -20,4 +20,4 @@ it.each(["name", "machineAlias", "cwd", "model", "status"])("strips ANSI and C0/
   expect(JSON.stringify(decoded.presence)).not.toMatch(/\\u00(?:1b|07|85)/);
   expect(isRemoteSessionInfo(unsafe)).toBe(false);
   expect(decodeExchange(encodeExchange(withHopExchange(exchange(unsafe)))).presence).toEqual(decoded.presence);
-}, 5000);
+});

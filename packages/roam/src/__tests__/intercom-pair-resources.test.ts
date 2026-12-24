@@ -52,7 +52,7 @@ it.each(["host", "connect"] as const)("reports a missing recorded %s unit as unr
   expect(await api.inspectPairUnit(f.pair, side, f.ports)).toBe("intercom-pair-unit-missing");
   expect(f.calls).toHaveLength(before);
   expect(await f.registry.get("pair-1")).toMatchObject({ state: "pending", unit: { main: { pid: 123 } } });
-}, 5000);
+});
 
 it.each(["mode", "symlink", "contents", "parent"] as const)("does not classify an unsafe %s as a missing unit", async failure => {
   const f = await fixture(), api = await import("../intercom-pair-resources");
@@ -63,7 +63,7 @@ it.each(["mode", "symlink", "contents", "parent"] as const)("does not classify a
   if (failure === "symlink") { unlinkSync(f.file); symlinkSync(join(f.home, "absent.service"), f.file); }
   if (failure === "parent") rmSync(join(f.home, ".config", "systemd", "user"), { recursive: true });
   await expect(api.inspectPairUnit(f.pair, "host", f.ports)).rejects.toThrow();
-}, 5000);
+});
 
 it.each(["EIO", "EACCES"])("keeps %s from the recorded unit as a refusal", async code => {
   const f = await fixture(), api = await import("../intercom-pair-resources");
@@ -76,7 +76,7 @@ it.each(["EIO", "EACCES"])("keeps %s from the recorded unit as a refusal", async
   });
   try { await expect(api.inspectPairUnit(f.pair, "host", f.ports)).rejects.toMatchObject({ code }); }
   finally { vi.mocked(lstatSync).mockImplementation(actual.lstatSync); }
-}, 5000);
+});
 
 it("refuses a recorded unit owned by another user", async () => {
   const f = await fixture(), api = await import("../intercom-pair-resources");
@@ -89,7 +89,7 @@ it("refuses a recorded unit owned by another user", async () => {
   });
   try { await expect(api.inspectPairUnit(f.pair, "host", f.ports)).rejects.toThrow("intercom-unit-mismatch"); }
   finally { vi.mocked(lstatSync).mockImplementation(actual.lstatSync); }
-}, 5000);
+});
 
 it("creates and records a pair host with literal argv and explicit control-group killing", async () => {
   const f = await fixture(), api = await import("../intercom-pair-resources");
@@ -101,7 +101,7 @@ it("creates and records a pair host with literal argv and explicit control-group
   await api.ensurePairUnit(f.pair, "host", f.ports);
   expect(f.calls.filter(argv => argv[2] === "start")).toHaveLength(1);
   expect(f.calls.some(argv => argv[2] === "enable" && argv[3] === "spider-pair-pair-1-host.service")).toBe(true);
-}, 5000);
+});
 
 async function stoppedFixture(side: "host" | "connect" = "host") {
   const f = await fixture(side), api = await import("../intercom-pair-resources");
@@ -144,7 +144,7 @@ it.each(["host", "connect"] as const)("inspects a stopped or running owned %s un
   const after = f.calls.length;
   expect(await inspect()).toEqual({ version: 1, kind: "intercom-unit-inspect", ok: true, machineId: f.ports.machineId, needsRepair: false });
   expect(f.calls.slice(after).some(argv => ["enable", "start", "stop"].includes(argv[2]))).toBe(false);
-}, 5000);
+});
 
 it("reports an unverified unit as unknown without changing it", async () => {
   const f = await stoppedFixture(); f.mismatch(); const before = f.calls.length;
@@ -155,7 +155,7 @@ it("reports an unverified unit as unknown without changing it", async () => {
   expect(code, out + err).toBe(0);
   expect(JSON.parse(out)).toEqual({ version: 1, kind: "intercom-unit-inspect", ok: true, machineId: f.ports.machineId, needsRepair: null });
   expect(f.calls.slice(before).some(argv => ["enable", "start", "stop"].includes(argv[2]))).toBe(false);
-}, 5000);
+});
 
 it.each(["host", "connect"] as const)("refuses to repair a stopped owned %s unit", async side => {
   const f = await stoppedFixture(side), foreign = join(f.home, ".config/systemd/user/foreign.service");
@@ -171,14 +171,14 @@ it.each(["host", "connect"] as const)("refuses to repair a stopped owned %s unit
   expect(readFileSync(f.file)).toEqual(unit);
   expect(readFileSync(foreign, "utf8")).toBe("foreign unit");
   expect(f.calls.some(argv => argv.includes("foreign.service"))).toBe(false);
-}, 5000);
+});
 
 it("does not enable a foreign loaded unit when ensuring the recorded pair", async () => {
   const f = await stoppedFixture(); f.mismatch(); const before = f.calls.length;
   await expect(f.api.ensurePairUnit(f.pair, "host", f.ports)).rejects.toThrow("intercom-unit-mismatch");
   expect(f.calls.slice(before).some(argv => ["enable", "start"].includes(argv[2]))).toBe(false);
   expect(f.connected()).toBe(false);
-}, 5000);
+});
 
 it("refuses retired repair while a pair is being revoked", async () => {
   const f = await stoppedFixture(); await f.registry.beginRevocation("pair-1", FENCE); const before = f.calls.length;
@@ -187,7 +187,7 @@ it("refuses retired repair while a pair is being revoked", async () => {
   expect(result.err).toContain("docs/guide/roaming-upgrade.md");
   expect(f.calls.slice(before).some(argv => ["enable", "start"].includes(argv[2]))).toBe(false);
   expect(f.connected()).toBe(false);
-}, 5000);
+});
 
 it("substitutes the approved remote port into the host command", async () => {
   const f = await fixture(), api = await import("../intercom-pair-resources");
@@ -195,7 +195,7 @@ it("substitutes the approved remote port into the host command", async () => {
   await f.registry.bindResources("pair-1", "enroll-1", api.pairResources(f.pair, "core-b"));
   expect(await api.ensurePairUnit(f.pair, "host", ports)).toEqual({ status: "ready" });
   expect(readFileSync(f.file, "utf8")).toContain('"--ssh-port=22"');
-}, 5000);
+});
 
 it("keeps the approved remote port distinct from the per-pair connect port", async () => {
   const f = await fixture("connect"), api = await import("../intercom-pair-resources");
@@ -204,7 +204,7 @@ it("keeps the approved remote port distinct from the per-pair connect port", asy
   expect(await api.ensurePairUnit(f.pair, "connect", ports)).toEqual({ status: "ready" });
   expect(readFileSync(f.file, "utf8")).toContain('"22" "23223"');
   expect(await f.registry.get("pair-1")).toMatchObject({ unit: { localPort: 23223 } });
-}, 5000);
+});
 
 it("rejects the retired SSH port placeholder", async () => {
   const f = await fixture(), api = await import("../intercom-pair-resources");
@@ -212,7 +212,7 @@ it("rejects the retired SSH port placeholder", async () => {
   await f.registry.bindResources("pair-1", "enroll-1", api.pairResources(f.pair, "core-b"));
   await expect(api.ensurePairUnit(f.pair, "host", { ...f.ports, recipe: { ...recipe, host: [...recipe.host, "{sshPort}"] } })).rejects.toThrow("intercom-connector-recipe-invalid");
   expect(f.calls).toEqual([]); expect(existsSync(f.file)).toBe(false);
-}, 5000);
+});
 
 it.each(["host", "connect"] as const)("proves an already-absent %s unit closed under the retained fence", async side => {
   const f = await fixture(side), api = await import("../intercom-pair-resources");
@@ -223,7 +223,7 @@ it.each(["host", "connect"] as const)("proves an already-absent %s unit closed u
   expect(await f.registry.get("pair-1")).toMatchObject({ unit: { closedFenceId: FENCE } });
   expect(f.calls.some(argv => ["stop", "disable"].includes(argv[2]))).toBe(false);
   expect(await api.stopPairUnit(f.pair, side, FENCE, f.ports)).toMatchObject({ mainProcess: "exited", controlGroup: "empty" });
-}, 5000);
+});
 
 it("does not stop a cached live unit merely because its file was deleted", async () => {
   const f = await fixture(), api = await import("../intercom-pair-resources");
@@ -232,7 +232,7 @@ it("does not stop a cached live unit merely because its file was deleted", async
   await expect(api.stopPairUnit(f.pair, "host", FENCE, f.ports)).rejects.toThrow();
   expect(f.connected()).toBe(true); expect(f.calls.some(argv => argv[2] === "stop")).toBe(false);
   expect((await f.registry.get("pair-1"))?.unit?.closedFenceId).toBeNull();
-}, 5000);
+});
 
 it.each(["process", "cgroup"] as const)("absence does not replace missing %s closure proof", async failure => {
   const f = await fixture(), api = await import("../intercom-pair-resources");
@@ -241,7 +241,7 @@ it.each(["process", "cgroup"] as const)("absence does not replace missing %s clo
   const ports = { ...f.ports, ...(failure === "process" ? { process: (): NativeProcess => ({ kind: "unknown" }) } : { cgroup: () => [124] }) };
   expect(await api.stopPairUnit(f.pair, "host", FENCE, ports)).toMatchObject(failure === "process" ? { mainProcess: "unknown" } : { controlGroup: "nonempty" });
   expect((await f.registry.get("pair-1"))?.unit?.closedFenceId).toBeNull();
-}, 5000);
+});
 
 it.each([
   ["LoadState", "loaded"], ["ActiveState", "active"], ["MainPID", "123"], ["ControlGroup", "/user.slice/foreign"],
@@ -257,7 +257,7 @@ it.each([
   await expect(api.stopPairUnit(f.pair, "host", FENCE, ports)).rejects.toThrow();
   expect((await f.registry.get("pair-1"))?.unit?.closedFenceId).toBeNull();
   expect(f.calls.some(argv => ["stop", "disable"].includes(argv[2]))).toBe(false);
-}, 5000);
+});
 
 it("does not invent process closure for an absent unit without a recorded main identity", async () => {
   const f = await fixture(), api = await import("../intercom-pair-resources");
@@ -267,7 +267,7 @@ it("does not invent process closure for an absent unit without a recorded main i
   await f.registry.recordUnit("pair-1", { ...unit, main: null }); await f.registry.beginRevocation("pair-1", FENCE);
   await expect(api.stopPairUnit(f.pair, "host", FENCE, f.ports)).rejects.toThrow("intercom-revocation-unconfirmed");
   expect((await f.registry.get("pair-1"))?.unit?.closedFenceId).toBeNull();
-}, 5000);
+});
 
 it("absence still requires the recorded fence before any systemd inspection", async () => {
   const f = await fixture(), api = await import("../intercom-pair-resources");
@@ -276,7 +276,7 @@ it("absence still requires the recorded fence before any systemd inspection", as
   const before = f.calls.length;
   await expect(api.stopPairUnit(f.pair, "host", A, f.ports)).rejects.toThrow("intercom-revocation-unconfirmed");
   expect(f.calls).toHaveLength(before); expect((await f.registry.get("pair-1"))?.unit?.closedFenceId).toBeNull();
-}, 5000);
+});
 
 it("stopping B drops a live connection and proves every member of the pair cgroup exited", async () => {
   const f = await fixture(), api = await import("../intercom-pair-resources");
@@ -289,7 +289,7 @@ it("stopping B drops a live connection and proves every member of the pair cgrou
   expect(f.calls.some(argv => argv[2] === "disable")).toBe(true);
   expect(await api.stopPairUnit(f.pair, "host", FENCE, f.ports)).toMatchObject({ mainProcess: "exited", controlGroup: "empty" });
   expect(f.calls.filter(argv => argv[2] === "stop").every(argv => argv[3] === "spider-pair-pair-1-host.service")).toBe(true);
-}, 5000);
+});
 
 it("a straggler keeps B closure unconfirmed until recovery finds an empty cgroup", async () => {
   const f = await fixture(), api = await import("../intercom-pair-resources");
@@ -300,7 +300,7 @@ it("a straggler keeps B closure unconfirmed until recovery finds an empty cgroup
   f.drain();
   expect(await api.stopPairUnit(f.pair, "host", FENCE, f.ports)).toMatchObject({ controlGroup: "empty" });
   expect(await f.registry.get("pair-1")).toMatchObject({ unit: { closedFenceId: FENCE } });
-}, 5000);
+});
 
 it("refuses a mismatched systemd unit without stopping any unit", async () => {
   const f = await fixture(), api = await import("../intercom-pair-resources");
@@ -308,26 +308,26 @@ it("refuses a mismatched systemd unit without stopping any unit", async () => {
   await api.ensurePairUnit(f.pair, "host", f.ports); await f.registry.beginRevocation("pair-1", FENCE); f.mismatch();
   await expect(api.stopPairUnit(f.pair, "host", FENCE, f.ports)).rejects.toThrow("intercom-unit-mismatch");
   expect(f.calls.some(argv => argv[2] === "stop")).toBe(false); expect(f.connected()).toBe(true);
-}, 5000);
+});
 
 it.each([["KillMode", "process"], ["FragmentPath", "/fixture/foreign"], ["DropInPaths", "/fixture/foreign"], ["NeedDaemonReload", "yes"], ["ActiveState", "activating"]])("refuses unsafe systemd observations without issuing stop %#", async (field, value) => {
   const f = await fixture(), api = await import("../intercom-pair-resources"); await f.registry.bindResources("pair-1", "enroll-1", api.pairResources(f.pair, "core-b")); await api.ensurePairUnit(f.pair, "host", f.ports);
   const run = f.ports.run; f.ports.run = async argv => { const result = await run(argv); return argv[2] === "show" ? { ...result, stdout: result.stdout.replace(new RegExp(`^${field}=.*$`, "m"), `${field}=${value}`) } : result; };
   await f.registry.beginRevocation("pair-1", FENCE); await expect(api.stopPairUnit(f.pair, "host", FENCE, f.ports)).rejects.toThrow(/intercom-unit-/);
   expect(f.connected()).toBe(true); expect(f.calls.some(argv => argv[2] === "stop")).toBe(false);
-}, 5000);
+});
 it.each(["live", "unknown"] as const)("does not confirm closure while the original process is %s", async kind => {
   const f = await fixture(), api = await import("../intercom-pair-resources"); await f.registry.bindResources("pair-1", "enroll-1", api.pairResources(f.pair, "core-b")); await api.ensurePairUnit(f.pair, "host", f.ports);
   const probe = f.ports.process; f.ports.process = value => { const state = probe(value); return state.kind !== "absent" ? state : kind === "live" ? { kind, startIdentity: "linux:100" } : { kind }; };
   await f.registry.beginRevocation("pair-1", FENCE); expect(await api.stopPairUnit(f.pair, "host", FENCE, f.ports)).toMatchObject({ activeState: "inactive", mainProcess: kind, controlGroup: "empty" });
   expect((await f.registry.get("pair-1"))?.unit?.closedFenceId).toBeNull();
-}, 5000);
+});
 it("proves the original process exited when its PID has been reused", async () => {
   const f = await fixture(), api = await import("../intercom-pair-resources"); await f.registry.bindResources("pair-1", "enroll-1", api.pairResources(f.pair, "core-b")); await api.ensurePairUnit(f.pair, "host", f.ports);
   const probe = f.ports.process; f.ports.process = value => { const state = probe(value); return state.kind === "absent" ? { kind: "live", startIdentity: "linux:200" } : state; };
   await f.registry.beginRevocation("pair-1", FENCE); expect(await api.stopPairUnit(f.pair, "host", FENCE, f.ports)).toMatchObject({ mainProcess: "exited", controlGroup: "empty" });
   expect((await f.registry.get("pair-1"))?.unit).toMatchObject({ main: { pid: 123, startIdentity: "linux:100" }, closedFenceId: FENCE });
-}, 5000);
+});
 
 it("refuses a second outgoing pair on the same operator port without changing the first", async () => {
   const f = await fixture("connect"), api = await import("../intercom-pair-resources");
@@ -336,17 +336,17 @@ it("refuses a second outgoing pair on the same operator port without changing th
   await f.registry.register(second, "enroll-2", "b".repeat(64)); await f.registry.bind(second, "enroll-2"); await f.registry.bindResources("pair-2", "enroll-2", api.pairResources(second, "core-c"));
   await expect(api.ensurePairUnit(second, "connect", f.ports)).rejects.toThrow("intercom-peer-port-in-use");
   expect(f.calls.filter(argv => argv[2] === "start")).toHaveLength(1); expect(f.connected()).toBe(true);
-}, 5000);
+});
 
 it("preserves literal spaces, quotes, backslashes, percent signs and dollars in operator argv", async () => {
   const f = await fixture(), api = await import("../intercom-pair-resources"); f.ports.recipe.host.push("two words", 'quote" slash\\ % $HOME');
   await f.registry.bindResources("pair-1", "enroll-1", api.pairResources(f.pair, "core-b")); expect(await api.ensurePairUnit(f.pair, "host", f.ports)).toEqual({ status: "ready" });
   expect(readFileSync(f.file, "utf8")).toContain(String.raw`"two words" "quote\" slash\\ %% $$HOME"`);
-}, 5000);
+});
 
 it("does not write or start units for an unscoped recipe", async () => {
   const f = await fixture(), api = await import("../intercom-pair-resources");
   await f.registry.bindResources("pair-1", "enroll-1", api.pairResources(f.pair, "core-b"));
   expect(await api.ensurePairUnit(f.pair, "host", { ...f.ports, recipe: { ...f.ports.recipe, host: ["/fixture/connector", "host"] } })).toEqual({ status: "connector-not-pair-scoped" });
   expect(f.calls).toEqual([]); expect(existsSync(f.file)).toBe(false);
-}, 5000);
+});

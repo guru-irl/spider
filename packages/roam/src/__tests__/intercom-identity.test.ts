@@ -75,7 +75,7 @@ it.each([false, true])('propagates a retried relay receipt after an interrupted 
   expect((await f.send(C, [], [], { receipts: [receipt] })).exchange.receiptAcknowledgements).toEqual([receipt]);
   expect(f.store.retained('inbound', 'relayed')?.state).toBe('injected');
   expect(f.store.pending({ kind: 'receipts', peer: B })).toContainEqual(receipt);
-}, 5000);
+});
 
 it('continues relaying after refusing a departed sender without retaining the refused frame', async () => {
   const f = await fixture(), endpoint = { ...f.frame(B, 'unused').endpoint, machineId: C };
@@ -93,7 +93,7 @@ it('continues relaying after refusing a departed sender without retaining the re
   consumeHop(recipient, forwarded[0]);
   expect(recipient.pending({ kind: 'inbound', address: target }).map(message => message.id)).toEqual(['successor']);
   expect(recipient.retained('inbound', 'departed')).toBeNull();
-}, 5000);
+});
 
 it('never masks accepted relay identity with a refused reused id and deduplicates the accepted resend', async () => {
   const f = await fixture(), endpoint = { ...f.frame(B, 'unused').endpoint, machineId: C };
@@ -114,7 +114,7 @@ it('never masks accepted relay identity with a refused reused id and deduplicate
   expect(recipient.retained('inbound', 'accepted')?.identity).toEqual(original.identity);
   const delivered = forwarded.map(frame => consumeHop(recipient, frame));
   expect(delivered.map(message => [message.id, message.content?.text])).toEqual([['accepted', 'synthetic'], ['after-conflict', 'synthetic']]);
-}, 5000);
+});
 
 it('rolls back relay inbox admission when forwarding cannot commit', async () => {
   const f = await fixture(), endpoint = { ...f.frame(B, 'unused').endpoint, machineId: C };
@@ -128,7 +128,7 @@ it('rolls back relay inbox admission when forwarding cannot commit', async () =>
     db.exec('DROP TRIGGER fail_forward');
     expect((await f.send(B, [info(B)], [{ ...f.frame(B, 'after-failed-forward', 2), endpoint }])).exchange.refusals ?? []).toEqual([]);
   } finally { db.close(); }
-}, 5000);
+});
 
 it('rolls back relay inbox and hop admission on quota refusal and accepts the same slot after capacity returns', async () => {
   const f = await fixture(), endpoint = { ...f.frame(B, 'unused').endpoint, machineId: C };
@@ -143,7 +143,7 @@ it('rolls back relay inbox and hop admission on quota refusal and accepts the sa
   expect((await f.send(B, [info(B)], [frame])).exchange.refusals ?? []).toEqual([]);
   expect(f.store.retained('inbound', frame.identity.id)).toMatchObject({ state: 'queued', payloadRetained: true });
   expect(f.store.retained('outbound', frame.identity.id)).toMatchObject({ state: 'queued', payloadRetained: true });
-}, 5000);
+});
 
 it('relays a successor after its previously revoked next hop is re-enrolled', async () => {
   const f = await fixture(); await f.bridge.revokePair(C, 'edge');
@@ -155,7 +155,7 @@ it('relays a successor after its previously revoked next hop is re-enrolled', as
   const second = { ...f.frame(B, 'reenrolled-successor', 2), endpoint };
   expect((await f.send(B, [info(B)], [second])).exchange.refusals ?? []).toEqual([]);
   expect(f.store.retained('outbound', 'reenrolled-successor')).toMatchObject({ peer: C });
-}, 5000);
+});
 
 it('starts a fresh relay hop after re-enrollment while retaining the prior unknown outcome', async () => {
   const f = await fixture(), endpoint = { ...f.frame(B, 'unused').endpoint, machineId: C };
@@ -176,7 +176,7 @@ it('starts a fresh relay hop after re-enrollment while retaining the prior unkno
   ]);
   expect(f.store.inspectBlockers(victim).unknownOutcomes).toEqual(['uncertain-old']);
   expect(f.store.retained('outbound', 'uncertain-old')?.state).toBe('cancelled');
-}, 5000);
+});
 
 it('refuses missing physical starts and prior wire formats by name on every retry', async () => {
   const f = await fixture();
@@ -201,7 +201,7 @@ it('refuses missing physical starts and prior wire formats by name on every retr
   const valid = { ...f.frame(B, 'first-physical', 12), hopSequence: 1 };
   expect((await f.bridge.exchange({ ...raw, exchange: { ...raw.exchange, generation: { ...raw.exchange.generation, generation: 4 }, frames: [valid] } })).exchange.refusals ?? []).toEqual([]);
   expect(f.store.retained('inbound', 'first-physical')?.identity).toEqual(valid.identity);
-}, 5000);
+});
 
 it("rejects a box naming a local sender and acknowledges that frame without blocking valid mail", async () => {
   const f = await fixture({ localPresence: () => [info(H)] });
@@ -212,14 +212,14 @@ it("rejects a box naming a local sender and acknowledges that frame without bloc
   expect(f.inbound).toEqual(["valid"]);
   expect(f.store.retained("inbound", "forged")).toBeNull();
   expect(f.bridge.diagnostics()).toContainEqual(expect.objectContaining({ reason: "intercom-sender-unauthorized" }));
-}, 5000);
+});
 it("authenticates the sender against its assigned home even without current presence", async () => {
   const f = await fixture(); f.homes.set(victim.sessionId, { sessionId: victim.sessionId, machineId: C, epoch: 2, moveId: null, updatedAt: 1 });
   const forged = f.frame(B, "forged"), valid = f.frame(C, "real");
   expect((await f.send(B, [], [forged])).exchange.refusals).toContainEqual({ identity: forged.identity, hopSequence: forged.identity.sequence, reason: "sender-unauthorized" });
   expect((await f.send(C, [], [valid])).exchange.acknowledgements).toContainEqual({ identity: valid.identity, hopSequence: valid.identity.sequence, kind: "message" });
   expect(f.inbound).toEqual(["real"]);
-}, 5000);
+});
 it("records and isolates store errors per frame rather than aborting the link", async () => {
   const f = await fixture(), first = f.frame(B, "same-id"), other = { sessionId: "other", scopeId: "scope" };
   await f.send(B, [info(B)], [first]);
@@ -231,7 +231,7 @@ it("records and isolates store errors per frame rather than aborting the link", 
   expect(reply.exchange.acknowledgements.map(ack => ack.identity.id)).toEqual(["same-id", "other-pair"]);
   expect(f.inbound).toEqual(["same-id", "other-pair"]);
   expect(f.bridge.diagnostics()).toContainEqual(expect.objectContaining({ reason: "intercom-store-rejected" }));
-}, 5000);
+});
 it("accepts a sender moving from the hub to a box and back without cursor collisions", async () => {
   const f = await fixture(), endpoint = f.frame(B, "unused").endpoint;
   f.store.acceptLocal({ from: victim, endpoint, message: { id: "hub-first", timestamp: 1, content: { text: "x" } } });
@@ -240,13 +240,13 @@ it("accepts a sender moving from the hub to a box and back without cursor collis
   f.homes.set(victim.sessionId, { sessionId: victim.sessionId, machineId: H, epoch: 2, moveId: "returned", updatedAt: 2 });
   expect(f.store.acceptLocal({ from: victim, endpoint, message: { id: "hub-third", timestamp: 3, content: { text: "z" } } })).toMatchObject({ kind: "accepted", identity: { sequence: 2 } });
   expect(f.inbound).toEqual(["box-second"]);
-}, 5000);
+});
 it.each(["wrong-machine", "wrong-epoch"])("rejects presence with %s against the assigned home", async mode => {
   const f = await fixture(); f.homes.set(victim.sessionId, { sessionId: victim.sessionId, machineId: C, epoch: 2, moveId: null, updatedAt: 1 });
   await f.send(mode === "wrong-machine" ? B : C, [info(mode === "wrong-machine" ? B : C, victim, mode === "wrong-machine" ? 2 : 999)]);
   expect(f.published).toEqual([]);
   expect(f.bridge.diagnostics()).toContainEqual(expect.objectContaining({ reason: "intercom-presence-home-mismatch" }));
-}, 5000);
+});
 it("does not let a home-less claim displace the hub's live local session", async () => {
   const f = await fixture({ localPresence: () => [info(H)] });
   await f.send(B, [info(B)]);
@@ -256,13 +256,13 @@ it("does not let a home-less claim displace the hub's live local session", async
   expect(f.store.retained("outbound", "local-must-not-leak")).toBeNull();
   expect(f.published).toEqual([]);
   expect(f.bridge.diagnostics()).toContainEqual(expect.objectContaining({ reason: "intercom-presence-ambiguous" }));
-}, 5000);
+});
 it.each([H, C])("refuses a home-less claim when durable session records name %s", async owner => {
   const f = await fixture({ knownSessionMachines: () => [owner] });
   await f.send(B, [info(B)]);
   expect(f.published).toEqual([]);
   expect(f.bridge.diagnostics()).toContainEqual(expect.objectContaining({ reason: "intercom-presence-ambiguous" }));
-}, 5000);
+});
 it("preserves the first null-epoch owner when another machine contradicts its synced origin after restart", async () => {
   const f = await fixture(); f.origins.set(victim.sessionId, C); await f.send(C, [info(C)]);
   expect(f.published).toMatchObject([{ address: victim, machineId: C }]);
@@ -274,11 +274,11 @@ it("preserves the first null-epoch owner when another machine contradicts its sy
   expect(result).toMatchObject({ delivery: "failed", reason: "presence-ambiguous", outcomeKnown: true });
   expect(f.store.retained("outbound", "do-not-route")).toBeNull();
   expect(f.bridge.diagnostics()).toContainEqual(expect.objectContaining({ reason: "intercom-presence-origin-mismatch" }));
-}, 5000);
+});
 it("rejects a non-null epoch with no authoritative home rather than trusting its size", async () => {
   const f = await fixture(); await f.send(B, [info(B, victim, 999)]);
   expect(f.published).toEqual([]);
-}, 5000);
+});
 
 it("queues the first post-adoption send using durable authenticated presence while its edge is down", async () => {
   const f = await fixture(), after = { ...info(B, victim, 1), firstHome: { activation: "activation", fromEpoch: null, toEpoch: 1 } };
@@ -290,21 +290,21 @@ it("queues the first post-adoption send using durable authenticated presence whi
   expect(await f.bridge.dispatch({ from: target, to: after, message: { id: "after-adoption", timestamp: 2, content: { text: "y" } } }))
     .toMatchObject({ delivery: "queued", acceptance: { durable: true } });
   expect(f.store.retained("outbound", "after-adoption")).toMatchObject({ identity: { sequence: 2 } });
-}, 5000);
+});
 
 it("retains the first accepted activation when the same machine advertises a later activation", async () => {
   const f = await fixture(); await f.send(B, [info(B)]);
   await f.send(B, [{ ...info(B), activationEpoch: "later", endpointEpoch: "later" }]); await f.restart();
   expect(f.store.presenceOwner(victim)).toEqual({ machineId: B, activation: "activation", ambiguous: false });
   expect(f.published).toMatchObject([{ activationEpoch: "later" }]);
-}, 5000);
+});
 it("refuses two concurrent null-epoch activations for the same address even on one machine", async () => {
   const f = await fixture();
   await f.send(B, [info(B), { ...info(B), activationEpoch: "other", endpointEpoch: "other" }]);
   expect(f.published).toEqual([]);
   expect(f.store.presenceOwner(victim)).toMatchObject({ ambiguous: true });
   expect(f.bridge.diagnostics()).toContainEqual(expect.objectContaining({ reason: "intercom-presence-ambiguous" }));
-}, 5000);
+});
 it("rechecks cached presence against offline durable owners before publishing after restart", async () => {
   const owners: string[] = [], f = await fixture({ knownSessionMachines: () => owners });
   f.store.updateEdgeState(B, "edge", old => ({ ...old, roster: [info(B)] }));
@@ -312,7 +312,7 @@ it("rechecks cached presence against offline durable owners before publishing af
   expect(f.published).toEqual([]);
   expect(f.store.presenceOwner(victim)).toMatchObject({ machineId: H, ambiguous: true });
   expect(f.bridge.diagnostics()).toContainEqual(expect.objectContaining({ reason: "intercom-presence-ambiguous" }));
-}, 5000);
+});
 
 it("delivers later mail when a homeless sender exited before its first presence arrived", async () => {
   const f = await fixture(), first = f.frame(B, "departed", 1);
@@ -324,7 +324,7 @@ it("delivers later mail when a homeless sender exited before its first presence 
   const reply = await f.send(B, [info(B)], [second, third]);
   expect(reply.exchange.refusals ?? []).toEqual([]);
   expect(f.inbound).toEqual(["returned", "next"]);
-}, 5000);
+});
 
 it("delivers successors after a lagging sender home catches up", async () => {
   const f = await fixture();
@@ -335,7 +335,7 @@ it("delivers successors after a lagging sender home catches up", async () => {
   const reply = await f.send(B, [info(B, victim, 2)], [f.frame(B, "caught-up", 2), f.frame(B, "later", 3)]);
   expect(reply.exchange.refusals ?? []).toEqual([]);
   expect(f.inbound).toEqual(["caught-up", "later"]);
-}, 5000);
+});
 
 it("consumes a store-rejected slot without replacing the accepted message with the same id", async () => {
   const f = await fixture(), first = f.frame(B, "original", 1);
@@ -348,7 +348,7 @@ it("consumes a store-rejected slot without replacing the accepted message with t
   expect((await f.send(B, [info(B)], [f.frame(B, "successor", 3)])).exchange.refusals ?? []).toEqual([]);
   expect(f.inbound).toEqual(["original", "successor"]);
   expect(f.store.retained("inbound", "original")?.identity).toEqual(first.identity);
-}, 5000);
+});
 
 it("acknowledges a revoked next-hop slot and delivers successors after enrollment and recipient return", async () => {
   const f = await fixture();
@@ -363,7 +363,7 @@ it("acknowledges a revoked next-hop slot and delivers successors after enrollmen
   await f.restart();
   expect((await f.send(B, [info(B)], [f.frame(B, "returned-recipient", 2)])).exchange.refusals ?? []).toEqual([]);
   expect(f.inbound).toEqual(["returned-recipient"]);
-}, 5000);
+});
 
 it("isolates a missing-origin slot in the middle of an authenticated sender stream", async () => {
   const f = await fixture(); await f.send(B, [info(B)], [f.frame(B, "before", 1)]);
@@ -372,7 +372,7 @@ it("isolates a missing-origin slot in the middle of an authenticated sender stre
   expect(reply.exchange.refusals).toEqual([{ identity: missing.identity, hopSequence: missing.identity.sequence, reason: "missing-origin" }]);
   expect(reply.exchange.acknowledgements).toContainEqual({ identity: good.identity, hopSequence: good.identity.sequence, kind: "message" });
   expect(f.inbound).toEqual(["before", "after"]);
-}, 5000);
+});
 
 
 it("does not inject an acknowledged refused frame replayed after its sender returns", async () => {
@@ -383,4 +383,4 @@ it("does not inject an acknowledged refused frame replayed after its sender retu
   expect(f.store.retained("inbound", "refused-replay")).toBeNull();
   await f.send(B, [info(B)], [f.frame(B, "successor-after-replay", 2)]);
   expect(f.inbound).toEqual(["successor-after-replay"]);
-}, 5000);
+});

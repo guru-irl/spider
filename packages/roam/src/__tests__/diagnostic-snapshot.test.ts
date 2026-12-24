@@ -108,7 +108,7 @@ it("reads committed live WAL without changing source files and removes its priva
     expect(readdirSync(temp)).toEqual([]);
     expect(hashes(file)).toEqual(before);
   } finally { writer.close(); }
-}, 5000);
+});
 
 it("refuses a WAL that extends beyond the published commit index", () => {
   const { root, file, temp } = fixture(), writer = openDb(file);
@@ -134,7 +134,7 @@ it("refuses a WAL that extends beyond the published commit index", () => {
     expect(readdirSync(temp)).toEqual([]);
     expect(hashes(target)).toEqual(before);
   } finally { writer.close(); }
-}, 5000);
+});
 
 it("retries when a writer publishes its WAL commit during the snapshot", () => {
   const { root, file, temp } = fixture(), writer = openDb(file);
@@ -162,7 +162,7 @@ it("retries when a writer publishes its WAL commit during the snapshot", () => {
     expect(hashes(target)).toEqual(afterPublication);
     expect(readdirSync(temp)).toEqual([]);
   } finally { writer.close(); }
-}, 5000);
+});
 
 it.each([false, true])("classifies a changing committed tail as transient (publication advances: %s)", advances => {
   const { root, file, temp } = fixture(), writer = openDb(file);
@@ -198,7 +198,7 @@ it.each([false, true])("classifies a changing committed tail as transient (publi
     expect(hashes(target)).toEqual(before);
     expect(readdirSync(temp)).toEqual([]);
   } finally { hooks.afterRead = null; writer.close(); }
-}, 5000);
+});
 
 it.each(["opening", "advancing"])("does not call an unpublished tail persistent when its index is %s", event => {
   const { root, file, temp } = fixture(), writer = openDb(file);
@@ -224,7 +224,7 @@ it.each(["opening", "advancing"])("does not call an unpublished tail persistent 
     expect(attempts).toBe(3);
     expect(readdirSync(temp)).toEqual([]);
   } finally { hooks.afterRead = null; writer.close(); }
-}, 5000);
+});
 
 it("needs all three attempts while commits keep advancing", () => {
   const { file, temp } = fixture(), writer = openDb(file);
@@ -252,7 +252,7 @@ it("needs all three attempts while commits keep advancing", () => {
     } finally { snapshot.close(); }
     expect(readdirSync(temp)).toEqual([]);
   } finally { writer.close(); }
-}, 5000);
+});
 
 it("copies a fixed published prefix while a live writer appends during every WAL chunk", () => {
   const { file, temp } = fixture(), writer = openDb(file);
@@ -276,7 +276,7 @@ it("copies a fixed published prefix while a live writer appends during every WAL
     } finally { snapshot.close(); }
     expect(readdirSync(temp)).toEqual([]);
   } finally { writer.close(); }
-}, 5000);
+});
 
 it.each([false, true])("retries a checkpoint and WAL generation reset during the copy (already flushed: %s)", flushed => {
   const { file, temp } = fixture(), writer = openDb(file);
@@ -300,7 +300,7 @@ it.each([false, true])("retries a checkpoint and WAL generation reset during the
     } finally { snapshot.close(); }
     expect(readdirSync(temp)).toEqual([]);
   } finally { writer.close(); }
-}, 5000);
+});
 
 it("distinguishes a persistently missing WAL index from a corrupt one", () => {
   const { root, file } = fixture(), writer = openDb(file);
@@ -331,7 +331,7 @@ it("distinguishes a persistently missing WAL index from a corrupt one", () => {
     expect(attempts).toBeLessThanOrEqual(1);
     expect(hashes(corrupt)).toEqual(corruptBefore);
   } finally { writer.close(); }
-}, 5000);
+});
 
 it("accepts stale WAL tail frames from a previous checkpoint generation", () => {
   const { file } = fixture(), writer = openDb(file);
@@ -350,7 +350,7 @@ it("accepts stale WAL tail frames from a previous checkpoint generation", () => 
     finally { snapshot.close(); }
     expect(hashes(file)).toEqual(before);
   } finally { writer.close(); }
-}, 5000);
+});
 
 it("does not create sidecars on an inactive source", () => {
   const { file, temp } = fixture(), writer = openDb(file);
@@ -363,7 +363,7 @@ it("does not create sidecars on an inactive source", () => {
   finally { snapshot.close(); }
   expect(hashes(file)).toEqual(before);
   expect(readdirSync(temp)).toEqual([]);
-}, 5000);
+});
 
 it("snapshots a cleanly reopened store whose connections have only read", () => {
   const { file, temp } = fixture(), writer = openDb(file, { checkpointOnClose: false });
@@ -378,7 +378,7 @@ it("snapshots a cleanly reopened store whose connections have only read", () => 
     expect(hashes(file)).toEqual(before);
     expect(readdirSync(temp)).toEqual([]);
   } finally { reader.close(); }
-}, 5000);
+});
 
 it("doctor inspects a registered store reopened only for reading", async () => {
   const { root, temp } = fixture(), file = join(root, "spider.db");
@@ -394,7 +394,7 @@ it("doctor inspects a registered store reopened only for reading", async () => {
     expect(hashes(file)).toEqual(before);
     expect(readdirSync(temp)).toEqual([]);
   } finally { reader.close(); }
-}, 5000);
+});
 
 it("enrollment reads fences after a clean reopen with no new writes", async () => {
   const { root, temp } = fixture(), file = join(root, "roam", "intercom", "queue.db");
@@ -409,7 +409,7 @@ it("enrollment reads fences after a clean reopen with no new writes", async () =
     expect(hashes(file)).toEqual(before);
     expect(readdirSync(temp)).toEqual([]);
   } finally { reader.close(); }
-}, 5000);
+});
 
 it("refuses a source that changes during every snapshot and removes partial copies", () => {
   const { file, temp } = fixture(), writer = openDb(file);
@@ -418,7 +418,7 @@ it("refuses a source that changes during every snapshot and removes partial copi
   expect(() => openDiagnosticSnapshot(file)).toThrow(/changed/i);
   hooks.afterRead = null;
   expect(readdirSync(temp)).toEqual([]);
-}, 5000);
+});
 
 it("doctor keeps at most one store snapshot while inspecting every registered store", async () => {
   const { root, temp } = fixture();
@@ -455,7 +455,7 @@ it("doctor keeps at most one store snapshot while inspecting every registered st
   expect(peak).toBe(1);
   expect(readdirSync(temp)).toEqual([]);
   expect(files.map(file => createHash("sha256").update(readFileSync(file)).digest("hex"))).toEqual(before);
-}, 5000);
+});
 
 it("status bounds repeat reads after a store changes without replacing its reported snapshot", () => {
   const { root, file, temp } = fixture(), machineId = "00000000-0000-4000-8000-000000000001";
@@ -489,7 +489,7 @@ it("status bounds repeat reads after a store changes without replacing its repor
     expect(copies).toBe(3);
     expect(readdirSync(temp)).toEqual([]);
   } finally { writer.close(); }
-}, 5000);
+});
 
 it("box doctor treats a non-roamable store as blocking when hub scheduling is disabled", async () => {
   const { root } = fixture(), machineId = "00000000-0000-4000-8000-000000000002", hubMachineId = "00000000-0000-4000-8000-000000000001";
@@ -501,7 +501,7 @@ it("box doctor treats a non-roamable store as blocking when hub scheduling is di
   db.prepare("UPDATE roam_meta SET store_key='global',capture_enabled=1,roamable=0,problem='fixture problem'").run(); db.close();
   const report = await runLocalDoctor({ root });
   expect(report.diagnostics.find(item => /not roamable/i.test(item.reason))).toMatchObject({ severity: "block" });
-}, 5000);
+});
 
 it("rejects symlinked source files", () => {
   const { root, file, temp } = fixture(), writer = openDb(file);
@@ -511,7 +511,7 @@ it("rejects symlinked source files", () => {
   expect(() => { try { openDiagnosticSnapshot(alias); } catch (error) { failure = error; throw error; } }).toThrow(/unsafe/i);
   expect(failure).toMatchObject({ code: "diagnostic-snapshot-unsafe" });
   expect(readdirSync(temp)).toEqual([]);
-}, 5000);
+});
 
 function closedPair(): ReturnType<typeof fixture> {
   const result = fixture(), writer = openDb(result.file, { checkpointOnClose: false });
@@ -541,7 +541,7 @@ it("rejects a same-tick commit and clean close with constant main timestamps", (
   expect(failure).toMatchObject({ code: "diagnostic-snapshot-changing" });
   expect(commits).toBeGreaterThan(0);
   expect(readdirSync(temp)).toEqual([]);
-}, 5000);
+});
 
 it("snapshots an old inactive store on the first attempt without waiting", () => {
   const { file, temp } = closedPair();
@@ -558,7 +558,7 @@ it("snapshots an old inactive store on the first attempt without waiting", () =>
   expect(chunks).toBe(2);
   expect(waits).toEqual([]);
   expect(readdirSync(temp)).toEqual([]);
-}, 5000);
+});
 
 it.each(["mtimeNs", "ctimeNs"] as const)("lets a recently written inactive store age beyond its %s window", field => {
   const { file, temp } = fixture(), writer = openDb(file, { checkpointOnClose: false });
@@ -578,7 +578,7 @@ it.each(["mtimeNs", "ctimeNs"] as const)("lets a recently written inactive store
   expect(attempts).toBe(2);
   expect(waits).toEqual([50]);
   expect(readdirSync(temp)).toEqual([]);
-}, 5000);
+});
 
 it("bounds retries and waits while inactive-store writes keep stamps recent", () => {
   const { file, temp } = fixture(), writer = openDb(file, { checkpointOnClose: false });
@@ -605,7 +605,7 @@ it("bounds retries and waits while inactive-store writes keep stamps recent", ()
   expect(commits).toBe(3);
   expect(waits).toEqual([50, 50, 50]);
   expect(readdirSync(temp)).toEqual([]);
-}, 5000);
+});
 
 it("rejects newly appeared sidecars even when old main timestamps stay constant", () => {
   const { file, temp } = closedPair();
@@ -625,7 +625,7 @@ it("rejects newly appeared sidecars even when old main timestamps stay constant"
     finally { snapshot.close(); }
     expect(readdirSync(temp)).toEqual([]);
   } finally { writer?.close(); }
-}, 5000);
+});
 
 function isFile(fd: number, file: string): boolean {
   if (!existsSync(file)) return false;
@@ -658,7 +658,7 @@ it("bounds the commit after the main copy even with coarse timestamps", () => {
     } finally { snapshot.close(); }
     expect(readdirSync(temp)).toEqual([]);
   } finally { reader?.close(); writer.close(); }
-}, 5000);
+});
 
 it("retries a half-backfilled main copy when the WAL becomes empty", () => {
   const { file, temp } = fixture(), writer = openDb(file);
@@ -678,7 +678,7 @@ it("retries a half-backfilled main copy when the WAL becomes empty", () => {
     expect(chunks).toBeGreaterThan(3);
     expect(readdirSync(temp)).toEqual([]);
   } finally { writer.close(); }
-}, 5000);
+});
 
 it("keeps the earlier commit when a restart overwrites a copied stale tail", () => {
   const { file, temp } = fixture(), writer = openDb(file);
@@ -703,7 +703,7 @@ it("keeps the earlier commit when a restart overwrites a copied stale tail", () 
     } finally { snapshot.close(); }
     expect(readdirSync(temp)).toEqual([]);
   } finally { writer.close(); }
-}, 5000);
+});
 
 it.each(["close", "short-index", "zero-index", "torn-index"])("retries the transient %s lifecycle window", event => {
   const { file, temp } = fixture();
@@ -735,7 +735,7 @@ it.each(["close", "short-index", "zero-index", "torn-index"])("retries the trans
     expect(attempts).toBeGreaterThan(1);
     expect(readdirSync(temp)).toEqual([]);
   } finally { writer?.close(); }
-}, 5000);
+});
 
 it("retries the gap between publishing reset salts and rewriting the WAL header", () => {
   const { root, file, temp } = fixture(), writer = openDb(file);
@@ -757,7 +757,7 @@ it("retries the gap between publishing reset salts and rewriting the WAL header"
     expect(rewritten).toBe(true);
     expect(readdirSync(temp)).toEqual([]);
   } finally { writer.close(); }
-}, 5000);
+});
 
 it("accepts a committed state when a checkpoint overtakes the copied commit", () => {
   const { file, temp } = fixture(), writer = openDb(file);
@@ -782,7 +782,7 @@ it("accepts a committed state when a checkpoint overtakes the copied commit", ()
     expect(checkpoints).toBeGreaterThan(0);
     expect(readdirSync(temp)).toEqual([]);
   } finally { writer.close(); }
-}, 5000);
+});
 
 it("snapshots a committed prefix while every WAL copy is overtaken by backfill", () => {
   const { file, temp } = fixture(), writer = openDb(file);
@@ -806,7 +806,7 @@ it("snapshots a committed prefix while every WAL copy is overtaken by backfill",
     expect(value).toBeGreaterThan(1);
     expect(readdirSync(temp)).toEqual([]);
   } finally { writer.close(); }
-}, 5000);
+});
 
 it("rejects a mixed main copy when close and reopen reuse empty sidecar identities", () => {
   const { file, temp } = closedPair();
@@ -838,7 +838,7 @@ it("rejects a mixed main copy when close and reopen reuse empty sidecar identiti
     expect(reopened).toBe(true);
     expect(readdirSync(temp)).toEqual([]);
   } finally { hooks.afterRead = null; writer.close(); }
-}, 5000);
+});
 
 it("rejects a mixed copy when a read-only last close retains empty sidecars", () => {
   const { file, temp } = closedPair();
@@ -873,7 +873,7 @@ it("rejects a mixed copy when a read-only last close retains empty sidecars", ()
     expect(waits).toEqual([50]);
     expect(readdirSync(temp)).toEqual([]);
   } finally { hooks.afterRead = null; reader?.close(); writer.close(); }
-}, 5000);
+});
 
 function fuzzSnapshots(seed: number, iterations: number, poison = false) {
   const { file, temp } = closedPair();
@@ -946,7 +946,7 @@ it.each([1, 0x5eed, 0xc0ffee])("accepts only recorded commits under seeded lifec
 
 it("detects a never-committed state injected into the fuzz membership check", () => {
   expect(() => fuzzSnapshots(1, 10, true)).toThrow(/committed state/);
-}, 5000);
+});
 
 it("ignores checksum-valid uncommitted frames left by a spilled rollback", () => {
   const { file, temp } = fixture(), writer = openDb(file);
@@ -960,7 +960,7 @@ it("ignores checksum-valid uncommitted frames left by a spilled rollback", () =>
     expect(hashes(file)).toEqual(before);
     expect(readdirSync(temp)).toEqual([]);
   } finally { writer.close(); }
-}, 5000);
+});
 
 it("checks that private recovery reached the selected commit", () => {
   const { file, temp } = fixture(), writer = openDb(file);
@@ -978,7 +978,7 @@ it("checks that private recovery reached the selected commit", () => {
     expect(opens).toBe(2);
     expect(readdirSync(temp)).toEqual([]);
   } finally { writer.close(); }
-}, 5000);
+});
 
 it("accepts only recorded commits through automatic, RESTART and TRUNCATE checkpoints", () => {
   const { file, temp } = fixture(), writer = openDb(file);
@@ -1012,7 +1012,7 @@ it("accepts only recorded commits through automatic, RESTART and TRUNCATE checkp
     expect(accepted).toBe(9);
     expect(readdirSync(temp)).toEqual([]);
   } finally { writer.close(); }
-}, 5000);
+});
 
 it("refuses a corrupt checksum earlier than the selected commit without retrying", () => {
   const { root, file, temp } = fixture(), writer = openDb(file);
@@ -1033,7 +1033,7 @@ it("refuses a corrupt checksum earlier than the selected commit without retrying
     expect(hashes(target)).toEqual(before);
     expect(readdirSync(temp)).toEqual([]);
   } finally { writer.close(); }
-}, 5000);
+});
 
 it("retries an index missing at attempt start and accepts it when it appears", () => {
   const { root, file, temp } = fixture(), writer = openDb(file);
@@ -1052,7 +1052,7 @@ it("retries an index missing at attempt start and accepts it when it appears", (
     expect(attempts).toBe(2);
     expect(readdirSync(temp)).toEqual([]);
   } finally { writer.close(); }
-}, 5000);
+});
 
 it("doctor describes an absent WAL index as an opening or closing store", async () => {
   const { root, file } = fixture(), writer = openDb(file);
@@ -1065,7 +1065,7 @@ it("doctor describes an absent WAL index as an opening or closing store", async 
     expect(report.diagnostics.find(item => item.reason.includes("cannot inspect the registered store"))?.reason).toContain("opening or closing");
     expect(report.diagnostics.find(item => item.reason.includes("cannot inspect the registered store"))?.reason).not.toMatch(/corrupt|recovery/i);
   } finally { writer.close(); }
-}, 5000);
+});
 
 it("takes its bound after checkpointed pages interleave with the main copy", () => {
   const { file, temp } = fixture(), writer = openDb(file);
@@ -1095,4 +1095,4 @@ it("takes its bound after checkpointed pages interleave with the main copy", () 
     expect(changed && advanced).toBe(true);
     expect(readdirSync(temp)).toEqual([]);
   } finally { reader?.close(); writer.close(); }
-}, 5000);
+});

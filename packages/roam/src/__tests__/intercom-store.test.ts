@@ -70,7 +70,7 @@ it("source and inbox commits survive restart", async () => {
   expect(inbox.acceptInbound({ peer: sourceMachine, frame }).kind).toBe("duplicate");
   expect(send(source, mail("second")).sequence).toBe(2);
   await expect(open(sourceFile, targetMachine, clock)).rejects.toThrow(/machine|identity/i);
-}, 5000);
+});
 
 it("persists and routes nullable-scope addresses without crossing scopes", async () => {
   const dir = root(), clock = fakeClock();
@@ -85,7 +85,7 @@ it("persists and routes nullable-scope addresses without crossing scopes", async
   expect(source.acceptOutbound({ from: sender, endpoint: target, message: mail("wrong-scope"), nextHop: targetMachine })).toEqual({ kind: "refused", reason: "invalid-message" });
   expect(source.retained("outbound", "wrong-scope")).toBeNull();
   expect(outgoing(source).map(frame => frame.identity.id)).toEqual(["one"]);
-}, 5000);
+});
 
 it("link ack never deletes source payload", async () => {
   const dir = root(), clock = fakeClock(), source = await open(join(dir, "source", "queue.db"), sourceMachine, clock);
@@ -98,7 +98,7 @@ it("link ack never deletes source payload", async () => {
   source.close();
   const reopened = await open(join(dir, "source", "queue.db"), sourceMachine, clock);
   expect(reopened.retained("outbound", "one")).toMatchObject({ payloadRetained: true, linkAcknowledged: true });
-}, 5000);
+});
 
 it("changed id content is refused", async () => {
   const dir = root(), clock = fakeClock(), source = await open(join(dir, "queue.db"), sourceMachine, clock);
@@ -108,7 +108,7 @@ it("changed id content is refused", async () => {
   expect(() => source.acceptOutbound({ from: sender, endpoint, message: mail("one", "changed"), nextHop: targetMachine })).toThrow(/id|digest|content/i);
   expect(() => source.acceptOutbound({ from: sender, endpoint: { ...endpoint, address: { ...recipient, sessionId: "someone-else" } }, message: mail("one", "original"), nextHop: targetMachine })).toThrow(/id|digest|content/i);
   expect(send(source, mail("two")).sequence).toBe(2);
-}, 5000);
+});
 
 it("unknown advances ordering but keeps evidence", async () => {
   const dir = root(), clock = fakeClock();
@@ -125,7 +125,7 @@ it("unknown advances ordering but keeps evidence", async () => {
   expect(incoming(inbox)).toEqual(["second"]);
   expect(inbox.retained("inbound", "first")).toMatchObject({ state: "unknown", payloadRetained: true });
   expect(inbox.inspectBlockers(recipient).unknownOutcomes).toEqual(["first"]);
-}, 5000);
+});
 
 it("absence proof permits only same-id redelivery", async () => {
   const dir = root(), clock = fakeClock();
@@ -147,7 +147,7 @@ it("absence proof permits only same-id redelivery", async () => {
   const retried = inbox.beginDispatch({ id: "retry", endpoint, readiness: "ready-2" });
   expect(retried.identity).toEqual(frame.identity);
   expect(retried.message.content.text).toBe("retained-body");
-}, 5000);
+});
 
 it("expiry tombstones do not stall streams", async () => {
   const dir = root(), clock = fakeClock();
@@ -165,7 +165,7 @@ it("expiry tombstones do not stall streams", async () => {
   expect(incoming(inbox)).toEqual(["new"]);
   expect(inbox.acceptInbound({ peer: sourceMachine, frame: old }).kind).toBe("duplicate");
   expect(incoming(inbox)).toEqual(["new"]);
-}, 5000);
+});
 
 it("undelivered ask expires before ordinary mail", async () => {
   const dir = root(), clock = fakeClock(), source = await open(join(dir, "queue.db"), sourceMachine, clock);
@@ -176,7 +176,7 @@ it("undelivered ask expires before ordinary mail", async () => {
   expect(source.retained("outbound", "ask")).toMatchObject({ state: "expired", payloadRetained: false });
   expect(source.retained("outbound", "ordinary")).toMatchObject({ payloadRetained: true });
   expect(source.inspectBlockers(sender).asks).toEqual([]);
-}, 5000);
+});
 
 it("clock offsets never refresh ask duration", async () => {
   const dir = root(), sourceClock = fakeClock(1_000_000), targetClock = fakeClock(9_000_000);
@@ -195,7 +195,7 @@ it("clock offsets never refresh ask duration", async () => {
   expect(source.retained("outbound", "ask")).toMatchObject({ state: "expired", payloadRetained: false });
   targetClock.advance(45_001); inbox.expire();
   expect(inbox.retained("inbound", "ask")).toMatchObject({ state: "expired", payloadRetained: false });
-}, 5000);
+});
 
 it("pins the per-destination message and byte ceilings", () => {
   expect(INTERCOM_QUEUE_MESSAGES).toBe(256);
@@ -203,7 +203,7 @@ it("pins the per-destination message and byte ceilings", () => {
   const dir = root(), clock = fakeClock();
   expect(() => openIntercomStore({ file: join(dir, "queue.db"), machineId: sourceMachine, clock, limits: { queueMessages: 257 } })).toThrow(/limit/i);
   expect(() => openIntercomStore({ file: join(dir, "queue.db"), machineId: sourceMachine, clock, limits: { queueBytes: 64 * 1024 * 1024 + 1 } })).toThrow(/limit/i);
-}, 5000);
+});
 
 it("queue refusal never evicts accepted mail", async () => {
   const dir = root(), clock = fakeClock();
@@ -220,7 +220,7 @@ it("queue refusal never evicts accepted mail", async () => {
   const accepted = outgoing(limited)[0] as IntercomMessageFrame;
   limited.settleReceipt({ queue: "outbound", peer: targetMachine, frame: receipt(accepted, "injected") });
   expect(send(limited, mail("large", "x".repeat(500))).sequence).toBe(2);
-}, 5000);
+});
 
 it("only authenticated consumption evidence releases a settled payload and truncates WAL", async () => {
   const dir = root(), clock = fakeClock(), file = join(dir, "queue.db");
@@ -236,7 +236,7 @@ it("only authenticated consumption evidence releases a settled payload and trunc
   expect(outgoing(source)).toEqual([]);
   expect(existsSync(`${file}-wal`) ? statSync(`${file}-wal`).size : 0).toBe(0);
   expect(readFileSync(file).includes(Buffer.from("sensitive-synthetic-sentinel"))).toBe(false);
-}, 5000);
+});
 
 it("keeps receipts and unresolved blockers across restart without exposing content", async () => {
   const dir = root(), clock = fakeClock();
@@ -255,7 +255,7 @@ it("keeps receipts and unresolved blockers across restart without exposing conte
   expect(blockers.unobservedReceipts).toContain("first");
   expect(JSON.stringify(blockers)).not.toContain("private-body");
   expect(JSON.stringify(inbox.retained("inbound", "second"))).not.toContain("another-private-body");
-}, 5000);
+});
 
 it("rebinds only undispatched messages with an authoritative home and excluded generation", async () => {
   const dir = root(), clock = fakeClock(), source = await open(join(dir, "queue.db"), sourceMachine, clock);
@@ -271,7 +271,7 @@ it("rebinds only undispatched messages with an authoritative home and excluded g
   expect(rebound.identity.to).toEqual(recipient);
   expect(rebound.identity.sequence).toBe(1);
   expect(rebound.endpoint).toEqual(nextEndpoint);
-}, 5000);
+});
 
 it("an inbox subtracts its elapsed time before dispatching an ask", async () => {
   const dir = root(), clock = fakeClock();
@@ -282,7 +282,7 @@ it("an inbox subtracts its elapsed time before dispatching an ask", async () => 
   inbox.acceptInbound({ peer: sourceMachine, frame });
   clock.advance(35_000);
   expect(inbox.beginDispatch({ id: "ask", endpoint, readiness: "ready" }).message.remainingMs).toBe(10_000);
-}, 5000);
+});
 
 it("does not charge a hop budget for an ask left out of a full batch", async () => {
   const dir = root(), clock = fakeClock(), source = await open(join(dir, "queue.db"), sourceMachine, clock);
@@ -295,7 +295,7 @@ it("does not charge a hop budget for an ask left out of a full batch", async () 
   const later = outgoing(source, targetMachine, 10_000)[0] as IntercomMessageFrame;
   expect(later.identity.id).toBe("ask");
   expect(later.message.remainingMs).toBe(85_000);
-}, 5000);
+});
 
 it("a stale unknown receipt cannot overwrite observed injection evidence", async () => {
   const dir = root(), clock = fakeClock();
@@ -310,7 +310,7 @@ it("a stale unknown receipt cannot overwrite observed injection evidence", async
   expect(inbox.inspectBlockers(recipient).unknownOutcomes).toEqual([]);
   expect(inbox.acceptInbound({ peer: sourceMachine, frame })).toMatchObject({ kind: "duplicate", receipt: { status: "injected" } });
   expect(inbox.pending({ kind: "receipts", peer: sourceMachine }).map(item => item.receipt.status)).toEqual(["injected"]);
-}, 5000);
+});
 
 it("a late absence proof cannot revive observed injection", async () => {
   const dir = root(), clock = fakeClock(), source = await open(join(dir, "queue.db"), sourceMachine, clock);
@@ -319,7 +319,7 @@ it("a late absence proof cannot revive observed injection", async () => {
   source.settleReceipt({ queue: "outbound", peer: targetMachine, frame: receipt(frame, "injected") });
   expect(() => source.resolveUnknown({ queue: "outbound", id: "observed", digest: frame.identity.digest, proof: { ...receipt(frame, "not_injected"), attempt: 1 } })).toThrow(/settled|evidence|proof/i);
   expect(source.retained("outbound", "observed")).toMatchObject({ state: "injected", payloadRetained: false });
-}, 5000);
+});
 
 it("a recorded waiter answer never revives its uninjected question", async () => {
   const dir = root(), clock = fakeClock();
@@ -343,7 +343,7 @@ it("a recorded waiter answer never revives its uninjected question", async () =>
   expect(asker.inspectBlockers(sender).unknownOutcomes).toEqual([]);
   clock.advance(60_001); asker.expire();
   expect(asker.retained("outbound", "ask")).toMatchObject({ state: "expired", payloadRetained: false });
-}, 5000);
+});
 
 it.each(["cancelled", "expired"] as const)("absence proof preserves a prior %s outcome and its own evidence", async outcome => {
   const dir = root(), clock = fakeClock(), file = join(dir, "queue.db");
@@ -361,7 +361,7 @@ it.each(["cancelled", "expired"] as const)("absence proof preserves a prior %s o
   expect(source.retained("outbound", "one")).toMatchObject({ state: outcome, reconciliation: {
     status: "not_injected", evidence: { excludedGeneration: endpoint.activationEpoch },
   } });
-}, 5000);
+});
 
 it.each(["cancelled", "expired"] as const)("stale queue receipts cannot replace a visible %s outcome", async outcome => {
   const dir = root(), clock = fakeClock(), source = await open(join(dir, "queue.db"), sourceMachine, clock);
@@ -379,7 +379,7 @@ it.each(["cancelled", "expired"] as const)("stale queue receipts cannot replace 
   source.settleReceipt({ queue: "outbound", peer: targetMachine, frame: { ...receipt(frame, "injected"), attempt: 1 } });
   expect(source.retained("outbound", "one")).toMatchObject({ state: "injected", payloadRetained: false });
   expect(source.inspectBlockers(sender).unknownOutcomes).toEqual([]);
-}, 5000);
+});
 
 it("persists an unprocessed absence proof across expiry and restart", async () => {
   const dir = root(), clock = fakeClock(), file = join(dir, "queue.db");
@@ -396,7 +396,7 @@ it("persists an unprocessed absence proof across expiry and restart", async () =
   source.resolveUnknown({ queue: "outbound", id: "one", digest: frame.identity.digest, proof: retained!.pendingProof! });
   expect(source.inspectBlockers(sender).unknownOutcomes).toEqual([]);
   expect(source.retained("outbound", "one")).toMatchObject({ state: "expired" });
-}, 5000);
+});
 
 it("an older pending absence proof cannot clear a newer uncertain attempt", async () => {
   const dir = root(), clock = fakeClock(), file = join(dir, "queue.db");
@@ -414,7 +414,7 @@ it("an older pending absence proof cannot clear a newer uncertain attempt", asyn
   source.settleReceipt({ queue: "outbound", peer: targetMachine, frame: current });
   source.resolveUnknown({ queue: "outbound", id: "one", digest: frame.identity.digest, proof: current });
   expect(source.inspectBlockers(sender).unknownOutcomes).toEqual([]);
-}, 5000);
+});
 
 it("old consumption evidence cannot clear a newer uncertain attempt", async () => {
   const dir = root(), clock = fakeClock(), file = join(dir, "queue.db");
@@ -436,7 +436,7 @@ it("old consumption evidence cannot clear a newer uncertain attempt", async () =
   expect(source.retained("outbound", "one")).toMatchObject({ state: "injected", payloadRetained: false });
   expect(source.inspectBlockers(sender).unknownOutcomes).toEqual([]);
   expect(outgoing(source)).toEqual([]);
-}, 5000);
+});
 
 it("a cancellation remains distinct, retains payload, and replays its evidence", async () => {
   const dir = root(), clock = fakeClock(), source = await open(join(dir, "queue.db"), sourceMachine, clock);
@@ -446,7 +446,7 @@ it("a cancellation remains distinct, retains payload, and replays its evidence",
   expect(outgoing(source)[0]).toMatchObject({ kind: "tombstone", reason: "cancelled" });
   expect(source.acceptOutbound({ from: sender, endpoint, message: mail("cancelled"), nextHop: targetMachine }))
     .toMatchObject({ kind: "duplicate", receipt: { status: "cancelled" } });
-}, 5000);
+});
 
 it("corrupt stored payload errors never echo message content", async () => {
   const dir = root(), clock = fakeClock(), file = join(dir, "queue.db"), source = await open(file, sourceMachine, clock);
@@ -459,7 +459,7 @@ it("corrupt stored payload errors never echo message content", async () => {
   expect(error).toBeInstanceOf(Error);
   expect(String(error)).toMatch(/invalid intercom/i);
   expect(String(error)).not.toContain("sensitive-corrupt-sentinel");
-}, 5000);
+});
 
 it("refuses a damaged queue schema without recreating lost evidence", async () => {
   const dir = root(), clock = fakeClock(), file = join(dir, "queue.db");
@@ -472,7 +472,7 @@ it("refuses a damaged queue schema without recreating lost evidence", async () =
     expect(check.prepare("SELECT name FROM sqlite_master WHERE name='intercom_copies'").get()).toBeUndefined();
     expect(check.prepare("SELECT id FROM intercom_messages WHERE id='one'").get()).toEqual({ id: "one" });
   } finally { check.close(); }
-}, 5000);
+});
 
 it("refuses a queue whose identity uniqueness constraints disappeared", async () => {
   const dir = root(), clock = fakeClock(), file = join(dir, "queue.db");
@@ -482,7 +482,7 @@ it("refuses a queue whose identity uniqueness constraints disappeared", async ()
   try { db.exec("ALTER TABLE intercom_messages RENAME TO intercom_messages_old; CREATE TABLE intercom_messages AS SELECT * FROM intercom_messages_old; DROP TABLE intercom_messages_old"); }
   finally { db.close(); }
   await expect(open(file, sourceMachine, clock)).rejects.toThrow(/identity|constraint/i);
-}, 5000);
+});
 
 it("refuses an unrelated database before changing its file or directory mode", async () => {
   const dir = root(), clock = fakeClock(), folder = join(dir, "other"), file = join(folder, "core.db");
@@ -496,7 +496,7 @@ it("refuses an unrelated database before changing its file or directory mode", a
   }
   const check = openDb(file); try { expect(check.prepare("SELECT value FROM fixture_sentinel").get()).toEqual({ value: "unchanged" }); }
   finally { check.close(); }
-}, 5000);
+});
 
 it("retries a busy WAL truncation before reporting a repeated settlement complete", async () => {
   const dir = root(), clock = fakeClock(), file = join(dir, "queue.db"), source = await open(file, sourceMachine, clock);
@@ -511,7 +511,7 @@ it("retries a busy WAL truncation before reporting a repeated settlement complet
   source.settleReceipt({ queue: "outbound", peer: targetMachine, frame: observed });
   expect(existsSync(`${file}-wal`) ? statSync(`${file}-wal`).size : 0).toBe(0);
   expect(readFileSync(file).includes(Buffer.from("wal-sensitive-sentinel"))).toBe(false);
-}, 5000);
+});
 
 it("retains deduplication metadata for at least 24 hours after expiry", async () => {
   const dir = root(), clock = fakeClock(), file = join(dir, "queue.db");
@@ -525,7 +525,7 @@ it("retains deduplication metadata for at least 24 hours after expiry", async ()
   expect(source.acceptOutbound({ from: sender, endpoint, message: mail("old", "dedupe-private-sentinel"), nextHop: targetMachine }))
     .toMatchObject({ kind: "duplicate", receipt: { status: "expired" } });
   expect(() => source.acceptOutbound({ from: sender, endpoint, message: mail("old", "different"), nextHop: targetMachine })).toThrow(/id|digest/i);
-}, 5000);
+});
 
 it("retains unresolved outcome metadata after payload expiry and restart", async () => {
   const dir = root(), clock = fakeClock(), file = join(dir, "queue.db");
@@ -540,7 +540,7 @@ it("retains unresolved outcome metadata after payload expiry and restart", async
   expect(JSON.stringify(source.inspectBlockers(sender))).not.toContain("unresolved-private-sentinel");
   source.resolveUnknown({ queue: "outbound", id: "unknown", digest: frame.identity.digest, proof: { ...receipt(frame, "not_injected"), attempt: 1 } });
   expect(source.inspectBlockers(sender).unknownOutcomes).toEqual([]);
-}, 5000);
+});
 
 it("early acknowledgement and queue receipt never imply consumption", async () => {
   const dir = root(), clock = fakeClock(), source = await open(join(dir, "queue.db"), sourceMachine, clock);
@@ -556,7 +556,7 @@ it("early acknowledgement and queue receipt never imply consumption", async () =
     receipt: { messageId: "one", status: "acknowledged", timestamp: clock.now() } } });
   expect(source.inspectBlockers(sender).unknownOutcomes).toEqual(["one"]);
   expect(source.retained("outbound", "one")).toMatchObject({ payloadRetained: true });
-}, 5000);
+});
 
 it("unproved absence cannot authorize same-id retry", async () => {
   const dir = root(), clock = fakeClock(), source = await open(join(dir, "queue.db"), sourceMachine, clock);
@@ -571,7 +571,7 @@ it("unproved absence cannot authorize same-id retry", async () => {
   expect(source.inspectBlockers(sender).unknownOutcomes).toEqual(["one"]);
   expect(source.retained("outbound", "one")).toMatchObject({ payloadRetained: true });
   expect(outgoing(source)).toEqual([]);
-}, 5000);
+});
 
 it("waiter evidence must name the reply's original ask", async () => {
   const dir = root(), clock = fakeClock(), source = await open(join(dir, "queue.db"), sourceMachine, clock);
@@ -583,7 +583,7 @@ it("waiter evidence must name the reply's original ask", async () => {
   expect(source.retained("outbound", "reply")).toMatchObject({ payloadRetained: true });
   source.settleReceipt({ queue: "outbound", peer: targetMachine, frame: receipt(frame, "matched_waiter") });
   expect(source.retained("outbound", "reply")).toMatchObject({ state: "matched_waiter", payloadRetained: false });
-}, 5000);
+});
 
 it("does not acknowledge receipt evidence before it was handed off", async () => {
   const dir = root(), clock = fakeClock(), inbox = await open(join(dir, "queue.db"), targetMachine, clock);
@@ -597,7 +597,7 @@ it("does not acknowledge receipt evidence before it was handed off", async () =>
   expect(pending).toHaveLength(1);
   inbox.acknowledgeReceipt({ peer: sourceMachine, frame: pending[0] });
   expect(inbox.pending({ kind: "receipts", peer: sourceMachine })).toEqual([]);
-}, 5000);
+});
 
 it("reports uncertainty again after a proved same-id retry", async () => {
   const dir = root(), clock = fakeClock(), file = join(dir, "queue.db");
@@ -617,7 +617,7 @@ it("reports uncertainty again after a proved same-id retry", async () => {
   const second = inbox.pending({ kind: "receipts", peer: sourceMachine });
   expect(second.map(item => item.receipt.status)).toEqual(["unknown"]);
   expect(second[0].attempt).not.toBe(first[0].attempt);
-}, 5000);
+});
 
 it("deduplicates equivalent receipts regardless of object key order and timestamp", async () => {
   const dir = root(), clock = fakeClock(), inbox = await open(join(dir, "queue.db"), targetMachine, clock);
@@ -635,7 +635,7 @@ it("deduplicates equivalent receipts regardless of object key order and timestam
   expect(pending).toHaveLength(1);
   inbox.acknowledgeReceipt({ peer: sourceMachine, frame: { ...reordered, attempt: pending[0].attempt, originMachineId: frame.originMachineId, sequence: frame.identity.sequence } });
   expect(inbox.pending({ kind: "receipts", peer: sourceMachine })).toEqual([]);
-}, 5000);
+});
 
 it("returns bounded receipt batches without dropping unacknowledged evidence", async () => {
   const dir = root(), clock = fakeClock(), inbox = await open(join(dir, "queue.db"), targetMachine, clock);
@@ -654,7 +654,7 @@ it("returns bounded receipt batches without dropping unacknowledged evidence", a
   const second = inbox.pending({ kind: "receipts", peer: sourceMachine });
   expect(first.length + second.length).toBe(30);
   expect(Buffer.byteLength(JSON.stringify(second))).toBeLessThanOrEqual(512 * 1024);
-}, 5000);
+});
 
 it("a relay durably forwards consumption evidence to the original source", async () => {
   const dir = root(), clock = fakeClock();
@@ -683,7 +683,7 @@ it("a relay durably forwards consumption evidence to the original source", async
   expect(relay.retained("outbound", "relay")).toMatchObject({ state: "injected", payloadRetained: false });
   expect(relay.pending({ kind: "receipts", peer: sourceMachine })).toEqual([published]);
   expect(JSON.stringify(relay.inspectBlockers(recipient))).not.toContain("relay-private-sentinel");
-}, 5000);
+});
 
 it("clock rollback preserves ordinary payloads and their original deadline", async () => {
   const dir = root(), clock = fakeClock(), source = await open(join(dir, "queue.db"), sourceMachine, clock);
@@ -693,7 +693,7 @@ it("clock rollback preserves ordinary payloads and their original deadline", asy
   expect(source.retained("outbound", "old")).toMatchObject({ state: "queued", payloadRetained: true });
   expect(send(source, mail("new")).sequence).toBe(2);
   expect(outgoing(source).map(frame => [frame.identity.id, frame.kind])).toEqual([["old", "message"], ["new", "message"]]);
-}, 5000);
+});
 
 it("ordinary retries do not restart or repeatedly shorten the source deadline", async () => {
   const dir = root(), clock = fakeClock(), source = await open(join(dir, "queue.db"), sourceMachine, clock);
@@ -703,7 +703,7 @@ it("ordinary retries do not restart or repeatedly shorten the source deadline", 
   expect(outgoing(source)[0].kind).toBe("message");
   clock.advance(10_001);
   expect(outgoing(source)[0]).toMatchObject({ kind: "tombstone", reason: "expired" });
-}, 5000);
+});
 
 it("a relay recovers a proved non-injection with the same ID", async () => {
   const dir = root(), clock = fakeClock();
@@ -741,7 +741,7 @@ it("a relay recovers a proved non-injection with the same ID", async () => {
   relay.settleReceipt({ queue: "inbound", peer: sourceMachine, frame: observed });
   source.settleReceipt({ queue: "outbound", peer: nextMachine, frame: observed });
   expect(source.retained("outbound", "one")).toMatchObject({ state: "injected", payloadRetained: false });
-}, 5000);
+});
 
 it("a duplicate cannot extend the inbox payload lifetime", async () => {
   const dir = root(), clock = fakeClock(), inbox = await open(join(dir, "queue.db"), targetMachine, clock);
@@ -751,7 +751,7 @@ it("a duplicate cannot extend the inbox payload lifetime", async () => {
   expect(inbox.acceptInbound({ peer: sourceMachine, frame: { ...frame, remainingPayloadMs: 90_000 } }).kind).toBe("duplicate");
   clock.advance(5_001); inbox.expire();
   expect(inbox.retained("inbound", "one")).toMatchObject({ state: "expired", payloadRetained: false });
-}, 5000);
+});
 
 it("does not start dispatch when the clock crosses the exact expiry boundary", async () => {
   const dir = root(), clock = fakeClock(), inbox = await open(join(dir, "queue.db"), targetMachine, clock);
@@ -762,7 +762,7 @@ it("does not start dispatch when the clock crosses the exact expiry boundary", a
   expect(() => inbox.beginDispatch({ id: "one", endpoint, readiness: "ready" })).toThrow(/expired/i);
   inbox.expire();
   expect(inbox.retained("inbound", "one")).toMatchObject({ state: "expired", payloadRetained: false });
-}, 5000);
+});
 
 it("a relay never refreshes an ask held in its persisted inbox", async () => {
   const dir = root(), clock = fakeClock();
@@ -777,7 +777,7 @@ it("a relay never refreshes an ask held in its persisted inbox", async () => {
   expect(forwarded.message.remainingMs).toBeLessThanOrEqual(first.message.remainingMs! - 37_000);
   expect(forwarded.remainingPayloadMs).toBeLessThanOrEqual(first.remainingPayloadMs - 37_000);
   expect(forwarded.identity).toEqual(first.identity);
-}, 5000);
+});
 
 it("an ordinary payload cannot gain a fresh 24-hour lifetime at a relay", async () => {
   const dir = root(), clock = fakeClock();
@@ -792,7 +792,7 @@ it("an ordinary payload cannot gain a fresh 24-hour lifetime at a relay", async 
   expect(outgoing(relay, targetMachine)[0]).toMatchObject({ kind: "tombstone", reason: "expired", identity: frame.identity });
   expect(relay.retained("inbound", "aged")).toMatchObject({ state: "expired", payloadRetained: false });
   expect(relay.retained("outbound", "aged")).toMatchObject({ state: "expired", payloadRetained: false });
-}, 5000);
+});
 
 it("a relay forwards an accepted frame without dispatching to a foreign endpoint", async () => {
   const dir = root(), clock = fakeClock();
@@ -807,14 +807,14 @@ it("a relay forwards an accepted frame without dispatching to a foreign endpoint
   const forwarded = outgoing(relay, targetMachine)[0];
   expect(forwarded.identity).toEqual(frame.identity);
   expect(forwarded.endpoint).toEqual(endpoint);
-}, 5000);
+});
 
 it("does not mark an unsent message acknowledged", async () => {
   const dir = root(), clock = fakeClock(), source = await open(join(dir, "queue.db"), sourceMachine, clock);
   const identity = send(source, mail("unsent"));
   expect(() => source.acknowledge({ peer: targetMachine, identity, kind: "message" })).toThrow(/handoff|sent|acknowledg/i);
   expect(outgoing(source).map(frame => frame.identity.id)).toEqual(["unsent"]);
-}, 5000);
+});
 
 it("a stale unknown receipt cannot undo a proved non-injection", async () => {
   const dir = root(), clock = fakeClock(), source = await open(join(dir, "queue.db"), sourceMachine, clock);
@@ -825,7 +825,7 @@ it("a stale unknown receipt cannot undo a proved non-injection", async () => {
   source.settleReceipt({ queue: "outbound", peer: targetMachine, frame: { ...receipt(frame, "unknown"), attempt: 1 } });
   expect(source.inspectBlockers(sender).unknownOutcomes).toEqual([]);
   expect(outgoing(source)[0].identity).toEqual(frame.identity);
-}, 5000);
+});
 
 it("a late receipt from an older attempt cannot settle a new same-id retry", async () => {
   const dir = root(), clock = fakeClock(), source = await open(join(dir, "queue.db"), sourceMachine, clock);
@@ -844,7 +844,7 @@ it("a late receipt from an older attempt cannot settle a new same-id retry", asy
   expect(() => source.resolveUnknown({ queue: "outbound", id: "one", digest: frame.identity.digest, proof })).toThrow(/attempt|stale|proof/i);
   source.resolveUnknown({ queue: "outbound", id: "one", digest: frame.identity.digest, proof: { ...proof, attempt: 2 } });
   expect(source.inspectBlockers(sender).unknownOutcomes).toEqual([]);
-}, 5000);
+});
 
 it("a stale link acknowledgement cannot suppress a proved same-id retry", async () => {
   const dir = root(), clock = fakeClock(), source = await open(join(dir, "queue.db"), sourceMachine, clock);
@@ -854,7 +854,7 @@ it("a stale link acknowledgement cannot suppress a proved same-id retry", async 
   source.resolveUnknown({ queue: "outbound", id: "retry", digest: frame.identity.digest, proof: { ...receipt(frame, "not_injected"), attempt: 1 } });
   expect(() => source.acknowledge({ peer: targetMachine, identity: frame.identity, kind: "message" })).toThrow(/handoff|sent|acknowledg/i);
   expect(outgoing(source)[0].identity).toEqual(frame.identity);
-}, 5000);
+});
 
 it("sending only a cancellation tombstone creates no unknown injection", async () => {
   const dir = root(), clock = fakeClock(), source = await open(join(dir, "queue.db"), sourceMachine, clock);
@@ -864,7 +864,7 @@ it("sending only a cancellation tombstone creates no unknown injection", async (
   clock.advance(24 * 60 * 60 * 1000 + 1); source.expire();
   expect(source.inspectBlockers(sender).unknownOutcomes).toEqual([]);
   expect(source.retained("outbound", "cancelled")).toMatchObject({ state: "expired", payloadRetained: false });
-}, 5000);
+});
 
 it("a new route hint cannot replace authoritative home evidence", async () => {
   const dir = root(), clock = fakeClock(), source = await open(join(dir, "queue.db"), sourceMachine, clock);
@@ -877,7 +877,7 @@ it("a new route hint cannot replace authoritative home evidence", async () => {
     exclusion: { owner: endpoint, excludedGeneration: endpoint.activationEpoch, kind: "generation-fenced" as const }, nextHop: nextMachine };
   source.rebindUndispatched(recipient, target, proof);
   expect(send(source, mail("new"), target, sender, nextMachine).sequence).toBe(2);
-}, 5000);
+});
 
 it("a rebind never strands accepted mail behind an oversized endpoint", async () => {
   const dir = root(), clock = fakeClock(), source = await open(join(dir, "queue.db"), sourceMachine, clock);
@@ -888,7 +888,7 @@ it("a rebind never strands accepted mail behind an oversized endpoint", async ()
   expect(() => source.rebindUndispatched(recipient, target, proof)).toThrow(/size|limit/i);
   expect(source.retained("outbound", "large")).toMatchObject({ endpoint, payloadRetained: true });
   expect(outgoing(source)[0].identity.id).toBe("large");
-}, 5000);
+});
 
 it("a rebind fences old attempts without suppressing the new owner's first attempt", async () => {
   const dir = root(), clock = fakeClock();
@@ -912,7 +912,7 @@ it("a rebind fences old attempts without suppressing the new owner's first attem
   expect(published.attempt).toBe(1);
   source.settleReceipt({ queue: "outbound", peer: nextMachine, frame: published });
   expect(source.inspectBlockers(sender).unknownOutcomes).toEqual(["one"]);
-}, 5000);
+});
 
 it("a proved same-ID rebind can return to an earlier inbox on a new generation", async () => {
   const dir = root(), clock = fakeClock();
@@ -940,7 +940,7 @@ it("a proved same-ID rebind can return to an earlier inbox on a new generation",
   const resume = source.outboundResumptions(targetMachine)[0];
   expect(inbox.acceptInbound({ peer: sourceMachine, frame, resume: { cursor: resume, owner: proof.owner } }).kind).toBe("duplicate");
   expect(inbox.beginDispatch({ id: "one", endpoint: target, readiness: "new-idle" }).identity).toEqual(first.identity);
-}, 5000);
+});
 
 it("a new home resumes pair ordering without accepting a skipped frame", async () => {
   const dir = root(), clock = fakeClock();
@@ -966,7 +966,7 @@ it("a new home resumes pair ordering without accepting a skipped frame", async (
   expect(destination.acceptInbound({ peer: sourceMachine, frame: frames[0], resume: { cursor: resume, owner: proof.owner } }).kind).toBe("accepted");
   expect(destination.acceptInbound({ peer: sourceMachine, frame: frames[1] }).kind).toBe("accepted");
   expect(incoming(destination)).toEqual(["moved"]);
-}, 5000);
+});
 
 it("a pair with no queued mail resumes after its next message is created", async () => {
   const dir = root(), clock = fakeClock();
@@ -985,7 +985,7 @@ it("a pair with no queued mail resumes after its next message is created", async
   const resume = source.outboundResumptions(nextMachine)[0];
   expect(destination.acceptInbound({ peer: sourceMachine, frame, resume: { cursor: resume, owner: proof.owner } }).kind).toBe("accepted");
   expect(incoming(destination)).toEqual(["later"]);
-}, 5000);
+});
 
 it("an exchange budget that cannot fit a frame has no handoff effects", async () => {
   const dir = root(), clock = fakeClock(), source = await open(join(dir, "queue.db"), sourceMachine, clock);
@@ -996,7 +996,7 @@ it("an exchange budget that cannot fit a frame has no handoff effects", async ()
     exclusion: { owner: endpoint, excludedGeneration: endpoint.activationEpoch, kind: "generation-fenced" as const }, nextHop: nextMachine };
   expect(source.rebindUndispatched(recipient, target, proof)).toBe(1);
   expect(outgoing(source, nextMachine)[0].identity.id).toBe("one");
-}, 5000);
+});
 
 it("a lost link reply cannot make an attempted dispatch eligible for rebind", async () => {
   const dir = root(), clock = fakeClock(), source = await open(join(dir, "queue.db"), sourceMachine, clock);
@@ -1007,7 +1007,7 @@ it("a lost link reply cannot make an attempted dispatch eligible for rebind", as
     exclusion: { owner: endpoint, excludedGeneration: endpoint.activationEpoch, kind: "generation-fenced" as const }, nextHop: nextMachine };
   expect(() => source.rebindUndispatched(recipient, target, proof)).toThrow(/unknown|dispatch|proof/i);
   expect(source.retained("outbound", "uncertain")).toMatchObject({ payloadRetained: true, endpoint });
-}, 5000);
+});
 
 it("repairs private modes only for a valid owned store", async () => {
   if (process.platform === "win32") return;
@@ -1017,7 +1017,7 @@ it("repairs private modes only for a valid owned store", async () => {
   send(store, mail("one"));
   expect(lstatSync(folder).mode & 0o777).toBe(0o700);
   expect(lstatSync(file).mode & 0o777).toBe(0o600);
-}, 5000);
+});
 
 it("rejects hard-linked databases and symlinked WAL files", async () => {
   if (process.platform === "win32") return;
@@ -1029,7 +1029,7 @@ it("rejects hard-linked databases and symlinked WAL files", async () => {
   mkdirSync(folder); writeFileSync(file, ""); writeFileSync(victim, "unchanged"); symlinkSync(victim, `${file}-wal`);
   await expect(open(file, sourceMachine, clock)).rejects.toThrow(/unsafe|symlink/i);
   expect(readFileSync(victim, "utf8")).toBe("unchanged");
-}, 5000);
+});
 
 it("uses private files and refuses symlink destinations", async () => {
   const dir = root(), clock = fakeClock(), file = join(dir, "private", "queue.db");
@@ -1046,7 +1046,7 @@ it("uses private files and refuses symlink destinations", async () => {
     await expect(open(bad, sourceMachine, clock)).rejects.toThrow(/unsafe|symlink/i);
     expect(readFileSync(other, "utf8")).toBe("unchanged");
   }
-}, 5000);
+});
 
 it("atomic local acceptance checkpoints expiry only after its outer commit", () => {
   const file = join(root(), "local-expiry", "queue.db"); let value = 1_000_000, ticking = false;
@@ -1058,14 +1058,14 @@ it("atomic local acceptance checkpoints expiry only after its outer commit", () 
   expect(existsSync(`${file}-wal`) ? statSync(`${file}-wal`).size : 0).toBe(0);
   expect(store.retained("outbound", "old-expiring")).toMatchObject({ payloadRetained: false });
   expect(store.retained("inbound", "local-expiry")).toMatchObject({ payloadRetained: true });
-}, 5000);
+});
 
 it("does not reset an inbox attempt by rebinding to its unchanged activation", async () => {
   const dir = root(), clock = fakeClock(), source = await open(join(dir, "s.db"), sourceMachine, clock), inbox = await open(join(dir, "i.db"), targetMachine, clock);
   send(source, mail("unchanged")); inbox.acceptInbound({ peer: sourceMachine, frame: outgoing(source)[0] });
   expect(() => inbox.rebindInboundAfterAbsence("unchanged", endpoint)).toThrow(/absence proof/);
   expect(inbox.retained("inbound", "unchanged")).toMatchObject({ state: "queued", latestAttempt: 0, endpoint });
-}, 5000);
+});
 
 it("does not reuse a completed pair's resume through a different next hop", async () => {
   const dir = root(), clock = fakeClock(), source = await open(join(dir, "s.db"), sourceMachine, clock);
@@ -1078,7 +1078,7 @@ it("does not reuse a completed pair's resume through a different next hop", asyn
   expect(() => source.acceptOutbound({ from: sender, endpoint: target, nextHop: targetMachine, message: mail("wrong-hop") })).toThrow(/authoritative rebind proof/);
   expect(source.retained("outbound", "wrong-hop")).toBeNull();
   expect(send(source, mail("right-hop"), target, sender, nextMachine).sequence).toBe(2);
-}, 5000);
+});
 
 it("requires a complete old-generation exclusion before a dispatched inbox accepts a resumed endpoint", async () => {
   const dir = root(), clock = fakeClock(), source = await open(join(dir, "s.db"), sourceMachine, clock), inbox = await open(join(dir, "i.db"), targetMachine, clock);
@@ -1092,4 +1092,4 @@ it("requires a complete old-generation exclusion before a dispatched inbox accep
     evidence: { kind: "absence", sessionId: recipient.sessionId, activationEpoch: endpoint.activationEpoch, excludedGeneration: "another-generation", complete: true } }) })).toThrow();
   expect(() => inbox.acceptInbound({ peer: sourceMachine, frame: { ...first, endpoint: target }, resume: { cursor, owner: proof.owner } })).toThrow(/non-injection|exclusion/);
   expect(inbox.retained("inbound", first.identity.id)).toMatchObject({ state: "unknown", endpoint, latestAttempt: 1 });
-}, 5000);
+});

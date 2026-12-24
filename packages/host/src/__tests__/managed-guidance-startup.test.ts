@@ -33,4 +33,4 @@ it("refreshes managed guidance before Pi reads context files", async () => {
   expect(loaded).not.toContain("old managed guidance");
   expect(loaded).toContain("# Personal instructions\nKeep this.");
   expect(readFileSync(file, "utf8")).toBe(loaded);
-}, 5000);
+});

@@ -15,7 +15,7 @@ it("a scoped recipe alone cannot authorize key setup without a live recorded pai
     { stdin: Buffer.from(JSON.stringify({ action: "ensure-key", pair, approval })), pairPorts: f.locals.get(A)! })).toBe(0);
   expect(JSON.parse(out)).toMatchObject({ ok: false, reason: "connector-not-pair-scoped" });
   expect(f.calls.some(call => call.includes("ed25519"))).toBe(false);
-}, 5000);
+});
 
 it("refuses an unapproved private setup before observing an existing unit", async () => {
   const f = await scenario(); expect((await provisionIntercomEnrollment(f.request, f.enrollment)).code).toBe(0);
@@ -25,4 +25,4 @@ it("refuses an unapproved private setup before observing an existing unit", asyn
     { stdin: Buffer.from(JSON.stringify({ action: "ensure-key", pair: record.pair, approval: { approved: false } })), pairPorts: f.locals.get(A)! });
   expect(JSON.parse(out)).toMatchObject({ ok: false, reason: "peer-consent-required" });
   expect(f.calls).toHaveLength(before);
-}, 5000);
+});

@@ -27,7 +27,7 @@ it.each(["link", "dev-link"])("Mac %s installs the actual shell executable", scr
   const shellResolvedEntry = realpathSync(f.executable);
   const packedCliEntry = realpathSync(resolve("dist/roam/cli.mjs"));
   expect(shellResolvedEntry).toBe(packedCliEntry);
-}, 5000);
+});
 
 it("the published tarball runs both link commands with their shipped imports", () => {
   const timings: Array<[string, number]> = [];
@@ -63,7 +63,7 @@ it("the published tarball runs both link commands with their shipped imports", (
     expect(existsSync(join(f.agent, "extensions", shim))).toBe(true);
     expect(realpathSync(f.executable)).toBe(realpathSync(join(installed, "dist/roam/cli.mjs")));
   }
-}, 5000);
+});
 
 it.each([["--help"], ["roam", "--help"]])("installed help is current and side-effect free: %j", (...args) => {
   const f = fixture();
@@ -75,7 +75,7 @@ it.each([["--help"], ["roam", "--help"]])("installed help is current and side-ef
   expect(result.stdout).not.toMatch(/spider roam (?:recover|cancel|claim)\b/);
   expect(result.stderr).toBe("");
   expect(existsSync(f.globalRoot)).toBe(false);
-}, 5000);
+});
 
 it.each([
   ["Stop", /spider roam stop <session>/, true],
@@ -89,7 +89,7 @@ it.each([
   expect(result.status, result.stderr).toBe(0);
   expect(pattern.test(result.stdout)).toBe(present);
   expect(existsSync(f.globalRoot)).toBe(false);
-}, 5000);
+});
 
 it.each(["link", "dev-link"])("%s unlink removes only the command it installed", script => {
   const f = fixture();
@@ -101,7 +101,7 @@ it.each(["link", "dev-link"])("%s unlink removes only the command it installed",
   writeFileSync(f.executable, "unrelated executable", { mode: 0o700 });
   expect(f.link(script, "--unlink").status).toBe(0);
   expect(readFileSync(f.executable, "utf8")).toBe("unrelated executable");
-}, 5000);
+});
 
 it.each(["link", "dev-link"])("%s installs the loader without replacing an unrelated command", script => {
   const f = fixture();
@@ -112,7 +112,7 @@ it.each(["link", "dev-link"])("%s installs the loader without replacing an unrel
   expect(readFileSync(f.executable, "utf8")).toBe("unrelated executable");
   expect(existsSync(join(f.agent, "extensions", script === "link" ? "spider.ts" : "spider-dev.ts"))).toBe(true);
   expect(result.stderr).toMatch(/warning.*existing command/i);
-}, 5000);
+});
 
 it.each(["link", "dev-link"])("%s keeps an unrelated live symlink and installs the loader", script => {
   const f = fixture();
@@ -126,7 +126,7 @@ it.each(["link", "dev-link"])("%s keeps an unrelated live symlink and installs t
   expect(readFileSync(f.executable, "utf8")).toBe("foreign executable");
   expect(existsSync(join(f.agent, "extensions", script === "link" ? "spider.ts" : "spider-dev.ts"))).toBe(true);
   expect(result.stderr).toMatch(/warning.*existing command/i);
-}, 5000);
+});
 
 it.each(["link", "dev-link"])("%s preserves a foreign checkout with a matching CLI path", script => {
   const f = fixture();
@@ -141,7 +141,7 @@ it.each(["link", "dev-link"])("%s preserves a foreign checkout with a matching C
   expect(result.status, result.stderr).toBe(0);
   expect(readlinkSync(f.executable)).toBe(foreignEntry);
   expect(result.stderr).toMatch(/warning.*existing command/i);
-}, 5000);
+});
 
 it.each(["link", "dev-link"])("%s replaces a dangling command link", script => {
   const f = fixture();
@@ -151,7 +151,7 @@ it.each(["link", "dev-link"])("%s replaces a dangling command link", script => {
   expect(result.status, result.stderr).toBe(0);
   expect(lstatSync(f.executable).isSymbolicLink()).toBe(true);
   expect(realpathSync(f.executable)).toBe(realpathSync(resolve("dist/roam/cli.mjs")));
-}, 5000);
+});
 
 it.each(["link", "dev-link"])("%s updates a link to another spider checkout", script => {
   const f = fixture();
@@ -165,7 +165,7 @@ it.each(["link", "dev-link"])("%s updates a link to another spider checkout", sc
   const result = f.link(script);
   expect(result.status, result.stderr).toBe(0);
   expect(realpathSync(f.executable)).toBe(realpathSync(resolve("dist/roam/cli.mjs")));
-}, 5000);
+});
 
 it.each(["link", "dev-link"])("%s writes the loader before linking the shell command", script => {
   const f = fixture();
@@ -186,7 +186,7 @@ it.each(["link", "dev-link"])("%s writes the loader before linking the shell com
   const result = spawnSync(process.execPath, [join(scripts, `${script}.mjs`)], { cwd: f.root, env: f.env, encoding: "utf8", timeout: 3000 });
   expect(result.status, result.stderr).toBe(0);
   expect(result.stderr).toMatch(/loader already written/);
-}, 5000);
+});
 
 it.each(["link", "dev-link"])("%s writes the loader when the roaming CLI is not built", script => {
   const f = fixture();
@@ -200,4 +200,4 @@ it.each(["link", "dev-link"])("%s writes the loader when the roaming CLI is not 
   expect(existsSync(join(f.agent, "extensions", script === "link" ? "spider.ts" : "spider-dev.ts"))).toBe(true);
   expect(existsSync(f.executable)).toBe(false);
   expect(result.stderr).toMatch(/warning/i);
-}, 5000);
+});

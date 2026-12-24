@@ -62,7 +62,7 @@ it("mapping uses existing schema 15 without adding tables", async () => {
   const before = tables();
   await mapWorkspace(global.db, { repoKey: "fixture-repo", workspaceId: "fixture-workspace", path: workspace });
   expect(tables()).toEqual(before);
-}, 5000);
+});
 
 it("linked worktrees retain distinct workspace IDs and share repo memory", async () => {
   const global = createReplica("global", local); fixtures.push(global);
@@ -88,7 +88,7 @@ it("linked worktrees retain distinct workspace IDs and share repo memory", async
     expect(read?.raw.readonly).toBe(true);
     expect(read?.prepare("SELECT content FROM memory WHERE uuid = 'shared'").get()).toEqual({ content: "shared note" });
   } finally { read?.close(); }
-}, 5000);
+});
 
 it("mapped reads refuse a symlink to another store", async () => {
   const global = createReplica("global", local), other = createReplica("repo", remote);
@@ -99,7 +99,7 @@ it("mapped reads refuse a symlink to another store", async () => {
   mkdirSync(directory, { recursive: true });
   symlinkSync(other.db.raw.name, join(directory, "repo.db"));
   expect(() => openRoamStoreReadOnly(global.db, "repo:fixture-repo")).toThrow(/unsafe|symlink/i);
-}, 5000);
+});
 
 it("repeated map refreshes a changed root fingerprint without merging", async () => {
   const global = createReplica("global", local);
@@ -125,7 +125,7 @@ it("repeated map refreshes a changed root fingerprint without merging", async ()
   const changes = global.db.prepare("SELECT total_changes() AS n").get();
   await mapLegacyRepositoryCheckout(global.db, input);
   expect(global.db.prepare("SELECT total_changes() AS n").get()).toEqual(changes);
-}, 5000);
+});
 afterEach(() => { for (const fixture of fixtures.splice(0)) fixture.close(); });
 
 function worktree(file: string, globalRoot: string, machineId = local) {
@@ -177,7 +177,7 @@ it("mapping merges versions tombstones and retains redirect", async () => {
     expect(mappingRedirect(global.db, key)).toEqual(join(workspace, ".spider", "project.db"));
     resolved?.db.close();
   } finally { replica.close(); }
-}, 5000);
+});
 
 async function interruptedFixture() {
   const global = createReplica("global", local);
@@ -224,7 +224,7 @@ it.each(["duplicate diagnosis", "other store key", "import in progress", "foreig
     const incoming = await incomingBatch();
     expect(() => applyBatch(f.source, incoming, { hubMachine: local, effects: createReplicaEffects(() => {}), now: Date.now(), sessionHome: () => null })).not.toThrow();
   } finally { target.close(); f.source.close(); }
-}, 5000);
+});
 
 it("resumes after the target commit but before the global publication commit", async () => {
   const f = await interruptedFixture();
@@ -247,7 +247,7 @@ it("resumes after the target commit but before the global publication commit", a
     } finally { published.close(); }
     expect(savedLegacyPath(f.global.db, f.input.repoKey, f.input.workspaceId)).toBe(f.workspace);
   } finally { f.source.close(); }
-}, 5000);
+});
 
 it("rolls back the global mapping if redirect publication fails", async () => {
   const f = await interruptedFixture();
@@ -267,7 +267,7 @@ it("rolls back the global mapping if redirect publication fails", async () => {
     expect(mappingRedirect(f.global.db, key)).toBe(join(f.workspace, ".spider", "project.db"));
     expect(localEntries(f.global.db, "mapping-intent")).toEqual([]);
   } finally { f.source.close(); }
-}, 5000);
+});
 
 it("cancels a pending mapping and its fence, allowing imports and a different target", async () => {
   const f = await interruptedFixture();
@@ -294,7 +294,7 @@ it("cancels a pending mapping and its fence, allowing imports and a different ta
     await resumePendingMappings(f.global.db);
     expect(f.source.prepare("SELECT 1 FROM roam_cursors WHERE peer_machine='' AND peer_stream='mapping-fence'").get()).toBeDefined();
   } finally { f.source.close(); }
-}, 5000);
+});
 
 it("does not publish an in-flight mapping after cancellation and remapping", async () => {
   const f = await interruptedFixture();
@@ -314,7 +314,7 @@ it("does not publish an in-flight mapping after cancellation and remapping", asy
     expect(f.source.prepare("SELECT 1 FROM roam_cursors WHERE peer_machine='' AND peer_stream='mapping-fence'").get()).toBeDefined();
     expect(oldError).toMatch(/pending mapping disappeared or changed/i);
   } finally { f.source.close(); }
-}, 5000);
+});
 
 it("does not publish an older attempt after cancellation and a same-path retry", async () => {
   const f = await interruptedFixture();
@@ -346,7 +346,7 @@ it("does not publish an older attempt after cancellation and a same-path retry",
     expect(savedLegacyPath(f.global.db, f.input.repoKey, f.input.workspaceId)).toBeNull();
     expect(localEntries(f.global.db, "mapping-intent")).toHaveLength(1);
   } finally { f.global.db.prepare = originalPrepare; target.close(); f.source.close(); }
-}, 5000);
+});
 
 it("cancels when opening the source failed before fencing", async () => {
   const f = await interruptedFixture();
@@ -360,7 +360,7 @@ it("cancels when opening the source failed before fencing", async () => {
     expect(localEntries(f.global.db, "mapping-intent")).toEqual([]);
     expect(f.source.prepare("SELECT store_key FROM roam_meta").get()).toEqual({ store_key: null });
   } finally { f.source.close(); }
-}, 5000);
+});
 
 it("cleans an orphan fence at startup after target cleanup committed", async () => {
   const f = await interruptedFixture();
@@ -385,7 +385,7 @@ it("cleans an orphan fence at startup after target cleanup committed", async () 
       expect(() => applyBatch(f.source, incoming, { hubMachine: local, effects: createReplicaEffects(() => {}), now: Date.now(), sessionHome: () => null })).not.toThrow();
     } finally { target.close(); }
   } finally { f.source.close(); }
-}, 5000);
+});
 
 it("cleans an orphan target identity and fence at startup after the cancellation commit", async () => {
   const f = await interruptedFixture();
@@ -408,7 +408,7 @@ it("cleans an orphan target identity and fence at startup after the cancellation
       } finally { startup.close(); }
     } finally { target.close(); }
   } finally { f.source.close(); }
-}, 5000);
+});
 
 it("cleans an orphan fence without a target locator on startup", async () => {
   const f = await interruptedFixture();
@@ -421,7 +421,7 @@ it("cleans an orphan fence without a target locator on startup", async () => {
     const incoming = await incomingBatch();
     expect(() => applyBatch(f.source, incoming, { hubMachine: local, effects: createReplicaEffects(() => {}), now: Date.now(), sessionHome: () => null })).not.toThrow();
   } finally { f.source.close(); }
-}, 5000);
+});
 
 it("records one failed orphan cleanup and continues cleaning another", async () => {
   const f = await interruptedFixture();
@@ -454,7 +454,7 @@ it("records one failed orphan cleanup and continues cleaning another", async () 
       expect(localEntries(f.global.db, "mapping-failure")).toEqual([]);
     } finally { firstTarget.close(); secondTarget.close(); }
   } finally { secondSource.close(); f.source.close(); }
-}, 5000);
+});
 
 it("recovers an interrupted target identity when no replica existed before mapping", async () => {
   const global = createReplica("global", local); fixtures.push(global);
@@ -477,7 +477,7 @@ it("recovers an interrupted target identity when no replica existed before mappi
     try { expect(source.prepare("SELECT 1 FROM roam_cursors WHERE peer_machine='' AND peer_stream='mapping-fence'").get()).toBeUndefined(); }
     finally { source.close(); }
   } finally { target.close(); }
-}, 5000);
+});
 
 it.each(["outside the workspace layout", "to a different workspace database"] as const)("refuses an orphan locator %s", async variant => {
   const f = await interruptedFixture();
@@ -495,7 +495,7 @@ it.each(["outside the workspace layout", "to a different workspace database"] as
     await resumePendingMappings(f.global.db);
     expect(f.source.prepare("SELECT 1 FROM roam_cursors WHERE peer_machine='' AND peer_stream='mapping-fence'").get()).toBeUndefined();
   } finally { unrelated.close(); f.source.close(); }
-}, 5000);
+});
 
 it("retains an orphan fence when its target locator is malformed", async () => {
   const f = await interruptedFixture();
@@ -512,7 +512,7 @@ it("retains an orphan fence when its target locator is malformed", async () => {
     finally { target.close(); }
     expect(f.source.prepare("SELECT 1 FROM roam_cursors WHERE peer_machine='' AND peer_stream='mapping-fence'").get()).toBeUndefined();
   } finally { f.source.close(); }
-}, 5000);
+});
 
 it("keeps the fence when the target database is replaced before recovery", async () => {
   const f = await interruptedFixture();
@@ -535,7 +535,7 @@ it("keeps the fence when the target database is replaced before recovery", async
     finally { restored.close(); }
     expect(f.source.prepare("SELECT 1 FROM roam_cursors WHERE peer_machine='' AND peer_stream='mapping-fence'").get()).toBeUndefined();
   } finally { f.source.close(); }
-}, 5000);
+});
 
 it("does not remove a target identity that already existed before mapping", async () => {
   const f = await interruptedFixture();
@@ -549,7 +549,7 @@ it("does not remove a target identity that already existed before mapping", asyn
     expect(localEntries(f.global.db, "mapping-intent")).toEqual([]);
     expect(f.source.prepare("SELECT 1 FROM roam_cursors WHERE peer_machine='' AND peer_stream='mapping-fence'").get()).toBeUndefined();
   } finally { target.close(); f.source.close(); }
-}, 5000);
+});
 
 it("preserves a target identity claimed by a local session before cancellation", async () => {
   const f = await interruptedFixture();
@@ -565,7 +565,7 @@ it("preserves a target identity claimed by a local session before cancellation",
       expect(f.source.prepare("SELECT 1 FROM roam_cursors WHERE peer_machine='' AND peer_stream='mapping-fence'").get()).toBeUndefined();
     } finally { target.close(); }
   } finally { f.source.close(); }
-}, 5000);
+});
 
 it("keeps the target and fence intact when the global cancellation commit fails", async () => {
   const f = await interruptedFixture();
@@ -584,7 +584,7 @@ it("keeps the target and fence intact when the global cancellation commit fails"
       expect(f.source.prepare("SELECT 1 FROM roam_cursors WHERE peer_machine='' AND peer_stream='mapping-fence'").get()).toBeUndefined();
     } finally { target.close(); }
   } finally { f.source.close(); }
-}, 5000);
+});
 
 it("records a failed resume and continues resuming other pending mappings", async () => {
   const f = await interruptedFixture();
@@ -613,7 +613,7 @@ it("records a failed resume and continues resuming other pending mappings", asyn
     expect(localEntries(f.global.db, "mapping-failure")).toEqual([]);
     expect(localEntries(f.global.db, "mapping-intent")).toEqual([]);
   } finally { secondSource.close(); f.source.close(); }
-}, 5000);
+});
 
 it("skips a malformed pending intent while resuming a healthy one", async () => {
   const f = await interruptedFixture();
@@ -627,7 +627,7 @@ it("skips a malformed pending intent while resuming a healthy one", async () => 
     expect(failures).toHaveLength(1);
     expect(failures[0].value.error).toMatch(/invalid pending mapping/i);
   } finally { f.source.close(); }
-}, 5000);
+});
 
 it("import after verification is refused by the mapping fence", async () => {
   const f = await interruptedFixture();
@@ -648,7 +648,7 @@ it("import after verification is refused by the mapping fence", async () => {
     expect(refusal).toMatchObject({ retryable: true, storeKey: key });
     expect(f.source.prepare("SELECT id FROM sessions WHERE id = 'incoming-session'").get()).toBeUndefined();
   } finally { f.source.close(); }
-}, 5000);
+});
 
 it("fenced replica refusal is retryable and names the store", async () => {
   const f = await interruptedFixture();
@@ -662,7 +662,7 @@ it("fenced replica refusal is retryable and names the store", async () => {
     expect(refusal).toMatchObject({ code: "ROAM_MAPPING_FENCED", retryable: true, storeKey: key });
     expect(String(refusal)).toContain(key);
   } finally { f.source.close(); }
-}, 5000);
+});
 
 it("local writes during mapping keep verification valid", async () => {
   const f = await interruptedFixture();
@@ -688,7 +688,7 @@ it("local writes during mapping keep verification valid", async () => {
       expect(savedLegacyPath(f.global.db, f.input.repoKey, f.input.workspaceId)).toBe(f.workspace);
     } finally { target.close(); }
   } finally { f.source.close(); }
-}, 5000);
+});
 
 it("mapping refuses publication if target no longer contains a replica version", async () => {
   const f = await interruptedFixture();
@@ -701,7 +701,7 @@ it("mapping refuses publication if target no longer contains a replica version",
     await expect(mapWorkspace(f.global.db, f.input)).rejects.toThrow(/not contained/i);
     expect(savedLegacyPath(f.global.db, f.input.repoKey, f.input.workspaceId)).toBeNull();
   } finally { f.source.close(); }
-}, 5000);
+});
 
 it("pending mappings resume after reopening the global store", async () => {
   const f = await interruptedFixture();
@@ -717,7 +717,7 @@ it("pending mappings resume after reopening the global store", async () => {
       finally { resolved.db.close(); }
     } finally { reopened.close(); }
   } finally { f.source.close(); }
-}, 5000);
+});
 
 it("concurrent retries of the same mapping converge without duplicate changes", async () => {
   const f = await interruptedFixture();
@@ -731,7 +731,7 @@ it("concurrent retries of the same mapping converge without duplicate changes", 
       expect(resolved.db.prepare("SELECT task AS text FROM runs").all()).toEqual([{ text: "keep" }]);
     } finally { resolved.db.close(); }
   } finally { f.source.close(); }
-}, 5000);
+});
 
 it("interrupted mapping resumes without duplicate changes", async () => {
   const f = await interruptedFixture();
@@ -754,7 +754,7 @@ it("interrupted mapping resumes without duplicate changes", async () => {
       expect(resolved.db.prepare("SELECT count(*) AS n FROM runs").get()).toEqual({ n: 1 });
     } finally { resolved.db.close(); }
   } finally { f.source.close(); }
-}, 5000);
+});
 
 it("mapping is invisible until verification commits", async () => {
   const f = await interruptedFixture();
@@ -765,7 +765,7 @@ it("mapping is invisible until verification commits", async () => {
     try { expect(resolved.db.raw.name).toBe(replicaPath(f.global.db, key)); }
     finally { resolved.db.close(); }
   } finally { f.source.close(); }
-}, 5000);
+});
 
 it("conflicting pending mapping is refused", async () => {
   const f = await interruptedFixture();
@@ -777,7 +777,7 @@ it("conflicting pending mapping is refused", async () => {
     expect(existsSync(join(other, ".spider", "project.db"))).toBe(false);
     expect(savedLegacyPath(f.global.db, f.input.repoKey, f.input.workspaceId)).toBeNull();
   } finally { f.source.close(); }
-}, 5000);
+});
 
 it("repeated completed mapping is a no-op", async () => {
   const f = await interruptedFixture();
@@ -789,7 +789,7 @@ it("repeated completed mapping is a no-op", async () => {
     expect(f.global.db.prepare("SELECT total_changes() AS n").get()).toEqual(changes);
     expect(savedLegacyPath(f.global.db, f.input.repoKey, f.input.workspaceId)).toBe(f.workspace);
   } finally { f.source.close(); }
-}, 5000);
+});
 
 const defaultGlobalRoot = paths.globalRoot;
 function locatorFixture() {

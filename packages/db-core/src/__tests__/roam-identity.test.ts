@@ -34,7 +34,7 @@ describe("roaming identities", () => {
     for (const origin of urls) {
       expect(repoIdentity({ origin, roots: [] })).toBe("origin:6e29587e487d5ce98980a2e9f0796b6fe247fd1a181d6149e692f016d029d393");
     }
-  }, 5000);
+  });
 
   it("canonicalizes all three service URL shapes", () => {
     const urls = [
@@ -45,7 +45,7 @@ describe("roaming identities", () => {
     expect(urls.map(canonicalOrigin)).toEqual(Array(3).fill("code.example/org/team/repo"));
     expect(canonicalOrigin("https://other.invalid/org/team/_git/repo")).toBe("other.invalid/org/team/_git/repo");
     expect(canonicalOrigin("git@ssh.other.invalid:v3/org/team/repo")).toBe("ssh.other.invalid/v3/org/team/repo");
-  }, 5000);
+  });
 
   it("preserves path case and nondefault ports", () => {
     expect(canonicalOrigin("https://Host.invalid:8443/Org/Repo.git/")).toBe("host.invalid:8443/Org/Repo");
@@ -53,14 +53,14 @@ describe("roaming identities", () => {
     expect(canonicalOrigin("https://[2001:DB8::1]:443/Org/Repo.git")).toBe("[2001:db8::1]/Org/Repo");
     expect(canonicalOrigin("ssh://git@[2001:db8::1]:2222/Org/Repo")).toBe("[2001:db8::1]:2222/Org/Repo");
     expect(canonicalOrigin("git@[2001:db8::1]:Org/Repo")).toBe("[2001:db8::1]/Org/Repo");
-  }, 5000);
+  });
 
   it("decodes only unreserved escapes", () => {
     expect(canonicalOrigin("https://host.invalid/%7Euser/Repo%2fname%3F%23%25.git")).toBe("host.invalid/~user/Repo%2Fname%3F%23%25");
     for (const invalid of ["", "/local/repo", "../local/repo", "C:\\work\\repo", "file:///repo", "https://host.invalid", "https://host.invalid:99999/repo", "https://host.invalid/%zz"]) {
       expect(canonicalOrigin(invalid)).toBeNull();
     }
-  }, 5000);
+  });
 
   it("requires an explicit key for unborn repositories", () => {
     expect(() => repoIdentity({ origin: null, roots: [] })).toThrow();
@@ -69,7 +69,7 @@ describe("roaming identities", () => {
     expect(repoIdentity({ origin: "https://host.invalid/repo", roots: [], explicitKey: "manual-repo" })).toBe("manual-repo");
     expect(repoIdentity({ origin: "/local/repo", roots: ["b".repeat(40), "a".repeat(40)] })).toBe("root:04d25a78e94b819795564bae033c5e18af561f41bbbb55db30459d3e99b22aae");
     expect(repoIdentity({ origin: null, roots: ["a".repeat(40), "b".repeat(40), "a".repeat(40)] })).toBe("root:04d25a78e94b819795564bae033c5e18af561f41bbbb55db30459d3e99b22aae");
-  }, 5000);
+  });
 
   it("never exposes an unusable origin in errors", () => {
     try {
@@ -79,7 +79,7 @@ describe("roaming identities", () => {
       expect(String(error)).toContain("explicit key");
       expect(String(error)).not.toContain("secret");
     }
-  }, 5000);
+  });
 
   it("creates one private machine identity", () => {
     const root = fixtureRoot();
@@ -91,7 +91,7 @@ describe("roaming identities", () => {
     expect(lstatSync(join(root, "roam")).mode & 0o777).toBe(0o700);
     expect(lstatSync(join(root, "roam", "machine.json")).mode & 0o777).toBe(0o600);
     expect(readFileSync(join(root, "roam", "machine.json"), "utf8")).toContain(firstMachineId);
-  }, 5000);
+  });
 
   it.each(["linux", "win32"] as const)("publishes one identity to concurrent %s processes", async platform => {
     const root = fixtureRoot(), start = join(root, "start");
@@ -132,7 +132,7 @@ describe("roaming identities", () => {
       for (const { child } of children) child.kill();
       await Promise.all(children.map(child => child.exited));
     }
-  }, 5000);
+  });
 
   it("refuses unsafe or malformed machine identity files", () => {
     const root = fixtureRoot();
@@ -164,7 +164,7 @@ describe("roaming identities", () => {
     const other = fixtureRoot();
     symlinkSync(roam, join(other, "roam"));
     expect(() => loadMachineIdentity(other)).toThrow();
-  }, 5000);
+  });
 
   it("accepts a symlinked global root and preserves the same identity", () => {
     const parent = fixtureRoot();
@@ -176,7 +176,7 @@ describe("roaming identities", () => {
     expect(readMachineIdentity(alias)).toBe(id);
     expect(loadMachineIdentity(root)).toBe(id);
     expect(lstatSync(join(root, "roam")).mode & 0o777).toBe(0o700);
-  }, 5000);
+  });
 
   it("refuses a simulated foreign owner without changing its files", () => {
     const root = fixtureRoot();
@@ -185,7 +185,7 @@ describe("roaming identities", () => {
     expect(() => loadMachineIdentity(root, { platform: "linux", uid: uid + 1 })).toThrow(/foreign-owned/i);
     expect(readMachineIdentity(root)).toBe(id);
     expect(lstatSync(join(root, "roam", "machine.json")).mode & 0o777).toBe(0o600);
-  }, 5000);
+  });
 
   it.each(["directory", "identity"] as const)("refuses a foreign-owned %s before changing its mode", async kind => {
     const root = fixtureRoot();
@@ -224,7 +224,7 @@ describe("roaming identities", () => {
     }
     chmodSync(target, kind === "directory" ? 0o700 : 0o600);
     expect(readMachineIdentity(root)).toBe(id);
-  }, 5000);
+  });
 
   it("uses exclusive creation without POSIX owner or mode checks on Windows", () => {
     const root = fixtureRoot();
@@ -244,7 +244,7 @@ describe("roaming identities", () => {
     symlinkSync(target, file);
     expect(readMachineIdentity(root, { platform: "win32", uid: -1 })).toBe(id);
     expect(() => readMachineIdentity(root, { platform: "linux" })).toThrow();
-  }, 5000);
+  });
 
   it.each(["load", "read"] as const)("refuses an incomplete Windows identity before %s without replacing it", action => {
     const root = fixtureRoot(), roam = join(root, "roam"), file = join(roam, "machine.json");
@@ -253,14 +253,14 @@ describe("roaming identities", () => {
     const read = action === "load" ? loadMachineIdentity : readMachineIdentity;
     expect(() => read(root, { platform: "win32" })).toThrow(/invalid machine identity/i);
     expect(readFileSync(file, "utf8")).toBe("");
-  }, 5000);
+  });
 
   it("does not replace a persistently malformed Windows identity", () => {
     const root = fixtureRoot(), roam = join(root, "roam"), file = join(roam, "machine.json");
     mkdirSync(roam); writeFileSync(file, "not-json");
     expect(() => loadMachineIdentity(root, { platform: "win32" })).toThrow(/invalid machine identity/i);
     expect(readFileSync(file, "utf8")).toBe("not-json");
-  }, 5000);
+  });
 
   it("closes a failed Windows identity creation before removing the temporary file", async () => {
     const root = fixtureRoot(), file = join(root, "roam", "machine.json");
@@ -291,7 +291,7 @@ describe("roaming identities", () => {
       expect(() => lstatSync(file)).toThrow();
       expect(() => lstatSync(temporary)).toThrow();
     } finally { vi.doUnmock("node:fs"); vi.resetModules(); }
-  }, 5000);
+  });
 
   it("projects only portable columns", () => {
     const db = openDb(join(fixtureRoot(), "schema.db"));
@@ -334,5 +334,5 @@ describe("roaming identities", () => {
     } finally {
       db.close();
     }
-  }, 5000);
+  });
 });

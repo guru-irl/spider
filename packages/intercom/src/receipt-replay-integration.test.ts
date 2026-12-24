@@ -354,4 +354,4 @@ it("acknowledges restored receipts once and never replays them after reconnect o
   expect(connections).toHaveLength(4);
   expect(sends).toEqual([]);
   expect(acks()).toHaveLength(300);
-}, 5000);
+});

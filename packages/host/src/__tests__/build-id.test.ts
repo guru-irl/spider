@@ -237,7 +237,7 @@ describe("assert-bundle marker gate", () => {
     const missing = run();
     expect(missing.status).not.toBe(0);
     expect(missing.stderr).toContain(entry);
-  }, 5000);
+  });
   it("rejects a natively linkable marked bundle whose default export is not a function", () => {
     const dir = join(scratch, "non-function-export", "dist");
     mkdirSync(dir, { recursive: true });

@@ -78,7 +78,7 @@ it("discovers and diagnoses a routed schema-13 store after an unreadable route",
     try { expect(untouched.pragma("user_version")).toBe(13); }
     finally { untouched.close(); }
   } finally { releaseShared(id); releaseShared("legacy-routed"); }
-}, 5000);
+});
 
 it("adopts and delivers a schema-13 routed child without migrating its store", async () => {
   const current = fixture(), global = createReplica("global", local); replicas.push(global);
@@ -118,7 +118,7 @@ it("adopts and delivers a schema-13 routed child without migrating its store", a
       name !== `${basename(legacyPath)}-wal` && name !== `${basename(legacyPath)}-shm`)).toEqual([]);
     expect(global.db.raw.serialize()).toEqual(catalogBefore);
   } finally { releaseShared("legacy-adopted"); }
-}, 5000);
+});
 
 it("retries a legacy completion when the first notification fails", async () => {
   const current = fixture(), global = createReplica("global", local); replicas.push(global);
@@ -152,7 +152,7 @@ it("retries a legacy completion when the first notification fails", async () => 
     finally { completed.close(); }
     expect(global.db.raw.serialize()).toEqual(catalogBefore);
   } finally { releaseShared("legacy-retry"); }
-}, 5000);
+});
 
 it("refuses ordinary steer writes to an unproved legacy run store", async () => {
   const current = fixture(), global = createReplica("global", local); replicas.push(global);
@@ -215,7 +215,7 @@ it.each(["row", "store"] as const)("does not write or recreate a missing legacy 
       finally { db.close(); }
     }
   } finally { releaseShared("legacy-missing"); }
-}, 5000);
+});
 
 it("uses local origin for legacy, empty-origin, and foreign runs across schema changes", async () => {
   const { root } = fixture();
@@ -247,7 +247,7 @@ it("uses local origin for legacy, empty-origin, and foreign runs across schema c
     expect(store.get("empty-origin")?.status).toBe("running");
     expect(store.get("orphan-meta")?.status).toBe("queued");
   } finally { db.close(); }
-}, 5000);
+});
 
 it("disables a child reporter when its local-origin lookup fails", () => {
   const { db, store } = fixture();
@@ -258,7 +258,7 @@ it("disables a child reporter when its local-origin lookup fails", () => {
   } });
   expect(() => makeChildReporter(broken, { runId: id, sessionId: "owner" })).not.toThrow();
   expect(store.get(id)?.pid).toBeNull();
-}, 5000);
+});
 
 it("foreign PID and directory collisions cause no operational action", async () => {
   const { db, store, root } = fixture();
@@ -285,7 +285,7 @@ it("foreign PID and directory collisions cause no operational action", async () 
   expect(store.get(run.id)?.status).toBe("running");
   expect(db.prepare("SELECT COUNT(*) n FROM run_events WHERE run_id=? AND type='message'").get(run.id)).toEqual({ n: 0 });
   expect(matchKillTargets(store, "owner", "all")).toEqual([]);
-}, 5000);
+});
 
 it("foreign rows cannot be mutated through direct run-store paths", () => {
   const { db, store } = fixture(); insert(db, "foreign-run", foreign, "queued");
@@ -294,7 +294,7 @@ it("foreign rows cannot be mutated through direct run-store paths", () => {
   expect(store.finish("foreign-run", { status: "done" })).toBe(false);
   expect(store.cancel("foreign-run")).toBe(false);
   expect(store.get("foreign-run")).toMatchObject({ status: "queued", step_count: 0, pid: 4321, child_mode: "rpc", parent_run_id: null });
-}, 5000);
+});
 
 it("origin rebuild cannot adopt sanitized history", () => {
   const { db } = fixture(); insert(db, "rebuilt-run", local);
@@ -302,7 +302,7 @@ it("origin rebuild cannot adopt sanitized history", () => {
   event(db, "rebuilt-run", "child_supervisor", { version: 1, history: { machineId: local, reference: "history" } });
   discoverDurableChildren({ db, sessionId: "owner" });
   expect(getShared("rebuilt-run")).toBeUndefined();
-}, 5000);
+});
 
 it("foreign completion and usage sentinels are history only", () => {
   const { db, store } = fixture(); insert(db, "foreign-run", foreign, "done");
@@ -321,7 +321,7 @@ it("foreign completion and usage sentinels are history only", () => {
   const off = bus.on(e => { if (e.runId) received.push(e.runId); });
   try { tailer.track("foreign-run"); tailer.poll(); } finally { off(); }
   expect(received).toEqual([]);
-}, 5000);
+});
 
 it("local completion still delivers once", () => {
   const { db, store } = fixture(); const { id } = store.create({ sessionId: "owner", agent: "worker" });
@@ -332,7 +332,7 @@ it("local completion still delivers once", () => {
   const sink = (run: { id: string }) => { charges.push(run.id); return true; };
   reportRunUsage(db, store.get(id)!, sink); reportRunUsage(db, store.get(id)!, sink);
   expect(deliveries).toEqual([id]); expect(charges).toEqual([id]);
-}, 5000);
+});
 
 it("blocker inventory includes pending pipelines and detached children", async () => {
   const blockersModule = await import("../blockers");
@@ -359,13 +359,13 @@ it("blocker inventory includes pending pipelines and detached children", async (
   expect(store.get(detached)?.status).toBe("running");
   coord.dispose();
   expect(reader("owner")).toEqual([]);
-}, 5000);
+});
 
 it("dormant inventory reports no pipelines without a live registry", async () => {
   const blockersModule = await import("../blockers");
   const { db } = fixture();
   expect((blockersModule as any).listSessionBlockers(db, "owner").filter((b: { kind: string }) => b.kind === "pipeline")).toEqual([]);
-}, 5000);
+});
 
 it("shutdown notice for a foreign history run is never delivered", () => {
   const db = freshDb(), store = new RunStore(db);
@@ -377,7 +377,7 @@ it("shutdown notice for a foreign history run is never delivered", () => {
   db.close();
   expect(() => notify(history, "cancelled", "Session shutdown cancelled this run.")).not.toThrow();
   expect(sendMessage).not.toHaveBeenCalled();
-}, 5000);
+});
 
 it("shutdown notice after db close delivers for a locally spawned run", async () => {
   const db = freshDb(), sendMessage = vi.fn();
@@ -393,7 +393,7 @@ it("shutdown notice after db close delivers for a locally spawned run", async ()
   expect(sendMessage).toHaveBeenCalledTimes(1);
   expect(sendMessage.mock.calls[0][0].details.runId).toBe(run.id);
   expect(sendMessage.mock.calls[0][1]).toEqual({ triggerTurn: false, deliverAs: "nextTurn" });
-}, 5000);
+});
 
 it("a chain launch failure reports its step and outcome once before the db closes", async () => {
   const db = freshDb(), sendMessage = vi.fn();
@@ -409,4 +409,4 @@ it("a chain launch failure reports its step and outcome once before the db close
   await started;
   await new Promise<void>(resolve => setImmediate(resolve));
   expect(sendMessage).toHaveBeenCalledTimes(1);
-}, 5000);
+});

@@ -78,7 +78,7 @@ it.each([0, 1])("A3 composes baseline writers, import and CLI fences (recursive=
   }
   expect(dest.db.prepare("SELECT type FROM run_events").all()).toEqual(expectedState.events);
   expect(dest.db.prepare("SELECT * FROM roam_changes ORDER BY seq").all()).toEqual(before);
-}, 5000);
+});
 
 
 it("A2 composes equivalent repository identities with migrated stores", async () => {
@@ -99,7 +99,7 @@ it("A2 composes equivalent repository identities with migrated stores", async ()
   source.db.prepare("INSERT INTO memory(uuid,category,content,status,source,created_at) VALUES ('m1','insight','portable','active','user',1)").run();
   await transfer(source, dest);
   expect(dest.db.prepare("SELECT uuid,content FROM memory").all()).toEqual([{ uuid: "m1", content: "portable" }]);
-}, 5000);
+});
 
 it.each([[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]])("A4 composes disconnected edits and tombstones across three roots in order %i %i %i", async (...order) => {
   const replicas = [replica(A, "repo"), replica(B, "repo"), replica(C, "repo")];
@@ -120,7 +120,7 @@ it.each([[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]])("A4 
   }));
   const expectedState = { rows: [{ uuid: "m0", content: "word0" }, { uuid: "m1", content: "word1" }], tombstone: { deleted: 1 } };
   expect(replicaState).toEqual([expectedState, expectedState, expectedState]);
-}, 5000);
+});
 
 it("A5 replays a real import receipt without duplicate events or invalidation", async () => {
   const source = replica(A), dest = replica(B);
@@ -140,7 +140,7 @@ it("A5 replays a real import receipt without duplicate events or invalidation", 
     expect(notices).toEqual([dest.storeKey]);
     expect(foreignOperationalCalls).toEqual([]);
   } finally { off(); }
-}, 5000);
+});
 
 it("A6 imports real winning memory into search and embedding state", async () => {
   const source = replica(A, "repo"), dest = replica(B, "repo");
@@ -149,7 +149,7 @@ it("A6 imports real winning memory into search and embedding state", async () =>
   await transfer(source, dest);
   expect(dest.db.prepare("SELECT uuid FROM memory_fts WHERE memory_fts MATCH 'searchable'").all()).toEqual([{ uuid: "memory-a" }]);
   expect(dest.db.prepare("SELECT owner_id,text FROM embed_queue").all()).toEqual([{ owner_id: "memory-a", text: "searchable phrase" }]);
-}, 5000);
+});
 
 it("A6 resolves imported session data read-only without a checkout", async () => {
   const source = replica(A), global = replica(B, "global");
@@ -173,7 +173,7 @@ it("A6 resolves imported session data read-only without a checkout", async () =>
       expect(global.db.prepare("SELECT * FROM projects").all()).toEqual(projects);
     } finally { resolved?.db.close(); }
   } finally { db.close(); }
-}, 5000);
+});
 
 it("A7 imported foreign runs cannot operate or charge while local runs still do", async () => {
   const source = replica(A), dest = replica(B);
@@ -230,4 +230,4 @@ it("A7 imported foreign runs cannot operate or charge while local runs still do"
     accounting.restore(dest.db, "local-session");
     expect(localCharges).toEqual(["local"]);
   } finally { accounting.shutdown(); }
-}, 5000);
+});

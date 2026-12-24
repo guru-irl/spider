@@ -40,7 +40,7 @@ it("ordinary mail stays queued while frozen", async () => {
   expect(f.bridge.inspectMoveBlockers(to)).toEqual({ asks: [], pendingDispatch: [], unknownOutcomes: [], unobservedReceipts: [] });
   expect(await f.send("late-ask", true)).toMatchObject({ delivery: "failed", reason: "intercom-frozen" });
   expect(f.store.retained("inbound", "late-ask")).toBeNull();
-}, 5000);
+});
 it("proved-undispatched mail rebinds with the same id", async () => {
   const f = await fixture(); await f.bridge.intake!("close", fence); await f.send("portable-mail");
   const next = { ...old, machineId: B, homeEpoch: 3, activationEpoch: "destination" };
@@ -48,7 +48,7 @@ it("proved-undispatched mail rebinds with the same id", async () => {
     exclusion: { owner: old, excludedGeneration: "old", kind: "generation-fenced" }, nextHop: B });
   expect(f.store.retained("outbound", "portable-mail")).toMatchObject({ identity: { id: "portable-mail", to: { sessionId: "recipient", scopeId: "scope" } }, endpoint: next, peer: B, payloadRetained: true });
   expect(f.store.pending({ kind: "outbound", peer: B, hopBudgetMs: 100 })[0]).toMatchObject({ identity: { id: "portable-mail" }, message: { content: { text: "synthetic" } } });
-}, 5000);
+});
 it("moving a remote inbox preserves provenance across a new enrollment edge", async () => {
   const f = await fixture(true, true), root = mkdtempSync(join(resolve(".spider/scratch"), "move-origin-sequence-"));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
@@ -73,7 +73,7 @@ it("moving a remote inbox preserves provenance across a new enrollment edge", as
   expect(f.store.retained("outbound", "portable-remote")).toMatchObject({ endpoint: next, originMachineId: B, payloadRetained: true });
   expect(f.store.acceptInbound({ peer: B, frame: incoming, hop: { edgeEpoch: "edge", sequence: incoming.hopSequence } }).kind).toBe("duplicate");
   expect(f.store.retained("inbound", "portable-remote")).toMatchObject({ endpoint: next, identity: incoming.identity });
-}, 5000);
+});
 
 it("bridge move resumptions use the negotiated destination edge", async () => {
   const f = await fixture(true, true);
@@ -86,7 +86,7 @@ it("bridge move resumptions use the negotiated destination edge", async () => {
   expect(f.bridge.rebindMove(fence, next, proof)).toBe(1);
   expect(f.store.outboundResumptions(B, "edge")).toEqual([expect.objectContaining({ endpoint: next, proof })]);
   expect(f.store.outboundResumptions(B, "local")).toEqual([]);
-}, 5000);
+});
 
 it.each([false, true])("bridge move refuses an unproved enrollment route, enrolled=%s", async enrolled => {
   const f = await fixture(true, enrolled);
@@ -100,7 +100,7 @@ it.each([false, true])("bridge move refuses an unproved enrollment route, enroll
   expect(() => f.bridge.rebindMove(fence, next, proof)).toThrow(enrolled ? "intercom-home-unproved" : "machine-not-enrolled");
   expect(f.store.retained("inbound", "unproved-route")).toMatchObject({ endpoint: old, payloadRetained: true });
   expect(f.store.retained("outbound", "unproved-route")).toMatchObject({ endpoint: old, payloadRetained: true, peer: A });
-}, 5000);
+});
 
 it("unknown old dispatch blocks the move", async () => {
   const f = await fixture(); await f.send("unknown-mail");
@@ -111,7 +111,7 @@ it("unknown old dispatch blocks the move", async () => {
     owner: { sessionId: "recipient", machineId: B, epoch: 3, moveId: "move-1", updatedAt: 1001 },
     exclusion: { owner: old, excludedGeneration: "old", kind: "generation-fenced" }, nextHop: B })).toThrow();
   expect(f.store.retained("inbound", "unknown-mail")).toMatchObject({ endpoint: old, payloadRetained: true });
-}, 5000);
+});
 it("closure generations refuse stale activation and rollback epochs", async () => {
   const f = await fixture(); await f.bridge.intake!("close", fence);
   expect(await f.bridge.intake!("open", { ...fence, generation: "obsolete" })).toBeNull();
@@ -120,19 +120,19 @@ it("closure generations refuse stale activation and rollback epochs", async () =
   await f.send("retained"); expect(f.injected).toEqual([]);
   expect(await f.bridge.intake!("open", fence)).toBe("closure-1");
   await f.send("current"); expect(f.injected).toEqual(["current"]);
-}, 5000);
+});
 it("disabled roaming has no move intake handler", async () => {
   const f = await fixture(false);
   expect(f.bridge.intake).toBeUndefined();
   expect(await f.send("local-unfenced")).toMatchObject({ delivery: "queued" });
   expect(f.injected).toEqual(["local-unfenced"]);
-}, 5000);
+});
 it("frozen inspection retains expired but unsettled asks", async () => {
   const f = await fixture(); await f.send("expired-waiter", true); f.tick(10_000);
   await f.bridge.intake!("close", fence);
   expect(f.bridge.inspectMoveBlockers(to).asks).toContainEqual({ id: "expired-waiter", from, to });
   expect(f.store.retained("inbound", "expired-waiter")).toMatchObject({ payloadRetained: true });
-}, 5000);
+});
 
 it("transport asks cannot cross closed intake while ordinary mail is retained", async () => {
   const f = await fixture(true, true), root = mkdtempSync(join(resolve(".spider/scratch"), "move-remote-"));
@@ -150,7 +150,7 @@ it("transport asks cannot cross closed intake while ordinary mail is retained", 
   expect(f.store.retained("inbound", "remote-mail")).toMatchObject({ state: "queued", payloadRetained: true });
   expect(source.retained("outbound", "remote-ask")).toMatchObject({ payloadRetained: true });
   expect(f.injected).toEqual([]);
-}, 5000);
+});
 
 it("frozen asks preserve authenticated hop positions for later retries", async () => {
   const f = await fixture(true, true), root = mkdtempSync(join(resolve(".spider/scratch"), "move-hop-retry-"));
@@ -182,7 +182,7 @@ it("frozen asks preserve authenticated hop positions for later retries", async (
   for (const id of ["first-ask", "later-mail"]) expect(f.store.retained("inbound", id)).toMatchObject({ state: "queued", payloadRetained: true });
   for (const ack of retried.exchange.acknowledgements) source.acknowledge({ peer: A, edgeEpoch: "edge", ...ack });
   expect(source.pending({ kind: "outbound", peer: A, edgeEpoch: "edge", hopBudgetMs: 100 })).toEqual([]);
-}, 5000);
+});
 
 it("drain waits for a started dispatch without cancelling it", async () => {
   const root = mkdtempSync(join(resolve(".spider/scratch"), "move-drain-")); cleanups.push(() => rmSync(root, { force: true, recursive: true }));
@@ -204,4 +204,4 @@ it("drain waits for a started dispatch without cancelling it", async () => {
   expect(bridge.inspectMoveBlockers(to).pendingDispatch).toContain("started-ask");
   release(); await dispatch; await drain;
   expect(drained).toBe(true);
-}, 5000);
+});

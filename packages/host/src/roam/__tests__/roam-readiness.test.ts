@@ -34,7 +34,7 @@ it("readiness commits before ordinary consumers", async () => {
   expect(order.indexOf("ready-durable")).toBeLessThan(order.indexOf("ordinary-consumer"));
   expect(readReadiness(openJournal(join(f.root, "roam", "journal.db")), "admission-1")).toEqual(f.ready);
   await gate.close();
-}, 5000);
+});
 
 it("failed readiness leaves admission closed and runs no ordinary consumer", async () => {
   const f = fixture(); f.ports.ready = async () => { throw new Error("disk full"); };
@@ -42,7 +42,7 @@ it("failed readiness leaves admission closed and runs no ordinary consumer", asy
   await f.hooks.get("session_start")![0]({}, f.ctx);
   expect(gate.inspect().kind).toBe("blocked"); expect(readReadiness(f.journal, "admission-1")).toBeNull();
   await gate.close();
-}, 5000);
+});
 
 it.each(["quit", "reload"])("%s preserves the correct durable hosting intent", async reason => {
   const f = fixture(), authority = createRunningIntentAuthority(f.db);
@@ -56,7 +56,7 @@ it.each(["quit", "reload"])("%s preserves the correct durable hosting intent", a
   expect(await authority.get(f.ready.sessionId)).toMatchObject({ desired: reason === "quit" ? "stopped" : "running" });
   expect(process.listeners("SIGTERM").every(listener => before.has(listener))).toBe(true);
   await gate.close();
-}, 5000);
+});
 
 it.each((process.platform === "win32" ? ["SIGTERM"] : ["SIGTERM", "SIGHUP"]) as NodeJS.Signals[])("%s shutdown preserves running intent even when the shutdown hook runs first", async signal => {
   const f = fixture(), authority = createRunningIntentAuthority(f.db);
@@ -76,10 +76,10 @@ it.each((process.platform === "win32" ? ["SIGTERM"] : ["SIGTERM", "SIGHUP"]) as 
     expect(await authority.get(f.ready.sessionId)).toMatchObject({ desired: "running" });
     expect(process.listeners(signal)).not.toContain(added[0]);
   } finally { await gate.close(); }
-}, 5000);
+});
 
 it("a replay cannot replace the persisted readiness owner", () => {
   const f = fixture(); persistReadiness(f.journal, f.ready); persistReadiness(f.journal, f.ready);
   expect(() => persistReadiness(f.journal, { ...f.ready, terminal: "term-2" })).toThrow("owner changed");
   expect(readReadiness(f.journal, "admission-1")).toEqual(f.ready);
-}, 5000);
+});

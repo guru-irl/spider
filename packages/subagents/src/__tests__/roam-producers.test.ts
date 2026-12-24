@@ -68,7 +68,7 @@ describe("run-event producer inventory", () => {
     expect(actual).toEqual(sorted(Object.keys(EVENT_POLICIES)));
     const known = (schemas as unknown as { KNOWN_RUN_EVENT_TYPES?: string[] }).KNOWN_RUN_EVENT_TYPES;
     expect(known && sorted(known)).toEqual(actual);
-  }, 5000);
+  });
 
   it("new literal or dynamic producer without policy fails the check", () => {
     const literal = new Set<string>();
@@ -78,5 +78,5 @@ describe("run-event producer inventory", () => {
     const sql = new Set<string>();
     collect("db.prepare(`INSERT INTO run_events (run_id,type) SELECT ?, 'new_marker'`);", "example.ts", sql);
     expect(sorted(sql).filter(type => !(type in EVENT_POLICIES))).toEqual(["new_marker"]);
-  }, 5000);
+  });
 });

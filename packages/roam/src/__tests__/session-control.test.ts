@@ -34,14 +34,14 @@ it("standalone participant control bundles without host imports", async () => {
   const hostRoot = resolve("packages/host") + sep;
   const hostImports = Object.keys(bundle.metafile.inputs).filter(file => file.startsWith(hostRoot));
   expect(hostImports).toEqual([]);
-}, 5000);
+});
 
 it.each(["box-local", "hub-operation"])("rejects mismatched persisted %s readiness with a named reason", origin => {
   const f = fixture(), raw: Record<string, unknown> = { ...f.ready, origin };
   if (origin === "box-local") raw.machineId = BOX; else delete raw.opId;
   f.journal.begin(f.operation); f.journal.record(f.operation.id, "ready-durable", raw as never);
   expect(() => control.readReadiness(f.journal, f.operation.id)).toThrow("readiness-origin-mismatch");
-}, 5000);
+});
 
 it("start before any pi process records state and intent before waking supervision", async () => {
   const f = fixture(), order: string[] = [];
@@ -52,7 +52,7 @@ it("start before any pi process records state and intent before waking supervisi
   expect(await control.startParticipant(f.operation, f.home, f.intent, ports)).toMatchObject({ code: 3, reason: "readiness-pending" });
   expect(order).toEqual(["active-durable", "intent-durable", "wake", "readiness"]);
   expect(await control.createRunningIntentAuthority(f.db).get("session-1")).toEqual(f.intent);
-}, 5000);
+});
 
 it("lost readiness reply returns the persisted owner without reactivation", async () => {
   const f = fixture(); let activations = 0, wakes = 0;
@@ -62,7 +62,7 @@ it("lost readiness reply returns the persisted owner without reactivation", asyn
   const replay = await control.startParticipant(f.operation, f.home, f.intent, ports);
   expect(first).toMatchObject({ code: 0, value: f.ready }); expect(replay).toEqual(first);
   expect(activations).toBe(1); expect(wakes).toBe(1);
-}, 5000);
+});
 
 it.each(["caller", "epoch", "owner", "intent", "receipt"])("start rejects mismatched %s before accepting readiness", async kind => {
   const f = fixture(); let activations = 0;
@@ -74,7 +74,7 @@ it.each(["caller", "epoch", "owner", "intent", "receipt"])("start rejects mismat
     async activate() { activations++; }, async wake() {}, async readiness() { return { ...f.ready, epoch: 1 }; } });
   expect(result.code).not.toBe(0);
   if (kind !== "receipt") expect(activations).toBe(0);
-}, 5000);
+});
 
 it.each([
   ["hub", "participant-wrong-hub"], ["target", "participant-wrong-target"], ["both", "participant-wrong-hub-and-target"],
@@ -88,7 +88,7 @@ it.each([
     identityCurrent: async () => kind !== "changed",
     async activate() { effects++; }, async wake() { effects++; }, async readiness() { effects++; return f.ready; } });
   expect(result).toMatchObject({ code: 1, reason }); expect(effects).toBe(0); expect(f.journal.read(f.operation.id)).toEqual([]);
-}, 5000);
+});
 
 it.each(["stopped", "suspended"])("does not replace a %s authority with running at the same epoch", async kind => {
   const f = fixture(), authority = control.createRunningIntentAuthority(f.db);
@@ -96,7 +96,7 @@ it.each(["stopped", "suspended"])("does not replace a %s authority with running 
   await expect(authority.set(f.intent, "another-start", { kind: "box-participant", machineId: BOX, hubMachineId: HUB })).rejects.toThrow(/stopped or suspended/i);
   expect(await control.createRunningIntentAuthority(f.db).get("session-1")).toMatchObject(
     kind === "stopped" ? { desired: "stopped", epoch: f.intent.epoch } : { suspended: "manual hold", epoch: f.intent.epoch });
-}, 5000);
+});
 
 it("keeps a stop generation across retries but changes it after resume", async () => {
   const f = fixture(), authority = control.createRunningIntentAuthority(f.db) as control.RunningIntentAuthority & { stopToken?: (id: string) => string | null };
@@ -108,7 +108,7 @@ it("keeps a stop generation across retries but changes it after resume", async (
   await authority.stop("session-1"); expect(authority.stopToken!("session-1")).toBe(first);
   await authority.resume("session-1", async () => []); expect(authority.stopToken!("session-1")).toBeNull();
   await authority.stop("session-1"); expect(authority.stopToken!("session-1")).not.toBe(first);
-}, 5000);
+});
 
 it("stopped authority survives reopening and failed doctor cannot resume", async () => {
   const f = fixture(), authority = control.createRunningIntentAuthority(f.db);
@@ -119,7 +119,7 @@ it("stopped authority survives reopening and failed doctor cannot resume", async
   expect(await authority.get("session-1")).toMatchObject({ desired: "stopped" });
   await authority.resume("session-1", async () => []);
   expect(await authority.get("session-1")).toMatchObject({ desired: "running", suspended: null });
-}, 5000);
+});
 
 it("rejects unknown participant verbs and uncertain ownership without effects", async () => {
   const f = fixture();
@@ -134,7 +134,7 @@ it("rejects unknown participant verbs and uncertain ownership without effects", 
   expect(await control.controlSession(operation, ports)).toMatchObject({ code: 3 });
   expect(effects).toEqual([]);
   expect(f.journal.read(operation.id)).toEqual([]);
-}, 5000);
+});
 
 it.each([1, 2])('preserves the ownership cause from probe %s without dormant effects', async refusalAt => {
   const f = fixture(); let probes = 0, effects = 0;
@@ -173,7 +173,7 @@ it("dormant control rechecks dormancy while holding both locks", async () => {
     dormant: async op => { order.push("dormant"); return { code: 0, reason: "frozen", operationId: op.id, home: null, epoch: op.expectedEpoch, repairCommand: null, value: { leaf: "physical-leaf" } }; } };
   expect(await control.controlSession(operation, ports)).toMatchObject({ code: 0, value: { leaf: "physical-leaf" } });
   expect(order).toEqual(["probe", "locks", "probe", "dormant", "unlock"]);
-}, 5000);
+});
 
 it("live retirement waits for proved exit before a locked dormant retirement", async () => {
   const f = fixture();
@@ -190,7 +190,7 @@ it("live retirement waits for proved exit before a locked dormant retirement", a
   alive = false;
   expect(await control.controlSession(operation, ports)).toMatchObject({ code: 0, reason: "retired" });
   expect(retired).toBe(true);
-}, 5000);
+});
 
 async function lockFixture() {
   const f = fixture(), root = join(f.root, "ownership"), file = join(f.root, "session.jsonl");
@@ -221,7 +221,7 @@ it("both locks claim the session ID before the file and release on throw", async
   expect(idHeldAtFileClaim).toBe(true);
   expect(await f.leases.get(f.file)).toBeNull();
   expect(await inspectIdLock(f.root, "session-1")).toBeNull();
-}, 5000);
+});
 
 it("both locks refuse same-ID and same-file contenders without releasing the owner", async () => {
   const f = await lockFixture();
@@ -241,7 +241,7 @@ it("both locks refuse same-ID and same-file contenders without releasing the own
   } finally { finish(); await expect(held).resolves.toBe("done"); }
   expect(await f.leases.get(f.file)).toBeNull();
   expect(await inspectIdLock(f.root, "session-1")).toBeNull();
-}, 5000);
+});
 
 it("both locks fail closed on missing identity evidence or file claim failure", async () => {
   const f = await lockFixture();
@@ -257,7 +257,7 @@ it("both locks fail closed on missing identity evidence or file claim failure", 
   await expect(failedFile("session-1", run)).rejects.toThrow("file unavailable");
   expect(await inspectIdLock(f.root, "session-1")).toBeNull();
   expect(entered).toBe(false);
-}, 5000);
+});
 
 
 it.each([false, true])("shutdown polls exact child identity without depending on an exit event, ignoring signal=%s", async ignore => {
@@ -314,7 +314,7 @@ it.each([false, true])("shutdown polls exact child identity without depending on
     if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
     await exited;
   }
-}, 5000);
+});
 
 it("does not retire when the session is absent but the old process has not exited", async () => {
   const f = fixture(), identity = { bootId: "boot-1", pid: 123, startTime: "old-start" };
@@ -336,7 +336,7 @@ it("does not retire when the session is absent but the old process has not exite
   expect(await control.controlSession(operation, ports)).toMatchObject({ code: 3, reason: "process-exit-unproven" });
   expect(probed).toEqual([identity]);
   expect(retired).toBe(false);
-}, 5000);
+});
 
 it.each([false, true])("a reused pid is not the old owner, replacement owns session=%s", async replacementOwns => {
   const f = fixture(), identity = { bootId: "boot-1", pid: 123, startTime: "old-start" };
@@ -361,7 +361,7 @@ it.each([false, true])("a reused pid is not the old owner, replacement owns sess
   };
   expect(await control.controlSession(operation, ports)).toMatchObject(replacementOwns ? { code: 3, reason: "process-exit-unproven" } : { code: 0, reason: "retired" });
   expect(retired).toBe(!replacementOwns);
-}, 5000);
+});
 
 
 it.each([
@@ -377,7 +377,7 @@ it.each([
   expect(storedOwner()).toEqual(owner);
   await authority.resume(f.intent.sessionId, async () => []);
   expect(storedOwner()).toEqual(owner);
-}, 5000);
+});
 
 it.each([undefined, { kind: "unknown", machineId: HUB }, { kind: "box-participant", machineId: BOX, hubMachineId: BOX },
   { kind: "hub-return", machineId: "invalid", moveId: "move-1" }, { kind: "hub-restoration", machineId: HUB, moveId: "move-1", revokedMachineId: HUB }])(
@@ -385,7 +385,7 @@ it.each([undefined, { kind: "unknown", machineId: HUB }, { kind: "box-participan
     const f = fixture();
     await expect(control.createRunningIntentAuthority(f.db).set(f.intent, f.operation.id, owner as never)).rejects.toThrow(/owner/i);
     expect(readLocal(f.db, "participant-intent", f.intent.sessionId)).toBeUndefined();
-  }, 5000);
+  });
 
 
 it("refuses replacing an intent's recorded owner at the same epoch", async () => {
@@ -394,4 +394,4 @@ it("refuses replacing an intent's recorded owner at the same epoch", async () =>
   await authority.set(f.intent, f.operation.id, owner);
   await expect(authority.set(f.intent, "forged-start", { kind: "hub-return", machineId: HUB, moveId: f.intent.moveId! })).rejects.toThrow(/owner/i);
   expect(readLocal<{ owner: unknown }>(f.db, "participant-intent", f.intent.sessionId)?.owner).toEqual(owner);
-}, 5000);
+});

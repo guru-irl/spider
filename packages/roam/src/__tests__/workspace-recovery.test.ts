@@ -107,7 +107,7 @@ it("recovers settings after a sparse working tree was applied before its index",
   expect(existsSync(join(repo, ".git", "info", "sparse-checkout"))).toBe(false);
   expect(readFileSync(join(repo, "keep", "item.txt"), "utf8")).toBe("keep\n");
   expect(existsSync(join(repo, "skip", "item.txt"))).toBe(false);
-}, 5000);
+});
 
 it("serializes concurrent recovery for the same checkout", async () => {
   const { repo, snapshot, ports } = fixture();
@@ -135,7 +135,7 @@ it("serializes concurrent recovery for the same checkout", async () => {
   expect(outcomes.map(outcome => outcome.status)).toEqual(["fulfilled", "fulfilled"]);
   expect(existsSync(join(repo, ".git", "config.worktree"))).toBe(false);
   expect(existsSync(join(repo, ".git", "info", "sparse-checkout"))).toBe(false);
-}, 5000);
+});
 
 it("refuses a settings edit made as recovery starts a write", async () => {
   const { repo, snapshot, ports } = fixture();
@@ -148,7 +148,7 @@ it("refuses a settings edit made as recovery starts a write", async () => {
   await expect(recoverInterruptedWorkspace(snapshot, repo, repo, ports)).rejects.toThrow(/workspace-recovery-diverged/i);
   expect(readFileSync(sparse, "utf8")).toBe("/user-edit/\n");
   expect(readFileSync(join(repo, ".git", "config.worktree"), "utf8")).toBe(config);
-}, 5000);
+});
 
 it("refuses a malformed transition payload without changing settings", async () => {
   const { repo, snapshot, ports } = fixture();
@@ -157,7 +157,7 @@ it("refuses a malformed transition payload without changing settings", async () 
     ? { ...row, result: null as unknown as typeof row.result } : row);
   await expect(recoverInterruptedWorkspace(snapshot, repo, repo, ports)).rejects.toThrow(/workspace-journal-invalid/i);
   expect(readFileSync(join(repo, ".git", "config.worktree"), "utf8")).toBe(config);
-}, 5000);
+});
 
 it("refuses a corrupted transition checksum without changing settings", async () => {
   const { repo, snapshot, ports } = fixture();
@@ -167,7 +167,7 @@ it("refuses a corrupted transition checksum without changing settings", async ()
   await expect(recoverInterruptedWorkspace(snapshot, repo, repo, ports)).rejects.toThrow(/workspace-journal-invalid/i);
   expect(readFileSync(join(repo, ".git", "config.worktree"), "utf8")).toBe(config);
   expect(readFileSync(join(repo, ".git", "info", "sparse-checkout"), "utf8")).toBe(patterns);
-}, 5000);
+});
 
 it("refuses settings changed after interruption without overwriting them", async () => {
   const { repo, snapshot, ports } = fixture();
@@ -176,7 +176,7 @@ it("refuses settings changed after interruption without overwriting them", async
   await expect(recoverInterruptedWorkspace(snapshot, repo, repo, ports)).rejects.toThrow(/workspace-recovery-diverged/i);
   expect(readFileSync(file, "utf8")).toBe("[checkout]\n\tworkers = 99\n");
   expect(readFileSync(join(repo, ".git", "info", "sparse-checkout"), "utf8")).toBe(patterns);
-}, 5000);
+});
 
 it("refuses an edit to a hidden tracked path after sparse checkout", async () => {
   const { repo, snapshot, ports } = fixture();
@@ -186,7 +186,7 @@ it("refuses an edit to a hidden tracked path after sparse checkout", async () =>
   expect(readFileSync(hidden, "utf8")).toBe("user edit\n");
   expect(readFileSync(join(repo, ".git", "config.worktree"), "utf8")).toBe(config);
   expect(readFileSync(join(repo, ".git", "info", "sparse-checkout"), "utf8")).toBe(patterns);
-}, 5000);
+});
 
 it("move startup recovers interrupted settings under participant locks", async () => {
   const { repo, snapshot, ports } = fixture();
@@ -200,4 +200,4 @@ it("move startup recovers interrupted settings under participant locks", async (
   expect(existsSync(join(repo, ".git", "config.worktree"))).toBe(false);
   expect(existsSync(join(repo, ".git", "info", "sparse-checkout"))).toBe(false);
   expect(readFileSync(join(repo, "keep", "item.txt"), "utf8")).toBe("keep\n");
-}, 5000);
+});

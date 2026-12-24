@@ -61,7 +61,7 @@ it("switches source-held relay mail atomically with an audit and preserves ident
   expect(source.retained("outbound", identity.id)).toMatchObject({ state: "injected", payloadRetained: false, peer: B, originMachineId: A });
   expect(target.acceptInbound({ peer: A, frame: frames[0] }).kind).toBe("duplicate");
   expect(target.pending({ kind: "inbound", address: to })).toEqual([]);
-}, 5000);
+});
 
 it("drains hub custody and its receipt to the origin before permitting the switch", () => {
   const f = fixture(), source = f.open(A), hub = f.open(H), target = f.open(B);
@@ -84,7 +84,7 @@ it("drains hub custody and its receipt to the origin before permitting the switc
   expect(source.retained("outbound", identity.id)).toMatchObject({ payloadRetained: false, state: "injected" });
   expect(switchBox(source)).toEqual({ rebound: 0, missing: [] });
   expect(source.topologyAudit()).toEqual([]);
-}, 5000);
+});
 
 it("durably fences new relay custody before acceptance and rebinds a proved refusal", () => {
   const f = fixture(), source = f.open(A); let hub = f.open(H);
@@ -97,7 +97,7 @@ it("durably fences new relay custody before acceptance and rebinds a proved refu
   source.recordTopologyRefusal({ peer: H, identity });
   expect(switchBox(source)).toEqual({ rebound: 1, missing: [] });
   expect(source.pending({ kind: "outbound", peer: B, hopBudgetMs: 100 })[0]).toMatchObject({ identity, originMachineId: A });
-}, 5000);
+});
 
 it("keeps the hub stream usable after a restarted drain refuses and reroutes a relay", () => {
   const f = fixture(), source = f.open(A), target = f.open(B); let hub = f.open(H);
@@ -144,7 +144,7 @@ it("keeps the hub stream usable after a restarted drain refuses and reroutes a r
   expect(hub.pending({ kind: "inbound", address: hubEndpoint.address })).toEqual([local]);
   expect(hub.retained("inbound", held.id)).toMatchObject({ state: "injected", payloadRetained: false });
   expect(hub.retained("inbound", refused.id)).toBeNull();
-}, 5000);
+});
 
 it.each(["custody", "unknown"] as const)("refuses %s by name without changing mode, any route, or the audit", kind => {
   const f = fixture(), source = f.open(A);
@@ -162,7 +162,7 @@ it.each(["custody", "unknown"] as const)("refuses %s by name without changing mo
   expect(source.topologyAudit()).toEqual([]);
   expect(source.retained("outbound", "safe-first")?.peer).toBe(H);
   expect(source.retained("outbound", identity.id)?.peer).toBe(H);
-}, 5000);
+});
 
 it("keeps destinations without a direct enrolled edge queued and reports the missing route", () => {
   const f = fixture(), source = f.open(A); send(source, "missing-route");
@@ -172,7 +172,7 @@ it("keeps destinations without a direct enrolled edge queued and reports the mis
   expect(source.topologyAudit()).toEqual([]);
   expect(source.missingTopologyRoutes()).toEqual([B]);
   expect(source.pending({ kind: "outbound", peer: H, hopBudgetMs: 100 })).toEqual([]);
-}, 5000);
+});
 
 it("replays a switch idempotently after restart without another route change or audit", () => {
   const f = fixture(); let source = f.open(A); send(source, "replayed");
@@ -181,7 +181,7 @@ it("replays a switch idempotently after restart without another route change or 
   expect(source.topology()).toMatchObject({ mode: "peers", switched: transitionId });
   expect(source.topologyAudit()).toHaveLength(1);
   expect(source.retained("outbound", "replayed")?.peer).toBe(B);
-}, 5000);
+});
 
 it("resumes a pending hub transition after restart and completes only after every box acknowledges", () => {
   const f = fixture(); let hub = f.open(H);
@@ -195,7 +195,7 @@ it("resumes a pending hub transition after restart and completes only after ever
   expect(hub.topology()).toMatchObject({ mode: "peers", transition: { state: "complete" } });
   hub.acknowledgeTopologySwitch(transitionId, B);
   expect(hub.topology().transition?.state).toBe("complete");
-}, 5000);
+});
 
 it("leaves direct box-to-hub and hub-origin traffic unaffected by the relay fence", () => {
   const f = fixture(), source = f.open(A), hub = f.open(H), target = f.open(B);
@@ -205,7 +205,7 @@ it("leaves direct box-to-hub and hub-origin traffic unaffected by the relay fenc
   expect(transfer(source, hub, A, H)).toHaveLength(1);
   send(hub, "from-hub", B);
   expect(transfer(hub, target, H, B)).toHaveLength(1);
-}, 5000);
+});
 
 it("expires undelivered hub custody through the existing failure receipt before switching", () => {
   const f = fixture(), source = f.open(A), hub = f.open(H);
@@ -216,13 +216,13 @@ it("expires undelivered hub custody through the existing failure receipt before 
   expect(receipts.some(item => item.receipt.status === "expired")).toBe(true);
   for (const receipt of receipts) { source.settleReceipt({ queue: "outbound", peer: H, frame: receipt }); hub.acknowledgeReceipt({ peer: A, frame: receipt }); }
   expect(hub.advanceTopologyTransition().state).toBe("switching");
-}, 5000);
+});
 
 it("refuses the unsupported reverse transition by name without changing topology", () => {
   const f = fixture(), hub = f.open(H);
   expect(() => hub.startTopologyTransition({ transitionId, from: "peers", to: "hub-only", boxes: [A, B] })).toThrow("intercom-transition-unsupported");
   expect(hub.topology()).toEqual({ mode: "hub-only", transition: null, switched: null });
-}, 5000);
+});
 
 
 it("round-trips bounded topology controls and the retryable refusal without accepting malformed controls", () => {
@@ -236,7 +236,7 @@ it("round-trips bounded topology controls and the retryable refusal without acce
   const f = fixture(), source = f.open(A), identity = send(source, "refusal-codec");
   const refused = { ...exchange, topology: undefined, refusals: [{ identity, hopSequence: 1, reason: "intercom-topology-changing" as const }] };
   expect(decodeExchange(encodeExchange(withHopExchange(refused))).refusals).toEqual(refused.refusals);
-}, 5000);
+});
 
 
 it.each(["cancelled", "expired"] as const)("rebinds an undispatched %s tombstone so the next pair message has no sequence gap", reason => {
@@ -249,7 +249,7 @@ it.each(["cancelled", "expired"] as const)("rebinds an undispatched %s tombstone
   const frames = transfer(source, target, A, B);
   expect(frames.map(frame => [frame.identity.id, frame.kind])).toEqual([[first.id, "tombstone"], [second.id, "message"]]);
   expect(target.pending({ kind: "inbound", address: to })).toEqual([second]);
-}, 5000);
+});
 
 
 it("accepts a delayed topology refusal only for the audited old hop, including after direct consumption", () => {
@@ -263,7 +263,7 @@ it("accepts a delayed topology refusal only for the audited old hop, including a
   expect(() => source.recordTopologyRefusal({ peer: A, identity })).toThrow("intercom-topology-invalid-refusal");
   expect(() => source.recordTopologyRefusal({ peer: H, identity: { ...identity, digest: "0".repeat(64) } })).toThrow("intercom-topology-invalid-refusal");
   expect(source.retained("outbound", identity.id)).toMatchObject({ peer: B, state: "injected", payloadRetained: false });
-}, 5000);
+});
 
 it("rebinds a previously missing direct route under the original transition and audit", () => {
   const f = fixture(); let source = f.open(A); const identity = send(source, "missing-then-enrolled");
@@ -275,7 +275,7 @@ it("rebinds a previously missing direct route under the original transition and 
   expect(source.pending({ kind: "outbound", peer: B, hopBudgetMs: 100 }).map(frame => frame.identity)).toEqual([identity]);
   expect(source.topologyAudit()).toEqual([{ id: identity.id, reason: "topology-transition", transitionId, oldNextHop: H, newNextHop: B, timestamp: 1000 }]);
   expect(source.rebindTopologyRoutes({ hubMachineId: H, directPeers: [B] }).rebound).toBe(0);
-}, 5000);
+});
 
 it("does not let an unacknowledgeable receipt to a revoked upstream block draining", () => {
   const f = fixture(), source = f.open(A), hub = f.open(H), target = f.open(B);
@@ -288,4 +288,4 @@ it("does not let an unacknowledgeable receipt to a revoked upstream block draini
   hub.fencePair(A, "edge-a");
   expect(hub.pending({ kind: "receipts", peer: A })).toHaveLength(1);
   expect(hub.advanceTopologyTransition().state).toBe("switching");
-}, 5000);
+});

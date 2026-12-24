@@ -132,7 +132,7 @@ it.each(["box-1.invalid/helper", "peer"])("machine-qualified and id asks match s
   f.client.emit("message", remote, { id: "wrong-ask", replyTo: "different-ask", timestamp: 2, content: { text: "wrong thread" } });
   f.client.emit("message", remote, { id: "answer", replyTo: ask.messageId, timestamp: 2, content: { text: "answer" } });
   expect((await result).content[0].text).toContain("answer");
-}, 5000);
+});
 
 const terminalControls = "\x1b]0;sample\x07\x1b_sample\x1b\\\x85";
 
@@ -176,7 +176,7 @@ it("matched waiter records evidence", async () => {
   await result;
   expect(f.entries.find(e => e.customType === "intercom_waiter_receipt")).toMatchObject({ data: { messageId: "answer", askId: ask.messageId, from: remote.address } });
   expect(receipts.find(r => r.status === "matched_waiter")).toMatchObject({ messageId: "answer", evidence: { kind: "waiter", askId: ask.messageId } });
-}, 5000);
+});
 
 it.each(["queued", "unknown"])("queued and unknown retain a live remote waiter (%s)", async delivery => {
   state.delivery = delivery;
@@ -187,7 +187,7 @@ it.each(["queued", "unknown"])("queued and unknown retain a live remote waiter (
   expect(settled).toBe(false);
   f.client.emit("message", remote, { id: "answer", replyTo: ask.messageId, timestamp: 2, content: { text: "answer" } });
   expect((await result).content[0].text).toContain("answer");
-}, 5000);
+});
 
 it("keeps cancellation and cwd targeting without unused send options", async () => {
   const f = await fixture();
@@ -212,7 +212,7 @@ it("all real send producers use the same authoritative remote target", async () 
   expect(sent[0][1].attachments[0].content).toBe("synthetic attachment");
   expect(outbox).toEqual([]);
   expect(f.messages).toEqual([]);
-}, 5000);
+});
 
 it("ambiguous remote names give every producer zero send effects", async () => {
   const f = await fixture(), sent: any[] = [];
@@ -221,7 +221,7 @@ it("ambiguous remote names give every producer zero send effects", async () => {
   expect((await f.execute({ action: "send", to: "helper", message: "tool" })).details.error).toBe(true);
   await vi.advanceTimersByTimeAsync(0);
   expect(sent).toEqual([]); expect(f.messages).toEqual([]);
-}, 5000);
+});
 
 it("reply inference accepts encoded machine-qualified names", () => {
   const tracker = new ReplyTracker();
@@ -229,7 +229,7 @@ it("reply inference accepts encoded machine-qualified names", () => {
   expect(tracker.resolveReplyTarget({ to: "box-1.invalid/helper" }, 2).message.id).toBe("ask");
   expect(tracker.resolveReplyTarget({ to: "box-1.invalid/helper", replyTo: "ask" }, 2).from.id).toBe("peer");
   expect(tracker.findUniquePendingAskFrom("box-1.invalid/helper", 2)?.message.id).toBe("ask");
-}, 5000);
+});
 
 it("cleans terminal controls from the remote card and multiline model body", async () => {
   const f = await fixture();
@@ -565,7 +565,7 @@ it("the fork confirms only its physical message entry after message_end", async 
   f.client.emit("message", remote, { id: "incoming", timestamp: 1, content: { text: "synthetic" } });
   expect(f.messages).toHaveLength(1);
   expect(receipts.at(-1)).toMatchObject({ status: "injected", evidence: { entryId: "physical" } });
-}, 5000);
+});
 
 it.each(["reload", "quit"])("shutdown intent without queue exclusion stays unknown (%s)", async reason => {
   const f = await fixture(), receipts: any[] = [];
@@ -576,7 +576,7 @@ it.each(["reload", "quit"])("shutdown intent without queue exclusion stays unkno
   await f.handlers.get("session_shutdown")({ reason }, f.ctx);
   expect(receipts.some(r => r.status === "not_injected")).toBe(false);
   expect(receipts.at(-1)).toMatchObject({ status: "unknown" });
-}, 5000);
+});
 
 it("busy headless refusal emits not_injected and never revives refused mail", async () => {
   const f = await fixture(), receipts: any[] = [];
@@ -591,7 +591,7 @@ it("busy headless refusal emits not_injected and never revives refused mail", as
   f.ctx.isIdle = () => true;
   f.client.emit("message", remote, message); f.client.emit("message", remote, message); await vi.advanceTimersByTimeAsync(0);
   expect(f.messages).toHaveLength(0);
-}, 5000);
+});
 
 it("proved old-queue exclusion retains source payload until one same-id entry", async () => {
   const old = await fixture(), payloads = new Map([["recover", "synthetic"]]), statuses: string[] = [];
@@ -615,7 +615,7 @@ it("proved old-queue exclusion retains source payload until one same-id entry", 
   next.entries.push({ type: "custom_message", customType: "intercom_message", id: "recovered-entry", details: next.messages[0].details });
   next.handlers.get("message_end")({}, next.ctx); next.handlers.get("message_end")({}, next.ctx);
   expect(statuses.filter(status => status === "injected")).toHaveLength(1); expect(payloads.size).toBe(0);
-}, 5000);
+});
 
 it("a busy-refusal answer never revives its settled ask", async () => {
   const f = await fixture(); f.ctx.isIdle = () => false;
@@ -624,7 +624,7 @@ it("a busy-refusal answer never revives its settled ask", async () => {
   f.ctx.isIdle = () => true;
   f.client.emit("message", remote, message); await vi.advanceTimersByTimeAsync(0);
   expect(f.messages).toHaveLength(0);
-}, 5000);
+});
 
 it("remote cwd is a destination guard and never opens a pane", async () => {
   const f = await fixture(), sends: any[] = []; f.client.on("send", (...args: any[]) => sends.push(args));
@@ -632,7 +632,7 @@ it("remote cwd is a destination guard and never opens a pane", async () => {
   expect(sends).toHaveLength(0);
   await f.execute({ action: "send", to: "box-1.invalid/helper", cwd: "/workspace", message: "synthetic" });
   expect(sends[0][0]).toBe("peer");
-}, 5000);
+});
 
 it("broker reconnect preserves the source deadline", async () => {
   const f = await fixture(); let settled = false;
@@ -641,7 +641,7 @@ it("broker reconnect preserves the source deadline", async () => {
   await vi.advanceTimersByTimeAsync(1000); expect(settled).toBe(false);
   await vi.advanceTimersByTimeAsync(598000);
   expect((await result).content[0].text).toMatch(/within 10 minutes/);
-}, 5000);
+});
 
 
 it("every dispatch producer preserves one message id", async () => {
@@ -652,7 +652,7 @@ it("every dispatch producer preserves one message id", async () => {
   await vi.advanceTimersByTimeAsync(0);
   expect(sent[0][1].messageId).toBe("stable-relay");
   expect(results[0]).toMatchObject({ messageId: "stable-relay", delivery: "queued", acceptance: { accepted: true, durable: true } });
-}, 5000);
+});
 it("not_injected retries on next idle or start without stale queue duplication", async () => {
   const f = await fixture(); f.ctx.isIdle = () => false;
   f.client.emit("message", remote, { id: "idle-retry", replyTo: "previous", timestamp: 1, content: { text: "synthetic" } });
@@ -661,7 +661,7 @@ it("not_injected retries on next idle or start without stale queue duplication",
   f.handlers.get("agent_end")({}, f.ctx); await vi.advanceTimersByTimeAsync(0);
   f.handlers.get("agent_end")({}, f.ctx); await vi.advanceTimersByTimeAsync(0);
   expect(f.messages).toHaveLength(1); expect(f.messages[0].details.message.id).toBe("idle-retry");
-}, 5000);
+});
 it("pending metadata survives reconnect without an await stack", async () => {
   const restored = [{ type: "custom_message", customType: "intercom_message", id: "physical-old", details: { message: { id: "old-delivery" }, intercom: { sessionId: "own", activationEpoch: "old" } } }];
   const f = await fixture(restored), receipts: any[] = [];
@@ -669,7 +669,7 @@ it("pending metadata survives reconnect without an await stack", async () => {
   f.client.emit("message", remote, { id: "old-delivery", timestamp: 1, content: { text: "synthetic" } });
   await vi.advanceTimersByTimeAsync(0);
   expect(f.messages).toEqual([]); expect(receipts.at(-1)).toMatchObject({ status: "injected", evidence: { entryId: "physical-old", activationEpoch: "old" } });
-}, 5000);
+});
 it("recorded busy refusal never revives a settled ask", async () => {
   const f = await fixture([{ type: "custom", customType: "intercom_ask_settled", id: "settled", data: { askId: "settled-ask", reason: "busy-refusal" } }]);
   f.client.emit("message", remote, { id: "settled-ask", expectsReply: true, remainingMs: 1000, timestamp: 1, content: { text: "question" } });
@@ -677,21 +677,21 @@ it("recorded busy refusal never revives a settled ask", async () => {
   expect(f.messages).toEqual([]);
   await vi.advanceTimersByTimeAsync(1000);
   expect(f.entries.some(e => e.customType === "intercom_expired" && e.data.messageId === "settled-ask")).toBe(true);
-}, 5000);
+});
 it("late reply after reload becomes ordinary threaded message", async () => {
   const f = await fixture();
   f.client.emit("message", remote, { id: "late-answer", replyTo: "old-ask", timestamp: 2, content: { text: "answer" } });
   await vi.advanceTimersByTimeAsync(0);
   expect(f.messages[0].details.message.replyTo).toBe("old-ask");
   expect(f.messages[0].content).toContain("old-ask");
-}, 5000);
+});
 it("known-down ask fails with link-down", async () => {
   const f = await fixture();
   f.client.send = async (_to: string, options: any) => ({ id: options.messageId, delivered: false, delivery: "failed", reason: "link-down", outcomeKnown: true, retryable: true, acceptance: { accepted: false, durable: false } });
   const result = await f.execute({ action: "ask", to: "peer", message: "question" });
   expect(result.content[0].text).toContain("Link down to box-1.invalid. This ask is no longer waiting for a reply.");
   expect(result.details).toMatchObject({ reason: "link-down", edge: "box-1.invalid" });
-}, 5000);
+});
 it("active ask survives first transient failure and retry success", async () => {
   const f = await fixture(); let ask: any, settled = false;
   f.client.on("send", (_to: string, options: any) => { ask = options; });
@@ -702,7 +702,7 @@ it("active ask survives first transient failure and retry success", async () => 
   f.client.emit("broker_message", { type: "presence_update", session: { ...remote, reachability: "live" } });
   f.client.emit("message", remote, { id: "retry-answer", replyTo: ask.messageId, timestamp: 2, content: { text: "answer" } });
   expect((await result).content[0].text).toContain("answer");
-}, 5000);
+});
 it("active ask fails after first retry failure but later answer survives", async () => {
   const f = await fixture(); let ask: any;
   f.client.on("send", (_to: string, options: any) => { ask = options; });
@@ -713,7 +713,7 @@ it("active ask fails after first retry failure but later answer survives", async
   f.client.emit("message", remote, { id: "orphan-answer", replyTo: ask.messageId, timestamp: 2, content: { text: "late answer" } });
   await vi.advanceTimersByTimeAsync(0);
   expect(f.messages.at(-1).details.message).toMatchObject({ id: "orphan-answer", replyTo: ask.messageId });
-}, 5000);
+});
 
 
 it("a later user turn requires replyTo for a restored remote ask", async () => {
@@ -736,7 +736,7 @@ it("a restored incoming question can be answered without reconstructing a waiter
   const sent: any[] = []; f.client.on("send", (...args: any[]) => sent.push(args));
   const result = await f.execute({ action: "reply", replyTo: "restored-question", message: "answer" });
   expect(result.details.replyTo).toBe("restored-question"); expect(sent[0][1].replyTo).toBe("restored-question");
-}, 5000);
+});
 it("late replies tell the replier when the asker was no longer waiting", async () => {
   const f = await fixture(); const receipts: any[] = []; f.client.on("receipt", (value: any) => receipts.push(value));
   f.client.emit("message", remote, { id: "orphan-notice", replyTo: "old-ask", timestamp: 2, content: { text: "answer" } });
@@ -744,13 +744,13 @@ it("late replies tell the replier when the asker was no longer waiting", async (
   f.entries.push({ type: "custom_message", customType: "intercom_message", id: "orphan-entry", details: f.messages[0].details });
   f.handlers.get("message_end")({}, f.ctx);
   expect(receipts.at(-1)).toMatchObject({ status: "injected", detail: "asker-no-longer-waiting" });
-}, 5000);
+});
 it("explicit threaded replies remain possible after the live ask duration", () => {
   const tracker = new ReplyTracker(1000);
   tracker.recordIncomingMessage(remote, { id: "expired-wait", expectsReply: true, timestamp: 1, content: { text: "question" } }, 1);
   expect(tracker.listPending(2000)).toEqual([]);
   expect(tracker.resolveReplyTarget({ replyTo: "expired-wait" }, 2000).message.id).toBe("expired-wait");
-}, 5000);
+});
 
 it("an undelivered busy question expires visibly and cannot drain from a stale pi queue", async () => {
   const f = await fixture(); f.ctx.hasUI = true; f.ctx.isIdle = () => false;
@@ -761,7 +761,7 @@ it("an undelivered busy question expires visibly and cannot drain from a stale p
   expect(f.messages.some(m => m.customType === "intercom_notice" && m.details.messageId === "expired-busy-question")).toBe(true);
   f.ctx.isIdle = () => true; f.handlers.get("agent_end")({}, f.ctx); await vi.advanceTimersByTimeAsync(0);
   expect(f.messages.filter(m => m.customType === "intercom_message")).toEqual([]);
-}, 5000);
+});
 
 it("does not throw when a pending incoming ask expires after a freeze", async () => {
   const f=await fixture();
@@ -787,7 +787,7 @@ it("restored undelivered question keeps its original deadline across reload", as
   f.client.emit("message", remote, { id: "restored-expiry", expectsReply: true, remainingMs: 60000, timestamp: 1, content: { text: "question" } });
   await vi.advanceTimersByTimeAsync(0);
   expect(f.messages.filter(m => m.customType === "intercom_message")).toEqual([]);
-}, 5000);
+});
 
 it("restored consumed evidence is not downgraded by competing pending metadata", async () => {
   const f = await fixture([
@@ -800,7 +800,7 @@ it("restored consumed evidence is not downgraded by competing pending metadata",
   expect(f.messages).toEqual([]); expect(receipts.at(-1)).toMatchObject({ status: "injected", evidence: { entryId: "physical", activationEpoch: "observed-generation" } });
   await vi.advanceTimersByTimeAsync(1000);
   expect(f.entries.some(e => e.customType === "intercom_expired" && e.data.messageId === "consumed")).toBe(false);
-}, 5000);
+});
 
 it.each([false, true])("replier notice is idempotent including restored notices (%s)", async restored => {
   const notice = { type: "custom", customType: "intercom_reply_notice", id: "notice", data: { messageId: "orphan-reply" } };
@@ -808,7 +808,7 @@ it.each([false, true])("replier notice is idempotent including restored notices 
   const frame = { type: "message_receipt", from: remote, receipt: { messageId: "orphan-reply", status: "injected", timestamp: 2, detail: "asker-no-longer-waiting", evidence: { kind: "entry", entryId: "reply-entry", sessionId: remote.id, activationEpoch: remote.activationEpoch } } };
   f.client.emit("broker_message", frame); f.client.emit("broker_message", frame);
   expect(f.entries.filter(e => e.customType === "intercom_reply_notice")).toHaveLength(1);
-}, 5000);
+});
 
 it("unsupported brokers cannot turn a remote send into legacy local delivery", async () => {
   const f = await fixture(), sent: any[] = [];
@@ -818,7 +818,7 @@ it("unsupported brokers cannot turn a remote send into legacy local delivery", a
   f.events.emit("subagent:result-intercom", { to: "peer", message: "synthetic", requestId: "unsupported" });
   await vi.advanceTimersByTimeAsync(0);
   expect(sent).toEqual([]);
-}, 5000);
+});
 
 it("a delivered headless refusal settles plain mail after idle", async () => {
   const f = await fixture(); f.ctx.isIdle = () => false;
@@ -829,7 +829,7 @@ it("a delivered headless refusal settles plain mail after idle", async () => {
   f.client.emit("message", remote, { id: "refused-plain", timestamp: 1, content: { text: "synthetic" } });
   await vi.advanceTimersByTimeAsync(0);
   expect(f.messages).toEqual([]);
-}, 5000);
+});
 it("cwd asks match a local stable broker id to the logical reply address", async () => {
   const f = await fixture(); let ask: any;
   const child = { ...state.sessions[0], id: "spider-child", name: "child", address: { sessionId: "logical-child", scopeId: null } };
@@ -840,7 +840,7 @@ it("cwd asks match a local stable broker id to the logical reply address", async
   f.client.emit("message", child, { id: "child-answer", replyTo: ask.messageId, timestamp: 2, content: { text: "stable answer" } });
   await vi.advanceTimersByTimeAsync(600001);
   expect((await result).content[0].text).toContain("stable answer");
-}, 5000);
+});
 
 it.each([320, 1200])("acknowledged historical deliveries are not replayed or rescanned (%s)", async count => {
   const history: any[] = [];
@@ -859,7 +859,7 @@ it.each([320, 1200])("acknowledged historical deliveries are not replayed or res
   await vi.advanceTimersByTimeAsync(5000);
   expect(state.clients.at(-1).connected).toBe(true);
   expect(receipts).toEqual([]);
-}, 5000);
+});
 it("broker acknowledgement prevents receipt replay after reconnect and reload", async () => {
   const f = await fixture(), receipts: any[] = [];
   f.client.on("receipt", (r: any) => receipts.push(r));
@@ -877,7 +877,7 @@ it("broker acknowledgement prevents receipt replay after reconnect and reload", 
   f.handlers.get("session_start")({}, f.ctx); await vi.advanceTimersByTimeAsync(0);
   f.handlers.get("message_end")({}, f.ctx);
   expect(replayed).toEqual([]);
-}, 5000);
+});
 
 it("unobserved restored mail shares one physical scan per message end", async () => {
   let reads = 0;
@@ -886,12 +886,12 @@ it("unobserved restored mail shares one physical scan per message end", async ()
   f.handlers.get("message_end")({}, f.ctx);
   expect(reads).toBeLessThan(12_000);
   expect(f.messages).toEqual([]);
-}, 5000);
+});
 it("pending journal metadata stores no sender runtime details", async () => {
   const f = await fixture();
   f.client.emit("message", remote, { id: "metadata-only", timestamp: 1, content: { text: "synthetic" } });
   expect(f.entries.find(entry => entry.customType === "intercom_pending").data.from).toEqual({ id: "peer", address: remote.address });
-}, 5000);
+});
 
 it("unacknowledged receipts expire before a later broker reconnect", async () => {
   const f = await fixture();
@@ -903,14 +903,14 @@ it("unacknowledged receipts expire before a later broker reconnect", async () =>
   f.client.connected = false; f.client.emit("disconnected", new Error("fixture"));
   await vi.advanceTimersByTimeAsync(5000);
   expect(state.receipts).toHaveLength(before);
-}, 5000);
+});
 it("reload restores at most 1024 pending receipt records", async () => {
   const history = Array.from({ length: 1200 }, (_, i) => ({ id: `pending-${i}`, type: "custom", customType: "intercom_pending", data: { messageId: `bounded-${i}`, sessionId: "own", activationEpoch: "old" } }));
   const f = await fixture(history);
   expect(state.receipts.length).toBeGreaterThan(0);
   expect(state.receipts.length).toBeLessThanOrEqual(1024);
   expect(f.client.isConnected()).toBe(true);
-}, 5000);
+});
 
 it("host reconciliation restores only a bounded pending receipt batch", async () => {
   const reconciled: string[] = [];
@@ -921,7 +921,7 @@ it("host reconciliation restores only a bounded pending receipt batch", async ()
   expect(reconciled.length).toBeGreaterThan(0);
   expect(reconciled.length).toBeLessThanOrEqual(1024);
   expect(f.client.isConnected()).toBe(true);
-}, 5000);
+});
 
 // A fake link supplies fixed transport outcomes; the real host resolver is covered separately.
 const remoteMachineId = "11111111-1111-4111-8111-111111111111";

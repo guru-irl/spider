@@ -45,7 +45,7 @@ describe("roaming replay and conflicts", () => {
     expect(handlers.notices).toEqual([root.storeKey]);
     expect(rows(root, "roam_changes")).toHaveLength(1);
     expect(rows(root, "roam_receipts")).toHaveLength(1);
-  }, 5000);
+  });
 
   it("returns a committed receipt after a mapping fence but rejects new or conflicting imports", async () => {
     const root = replica(), handlers = effects();
@@ -61,7 +61,7 @@ describe("roaming replay and conflicts", () => {
     const next = await batch(root, [note("note-2", 2, "new")], { after: 1, id: "next" });
     expect(() => apply(root, next)).toThrow(/fenc/i);
     expect(state(root)).toBe(before);
-  }, 5000);
+  });
 
   it("replayed receipt after crash has null apply time and identical digest fields", async () => {
     expectTypeOf<ApplyReceipt["applyMs"]>().toEqualTypeOf<number | null>();
@@ -112,7 +112,7 @@ describe("roaming replay and conflicts", () => {
       expect(resumedEffects.notices).toEqual([]);
       expect(resumedEffects.calls).toEqual([]);
     } finally { db.close(); }
-  }, 5000);
+  });
 
   it("a reused batch ID with a different digest is refused", async () => {
     const root = replica();
@@ -122,7 +122,7 @@ describe("roaming replay and conflicts", () => {
     const different = await batch(root, [note("note-1", 1, "changed")]);
     expect(() => apply(root, different)).toThrow(/receipt|digest/i);
     expect(state(root)).toBe(before);
-  }, 5000);
+  });
 
   it("a receipted replay survives disabled capture", async () => {
     const root = replica();
@@ -133,7 +133,7 @@ describe("roaming replay and conflicts", () => {
     const replay = apply(root, value);
     expect(replay).toMatchObject({ batchId: first.batchId, stream: first.stream, through: first.through, sha256: first.sha256 });
     expect(state(root)).toBe(before);
-  }, 5000);
+  });
 
   it("a receipted replay survives a backward wall clock", async () => {
     const root = replica();
@@ -145,7 +145,7 @@ describe("roaming replay and conflicts", () => {
     expect(replay).toMatchObject({ batchId: first.batchId, stream: first.stream, through: first.through, sha256: first.sha256 });
     expect(state(root)).toBe(before);
     expect(handlers.notices).toEqual([root.storeKey]);
-  }, 5000);
+  });
 
   it("duplicate change ID requires identical canonical envelope", async () => {
     const root = replica();
@@ -166,7 +166,7 @@ describe("roaming replay and conflicts", () => {
       expect(() => apply(root, value, handlers)).toThrow(/change|clock|corrupt|envelope/i);
       expect(state(root)).toBe(before);
     }
-  }, 5000);
+  });
 
   it("a newly accepted batch of duplicate changes still has an apply time", async () => {
     const root = replica();
@@ -179,7 +179,7 @@ describe("roaming replay and conflicts", () => {
     expect(root.db.prepare("SELECT last_seq FROM roam_cursors").get()).toEqual({ last_seq: 2 });
     expect(rows(root, "roam_changes")).toHaveLength(1);
     expect(handlers.notices).toEqual([root.storeKey]);
-  }, 5000);
+  });
 
   it("a forwarded duplicate matches the cached portable body", async () => {
     const source = replica("worktree", A);
@@ -198,7 +198,7 @@ describe("roaming replay and conflicts", () => {
     expect(destination.db.prepare("SELECT name FROM sessions WHERE id = ?").get(SESSION)).toEqual({ name: "portable name" });
     expect(rows(source, "roam_changes")).toHaveLength(1);
     expect(handlers.notices).toEqual([]);
-  }, 5000);
+  });
 
   it("canonical duplicate numbers survive forwarding as negative zero", async () => {
     const root = replica();
@@ -219,7 +219,7 @@ describe("roaming replay and conflicts", () => {
     expect(rows(root, "roam_changes")).toHaveLength(1);
     expect(root.db.prepare("SELECT id FROM run_events WHERE uuid = 'note-1'").get()).toEqual(id);
     expect(root.db.prepare("SELECT last_seq FROM roam_cursors").get()).toEqual({ last_seq: 2 });
-  }, 5000);
+  });
 
   it("losing versions still append once", async () => {
     const root = replica();
@@ -232,7 +232,7 @@ describe("roaming replay and conflicts", () => {
     expect(root.db.prepare("SELECT uuid, summary AS text FROM run_events").all()).toEqual([{ uuid: "note-1", text: "new" }]);
     expect(root.db.prepare("SELECT change_id FROM roam_changes ORDER BY seq").all()).toEqual([{ change_id: "new" }, { change_id: "old" }]);
     expect(handlers.notices).toEqual([root.storeKey]);
-  }, 5000);
+  });
 
   it("a losing change cannot rewrite an immutable origin", async () => {
     const root = replica();
@@ -243,7 +243,7 @@ describe("roaming replay and conflicts", () => {
     const before = state(root);
     expect(() => apply(root, value)).toThrow(/origin|immutable|identity/i);
     expect(state(root)).toBe(before);
-  }, 5000);
+  });
 
   it("a tombstoned session cannot be recreated with a different origin", async () => {
     const root = replica();
@@ -259,7 +259,7 @@ describe("roaming replay and conflicts", () => {
     const restored: Change = { ...first, changeId: "session-restored", clock: clock(103) };
     apply(root, await batch(root, [restored], { after: 2, id: "restored" }));
     expect(root.db.prepare("SELECT origin_machine FROM sessions WHERE id = ?").get(SESSION)).toEqual({ origin_machine: A });
-  }, 5000);
+  });
 
   it("a tombstoned note cannot be recreated under a different session", async () => {
     const root = replica();
@@ -272,7 +272,7 @@ describe("roaming replay and conflicts", () => {
     expect(() => apply(root, value)).toThrow(/session|immutable|identity/i);
     expect(state(root)).toBe(before);
     expect(root.db.prepare("SELECT deleted FROM roam_versions WHERE entity = 'run_events' AND row_key = 'note-1'").get()).toEqual({ deleted: 1 });
-  }, 5000);
+  });
 
   it("cursor skip overlap and log gap refuse", async () => {
     const root = replica();
@@ -290,7 +290,7 @@ describe("roaming replay and conflicts", () => {
     replaceWireRecord(gap, 1, record => { record.seq = 3; });
     await expect(validate(gap)).rejects.toThrow(/sequence/i);
     expect(state(root)).toBe(accepted);
-  }, 5000);
+  });
 
   it("a validated batch cannot be applied to a different store", async () => {
     const root = replica();
@@ -299,7 +299,7 @@ describe("roaming replay and conflicts", () => {
     const before = state(root);
     expect(() => apply(root, value)).toThrow(/store/i);
     expect(state(root)).toBe(before);
-  }, 5000);
+  });
 
   it("an unsafe validated snapshot leaves the destination unchanged", async () => {
     const root = replica();
@@ -308,7 +308,7 @@ describe("roaming replay and conflicts", () => {
     const before = state(root);
     expect(() => apply(root, value)).toThrow(/unsafe/i);
     expect(state(root)).toBe(before);
-  }, 5000);
+  });
 
   it("apply refuses a caller-owned transaction", async () => {
     const root = replica();
@@ -318,7 +318,7 @@ describe("roaming replay and conflicts", () => {
     try { expect(() => apply(root, value)).toThrow(/transaction/i); }
     finally { root.db.exec("ROLLBACK"); }
     expect(state(root)).toBe(before);
-  }, 5000);
+  });
 
   it("invalid last record leaves all state unchanged", async () => {
     const root = replica();
@@ -332,7 +332,7 @@ describe("roaming replay and conflicts", () => {
     writeFileSync(snapshot.file, altered);
     expect(() => apply(root, snapshot)).toThrow(/digest/i);
     expect(state(root)).toBe(before);
-  }, 5000);
+  });
 
   it("empty batches create no receipt or cursor", async () => {
     const root = replica();
@@ -340,7 +340,7 @@ describe("roaming replay and conflicts", () => {
     const before = state(root);
     expect(() => apply(root, value)).toThrow(/empty/i);
     expect(state(root)).toBe(before);
-  }, 5000);
+  });
 
   it("observes the remote clock and rolls back an overflow", async () => {
     const root = replica();
@@ -353,7 +353,7 @@ describe("roaming replay and conflicts", () => {
     const before = state(root);
     expect(() => apply(root, bad, effects(), () => null, 1000)).toThrow(/overflow/i);
     expect(state(root)).toBe(before);
-  }, 5000);
+  });
 
   it("rejects non-safe integers and future skew before import", async () => {
     const root = replica();
@@ -367,7 +367,7 @@ describe("roaming replay and conflicts", () => {
     const atLimit = await batch(root, [note("limit", 1, "ok", clock(1_300_000))]);
     apply(root, atLimit);
     expect(root.db.prepare("SELECT uuid FROM run_events").all()).toEqual([{ uuid: "limit" }]);
-  }, 5000);
+  });
 
   it("rechecks clock skew at apply time before writing", async () => {
     const root = replica();
@@ -375,7 +375,7 @@ describe("roaming replay and conflicts", () => {
     const before = state(root);
     expect(() => apply(root, value, effects(), () => null, 200_000)).toThrow(/skew|future/i);
     expect(state(root)).toBe(before);
-  }, 5000);
+  });
 
   it("rechecks clock skew for a duplicate forwarded after wall-clock reversal", async () => {
     const root = replica();
@@ -385,7 +385,7 @@ describe("roaming replay and conflicts", () => {
     const before = state(root);
     expect(() => apply(root, forwarded, effects(), () => null, 200_000)).toThrow(/skew|future/i);
     expect(state(root)).toBe(before);
-  }, 5000);
+  });
 
   it("validates the exact hard wire limit", async () => {
     const root = replica();
@@ -394,7 +394,7 @@ describe("roaming replay and conflicts", () => {
     expect(exact.byteLength).toBe(HARD_LIMIT);
     expect((await validate(exact)).byteLength).toBe(HARD_LIMIT);
     expect(rows(root, "roam_receipts")).toEqual([]);
-  }, 5000);
+  });
 
   it("rejects a wire batch one byte over the hard limit", async () => {
     const root = replica();
@@ -404,7 +404,7 @@ describe("roaming replay and conflicts", () => {
     expect(oversized.byteLength).toBe(HARD_LIMIT + 1);
     await expect(validate(oversized)).rejects.toThrow(/size|limit/i);
     expect(state(root)).toBe(before);
-  }, 5000);
+  });
 
   it("post-commit invalidation failure does not turn a committed receipt into failure", async () => {
     const root = replica();
@@ -417,5 +417,5 @@ describe("roaming replay and conflicts", () => {
       expect(rows(root, "roam_receipts")).toHaveLength(1);
       expect(rows(root, "run_events")).toHaveLength(1);
     } finally { log.mockRestore(); }
-  }, 5000);
+  });
 });

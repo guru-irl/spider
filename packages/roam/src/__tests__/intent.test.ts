@@ -64,7 +64,7 @@ it("stores intent durably and rejects a stale version without changing it", asyn
   expect(await reopened.update("session-1", 1, stopped)).toEqual({ kind: "updated", version: 2 });
   expect(await store.update("session-1", 1, state)).toEqual({ kind: "stale", currentVersion: 2 });
   expect(await store.get("session-1")).toEqual({ version: 2, value: stopped });
-}, 5000);
+});
 
 it("keeps committed intent when publishing stops between the file write and rename", async () => {
   const moduleName = "../intent";
@@ -89,7 +89,7 @@ it("keeps committed intent when publishing stops between the file write and rena
   expect(await module.createIntentStore(root).get("session-1")).toEqual({ version: 1, value: state });
   expect(await store.update("session-1", 1, stopped)).toEqual({ kind: "updated", version: 2 });
   expect(await store.get("session-1")).toEqual({ version: 2, value: stopped });
-}, 5000);
+});
 
 it("recovers after the publishing process dies before rename", async () => {
   expect(crashed).toEqual({ exit: 77, stderr: "" });
@@ -98,4 +98,4 @@ it("recovers after the publishing process dies before rename", async () => {
   const stopped: IntentState = { ...crashState, intent: { ...crashState.intent, desired: "stopped" } };
   expect(await store.update("session-1", 1, stopped)).toEqual({ kind: "updated", version: 2 });
   expect((await store.get("session-1"))?.value.intent.desired).toBe("stopped");
-}, 5000);
+});

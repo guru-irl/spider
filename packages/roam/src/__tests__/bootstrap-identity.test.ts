@@ -35,7 +35,7 @@ it("refuses identity publication without a valid operation ID", () => {
   const f = fixture(), { operationId: _operationId, ...missing } = f.request;
   expect(f.run(missing)).toEqual({ version: 1, kind: "identity", error: "invalid-request" });
   expect(existsSync(f.globalRoot)).toBe(false);
-}, 5000);
+});
 
 it("creates the requested identity once and returns the verified core ID", () => {
   expect(source).toBeTypeOf("string");
@@ -47,7 +47,7 @@ it("creates the requested identity once and returns the verified core ID", () =>
   expect(JSON.parse(before)).toEqual({ machineId });
   expect(lstatSync(join(f.globalRoot, "roam")).mode & 0o777).toBe(0o700);
   expect(lstatSync(file).mode & 0o777).toBe(0o600);
-}, 5000);
+});
 
 it("refuses an existing different identity without replacing it", () => {
   expect(source).toBeTypeOf("string");
@@ -58,14 +58,14 @@ it("refuses an existing different identity without replacing it", () => {
   expect(reply).toEqual({ version: 1, kind: "identity", error: "machine-mismatch" });
   expect(readFileSync(file, "utf8")).toBe(original);
   expect(JSON.stringify(reply)).not.toContain("fixture-secret");
-}, 5000);
+});
 
 it("does not write an identity when the target core differs", () => {
   expect(source).toBeTypeOf("string");
   const f = fixture("replacement-core"), reply = f.run();
   expect(reply).toEqual({ version: 1, kind: "identity", error: "core-changed" });
   expect(existsSync(f.globalRoot)).toBe(false);
-}, 5000);
+});
 
 it("refuses a symlinked root or unsafe identity before writing", () => {
   expect(source).toBeTypeOf("string");
@@ -79,11 +79,11 @@ it("refuses a symlinked root or unsafe identity before writing", () => {
   expect(f.run()).toEqual({ version: 1, kind: "identity", error: "unsafe-identity" });
   expect(readFileSync(file, "utf8")).toBe(original);
   expect(lstatSync(file).mode & 0o777).toBe(0o644);
-}, 5000);
+});
 
 it("refuses a root outside the destination home", () => {
   expect(source).toBeTypeOf("string");
   const f = fixture();
   expect(f.run({ ...f.request, globalRoot: join(f.root, "outside") })).toEqual({ version: 1, kind: "identity", error: "unsafe-identity" });
   expect(existsSync(join(f.root, "outside"))).toBe(false);
-}, 5000);
+});

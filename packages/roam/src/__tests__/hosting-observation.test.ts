@@ -32,7 +32,7 @@ it("reconnect reports new terminal for placement and durable suspension", async 
   }
   await intents.update("s-1", null, { intent: { ...intent, suspended: "missing auth" }, failures: [], supervision: { kind: "idle", nextAttemptAt: null } });
   expect(await observeHosting(ports)).toEqual({ readiness: [], suspensions: [{ sessionId: "s-1", epoch: 1 }] });
-}, 5000);
+});
 
 it("a box-local owner is observable before sync but not under a foreign home", async () => {
   const f = createReplica("global", BOX); roots.push(f);
@@ -44,7 +44,7 @@ it("a box-local owner is observable before sync but not under a foreign home", a
   expect((await observeHosting(ports)).readiness).toEqual([ready]);
   f.db.prepare("INSERT INTO session_homes (session_id, machine_id, epoch, move_id, updated_at) VALUES (?,?,1,NULL,1)").run("s-1", OTHER);
   expect((await observeHosting(ports)).readiness).toEqual([]);
-}, 5000);
+});
 
 it.each(["missing-home", "wrong-machine", "new-epoch", "wrong-move", "untrusted-intent"])("does not advertise %s authority", async scenario => {
   const f = createReplica("global", BOX); roots.push(f);
@@ -57,7 +57,7 @@ it.each(["missing-home", "wrong-machine", "new-epoch", "wrong-move", "untrusted-
   recordReadiness(journal, ready); writeLocal(f.db, "participant-ready", "s-1", ready);
   const ports = { db: f.db, journal, authority, intents: createIntentStore(f.root), machineId: BOX, hubMachineId: HUB, async live() { return true; }, async terminalOutcome() { return "unknown" as const; } };
   expect(await observeHosting(ports)).toEqual({ readiness: [], suspensions: [] });
-}, 5000);
+});
 
 it("stopped or unproved owners never advertise an old readiness receipt", async () => {
   const f = createReplica("global", BOX); roots.push(f);
@@ -71,7 +71,7 @@ it("stopped or unproved owners never advertise an old readiness receipt", async 
   expect((await observeHosting(ports)).readiness).toEqual([]);
   await authority.stop("s-1");
   expect((await observeHosting({ ...ports, live: async () => true })).readiness).toEqual([]);
-}, 5000);
+});
 
 async function executionFixture(epoch = 2) {
   const socketBase = resolve(".spider/scratch/h");
@@ -132,7 +132,7 @@ it("native killed current execution terminal stops hosting before restart", asyn
     expect(await f.authority.get("s-1")).toMatchObject({ desired: "stopped", epoch: 2 });
     expect(launches).toBe(0);
   } finally { await supervisor.stop(); }
-}, 5000);
+});
 
 it("killed Mac proxy cannot stop remote hosting", async () => {
   const f = await executionFixture();
@@ -144,7 +144,7 @@ it("killed Mac proxy cannot stop remote hosting", async () => {
   await observeHosting({ ...f.ports, live: async () => true, terminalOutcome: reader });
   expect(await f.authority.get("s-1")).toMatchObject({ desired: "running", epoch: 2 });
   expect(get.mock.calls.map(([address]) => address)).toEqual(["execution-terminal"]);
-}, 5000);
+});
 
 it.each(["server_stop", "host_shutdown", "holder_lost"])("core loss retains running intent (%s)", async reason => {
   const f = await executionFixture(), terminal = executionTerminal(f.ready, { reason });
@@ -152,7 +152,7 @@ it.each(["server_stop", "host_shutdown", "holder_lost"])("core loss retains runn
   expect(await reader(f.ready)).toBe("core-loss");
   await observeHosting({ ...f.ports, live: async () => false, terminalOutcome: reader });
   expect(await f.authority.get("s-1")).toMatchObject({ desired: "running", epoch: 2 });
-}, 5000);
+});
 
 it("handoff kill cannot stop successor home", async () => {
   const f = await executionFixture();
@@ -162,7 +162,7 @@ it("handoff kill cannot stop successor home", async () => {
     return "killed";
   } });
   expect(await f.authority.get("s-1")).toMatchObject({ desired: "running", epoch: 3, moveId: "move-next" });
-}, 5000);
+});
 
 it.each([
   { state: "live" as const, reason: null, want: "live" },
@@ -175,7 +175,7 @@ it.each([
   const f = await executionFixture(), terminal = executionTerminal(f.ready, { state, reason, signal: reason === "signaled" ? 9 : null });
   const reader = outcomeReader(fakeHc(f.ready.core, { [f.ready.terminal]: terminal }));
   expect(await reader(f.ready)).toBe(want);
-}, 5000);
+});
 
 it("a core change during the terminal read is unknown", async () => {
   const f = await executionFixture(), hc = fakeHc(f.ready.core, { [f.ready.terminal]: executionTerminal(f.ready) });
@@ -183,13 +183,13 @@ it("a core change during the terminal read is unknown", async () => {
     .mockResolvedValueOnce({ coreId: "replacement-core", socket: "/fixture/socket", sessionNamespace: "fixture" } as never);
   const reader = outcomeReader(hc);
   expect(await reader(f.ready)).toBe("unknown");
-}, 5000);
+});
 
 it.each(["another-core/execution-terminal", "execution-core/extra/execution-terminal"])("a foreign or malformed qualified terminal %s is unknown", async address => {
   const f = await executionFixture(), ready = { ...f.ready, terminal: address };
   const reader = outcomeReader(fakeHc(ready.core, { [address]: executionTerminal(ready) }));
   expect(await reader(ready)).toBe("unknown");
-}, 5000);
+});
 
 it("a stale killed outcome from an earlier launch cannot stop the current launch", async () => {
   const f = await executionFixture(), old = executionTerminal(f.ready, { labels: {
@@ -198,7 +198,7 @@ it("a stale killed outcome from an earlier launch cannot stop the current launch
   expect(await reader(f.ready)).toBe("unknown");
   await observeHosting({ ...f.ports, live: async () => false, terminalOutcome: reader });
   expect(await f.authority.get("s-1")).toMatchObject({ desired: "running", epoch: 2 });
-}, 5000);
+});
 
 it.each(["core", "address", "session", "epoch", "proxy"] as const)("unverified %s never grants an execution stop", async mismatch => {
   const f = await executionFixture(), terminal = executionTerminal(f.ready);
@@ -211,7 +211,7 @@ it.each(["core", "address", "session", "epoch", "proxy"] as const)("unverified %
   expect(await reader(f.ready)).toBe("unknown");
   await observeHosting({ ...f.ports, live: async () => false, terminalOutcome: reader });
   expect(await f.authority.get("s-1")).toMatchObject({ desired: "running", epoch: 2 });
-}, 5000);
+});
 
 it("a resumed box-local session without a launch ID retains unknown and restart policy", async () => {
   const f = await executionFixture(1);
@@ -236,7 +236,7 @@ it("a resumed box-local session without a launch ID retains unknown and restart 
     expect(await f.authority.get("s-1")).toMatchObject({ desired: "running", suspended: null, epoch: 1 });
     expect(launches).toBe(1);
   } finally { await supervisor.stop(); }
-}, 5000);
+});
 
 it("a new launch reservation cannot be stopped by the old terminal", async () => {
   const f = await executionFixture();
@@ -248,7 +248,7 @@ it("a new launch reservation cannot be stopped by the old terminal", async () =>
   } });
   expect(observed).toBe(true);
   expect(await f.authority.get("s-1")).toMatchObject({ desired: "running", epoch: 2 });
-}, 5000);
+});
 
 it("a newer same-epoch authority during liveness checking cannot be stopped by an older launch", async () => {
   const f = await executionFixture();
@@ -257,7 +257,7 @@ it("a newer same-epoch authority during liveness checking cannot be stopped by a
   }, terminalOutcome: async () => "killed" });
   expect(f.authority.operationId("s-1")).toBe("start-next");
   expect(await f.authority.get("s-1")).toMatchObject({ desired: "running", epoch: 2 });
-}, 5000);
+});
 
 it("a later launch published while a kill is observed keeps running", async () => {
   const f = await executionFixture(), successor = { ...f.ready, opId: "launch-next" };
@@ -268,7 +268,7 @@ it("a later launch published while a kill is observed keeps running", async () =
   } });
   expect(readLocal(f.global.db, "participant-ready", "s-1")).toEqual(successor);
   expect(await f.authority.get("s-1")).toMatchObject({ desired: "running", epoch: 2 });
-}, 5000);
+});
 
 
 
@@ -289,7 +289,7 @@ it("roaming is disabled by default and an ordinary session stays unchanged", asy
   expect(existsSync(join(f.root, "roam", "config.json"))).toBe(false);
   expect(terminal).not.toHaveBeenCalled();
   expect(stores).not.toHaveBeenCalled();
-}, 5000);
+});
 
 
 it("reports hosting warnings even when the intent view cannot be read, then clears them", async () => {

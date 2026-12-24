@@ -37,7 +37,7 @@ it.each([
   });
   const ports = createLocalDiagnosticPorts(join(process.cwd(), "unused-probe-fixture"), []);
   expect(await ports[method](machine, fixture.pid)).toEqual({ kind: "absent" });
-}, 5000);
+});
 
 it.each(["still-present", "permission-denied"] as const)("keeps identity failure unknown when the recheck is %s", async outcome => {
   let calls = 0;
@@ -47,4 +47,4 @@ it.each(["still-present", "permission-denied"] as const)("keeps identity failure
   });
   const ports = createLocalDiagnosticPorts(join(process.cwd(), "unused-probe-fixture"), []);
   expect(await ports.probeProcess(machine, fixture.pid)).toEqual({ kind: "unknown" });
-}, 5000);
+});

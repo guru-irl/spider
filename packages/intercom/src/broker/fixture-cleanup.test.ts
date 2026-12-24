@@ -28,7 +28,7 @@ it("a broker fixture refuses outside and symlinked roots before spawn", () => {
     expect(() => startTestBroker(process.execPath, ["dist/intercom/broker.mjs"], { env: { ...process.env, HOME: testTmpDir(), PI_CODING_AGENT_DIR: link } })).toThrow(/symlink|fixture/);
     expect(launch).not.toHaveBeenCalled();
   } finally { launch.mockRestore(); rmSync(root, { recursive: true, force: true }); }
-}, 5000);
+});
 
 it("runs a broker with a fixture home when the parent home is outside it", async () => {
   expect(testBrokerEnv).toBeTypeOf("function");
@@ -49,7 +49,7 @@ it("runs a broker with a fixture home when the parent home is outside it", async
     if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;
     if (previousProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = previousProfile;
   }
-}, 5000);
+});
 
 it("records a pid and process start identity before admitting a broker", async () => {
   expect(getTestBrokerOwnership).toBeTypeOf("function");
@@ -60,7 +60,7 @@ it("records a pid and process start identity before admitting a broker", async (
     expect(ownership.startIdentity).toBe(readTestProcessStart(broker.pid!));
     expect(ownership.startIdentity).not.toBe("");
   } finally { await stopTestBroker(broker); }
-}, 5000);
+});
 
 it("does not signal a recorded pid whose native start identity changed", async () => {
   const nativeFs = await vi.importActual<typeof import("node:fs")>("node:fs");
@@ -78,7 +78,7 @@ it("does not signal a recorded pid whose native start identity changed", async (
     vi.mocked(spawnSync).mockImplementation(nativeChildren.spawnSync);
     await stopTestBroker(broker);
   }
-}, 5000);
+});
 
 it("leaves a live pi-intercom argv decoy unowned and unsignalled", async () => {
   const decoy = spawn(process.execPath, ["-e", "process.stdin.resume()", "pi-intercom"], { stdio: ["pipe", "ignore", "ignore"] });
@@ -96,14 +96,14 @@ it("leaves a live pi-intercom argv decoy unowned and unsignalled", async () => {
     decoy.stdin!.end(); await exited;
   }
   expect(signal).not.toHaveBeenCalled();
-}, 5000);
+});
 
 let failedTestBroker: ReturnType<typeof startTestBroker>;
 let timedOutTestBroker: ReturnType<typeof startTestBroker>;
 it.fails("a failing broker test still runs owned fixture cleanup", () => {
   failedTestBroker = startTestBroker(process.execPath, ["dist/intercom/broker.mjs"], { env: testBrokerEnv(), stdio: "ignore" });
   throw new Error("synthetic test failure");
-}, 5000);
+});
 it.fails("a timed-out broker test still runs owned fixture cleanup", async () => {
   timedOutTestBroker = startTestBroker(process.execPath, ["dist/intercom/broker.mjs"], { env: testBrokerEnv(), stdio: "ignore" });
   await new Promise(() => {});
@@ -114,7 +114,7 @@ it("failed and timed-out tests cannot leave brokers behind", () => {
     expect(broker.exitCode !== null || broker.signalCode !== null).toBe(true);
     expect(readTestProcessStart(broker.pid!)).not.toBe(getTestBrokerOwnership(broker)!.startIdentity);
   }
-}, 5000);
+});
 
 it("the broker teardown guard rejects a surviving suite-owned process", async () => {
   const broker = startTestBroker(process.execPath, ["dist/intercom/broker.mjs"], { env: testBrokerEnv(), stdio: ["ignore", "pipe", "pipe"] });
@@ -129,4 +129,4 @@ it("the broker teardown guard rejects a surviving suite-owned process", async ()
     expect(() => assertNoTestBrokers()).not.toThrow();
     expect(readTestProcessStart(broker.pid!)).not.toBe(getTestBrokerOwnership(broker)!.startIdentity);
   } finally { await stopTestBroker(broker); }
-}, 5000);
+});

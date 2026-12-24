@@ -163,7 +163,7 @@ test.each(['hc get', 'fileRead'] as const)('a late timer keeps a completed real 
     expect(await result).toMatchObject({ code: 'transport-refused', releaseFailure: { step, timerDriftMs: expect.any(Number) } });
     expect(writer).not.toHaveBeenCalled();
   } finally { await hc.dispose(); }
-}, 5000);
+});
 
 test('release diagnostics describe the pre-release time and queue as one interval', async () => {
   let now = 5000;

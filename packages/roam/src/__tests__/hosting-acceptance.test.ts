@@ -106,7 +106,7 @@ it("A10 fixture models existing terminal loss on a core restart", async () => {
   const f = provisionFixture(), before = f.digest(f.terminals);
   await f.ports.systemd.systemctl(["--user", "restart", "herdr-core.service"]);
   expect(f.digest(f.terminals)).not.toBe(before);
-}, 5000);
+});
 
 it("A10 provision never changes existing core", async () => {
   const f = provisionFixture();
@@ -130,7 +130,7 @@ it("A10 provision never changes existing core", async () => {
   expect(f.actions).toEqual(actionsAfterInstall);
   expect(f.actions.filter(action => action.startsWith("systemctl:") || action.startsWith("write:"))).toEqual([]);
   expect(f.actions.some(action => /(?:restart|stop).*herdr-core/.test(action))).toBe(false);
-}, 5000);
+});
 
 it("missing sign-in blocks hosting not installation", async () => {
   const f = provisionFixture();
@@ -139,7 +139,7 @@ it("missing sign-in blocks hosting not installation", async () => {
   expect(f.actions).toContain("release");
   expect(f.actions).not.toContain("auth-stage");
   expect(f.diagnostics).toEqual(expect.arrayContaining([expect.objectContaining({ severity: "block", reason: expect.stringMatching(/sign-in/i) })]));
-}, 5000);
+});
 
 it("A11 deliberate stop is durable", async () => {
   const global = createReplica("global", BOX), worktree = createReplica("worktree", BOX);
@@ -177,7 +177,7 @@ it("A11 deliberate stop is durable", async () => {
     expect(global.db.prepare("SELECT machine_id,epoch FROM session_homes WHERE session_id=?").get(sessionId)).toEqual({ machine_id: BOX, epoch: 1 });
     expect(launches).toBe(0);
   } finally { global.close(); worktree.close(); }
-}, 5000);
+});
 
 it("isolates fixture supervisor environment and restores the caller's environment", () => {
   vi.stubEnv("HC_SCOPE", "untrusted-scope");
@@ -200,7 +200,7 @@ it("isolates fixture supervisor environment and restores the caller's environmen
   expect(process.env.SSH_AUTH_SOCK).toBe("untrusted-socket");
   expect(process.env.SPIDER_HERDR_SSH_DESCRIPTOR).toBe("untrusted-descriptor");
   expect(process.env.FIXTURE_API_KEY).toBe("untrusted-credential");
-}, 5000);
+});
 
 
 it("selects the one packaged hosting story serially and never counts missing results as passed", () => {
@@ -216,4 +216,4 @@ it("selects the one packaged hosting story serially and never counts missing res
   const missing = buildMatrix("headless", ids, []);
   expect(missing.filter((row: { id: string }) => ids.includes(row.id)).map((row: { result: string }) => row.result)).toEqual(["failed"]);
   expect(complete(missing, ids)).toBe(false);
-}, 5000);
+});

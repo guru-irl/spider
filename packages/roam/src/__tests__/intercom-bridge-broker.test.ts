@@ -41,8 +41,8 @@ beforeAll(async () => {
     broker.once("exit", code => { clearTimeout(timer); reject(new Error(`fixture broker exit ${code}`)); });
     broker.stdout!.on("data", chunk => { if (String(chunk).includes("Intercom broker started")) { clearTimeout(timer); done(); } });
   });
-}, 5000);
-afterAll(async () => { if (broker) await stopTestBroker(broker); if (root) rmSync(root, { recursive: true, force: true }); }, 5000);
+});
+afterAll(async () => { if (broker) await stopTestBroker(broker); if (root) rmSync(root, { recursive: true, force: true }); });
 
 it("confirms a revocation notice only after a registered session processes it", async () => {
   const bridge = new IntercomFederationClient(), session = new IntercomClient(), address = { sessionId: "notice-origin", scopeId: null };
@@ -99,7 +99,7 @@ it("publishes a private capability for the configured agent directory and serves
     if (prior === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = prior;
     await bridge.stop(); await client.close(); source.close(); inbox.close();
   }
-}, 5000);
+});
 
 
 it("records one missing-origin frame through the packaged helper without blocking its successor", async () => {
@@ -127,7 +127,7 @@ it("records one missing-origin frame through the packaged helper without blockin
     expect(inbox.retained("inbound", "bad-origin")).toBeNull();
     expect(inbox.pending({ kind: "inbound", address: to }).map(value => value.id)).toEqual(["good-origin"]);
   } finally { await bridge.stop(); await client.close(); source.close(); inbox.close(); }
-}, 5000);
+});
 
 it("exchanges durable frames through fake hc, the packaged helper, and a fixture broker", async () => {
   const fixture = await createClientFixture();
@@ -164,7 +164,7 @@ it("exchanges durable frames through fake hc, the packaged helper, and a fixture
       enrollment: { peer: target, edgeEpoch: "old-edge" }, transport, store: source, clock }))
       .rejects.toMatchObject({ code: "machine-not-enrolled", retryable: true });
   } finally { await bridge.stop(); await client.close(); source.close(); inbox.close(); await fixture.close(); }
-}, 5000);
+});
 
 
 it("reconnects after a local broker restart and rotates the helper capability", async () => {
@@ -192,7 +192,7 @@ it("reconnects after a local broker restart and rotates the helper capability", 
     expect(JSON.parse(readFileSync(file, "utf8")).token).not.toBe(before);
     expect(states).toEqual([true, false, true]);
   } finally { await bridge.stop(); await client.close(); store.close(); }
-}, 5000);
+});
 
 
 it("stops a real fixture hc and its held helper within three seconds", async () => {
@@ -228,4 +228,4 @@ it("stops a real fixture hc and its held helper within three seconds", async () 
       expect(gone).toBe(true);
     }
   } finally { await sender.stop(); await receiver.stop(); await client.close(); source.close(); inbox.close(); await fixture.close(); }
-}, 5000);
+});

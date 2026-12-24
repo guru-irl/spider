@@ -12,8 +12,8 @@ import { makeMessageFrame } from "../intercom-codec";
 
 const A = "00000000-0000-4000-8000-000000000001", B = "00000000-0000-4000-8000-000000000002";
 const roots: string[] = []; let built: string;
-beforeAll(async () => { built = mkdtempSync(join(paths.scratch("worktree", process.cwd()), "v2-build-")); await buildRoamEntries(join(built, "roam")); }, 5000);
-afterAll(() => { if (built) rmSync(built, { recursive: true, force: true }); }, 5000);
+beforeAll(async () => { built = mkdtempSync(join(paths.scratch("worktree", process.cwd()), "v2-build-")); await buildRoamEntries(join(built, "roam")); });
+afterAll(() => { if (built) rmSync(built, { recursive: true, force: true }); });
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 function fixture() {
   const root = mkdtempSync(join(paths.scratch("worktree", process.cwd()), "vh-")); roots.push(root);
@@ -47,7 +47,7 @@ it("returns a named peer-version-mismatch without contacting the local broker", 
   try { const result = await run(f.root, request(2)); expect(result.code).toBe(0); expect(result.err).toBe("");
     expect(JSON.parse(result.out)).toEqual({ version: 1, kind: "intercom-exchange", ok: false, reason: "peer-version-mismatch" }); expect(seen).toEqual([]);
   } finally { await closeServer(stub); }
-}, 5000);
+});
 
 it("runs a machine-bound local revoke through the existing authenticated helper", async () => {
   const f = fixture(), seen: Record<string, unknown>[] = [];
@@ -62,7 +62,7 @@ it("runs a machine-bound local revoke through the existing authenticated helper"
     expect(JSON.parse(result.out)).toEqual({ version: 1, kind: "intercom-revoke", ok: true, value: proof });
     expect(seen.map(message => message.type)).toEqual(["health", "helper_register", "helper_exchange"]); expect(seen[2].input).toEqual(input);
   } finally { await closeServer(stub); }
-}, 5000);
+});
 
 it("returns a named peer-revoked failure through the packaged helper", async () => {
   const f = fixture();
@@ -74,7 +74,7 @@ it("returns a named peer-revoked failure through the packaged helper", async () 
   try { const result = await run(f.root, request(5)); expect(result.code).toBe(0); expect(result.err).toBe("");
     expect(JSON.parse(result.out)).toEqual({ version: 1, kind: "intercom-exchange", ok: false, reason: "peer-revoked" });
   } finally { await closeServer(stub); }
-}, 5000);
+});
 
 it("forwards a malformed v2 frame intact so the owning bridge can record its rejection", async () => {
   const f = fixture(), seen: Record<string, unknown>[] = [];
@@ -91,4 +91,4 @@ it("forwards a malformed v2 frame intact so the owning bridge can record its rej
     expect(JSON.parse(result.out)).toMatchObject({ ok: true, value: { exchange: { refusals: [{ reason: "missing-origin" }] } } });
     expect(seen.map(message => message.type)).toEqual(["health", "helper_register", "helper_exchange"]); expect(seen[2]?.input).toEqual(input);
   } finally { await closeServer(stub); }
-}, 5000);
+});

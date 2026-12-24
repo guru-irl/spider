@@ -33,7 +33,7 @@ it("delivers a restoration signalled immediately while the threadpool is busy", 
   signalHubRestoration(fixture.root, { enabled: true, hubMachineId: HUB }, HUB);
   await delivered;
   expect(calls).toBe(1);
-}, 5000);
+});
 it("verified hub restoration calls the private subscriber and disposal stops delivery", async () => {
   const fixture = createReplica("global", BOX); fixtures.push(fixture); mkdirSync(join(fixture.root, "roam"));
   vi.useFakeTimers();
@@ -58,7 +58,7 @@ it("verified hub restoration calls the private subscriber and disposal stops del
   await witness;
   expect(witnessCalls).toBe(1);
   expect(calls).toBe(1);
-}, 5000);
+});
 it("a disabled observer does not deliver or replay a restoration", async () => {
   const fixture = createReplica("global", BOX); fixtures.push(fixture);
   vi.useFakeTimers();
@@ -74,4 +74,4 @@ it("a disabled observer does not deliver or replay a restoration", async () => {
   enabled = true;
   vi.advanceTimersByTime(10);
   expect(calls).toBe(0);
-}, 5000);
+});

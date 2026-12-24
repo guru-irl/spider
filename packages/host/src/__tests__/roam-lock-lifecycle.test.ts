@@ -85,4 +85,4 @@ it("retains both locks through reload and releases them on quit", async () => {
   expect(await leases.get(file)).toBeNull();
   const after = await claimOther(); await after.release();
   worktree.close(); global.close();
-}, 5000);
+});

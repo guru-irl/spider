@@ -38,7 +38,7 @@ it("machine move port exposes only named guarded operations without raw objects"
   for (const verb of ["drain", "inspect", "checkGeneration", "abort"] as const) await expect(machine.move.intake[verb](fence)).rejects.toThrow("intercom-move-unavailable");
   await expect(machine.move.intake.ready(fence, { address, machineId: HUB, homeEpoch: 2, activationEpoch: "activation-a" })).rejects.toThrow("intercom-move-unavailable");
   await machine.stop();
-}, 5000);
+});
 
 it("broker evidence is an owned-address snapshot with no reachable broker capability", async () => {
   const global = createReplica("global", HUB), agentDir = mkdtempSync(join(resolve(".spider/scratch"), "mp-"));
@@ -90,7 +90,7 @@ it("broker evidence is an owned-address snapshot with no reachable broker capabi
     expect(read).toHaveBeenCalledTimes(2);
     expect(mutate).not.toHaveBeenCalled();
   } finally { await machine.stop(); global.close(); rmSync(agentDir, { recursive: true, force: true }); }
-}, 5000);
+});
 
 
 it("the live broker restores move socket readiness after a failed reconnect", async () => {
@@ -135,7 +135,7 @@ it("the live broker restores move socket readiness after a failed reconnect", as
     await vi.waitFor(() => expect(machine.readiness()).toEqual({ state: "ready", reason: null }));
     await expect(proxy.bridge(address)).resolves.toEqual(empty);
   } finally { await machine.stop(); await stopTestBroker(child); global.close(); rmSync(agentDir, { recursive: true, force: true }); }
-}, 5000);
+});
 
 
 it.each(["stale", "frozen"] as const)("local senders reach the committed home while a %s source is still attached", async state => {
@@ -194,7 +194,7 @@ it.each(["stale", "frozen"] as const)("local senders reach the committed home wh
     if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = previous;
     rmSync(agentDir, { recursive: true, force: true });
   }
-}, 5000);
+});
 
 it("a reconnect failure after broker-ready withdraws move readiness", async () => {
   const global = createReplica("global", HUB), agentDir = mkdtempSync(join(resolve(".spider/scratch"), "br-"));
@@ -217,7 +217,7 @@ it("a reconnect failure after broker-ready withdraws move readiness", async () =
     expect(machine.readiness().state).toBe("pending");
     await expect(machine.move.bridge({ sessionId: "session-a", scopeId: null })).rejects.toThrow("intercom-move-unavailable");
   } finally { await machine.stop(); global.close(); rmSync(agentDir, { recursive: true, force: true }); }
-}, 5000);
+});
 
 it("initial broker failures retain a redacted cause and expose its code in status", async () => {
   const global = createReplica("global", HUB), agentDir = mkdtempSync(join(resolve(".spider/scratch"), "bi-"));
@@ -232,4 +232,4 @@ it("initial broker failures retain a redacted cause and expose its code in statu
     expect(failure.message).not.toContain("/home/alice");
     expect(failure.message).not.toContain("private-value");
   } finally { await machine.stop(); global.close(); rmSync(agentDir, { recursive: true, force: true }); }
-}, 5000);
+});

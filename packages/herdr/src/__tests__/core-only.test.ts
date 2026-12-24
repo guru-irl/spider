@@ -19,7 +19,7 @@ test('core-only loads without app configuration', () => {
   expect(config.core.binary).toBe('/bin/hc');
   const { spaces: _spaces, ...noSpaces } = input;
   expect(parseHerdrConfig(noSpaces).spaces).toEqual([]);
-}, 5000);
+});
 
 test('a headless job monitor records and completes a job without an app', async () => {
   const fixture = await monitorFixture();
@@ -30,4 +30,4 @@ test('a headless job monitor records and completes a job without an app', async 
   const saved = await createJobStore(fixture.f.root, fixture.owner.sessionId).read();
   expect(saved.jobs).toEqual(expect.arrayContaining([expect.objectContaining({ id: handle.id, phase: expect.objectContaining({ kind: 'finished' }) })]));
   expect(fixture.errors).toEqual([]);
-}, 5000);
+});

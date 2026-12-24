@@ -82,7 +82,7 @@ it("proves a new edge live before starting its idle long-poll", async () => {
     expect(inbox.edgeState(A, "edge-1").status).toBe("live");
     expect(holds).toEqual([0, 25_000]);
   } finally { await a?.stop(); await b?.stop(); vi.useRealTimers(); }
-}, 5000);
+});
 
 it("acks only durable acceptance and never treats a link ack as consumption", async () => {
   const { source, inbox } = pair(), a = await create(A, B, source), b = await create(B, A, inbox);
@@ -95,7 +95,7 @@ it("acks only durable acceptance and never treats a link ack as consumption", as
   const confirmation = batch(B, A, 1); confirmation.acknowledgements = accepted.exchange.acknowledgements;
   await a.exchange(request(confirmation));
   expect(source.retained("outbound", "m1")).toMatchObject({ linkAcknowledged: true, payloadRetained: true });
-}, 5000);
+});
 
 it("replays topology refusals after restart without claiming custody or blocking later hub traffic", async () => {
   const root = mkdtempSync(join(paths.scratch("worktree", process.cwd()), "topology-replay-")); roots.push(root);
@@ -151,7 +151,7 @@ it("replays topology refusals after restart without claiming custody or blocking
   expect(source.retained("outbound", "rerouted")).toMatchObject({ identity: frame.identity, peer: C, payloadRetained: true, linkAcknowledged: false });
   expect(hub.retained("inbound", "rerouted")).toBeNull();
   expect(inbound).toEqual(["to-hub"]);
-}, 5000);
+});
 
 it("forwards a durable receipt and stops replay only after its explicit acknowledgement", async () => {
   const { source, inbox } = pair(), a = await create(A, B, source), b = await create(B, A, inbox);
@@ -172,7 +172,7 @@ it("forwards a durable receipt and stops replay only after its explicit acknowle
   const confirmed = batch(A, B, 3); confirmed.receiptAcknowledgements = ack.exchange.receiptAcknowledgements;
   await b.exchange(request(confirmed));
   expect(inbox.pending({ kind: "receipts", peer: A })).toEqual([]);
-}, 5000);
+});
 
 it("a newer poll preempts the old generation and only the new one can claim queued frames", async () => {
   const { inbox } = pair(), b = await create(B, A, inbox);
@@ -188,7 +188,7 @@ it("a newer poll preempts the old generation and only the new one can claim queu
   expect(older.exchange.frames).toEqual([]);
   expect(newer.exchange.frames.map((frame: any) => frame.identity.id)).toEqual(["out"]);
   await expect(b.exchange(request(batch(A, B, 1, "poll")))).rejects.toMatchObject({ code: "stale-generation" });
-}, 5000);
+});
 
 it("wakes a waiting long-poll when local outbound work arrives", async () => {
   const { inbox } = pair(), b = await create(B, A, inbox);
@@ -201,14 +201,14 @@ it("wakes a waiting long-poll when local outbound work arrives", async () => {
   // A timer or periodic check cannot finish the poll without advancing fake time.
   const result = await waiting;
   expect(result.exchange.frames.map((frame: any) => frame.identity.id)).toEqual(["wake"]);
-}, 5000);
+});
 
 it("rejects unenrolled machines and wrong epochs before mutating durable queues", async () => {
   const { inbox } = pair(), b = await create(B, A, inbox);
   const wrong = batch(A, B, 1); wrong.generation.edgeEpoch = "stale-edge";
   await expect(b.exchange(request(wrong))).rejects.toMatchObject({ code: "machine-not-enrolled" });
   expect(inbox.edgeState(A, "edge-1").inbound.push).toBe(0);
-}, 5000);
+});
 
 
 it("reserves the full 45-second poll bracket plus allowance for a response ask", async () => {
@@ -218,7 +218,7 @@ it("reserves the full 45-second poll bracket plus allowance for a response ask",
   const response = await b.exchange(request(batch(A, B, 1, "poll")));
   expect(response.exchange.frames[0]).toMatchObject({ kind: "tombstone", reason: "expired", identity: { id: "short-poll" } });
   expect(inbox.retained("outbound", "short-poll")).toMatchObject({ state: "expired", payloadRetained: false });
-}, 5000);
+});
 
 
 it("does not put the same responder payload in both poll and push replies", async () => {
@@ -229,7 +229,7 @@ it("does not put the same responder payload in both poll and push replies", asyn
   const push = await b.exchange(request(batch(A, B, 1, "push")));
   expect(poll.exchange.frames.map((frame: any) => frame.identity.id)).toEqual(["one-response"]);
   expect(push.exchange.frames).toEqual([]);
-}, 5000);
+});
 
 
 it("a push generation does not preempt a waiting poll generation", async () => {
@@ -242,7 +242,7 @@ it("a push generation does not preempt a waiting poll generation", async () => {
   b.wake(A);
   const result = await poll;
   expect(result.exchange.frames.map((frame: any) => frame.identity.id)).toEqual(["still-polling"]);
-}, 5000);
+});
 
 it("a stale generation applies neither acknowledgements nor cancellations", async () => {
   const { source, inbox } = pair(), a = await create(A, B, source), b = await create(B, A, inbox);
@@ -256,7 +256,7 @@ it("a stale generation applies neither acknowledgements nor cancellations", asyn
   await expect(b.exchange(request(oldControl))).rejects.toMatchObject({ code: "stale-generation" });
   expect(source.retained("outbound", "fenced")).toMatchObject({ linkAcknowledged: false, payloadRetained: true });
   expect(inbox.retained("inbound", "fenced")).toMatchObject({ state: "queued", payloadRetained: true });
-}, 5000);
+});
 
 
 it("reports receiver quota refusal without acknowledging or evicting accepted mail", async () => {
@@ -277,7 +277,7 @@ it("reports receiver quota refusal without acknowledging or evicting accepted ma
   expect(refused).toEqual([{ peer: B, identity: frames[1].identity, reason: "queue-full" , hopSequence: frames[1].identity.sequence }]);
   expect(source.retained("outbound", "overflow")).toMatchObject({ linkAcknowledged: false, payloadRetained: true });
   expect(inbox.retained("inbound", "kept")).toMatchObject({ state: "queued", payloadRetained: true });
-}, 5000);
+});
 
 
 it("replays explicit cancellation after restart and notifies the receiving runtime", async () => {
@@ -296,7 +296,7 @@ it("replays explicit cancellation after restart and notifies the receiving runti
   const retry = batch(A, B, 2); retry.frames.push(tombstone); await b.exchange(request(retry));
   expect(inbox.retained("inbound", "cancel-me")).toMatchObject({ state: "cancelled" });
   expect(notices).toEqual([expect.objectContaining({ from, to, control: expect.objectContaining({ messageId: "cancel-me", action: "cancel" }) })]);
-}, 5000);
+});
 
 
 it("closed bridge intake cannot accept a new durable dispatch", async () => {
@@ -306,7 +306,7 @@ it("closed bridge intake cannot accept a new durable dispatch", async () => {
   const result = await a.dispatch({ from, to: destination, message: { id: "after-stop", timestamp: 1, content: { text: "synthetic" } } });
   expect(result).toMatchObject({ delivery: "failed", reason: "bridge-unavailable" });
   expect(source.retained("outbound", "after-stop")).toBeNull();
-}, 5000);
+});
 
 
 it("relays a later cancellation tombstone instead of replaying the old payload", async () => {
@@ -330,7 +330,7 @@ it("relays a later cancellation tombstone instead of replaying the old payload",
   const last = batch(B, C, 1); last.frames.push(forwarded); await receiver.exchange(request(last));
   expect(inbox.retained("inbound", "relayed-cancel")).toMatchObject({ state: "cancelled" });
   expect(controls).toEqual([expect.objectContaining({ control: expect.objectContaining({ messageId: "relayed-cancel", action: "cancel" }) })]);
-}, 5000);
+});
 
 
 it("relays a separately delivered cancellation control before another payload can leave", async () => {
@@ -345,7 +345,7 @@ it("relays a separately delivered cancellation control before another payload ca
   await bridge.exchange(request(control));
   expect(relay.retained("outbound", "relay-control")).toMatchObject({ state: "cancelled" });
   expect(relay.pending({ kind: "outbound", peer: C, edgeEpoch: "edge-1", hopBudgetMs: 100 })[0]).toMatchObject({ kind: "tombstone", reason: "cancelled" });
-}, 5000);
+});
 
 
 it("relays downstream quota refusals to the original sender without dropping the queued copy", async () => {
@@ -364,7 +364,7 @@ it("relays downstream quota refusals to the original sender without dropping the
   const notify = batch(B, A, 1); notify.refusals = returned.exchange.refusals; await sender.exchange(request(notify));
   expect(notices).toEqual([{ peer: B, identity: frame.identity, reason: "queue-full" , hopSequence: frame.identity.sequence }]);
   expect(relay.retained("outbound", "relay-full")).toMatchObject({ state: "queued", payloadRetained: true });
-}, 5000);
+});
 
 
 it("does not let a remote presence hint shadow a local session and prefers the newest home epoch", async () => {
@@ -378,7 +378,7 @@ it("does not let a remote presence hint shadow a local session and prefers the n
     localPresence: () => [local], publishPresence: (entries: unknown[]) => observed.push(entries),
     authoritativeHome: (address: typeof to) => ({ sessionId: address.sessionId, machineId: address.sessionId === from.sessionId ? A : C, epoch: address.sessionId === from.sessionId ? 5 : 2, moveId: null, updatedAt: 1 }) });
   expect(observed.at(-1)).toEqual([expect.objectContaining({ address: to, machineId: C, homeEpoch: 2, stale: true })]);
-}, 5000);
+});
 
 
 it("publishes the committed destination over a stale local copy and sends only there", async () => {
@@ -405,7 +405,7 @@ it("publishes the committed destination over a stale local copy and sends only t
   expect(destinationDeliveries).toEqual(["after-move"]);
   expect(sourceDeliveries).toEqual([]);
   expect(source.retained("inbound", "after-move")).toBeNull();
-}, 5000);
+});
 
 it("withdraws frozen local presence and holds arriving mail without delivery", async () => {
   const { source, inbox } = pair(), delivered: string[] = [];
@@ -425,7 +425,7 @@ it("withdraws frozen local presence and holds arriving mail without delivery", a
   expect(source.retained("inbound", "during-freeze")).toMatchObject({ state: "queued", payloadRetained: true });
   expect(delivered).toEqual([]);
   expect(inbox.retained("inbound", "during-freeze")).toBeNull();
-}, 5000);
+});
 
 it("accepts a sole initial epoch-one claimant but refuses a competing machine", async () => {
   const { source } = pair(), observed: any[] = [];
@@ -443,7 +443,7 @@ it("accepts a sole initial epoch-one claimant but refuses a competing machine", 
   expect(await a.dispatch({ from, to: initial, message: { id: "conflicting-home-mail", timestamp: 1, content: { text: "synthetic" } } }))
     .toMatchObject({ delivery: "failed", reason: "presence-ambiguous" });
   expect(source.retained("outbound", "conflicting-home-mail")).toBeNull();
-}, 5000);
+});
 
 it.each([null, 1])("withdraws initial local epoch %s presence when another machine claims the session", async homeEpoch => {
   const { source } = pair();
@@ -457,7 +457,7 @@ it.each([null, 1])("withdraws initial local epoch %s presence when another machi
   expect(await a.dispatch({ from, to: local, message: { id: "initial-local-conflict", timestamp: 1, content: { text: "synthetic" } } }))
     .toMatchObject({ delivery: "failed", reason: "presence-ambiguous" });
   expect(source.retained("inbound", "initial-local-conflict")).toBeNull();
-}, 5000);
+});
 
 it("does not route from an old presence hint over a newer authoritative home", async () => {
   const { source } = pair(), a = await create(A, B, source, { authoritativeHome: () => ({ sessionId: to.sessionId, machineId: C, epoch: 2, moveId: null, updatedAt: 1 }) });
@@ -465,7 +465,7 @@ it("does not route from an old presence hint over a newer authoritative home", a
     activationEpoch: endpoint.activationEpoch, endpointEpoch: endpoint.activationEpoch, cwd: "/fixture", model: "fixture", startedAt: 1, lastActivity: 1 };
   expect(await a.dispatch({ from, to: hint, message: { id: "old-home", timestamp: 1, content: { text: "synthetic" } } })).toMatchObject({ delivery: "failed", reason: "stale-home-epoch" });
   expect(source.retained("outbound", "old-home")).toBeNull();
-}, 5000);
+});
 
 
 it("relays explicitly authorized stale presence in hub-only mode and refuses asks to the down endpoint", async () => {
@@ -489,7 +489,7 @@ it("relays explicitly authorized stale presence in hub-only mode and refuses ask
   expect(await a.dispatch({ from, to: target, message: { id: "down-mail", timestamp: 1, content: { text: "synthetic" } } }))
     .toMatchObject({ delivery: "queued" });
   expect(source.retained("outbound", "down-mail")).toMatchObject({ peer: B, state: "queued" });
-}, 5000);
+});
 
 
 it("wakes a hub-only poll when a downstream route becomes stale", async () => {
@@ -510,7 +510,7 @@ it("wakes a hub-only poll when a downstream route becomes stale", async () => {
   const response = await waiting;
   expect(performance.now() - begin).toBeLessThan(100);
   expect(response.exchange.presence).toEqual([expect.objectContaining({ machineId: C, stale: true, reachability: "recovering" })]);
-}, 5000);
+});
 
 
 it("classifies unenrolled destinations and oversized or expired messages as non-retryable", async () => {
@@ -524,7 +524,7 @@ it("classifies unenrolled destinations and oversized or expired messages as non-
     .toMatchObject({ delivery: "failed", reason: "message-too-large", retryable: false });
   expect(await a.dispatch({ from, to: target, message: { ...ordinary, id: "expired-ask", expectsReply: true, remainingMs: 0 } }))
     .toMatchObject({ delivery: "failed", reason: "ask-expired", retryable: false });
-}, 5000);
+});
 
 
 it("refuses an unenrolled relay destination before accepting its payload", async () => {
@@ -539,7 +539,7 @@ it("refuses an unenrolled relay destination before accepting its payload", async
   const notify = batch(B, A, 1); notify.refusals = result.exchange.refusals; await sender.exchange(request(notify));
   expect(refusals).toEqual([{ peer: B, identity: frame.identity, reason: "machine-not-enrolled" , hopSequence: frame.identity.sequence }]);
   expect(inbox.retained("inbound", "no-route")).toBeNull();
-}, 5000);
+});
 
 
 it("forwards a multihop consumption receipt without notifying a non-origin relay", async () => {
@@ -566,7 +566,7 @@ it("forwards a multihop consumption receipt without notifying a non-origin relay
   const delivery = batch(B, A, 1); delivery.receipts = upstream.exchange.receipts; await origin.exchange(request(delivery));
   expect(originNotices).toEqual([receipt]);
   expect(source.retained("outbound", "relay-receipt")).toMatchObject({ state: "injected", payloadRetained: false });
-}, 5000);
+});
 
 
 it("reports a failed downstream ask at its origin without cancelling the durable thread", async () => {
@@ -599,7 +599,7 @@ it("reports a failed downstream ask at its origin without cancelling the durable
   const duplicate = batch(B, A, 2); duplicate.refusals = retry.exchange.refusals; await origin.exchange(request(duplicate));
   expect(originFailures).toHaveLength(1);
   expect(source.retained("outbound", "relay-ask")).toMatchObject({ state: "queued", payloadRetained: true });
-}, 5000);
+});
 
 
 it("local home delivery retains a durable source until its own consumption receipt", async () => {
@@ -619,7 +619,7 @@ it("local home delivery retains a durable source until its own consumption recei
   expect(source.retained("outbound", "local-home")).toMatchObject({ payloadRetained: false, state: "injected" });
   expect(await dispatch()).toMatchObject({ consumption: { messageId: "local-home", status: "injected" } });
   expect(source.retained("inbound", "local-home")).toMatchObject({ payloadRetained: false, state: "injected" });
-}, 5000);
+});
 
 it("local home quota refusal happens before any durable acceptance", async () => {
   const root = mkdtempSync(join(paths.scratch("worktree", process.cwd()), "local-quota-")); roots.push(root);
@@ -628,7 +628,7 @@ it("local home quota refusal happens before any durable acceptance", async () =>
   const result = await bridge.dispatch({ from, to: { remote: true, id: to.sessionId, address: to, machineId: A, homeEpoch: 1, activationEpoch: "local", endpointEpoch: "local", machineAlias: "local.invalid", cwd: "/fixture", model: "fixture", startedAt: 1, lastActivity: 1 }, message: { id: "local-quota", timestamp: 1, content: { text: "synthetic" } } });
   expect(result).toMatchObject({ delivery: "failed", acceptance: { accepted: false }, reason: "queue-full" });
   expect(store.retained("outbound", "local-quota")).toBeNull(); expect(store.retained("inbound", "local-quota")).toBeNull();
-}, 5000);
+});
 
 
 it("resumes retained outbound payload when an incoming recovery push restores a down link", async () => {
@@ -645,7 +645,7 @@ it("resumes retained outbound payload when an incoming recovery push restores a 
   source.updateEdgeState(B, "edge-1", old => ({ ...old, status: "down", outageSince: clock.now(), reason: "exchange-failed" }));
   await a.exchange(request(batch(B, A, 1)));
   await expect.poll(() => sent, { timeout: 500 }).toContain("retained-before-recovery");
-}, 5000);
+});
 
 
 it("keeps the hub edge valid when a previously proved topology refusal arrives after the audited rebind", async () => {
@@ -659,7 +659,7 @@ it("keeps the hub edge valid when a previously proved topology refusal arrives a
   await expect(a.exchange(request(incoming))).resolves.toMatchObject({ version: 1 });
   expect(source.edgeState(C, "edge-1").status).toBe("live");
   expect(source.retained("outbound", accepted.identity.id)?.peer).toBe(B);
-}, 5000);
+});
 
 const firstHomePresence = () => ({ remote: true as const, id: to.sessionId, address: to, machineId: B, machineAlias: "target.invalid", homeEpoch: 1,
   activationEpoch: endpoint.activationEpoch, endpointEpoch: endpoint.activationEpoch, cwd: "/fixture", model: "fixture", startedAt: 1, lastActivity: 1,
@@ -677,7 +677,7 @@ it("continues the original pair from authorized attested presence rather than th
   expect(result).toMatchObject({ delivery: "queued", acceptance: { accepted: true, durable: true } });
   expect(source.retained("outbound", "after-home")).toMatchObject({ identity: { sequence: 2 }, endpoint });
   expect(source.retained("outbound", "before-home")).toMatchObject({ endpoint: previous });
-}, 5000);
+});
 it("does not trust an attestation supplied only in a dispatch argument", async () => {
   const { source } = pair(), previous = { ...endpoint, homeEpoch: null };
   source.acceptOutbound({ from, endpoint: previous, nextHop: B, message: { id: "before-home", timestamp: 1, content: { text: "synthetic" } } });
@@ -685,17 +685,17 @@ it("does not trust an attestation supplied only in a dispatch argument", async (
   await expect(bridge.dispatch({ from, to: firstHomePresence(), message: { id: "forged-home", timestamp: 2, content: { text: "synthetic" } } }))
     .rejects.toThrow("Intercom route requires authoritative rebind proof");
   expect(source.retained("outbound", "forged-home")).toBeNull();
-}, 5000);
+});
 it("rejects a first-home attestation advertised by an unauthorized edge", async () => {
   const { source } = pair(), bridge = await create(A, B, source), incoming = batch(B, A, 1);
   incoming.presence = [{ ...firstHomePresence(), machineId: C }];
   await expect(bridge.exchange(request(incoming))).rejects.toMatchObject({ code: "invalid-presence" });
   expect(source.edgeState(B, "edge-1").roster).toEqual([]);
-}, 5000);
+});
 it.each([null, {}, { activation: "wrong", fromEpoch: null, toEpoch: 1 }, { activation: endpoint.activationEpoch, fromEpoch: 1, toEpoch: 2 },
   { activation: endpoint.activationEpoch, fromEpoch: null, toEpoch: 1, extra: true }])("rejects malformed first-home presence by name %#", async firstHome => {
   const { source } = pair(), bridge = await create(A, B, source), incoming = batch(B, A, 1);
   incoming.presence = [{ ...firstHomePresence(), firstHome }] as never;
   await expect(bridge.exchange(request(incoming))).rejects.toMatchObject({ code: "invalid-presence" });
   expect(source.edgeState(B, "edge-1").roster).toEqual([]);
-}, 5000);
+});

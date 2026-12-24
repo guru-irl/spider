@@ -262,7 +262,7 @@ it("the packaged production hub reclaims inactive orphan snapshots at startup", 
   const f = fixture(), file = orphanSnapshot(f.root), hub = start(f);
   try { await ready(f.socket, hub); expect(existsSync(file)).toBe(false); expect(existsSync(f.marker)).toBe(false); }
   finally { hub.kill("SIGTERM"); await exit(hub); }
-}, 5000);
+});
 it("box agent startup sweeps crash leftovers but not snapshots held by a live peer lease", async () => {
   const f = fixture(), file = orphanSnapshot(f.root);
   writeFileSync(join(f.root, "roam", "config.json"), JSON.stringify({ enabled: true, role: "box", machineId: HUB,
@@ -275,7 +275,7 @@ it("box agent startup sweeps crash leftovers but not snapshots held by a live pe
   try { writeLocal(db, "artifact-sweep", "last", undefined); } finally { db.close(); }
   expect((await command(f, ["roam", "agent", JSON.stringify(operation)])).code).toBe(0);
   expect(existsSync(file)).toBe(false);
-}, 5000);
+});
 it("packaged enable checks live consumers before seeding and installing the isolated service", async () => {
   const f = fixture(false), bin = join(f.root, "bin"), calls = join(f.root, "launchctl-calls"), pidFile = join(f.root, "hub-pid"), failFile = join(f.root, "fail-bootout");
   mkdirSync(bin);
@@ -331,7 +331,7 @@ it("packaged enable checks live consumers before seeding and installing the isol
   } finally {
     await stopFixturePidFile(pidFile);
   }
-}, 5000);
+});
 
 it.each(["lock.json.guard", "startup.json", "replace-intent.json", "replace-intent.json.guard"])(
   "packaged enable refuses during usage worker startup indicated by %s", async marker => {
@@ -362,7 +362,7 @@ it.each(["lock.json.guard", "startup.json", "replace-intent.json", "replace-inte
     const worker = await createLocalDiagnosticPorts(f.root, []).usageWorker({ machineId: HUB, label: "local", peer: null });
     if (marker === "lock.json.guard") expect(worker).toMatchObject({ pid: process.pid, processIdentity });
     else expect(worker).toBeNull();
-  }, 5000);
+  });
 
 it("disable is a no-op without v0 work, but still requires proof the hub is stopped", async () => {
   const f = fixture(false);
@@ -393,7 +393,7 @@ it("disable is a no-op without v0 work, but still requires proof the hub is stop
     expect((await command(f, ["roam", "disable"])).code).toBe(3);
   } finally { hub.kill("SIGTERM"); await exit(hub); }
   expect((await command(f, ["roam", "disable"])).code).toBe(0);
-}, 5000);
+});
 
 it("disable retries retain the service definition until the hub stops and warn about legacy moves", async () => {
   const f = fixture(false), bin = join(f.root, "bin"), pidFile = join(f.root, "hub-pid"), failFile = join(f.root, "fail-bootout");
@@ -437,7 +437,7 @@ it("disable retries retain the service definition until the hub stops and warn a
   } finally {
     await stopFixturePidFile(pidFile);
   }
-}, 5000);
+});
 
 async function twoNodeFixture(capture = true, intercomReady = false, brokerRunning = true) {
   const f = fixture(capture), alias = "-box-1.invalid", box = join(f.root, "box"), calls = join(f.root, "hc-calls");
@@ -526,7 +526,7 @@ it.each([false, true])("box controls preserve disabled-first and Mac-only guards
     finally { inspect.close(); }
     expect((await command(f, ["roam", "status", "--json"])).code).toBe(0);
   } finally { await new Promise<void>(done => server.close(() => done())); }
-}, 5000);
+});
 
 it.each([false, true])("remote doctor retains disabled-box unit information and both dash-alias forms (hub enabled: %s)", async enabled => {
   const { f, alias, box, calls, server } = await twoNodeFixture(true, true);
@@ -553,7 +553,7 @@ it.each([false, true])("remote doctor retains disabled-box unit information and 
     expect(entries.some(args => args.includes("--global-root") && args.includes(box) && args.includes("doctor"))).toBe(true);
     expect(existsSync(join(box, "roam", "journal.db"))).toBe(false);
   } finally { await new Promise<void>(done => server.close(() => done())); }
-}, 5000);
+});
 
 it("enable refuses old or unreadable remote consumer inventories before any capture or service effect", async () => {
   const { f, box, peer, server } = await twoNodeFixture(false, true);
@@ -585,7 +585,7 @@ it("enable refuses old or unreadable remote consumer inventories before any capt
     }
     expect(JSON.parse(readFileSync(join(f.root, "roam", "config.json"), "utf8")).enabled).toBe(false);
   } finally { await new Promise<void>(done => server.close(() => done())); }
-}, 5000);
+});
 
 it("enable removes the legacy service and starts only the local v0 hub", async () => {
   const { f, alias, box, calls, peer, server } = await twoNodeFixture(false, true, false);
@@ -630,7 +630,7 @@ it("enable removes the legacy service and starts only the local v0 hub", async (
   } finally {
     await new Promise<void>(done => server.close(() => done()));
   }
-}, 5000);
+});
 
 // Disabled 2026-11-28 (spiderman's todo 1008; timing report REPORT-hub-sync.md in
 // the maintainer's flake notes). The packaged sync, not this test, is slow: each
@@ -679,7 +679,7 @@ it.skip("the packaged hub synchronizes a captured home to the enrolled peer with
     if (child.exitCode === null && child.signalCode === null) { child.kill("SIGTERM"); await exit(child); }
     await new Promise<void>(done => server.close(() => done()));
   }
-}, 5000);
+});
 
 it("the packaged hub preserves pending readiness and suspension when those observations are unavailable", async () => {
   const f = fixture(), alias = "-box-1.invalid", calls = join(f.root, "hc-calls");
@@ -711,7 +711,7 @@ it("the packaged hub preserves pending readiness and suspension when those obser
     if (child.exitCode === null && child.signalCode === null) { child.kill("SIGTERM"); await exit(child); }
     await new Promise<void>(done => server.close(() => done()));
   }
-}, 5000);
+});
 
 it("the packaged hub publishes one native notice across restart and clears it on recovery", async () => {
   const f = fixture(), alias = "box-1.invalid", state = join(f.root, "machine-state"), notices = join(f.root, "notices");
@@ -776,7 +776,7 @@ exit 1
     if (child.exitCode === null && child.signalCode === null) { child.kill("SIGTERM"); await exit(child); }
     await new Promise<void>(done => server.close(() => done()));
   }
-}, 5000);
+});
 
 it("A9 hub survives without pi or a core, enforces its lock and refuses disabling a home change", async () => {
   const f = fixture(), child = start(f);
@@ -794,7 +794,7 @@ it("A9 hub survives without pi or a core, enforces its lock and refuses disablin
     expect(await exit(child)).toEqual({ code: 0, signal: null });
     expect(existsSync(f.marker)).toBe(false);
   } finally { if (child.exitCode === null && child.signalCode === null) { child.kill("SIGTERM"); await exit(child); } }
-}, 5000);
+});
 
 it("enable refuses a missing participant executable before capture or service effects", async () => {
   const f = fixture(false), bin = join(f.root, "bin"), marker = join(f.root, "service-called");
@@ -817,4 +817,4 @@ it("enable refuses a missing participant executable before capture or service ef
   expect(existsSync(marker)).toBe(false);
   expect(existsSync(servicePlist(f.root))).toBe(false);
   expect(existsSync(servicePlist(f.root, "v0"))).toBe(false);
-}, 5000);
+});

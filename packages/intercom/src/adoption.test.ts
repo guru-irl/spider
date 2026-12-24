@@ -21,17 +21,17 @@ beforeAll(async () => {
   const registration = { cwd: process.cwd(), model: 'fixture', pid: process.pid, startedAt: Date.now(), lastActivity: Date.now() };
   await legacy.connect({ ...registration, name: 'legacy' }, 'legacy-stable');
   await fork.connect({ ...registration, name: 'fork' }, 'fork-stable');
-}, 5000);
+});
 afterAll(async () => {
   await legacy.disconnect(); await fork.disconnect();
   if (broker?.exitCode === null) { const exited = once(broker, 'exit'); broker.kill(); await exited; }
-}, 5000);
+});
 it('compiled broker needs no tsx', () => {
   expect(launch.command).toBe(process.execPath);
   expect(launch.args).toEqual([expect.stringMatching(/intercom[/\\]broker\.mjs$/)]);
   expect(launch.args.join(' ')).not.toContain('tsx');
   expect(broker.exitCode).toBeNull();
-}, 5000);
+});
 it('two fork clients share the original paths and exchange messages', async () => {
   // Both clients use the forked 0.13.0 wire implementation.
   expect(getBrokerSocketPath()).toMatch(/intercom[/\\]broker\.sock$/);
@@ -48,4 +48,4 @@ it('two fork clients share the original paths and exchange messages', async () =
   expect((await reply as [unknown, Message])[1]).toMatchObject({ content: { text: 'fixture reply' }, replyTo: sent.id });
   await legacy.disconnect(); await legacy.connect({ cwd: process.cwd(), model: 'fixture', pid: process.pid, startedAt: Date.now(), lastActivity: Date.now(), name: 'legacy' }, 'legacy-stable');
   expect((await fork.listSessions()).map(session => session.id).sort()).toEqual(['fork-stable', 'legacy-stable']);
-}, 5000);
+});

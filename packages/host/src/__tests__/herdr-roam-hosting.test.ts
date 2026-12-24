@@ -39,7 +39,7 @@ it("new box admission seeds before startup work", () => {
   expect(global.db.prepare("SELECT stores_json,file,cwd FROM roam_locations WHERE session_id='new-session'").get()).toEqual({ stores_json: JSON.stringify([worktree.storeKey]), file: input.file, cwd: input.cwd });
   const hub = createReplica("global", HUB); fixtures.push(hub);
   expect(assignInitialHome(hub.db, "new-session", BOX, HUB)).toMatchObject({ epoch: 1, machineId: BOX });
-}, 5000);
+});
 
 it("box-origin admission before first sync records local provenance without hub intent", async () => {
   const { global, worktree, config, input } = fixture();
@@ -70,7 +70,7 @@ it("box-origin admission before first sync records local provenance without hub 
   await ports.stopped!(input.sessionId);
   expect(readLocal(global.db, "participant-origin", input.sessionId)).toMatchObject({ stopped: true });
   await expect(ports.ready!(input.sessionId, input.file, 1, null)).rejects.toThrow("stopped");
-}, 5000);
+});
 
 it("a hub intent does not change an existing box-local owner's provenance on reload", async () => {
   const { global, config, input } = fixture();
@@ -87,7 +87,7 @@ it("a hub intent does not change an existing box-local owner's provenance on rel
   expect(readLocal(global.db, "participant-ready", input.sessionId)).toMatchObject({ origin: "box-local", machineId: BOX, terminal: "term-1" });
   expect(readLocal(global.db, "participant-ready", input.sessionId)).not.toHaveProperty("opId");
   expect(readReadiness(journal, "start-1")).toBeNull();
-}, 5000);
+});
 
 it("hub intent without a launch operation or a matching local owner cannot create a receipt", async () => {
   const { global, config, input } = fixture(); seedNewParticipant(input);
@@ -102,7 +102,7 @@ it("hub intent without a launch operation or a matching local owner cannot creat
   await expect(adapter.ready(input.sessionId, input.file, 1, home)).rejects.toThrow("participant-launch-provenance-unavailable");
   expect(readReadiness(journal, "start-1")).toBeNull();
   expect(readLocal(global.db, "participant-ready", input.sessionId)).toBeUndefined();
-}, 5000);
+});
 
 it("a hub-authorized launch records the actual launch operation receipt", async () => {
   const { global, config, input } = fixture(); seedNewParticipant(input);
@@ -117,7 +117,7 @@ it("a hub-authorized launch records the actual launch operation receipt", async 
   await adapter.ready(input.sessionId, input.file, 1, home);
   expect(readReadiness(journal, "launch-1")).toMatchObject({ origin: "hub-operation", opId: "launch-1", sessionId: input.sessionId, epoch: 1, file: input.file, cwd: input.cwd, core: "core-1", terminal: "term-1" });
   expect(readLocal(global.db, "participant-ready", input.sessionId)).toEqual(readReadiness(journal, "launch-1"));
-}, 5000);
+});
 
 it("a hub-stopped intent directs native admission to the legacy upgrade guide", async () => {
   vi.stubEnv("PI_SUBAGENT_CHILD", "0");
@@ -142,7 +142,7 @@ it("a hub-stopped intent directs native admission to the legacy upgrade guide", 
     expect(detail).toContain("roaming-upgrade.md#settle-old-work-only-after-approval");
     expect(readLocal(global.db, "participant-ready", input.sessionId)).toBeUndefined();
   } finally { await gate.close(); }
-}, 5000);
+});
 
 it("a launch-labeled process without hub intent is not a box-local owner", async () => {
   const { global, config, input } = fixture();
@@ -153,7 +153,7 @@ it("a launch-labeled process without hub intent is not a box-local owner", async
   await adapter.prepare(input.sessionId, input.file);
   await expect(adapter.ready(input.sessionId, input.file, 1, null)).rejects.toThrow("participant-hub-intent-required");
   expect(readLocal(global.db, "participant-ready", input.sessionId)).toBeUndefined();
-}, 5000);
+});
 
 it.each(["box", "hub"] as const)("an uninitialized %s installation creates no hosting runtime", role => {
   const { global, config } = fixture(), machineId = role === "box" ? BOX : HUB;
@@ -163,7 +163,7 @@ it.each(["box", "hub"] as const)("an uninitialized %s installation creates no ho
   expect(openAdmissionRuntime(global.root, async () => { throw new Error("must not inspect a store"); })).toBeNull();
   expect(existsSync(join(global.root, "spider.db"))).toBe(false);
   expect(existsSync(join(global.root, "roam/journal.db"))).toBe(false);
-}, 5000);
+});
 
 it("a hub-assigned home cannot be adopted without hub intent", async () => {
   const { global, worktree, input, config } = fixture(); seedNewParticipant(input);
@@ -175,7 +175,7 @@ it("a hub-assigned home cannot be adopted without hub intent", async () => {
   await expect(adapter.ready(input.sessionId, input.file, 1, { sessionId: input.sessionId, machineId: BOX, epoch: 1, moveId: null, updatedAt: 1 })).rejects.toThrow("participant-hub-intent-required");
   expect(await authority.get(input.sessionId)).toBeNull();
   expect(readLocal(global.db, "participant-origin", input.sessionId)).toBeUndefined();
-}, 5000);
+});
 
 it("without initialized capture new local admission remains non-roaming", async () => {
   const { global, worktree, input, config } = fixture(); global.db.prepare("UPDATE roam_meta SET capture_enabled=0 WHERE id=1").run();
@@ -184,7 +184,7 @@ it("without initialized capture new local admission remains non-roaming", async 
   await expect(adapter.prepare(input.sessionId, input.file)).resolves.toBeUndefined();
   expect(worktree.db.prepare("SELECT count(*) AS n FROM sessions").get()).toEqual({ n: 0 });
   expect(readLocal(global.db, "participant-origin", input.sessionId)).toBeUndefined();
-}, 5000);
+});
 
 it("box-local admission never overrides a foreign home", async () => {
   vi.stubEnv("PI_SUBAGENT_CHILD", "0");
@@ -203,7 +203,7 @@ it("box-local admission never overrides a foreign home", async () => {
   expect(readLocal(global.db, "participant-origin", input.sessionId)).toBeUndefined();
   expect(global.db.prepare("SELECT machine_id FROM session_homes").get()).toEqual({ machine_id: HUB });
   await gate.close();
-}, 5000);
+});
 
 it("names the configured machine when a resumed session is away", async () => {
   vi.stubEnv("PI_SUBAGENT_CHILD", "0");
@@ -255,7 +255,7 @@ it("trigger fires once with hub absent after readiness and a restored session", 
   vi.advanceTimersByTime(60_000); vi.advanceTimersByTime(60_000);
   expect(deliveries).toHaveLength(1); expect(deliveries[0]).toContain("local trigger");
   restored.shutdown(); await gate.close();
-}, 5000);
+});
 
 it.each(["conflict", "foreign-origin", "retired"])("new admission does not override %s", kind => {
   const { global, worktree, input } = fixture();
@@ -266,7 +266,7 @@ it.each(["conflict", "foreign-origin", "retired"])("new admission does not overr
   expect(() => seedNewParticipant(input)).toThrow();
   expect(worktree.db.prepare("SELECT * FROM roam_sessions").all()).toEqual(before);
   expect(worktree.db.prepare("SELECT count(*) AS n FROM roam_changes").get()).toEqual({ n: 0 });
-}, 5000);
+});
 
 
 it.each([false, true])("a stopped box-local owner needs explicit resume after replacement, homed=%s", async homed => {
@@ -283,4 +283,4 @@ it.each([false, true])("a stopped box-local owner needs explicit resume after re
   expect(readLocal(global.db, "participant-origin", input.sessionId)).toEqual(origin);
   expect(readLocal(global.db, "participant-ready", input.sessionId)).toBeUndefined();
   expect(await authority.get(input.sessionId)).toBeNull();
-}, 5000);
+});

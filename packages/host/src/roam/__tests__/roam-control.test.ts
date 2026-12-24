@@ -104,7 +104,7 @@ it("keeps the original control failure in the reply and the pending move journal
     expect(JSON.stringify(reply) + JSON.stringify(f.ports.journal.read("move-1"))).not.toMatch(/private-value|\/private\/fixture|stack|secret/);
     expect(readSessionState(f.db, f.id)?.state).toBe("active");
   } finally { await server.close(); }
-}, 5000);
+});
 
 it("keeps a transported machine cause in the move journal", async () => {
   const f = fixture(), operation = { ...f.operation, id: "transport-failed", kind: "session-freeze" };
@@ -116,7 +116,7 @@ it("keeps a transported machine cause in the move journal", async () => {
     expect(await requestSessionControl(root, operation)).toMatchObject({ code: 1, reason: "session-control-refused", value: { diagnostic } });
     expect(f.ports.journal.read("move-1")).toContainEqual({ action: "session-control-refused", result: { operationId: operation.id, diagnostic } });
   } finally { await server.close(); }
-}, 5000);
+});
 
 it("keeps typed fence blockers in the move journal without changing the refusal", async () => {
   const f = fixture(), operation = { ...f.operation, id: "fence-failed", kind: "session-freeze" };
@@ -129,7 +129,7 @@ it("keeps typed fence blockers in the move journal without changing the refusal"
     expect(f.ports.journal.read("move-1")).toContainEqual({ action: "session-control-refused", result: { operationId: operation.id,
       diagnostic: { name: "IntercomFenceError", code: null, message: "Cannot verify the intercom move fence", blockers } } });
   } finally { await server.close(); }
-}, 5000);
+});
 
 it("dormant freeze holds both locks and uses the physical leaf; retirement needs committed-home proof", async () => {
   const f = fixture(), lockRoot = join(f.root, "ownership");
@@ -215,13 +215,13 @@ it("refuses dormant freeze when the recorded home names another machine", async 
     onHubRestored: f.ports.onHubRestored, retryAbort: async () => {} });
   expect((await dormant({ ...f.operation, id: "wrong-home", kind: "session-freeze" })).code).not.toBe(0);
   expect(readSessionState(f.db, f.id)?.state).toBe("active");
-}, 5000);
+});
 
 it("rejects an overlong socket path rather than using TCP", async () => {
   const f = fixture(), longRoot = join(root, "x".repeat(80));
   await expect(serveSessionControl({ sessionId: f.id, runtimeRoot: longRoot, ports: f.ports })).rejects.toThrow(/socket.*long|long.*socket/i);
   expect(f.drains()).toBe(0);
-}, 5000);
+});
 
 
 it("live control journals only redacted paths and credentials", async () => {
@@ -236,7 +236,7 @@ it("live control journals only redacted paths and credentials", async () => {
     expect(evidence).not.toContain(secret);
     expect(evidence).not.toContain("private-value");
   } finally { await server.close(); }
-}, 5000);
+});
 
 it("failed live inspection is complete evidence rather than a permanent pending operation", async () => {
   const f = fixture(); let fails = true;
@@ -250,7 +250,7 @@ it("failed live inspection is complete evidence rather than a permanent pending 
     expect(await requestSessionControl(root, f.operation)).toMatchObject({ code: 0, reason: "inspected" });
     expect(f.ports.journal.lookupOperation(f.operation.id)?.state).toBe("done");
   } finally { await server.close(); }
-}, 5000);
+});
 
 
 it("live freeze blocker details use the shared sanitizer", async () => {
@@ -265,4 +265,4 @@ it("live freeze blocker details use the shared sanitizer", async () => {
     expect(text).not.toContain("/fixture/agent"); expect(text).not.toContain("private-value"); expect(text).not.toContain("github_pat_privatevalue");
     expect(text).toContain("[path]");
   } finally { await server.close(); }
-}, 5000);
+});

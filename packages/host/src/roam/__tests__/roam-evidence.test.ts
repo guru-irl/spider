@@ -29,7 +29,7 @@ it("reads top-level and every child journal without modifying them", async () =>
   expect((await readHostJobJournals([dir], "owner")).top.map(job => job.id)).toEqual(["top"]);
   expect((await readHostJobJournals([dir], "owner")).children.map(job => job.id)).toEqual(["child"]);
   expect([readFileSync(top.path), readFileSync(child.path)]).toEqual(before);
-}, 5000);
+});
 
 it("treats a missing job root as empty without creating it and still reads other roots", async () => {
   const dir = root(), missing = join(dir, "missing", "jobs"), existing = join(dir, "existing");
@@ -40,7 +40,7 @@ it("treats a missing job root as empty without creating it and still reads other
   expect(result.top.map(job => job.id)).toEqual(["top"]);
   expect(result.children).toEqual([]);
   expect(existsSync(join(dir, "missing"))).toBe(false);
-}, 5000);
+});
 
 it("does not report unavailable job evidence for a fresh agent", async () => {
   const dir = root(), missing = join(dir, "jobs");
@@ -57,7 +57,7 @@ it("does not report unavailable job evidence for a fresh agent", async () => {
     isIdle: () => true, hasPendingMessages: () => false, ui: { getEditorText: () => "" } } as never;
   expect(await inspectBlockers(ctx, [replica.db], ports)).toEqual([]);
   expect(existsSync(missing)).toBe(false);
-}, 5000);
+});
 
 it.each(["symlink root", "file root", "symlink component", "file component"])("rejects an unsafe job root: %s", async kind => {
   const dir = root(), target = join(dir, "target"), unsafe = join(dir, "unsafe");
@@ -65,28 +65,28 @@ it.each(["symlink root", "file root", "symlink component", "file component"])("r
   else writeFileSync(unsafe, "fixture");
   const path = kind.endsWith("component") ? join(unsafe, "jobs") : unsafe;
   await expect(readHostJobJournals([path], "owner")).rejects.toThrow();
-}, 5000);
+});
 
 it("rejects a relative job root rather than treating validation errors as empty", async () => {
   await expect(readHostJobJournals(["relative"], "owner")).rejects.toThrow();
-}, 5000);
+});
 
 it("propagates filesystem errors other than ENOENT", async () => {
   await expect(readHostJobJournals([join(root(), "x".repeat(300))], "owner")).rejects.toMatchObject({ code: "ENAMETOOLONG" });
-}, 5000);
+});
 
 it("reads an existing root without changing or restricting its mode", async () => {
   const dir = root(); chmodSync(dir, 0o755);
   expect(await readHostJobJournals([dir], "owner")).toEqual({ top: [], children: [] });
   expect(statSync(dir).mode & 0o777).toBe(0o755);
-}, 5000);
+});
 
 it("does not hide an unreadable or malformed child journal", async () => {
   const dir = root(), child = createJobStore(dir, "owner" as never, "run-1" as never);
   mkdirSync(child.directory, { recursive: true }); writeFileSync(child.path, "{broken");
   await expect(readHostJobJournals([dir], "owner")).rejects.toThrow();
   expect(readFileSync(child.path, "utf8")).toBe("{broken");
-}, 5000);
+});
 
 it("reads real pending routes without migration and requires exact bridge settlement", async () => {
   const f = createReplica("global", "11111111-1111-4111-8111-111111111111"); replicas.push(f);
@@ -108,7 +108,7 @@ it("reads real pending routes without migration and requires exact bridge settle
   const settled = await readLocalRoutes([f.db], "owner", async query => ({ ...query, kind: "receipt" }));
   expect(settled.find(route => route.id === "bridge-1")).toMatchObject({ settlement: { messageId: "bridge-1", kind: "receipt" } });
   expect(readdirSync(directory).sort().map(name => readFileSync(join(directory, name)))).toEqual(before);
-}, 5000);
+});
 
 it("treats a missing route file as unknown rather than inventing local delivery", async () => {
   const f = createReplica("global", "11111111-1111-4111-8111-111111111111"); replicas.push(f);
@@ -117,4 +117,4 @@ it("treats a missing route file as unknown rather than inventing local delivery"
   const directory = join(f.root, "intercom-routes"); rmSync(join(directory, readdirSync(directory)[0]));
   expect(await readLocalRoutes([f.db], "owner", async () => null)).toMatchObject([{ route: "unknown", fromSessionId: "other", toSessionId: "owner" }]);
   expect(readdirSync(directory)).toEqual([]);
-}, 5000);
+});

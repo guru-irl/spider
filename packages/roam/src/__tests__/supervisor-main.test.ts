@@ -12,11 +12,11 @@ it("shows the supported v0 supervisor option in help", async () => {
   let out = "";
   expect(await main(["--help"], { out: text => { out += text; }, err() {} })).toBe(0);
   expect(out).toContain("--v0");
-}, 5000);
+});
 
 it("does not expose the retired supervisor startup", () => {
   expect(Object.hasOwn(supervisor, "startProductionSupervisor")).toBe(false);
-}, 5000);
+});
 
 it("rejects the old no-flag supervisor without starting it", async () => {
   const base = resolve(".spider/scratch/roam-supervisor-doctor");
@@ -27,7 +27,7 @@ it("rejects the old no-flag supervisor without starting it", async () => {
   expect(await main([], { out: text => { out += text; }, err: text => { err += text; } })).toBe(2);
   expect(err).toContain("Invalid arguments");
   expect(out).toBe("");
-}, 5000);
+});
 
 it("doctor names the missing authoritative source on a box", async () => {
   const base = resolve(".spider/scratch/roam-supervisor-doctor");
@@ -39,4 +39,4 @@ it("doctor names the missing authoritative source on a box", async () => {
     peers: [], discoveryRoots: [], coreUnit: "fixture" }), { mode: 0o600 });
   const report = await runLocalDoctor({ root });
   expect(report.diagnostics).toEqual(expect.arrayContaining([expect.objectContaining({ severity: "block", reason: expect.stringContaining("running-intent-source-unavailable") })]));
-}, 5000);
+});

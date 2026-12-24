@@ -118,7 +118,7 @@ it("a never-homed session starts normally with one warning when move setup fails
   expect(f.warnings[0]).toMatch(/move|moving/i);
   await f.emit("session_start", { reason: "reload" });
   expect(f.warnings).toHaveLength(1);
-}, 5000);
+});
 
 it("a homeless session continues with one warning when participant preparation fails", async () => {
   const f = fixture(snapshot({ home: null, states: [], origin: null, participating: false }));
@@ -130,7 +130,7 @@ it("a homeless session continues with one warning when participant preparation f
   expect(f.warnings).toHaveLength(1);
   await f.emit("session_start", { reason: "reload" });
   expect(f.warnings).toHaveLength(1);
-}, 5000);
+});
 
 it.each(["prepare", "bindings"] as const)("keeps a verified home usable when %s fails, but refuses moves", async stage => {
   const f = fixture();
@@ -142,7 +142,7 @@ it.each(["prepare", "bindings"] as const)("keeps a verified home usable when %s 
   expect(await f.emit("input", { text: "continue" })).toBeUndefined();
   expect(f.warnings).toHaveLength(1);
   await expect(f.gate.freeze("move-a", 3)).rejects.toThrow();
-}, 5000);
+});
 
 it("does not admit an away home when preparation fails", async () => {
   const f = fixture(snapshot({ home: { ...home, machineId: "away.invalid" } }));
@@ -151,7 +151,7 @@ it("does not admit an away home when preparation fails", async () => {
   expect(f.gate.inspect().kind).toBe("blocked");
   expect(f.calls.lock).toBe(0);
   expect(f.messages).toContain(f.gate.inspect().blockers[0].detail);
-}, 5000);
+});
 
 it("a known participant still blocks when its move setup fails", async () => {
   const f = fixture();
@@ -160,7 +160,7 @@ it("a known participant still blocks when its move setup fails", async () => {
   expect(f.gate.inspect().kind).toBe("blocked");
   expect(await f.emit("input", { text: "continue" })).toEqual({ action: "handled" });
   expect(f.warnings).toEqual([]);
-}, 5000);
+});
 
 it.each(["untracked", "read-error", "missing-id"] as const)("an exact handoff cannot fall back to ordinary admission: %s", async mode => {
   vi.stubEnv("SPIDER_HERDR_HANDOFF_FILE", "/fixture/handoff.json");
@@ -170,7 +170,7 @@ it.each(["untracked", "read-error", "missing-id"] as const)("an exact handoff ca
   expect(f.gate.inspect().kind).toBe("blocked");
   expect(await f.emit("input", { text: "continue" })).toEqual({ action: "handled" });
   expect(f.calls.lock).toBe(0);
-}, 5000);
+});
 
 it("an inherited subagent flag cannot bypass exact handoff admission", async () => {
   vi.stubEnv("PI_SUBAGENT_CHILD", "1");
@@ -179,7 +179,7 @@ it("an inherited subagent flag cannot bypass exact handoff admission", async () 
   await f.emit("session_start", { reason: "startup" });
   expect(f.calls.lock).toBe(1);
   expect(f.gate.inspect().kind).toBe("ordinary");
-}, 5000);
+});
 
 it("admission finishes before first session upsert", async () => {
   const f = fixture(snapshot({ home: { ...home, machineId: "destination.invalid" } }));
@@ -190,7 +190,7 @@ it("admission finishes before first session upsert", async () => {
   if (f.gate.inspect().kind === "ordinary") startupCalls.push("session-upsert");
   expect(startupCalls).toEqual(["admission"]);
   expect(f.gate.inspect().kind).toBe("blocked");
-}, 5000);
+});
 
 it("independent sessions in one process keep separate admission gates", async () => {
   const blocked = fixture(snapshot({ home: { ...home, machineId: "destination.invalid" } }));
@@ -208,7 +208,7 @@ it("independent sessions in one process keep separate admission gates", async ()
   expect(allowedSend).toHaveBeenCalledOnce();
   await blocked.gate.close();
   expect(await allowed.emit("input", { text: "continue" })).toBeUndefined();
-}, 5000);
+});
 
 it("redelivers a supervised completion exactly once after a closed gate reopens", async () => {
   const f = fixture(snapshot());
@@ -252,7 +252,7 @@ it("redelivers a supervised completion exactly once after a closed gate reopens"
     adoptReloadedChildren(ctx);
     expect(delivered).toHaveLength(1);
   } finally { teardownAll(); releaseShared(id); worktree.close(); global.close(); }
-}, 5000);
+});
 
 it.each(["resume", "reload"])("%s reports pending while ownership is loading without admitting work", async reason => {
   const ordinary = snapshot({ home: null, states: [], origin: null, participating: false });
@@ -271,7 +271,7 @@ it.each(["resume", "reload"])("%s reports pending while ownership is loading wit
   expect(f.messages).toEqual([]);
   expect(f.gate.inspect().kind).toBe("ordinary");
   expect(f.calls.lock).toBe(0);
-}, 5000);
+});
 
 it.each(["before_agent_start", "turn_start"] as const)("%s waits for startup admission before deciding", async event => {
   const f = fixture();
@@ -333,7 +333,7 @@ it("discovery blocks ordinary work until the owning gate is verified", async () 
   finish(snapshot());
   await starting;
   expect(f.gate.inspect().kind).toBe("ordinary");
-}, 5000);
+});
 
 it("only the admitted lock holder can freeze, and the same freeze is idempotent", async () => {
   const blocked = fixture(snapshot({ home: { ...home, machineId: "destination.invalid" } }));
@@ -345,7 +345,7 @@ it("only the admitted lock holder can freeze, and the same freeze is idempotent"
   await owner.gate.freeze("move-1", 3);
   await expect(owner.gate.freeze("move-1", 3)).resolves.toBeUndefined();
   expect(owner.gate.inspect().kind).toBe("control-only");
-}, 5000);
+});
 
 it("waiting for admission follows a superseding reload", async () => {
   const ordinary = snapshot({ home: null, states: [], origin: null, participating: false });
@@ -374,7 +374,7 @@ it("waiting for admission follows a superseding reload", async () => {
   expect(settledDuringReload).toBe(false);
   expect(result.kind).toBe("blocked");
   expect(result.home?.machineId).toBe("destination.invalid");
-}, 5000);
+});
 
 it("a superseded pending claim releases before its replacement claims", async () => {
   const f = fixture(), order: string[] = [];
@@ -396,7 +396,7 @@ it("a superseded pending claim releases before its replacement claims", async ()
   } finally { finishClaim(); await Promise.all([stale, replacement]); }
   expect(order).toEqual(["claim", "release", "claim"]);
   expect(f.gate.inspect().kind).toBe("ordinary");
-}, 5000);
+});
 
 it("close waits for a pending claim to be released", async () => {
   const f = fixture(), release = vi.fn(async () => {});
@@ -416,7 +416,7 @@ it("close waits for a pending claim to be released", async () => {
   } finally { finishClaim(); await Promise.all([starting, closing]); }
   expect(release).toHaveBeenCalledOnce();
   expect(f.gate.inspect().kind).toBe("blocked");
-}, 5000);
+});
 
 it("a replacement waits for the previous ownership release before claiming", async () => {
   const f = fixture();
@@ -439,7 +439,7 @@ it("a replacement waits for the previous ownership release before claiming", asy
   } finally { finishRelease(); await Promise.all([stale, replacement]); }
   expect(claims).toBe(2);
   expect(f.gate.inspect().kind).toBe("ordinary");
-}, 5000);
+});
 
 it("a failed superseded release is retried before replacement", async () => {
   const f = fixture();
@@ -465,7 +465,7 @@ it("a failed superseded release is retried before replacement", async () => {
   expect(releases).toBe(2);
   expect(claims).toBe(2);
   expect(f.gate.inspect().kind).toBe("ordinary");
-}, 5000);
+});
 
 it("child processes do not install top-level admission hooks or claim locks", async () => {
   vi.stubEnv("PI_SUBAGENT_CHILD", "1");
@@ -475,7 +475,7 @@ it("child processes do not install top-level admission hooks or claim locks", as
   expect(f.calls.lock).toBe(0);
   expect(f.gate.inspect().kind).toBe("ordinary");
   expect(f.handlers.has("cache_warming_decision")).toBe(false);
-}, 5000);
+});
 
 it("nonparticipating sessions keep existing startup without ID lock", async () => {
   const f = fixture(snapshot({ home: null, states: [], origin: null, participating: false }));
@@ -485,7 +485,7 @@ it("nonparticipating sessions keep existing startup without ID lock", async () =
   expect(f.gate.inspect().kind === "ordinary").toBe(true);
   expect(nonparticipantIdLockCalls).toBe(0);
   expect(f.calls.local).toBe(0);
-}, 5000);
+});
 
 it("nonowner input is handled with a home message", async () => {
   const f = fixture(snapshot({ home: { ...home, machineId: "destination.invalid" } }));
@@ -493,27 +493,27 @@ it("nonowner input is handled with a home message", async () => {
   expect(await f.emit("input", { text: "continue", source: "interactive" })).toEqual({ action: "handled" });
   expect(f.messages.join(" ")).toContain("destination.invalid");
   expect(f.gate.inspect().kind === "ordinary").toBe(false);
-}, 5000);
+});
 
 it.each(["before_agent_start", "turn_start"])("nonowner %s aborts the agent", async event => {
   const f = fixture(snapshot({ home: { ...home, machineId: "destination.invalid" } }));
   await f.emit("session_start", { reason: "resume" });
   await f.emit(event);
   expect(f.ctx.abort).toHaveBeenCalledOnce();
-}, 5000);
+});
 
 it.each(["session_before_compact", "session_before_tree", "session_before_fork"])("nonowner %s cancels transcript mutation", async event => {
   const f = fixture(snapshot({ home: { ...home, machineId: "destination.invalid" } }));
   await f.emit("session_start", { reason: "resume" });
   expect(await f.emit(event)).toEqual({ cancel: true });
-}, 5000);
+});
 
 it("nonowner tool and shell calls return native blocks", async () => {
   const f = fixture(snapshot({ home: { ...home, machineId: "destination.invalid" } }));
   await f.emit("session_start", { reason: "resume" });
   expect(await f.emit("tool_call", { toolName: "write", input: {} })).toMatchObject({ block: true });
   expect(await f.emit("user_bash", { command: "echo unsafe" })).toMatchObject({ result: { exitCode: 1, cancelled: false } });
-}, 5000);
+});
 
 it("nonowner shortcuts and direct subprocesses cannot start work", async () => {
   const f = fixture(snapshot({ home: { ...home, machineId: "destination.invalid" } }));
@@ -527,27 +527,27 @@ it("nonowner shortcuts and direct subprocesses cannot start work", async () => {
   expect(effect).not.toHaveBeenCalled();
   await expect(guarded.exec("unused", [])).rejects.toThrow();
   expect(exec).not.toHaveBeenCalled();
-}, 5000);
+});
 
 it("nonowner cache warming stops", async () => {
   const f = fixture(snapshot({ home: { ...home, machineId: "destination.invalid" } }));
   await f.emit("session_start", { reason: "resume" });
   expect(await f.emit("cache_warming_decision", { action: "warm" })).toEqual({ action: "stop" });
-}, 5000);
+});
 
 it("all stores must be active", async () => {
   const f = fixture(snapshot({ states: [active, { ...active, state: "retired" }] }));
   await f.emit("session_start", { reason: "resume" });
   expect(f.gate.inspect().kind).toBe("blocked");
   expect(f.gate.inspect().kind === "ordinary").toBe(false);
-}, 5000);
+});
 
 it("unfinished freeze blocks despite active rows", async () => {
   const f = fixture(snapshot({ unfinishedFreeze: true }));
   await f.emit("session_start", { reason: "resume" });
   expect(f.gate.inspect().kind).toBe("control-only");
   expect(f.gate.inspect().kind === "ordinary").toBe(false);
-}, 5000);
+});
 
 it("restart holds ownership and recovers a journal-only partial freeze", async () => {
   const f = fixture(snapshot({ unfinishedFreeze: true, freezeRecovery: { moveId: "move-1", epoch: 3 } }));
@@ -557,7 +557,7 @@ it("restart holds ownership and recovers a journal-only partial freeze", async (
   f.setSnapshot(snapshot());
   await f.gate.unfreeze("move-1", 3);
   expect(f.gate.inspect().kind).toBe("ordinary");
-}, 5000);
+});
 
 it("reload cannot clear frozen state", async () => {
   const f = fixture(snapshot({ states: [{ ...active, state: "frozen", moveId: "move-1" }] }));
@@ -566,7 +566,7 @@ it("reload cannot clear frozen state", async () => {
   await f.emit("session_start", { reason: "reload" });
   expect(f.gate.inspect().kind).toBe("control-only");
   expect(f.gate.inspect().kind === "ordinary").toBe(false);
-}, 5000);
+});
 
 it("admission read failure on a nonparticipating session admits and logs once", async () => {
   const f = fixture(snapshot({ home: null, states: [], origin: null, participating: false }));
@@ -577,7 +577,7 @@ it("admission read failure on a nonparticipating session admits and logs once", 
   expect(f.calls.lock).toBe(0);
   expect(f.calls.local).toBe(0);
   expect(f.warnings).toEqual(["Cannot verify this session's home. Retry or run /spider roam doctor for details."]);
-}, 5000);
+});
 
 it.each(["read", "identity", "lock"] as const)("known participant %s failure blocks plainly", async failure => {
   const f = fixture();
@@ -589,7 +589,7 @@ it.each(["read", "identity", "lock"] as const)("known participant %s failure blo
   await f.emit("input", { text: "work" });
   expect(f.messages.join(" ")).toContain("Cannot verify this session's home. Retry or run /spider roam doctor for details.");
   expect(f.gate.inspect().kind === "ordinary").toBe(false);
-}, 5000);
+});
 
 it("a previously observed participant cannot silently become ordinary when its rows disappear", async () => {
   const f = fixture();
@@ -599,7 +599,7 @@ it("a previously observed participant cannot silently become ordinary when its r
   await f.emit("session_start", { reason: "reload" });
   expect(f.gate.inspect().kind).toBe("blocked");
   expect(f.gate.inspect().kind === "ordinary").toBe(false);
-}, 5000);
+});
 
 it("an active local home remains usable without the hub", async () => {
   const f = fixture();
@@ -607,7 +607,7 @@ it("an active local home remains usable without the hub", async () => {
   expect(f.gate.inspect().kind).toBe("ordinary");
   expect(f.calls.lock).toBe(1);
   expect(f.gate.inspect().kind === "ordinary").toBe(true);
-}, 5000);
+});
 
 it("an unassigned origin admits only its active local epoch-one copy", async () => {
   const f = fixture(snapshot({ home: null, states: [{ ...active, epoch: 1 }], origin: local }));
@@ -616,7 +616,7 @@ it("an unassigned origin admits only its active local epoch-one copy", async () 
   f.setSnapshot(snapshot({ home: null, states: [{ ...active, epoch: 1 }], origin: "destination.invalid" }));
   await f.emit("session_start", { reason: "reload" });
   expect(f.gate.inspect().kind).toBe("blocked");
-}, 5000);
+});
 
 it("a conflicting initial home and incompatible epoch never admit", async () => {
   const f = fixture(snapshot({ initialConflict: true }));
@@ -629,7 +629,7 @@ it("a conflicting initial home and incompatible epoch never admit", async () => 
   f.setSnapshot(snapshot({ captureSafe: false }));
   await f.emit("session_start", { reason: "reload" });
   expect(f.gate.inspect().kind).toBe("blocked");
-}, 5000);
+});
 
 
 it.each([false, true])('keeps a running session working throughout late readiness (failure %s)', async failure => {
@@ -656,7 +656,7 @@ it.each([false, true])('keeps a running session working throughout late readines
     expect(f.calls.released).toBe(1);
     await expect(f.gate.freeze('not-a-participant', 1)).rejects.toThrow();
   }
-}, 5000);
+});
 
 it('late freeze recovery keeps the running session ordinary and releases provisional ownership', async () => {
   vi.stubEnv('PI_SUBAGENT_CHILD', '0');
@@ -680,7 +680,7 @@ it('late freeze recovery keeps the running session ordinary and releases provisi
   expect(f.warnings[0]).toContain('This session is frozen for a move');
   expect(f.calls.released).toBe(1);
   await expect(f.gate.freeze('recovering-freeze', 3)).rejects.toThrow();
-}, 5000);
+});
 
 it('keeps a running session outside participation after a failed late lookup', async () => {
   vi.stubEnv('PI_SUBAGENT_CHILD', '0');
@@ -691,7 +691,7 @@ it('keeps a running session outside participation after a failed late lookup', a
   expect(f.gate.inspect().blockers[0]?.detail).toContain('late-admission-load-failed');
   expect(await f.emit('tool_call')).toBeUndefined();
   expect(f.calls.lock).toBe(0);
-}, 5000);
+});
 
 it.each(["prepare", "activate"] as const)("warns when %s fails during late admission", async stage => {
   const f = fixture(snapshot({ home: null, states: [], participating: false }));
@@ -719,7 +719,7 @@ it('late-capture refresh never admits an ordinary subagent child', async () => {
   await f.gate.refreshInitialHome();
   expect(f.gate.inspect()).toEqual({ kind: 'ordinary', home: null, blockers: [] });
   expect(f.calls.admission).toBe(0); expect(f.calls.lock).toBe(0);
-}, 5000);
+});
 
 it('capture rediscovery cannot reopen a superseded activation', async () => {
   vi.stubEnv('PI_SUBAGENT_CHILD', '0');
@@ -742,7 +742,7 @@ it('capture rediscovery cannot reopen a superseded activation', async () => {
   expect(f.gate.inspect()).toEqual({ kind: 'ordinary', home: null, blockers: [] });
   expect(f.calls.admission).toBe(lookups);
   expect(f.calls.lock).toBe(0);
-}, 5000);
+});
 
 it('late-capture refresh cannot reopen a deliberately blocked handoff', async () => {
   vi.stubEnv('PI_SUBAGENT_CHILD', '0');
@@ -757,7 +757,7 @@ it('late-capture refresh cannot reopen a deliberately blocked handoff', async ()
   await f.gate.refreshInitialHome();
   expect(f.gate.inspect()).toEqual(before); expect(before.kind).toBe('blocked');
   expect(f.calls.admission).toBe(lookups); expect(f.calls.lock).toBe(0);
-}, 5000);
+});
 
 it("formalizes a running origin's first home through ownership readiness without reacquiring its lock", async () => {
   vi.stubEnv("PI_SUBAGENT_CHILD", "0");
@@ -772,7 +772,7 @@ it("formalizes a running origin's first home through ownership readiness without
   expect(f.calls.lock).toBe(1); expect(f.calls.released).toBe(0);
   await f.gate.freeze("move-after-formalization", 1);
   expect(f.gate.inspect().kind).toBe("control-only");
-}, 5000);
+});
 
 it.each(["different-machine", "higher-epoch", "already-homed", "frozen"] as const)("does not silently refresh ownership for %s", async mode => {
   vi.stubEnv("PI_SUBAGENT_CHILD", "0");
@@ -787,7 +787,7 @@ it.each(["different-machine", "higher-epoch", "already-homed", "frozen"] as cons
   await f.gate.refreshInitialHome();
   expect(f.gate.inspect()).toEqual(before);
   expect(ready).not.toHaveBeenCalled();
-}, 5000);
+});
 
 it("a concurrent freeze wins over first-home readiness", async () => {
   vi.stubEnv("PI_SUBAGENT_CHILD", "0");
@@ -802,7 +802,7 @@ it("a concurrent freeze wins over first-home readiness", async () => {
   await Promise.all([refreshing, freezing]);
   expect(f.gate.inspect().kind).toBe("control-only");
   expect(f.gate.inspect().home).toBeNull();
-}, 5000);
+});
 
 it("rollback readmission opens only the held owner after e+2 membership advancement", async () => {
   const f = fixture(); await f.emit("session_start", { reason: "startup" });
@@ -813,7 +813,7 @@ it("rollback readmission opens only the held owner after e+2 membership advancem
   expect(f.gate.inspect()).toMatchObject({ kind: "ordinary", home: restored });
   expect(f.calls.lock).toBe(1); expect(f.calls.released).toBe(0);
   expect(await f.emit("input", { text: "continued" })).toBeUndefined();
-}, 5000);
+});
 it.each(["epoch", "home", "membership", "revoked", "missing-owner"])("rollback readmission refuses %s without unlocking or admission", async kind => {
   const f = fixture(); await f.emit("session_start", { reason: "startup" });
   await f.gate.freeze("move-a", 3);
@@ -826,7 +826,7 @@ it.each(["epoch", "home", "membership", "revoked", "missing-owner"])("rollback r
   await expect(f.gate.readmit!("move-a", home, restored)).rejects.toThrow("Cannot verify this session's home.");
   expect(f.gate.inspect().kind).not.toBe("ordinary");
   expect(f.calls.lock).toBe(1);
-}, 5000);
+});
 
 it("a refused admission freeze never closes the ordinary session intake", async () => {
   const { freezeAdmissionAndIntake } = await import("../roam/admission");
@@ -835,7 +835,7 @@ it("a refused admission freeze never closes the ordinary session intake", async 
   await expect(freezeAdmissionAndIntake(f.gate, "move-a", 99, async () => { closes++; return "closed"; })).rejects.toThrow();
   expect(closes).toBe(0);
   expect(f.gate.inspect().kind).toBe("ordinary");
-}, 5000);
+});
 
 
 it.each(["load", "ownership", "lock", "readiness"] as const)("names the initial admission %s failure without exposing arbitrary errors", async stage => {
@@ -850,7 +850,7 @@ it.each(["load", "ownership", "lock", "readiness"] as const)("names the initial 
   expect(detail).toContain(`admission-${stage}-failed`); expect(detail).not.toContain(privateDetail);
   if (stage === "readiness") { expect(detail).toContain("participant-stopped"); expect(detail).toContain("roaming-upgrade.md#settle-old-work-only-after-approval"); expect(detail).not.toContain("spider roam start"); }
   expect(await f.emit("input", { text: "continue" })).toEqual({ action: "handled" });
-}, 5000);
+});
 
 it('resumes a completion held during a freeze only after ordinary work is restored', async () => {
   vi.stubEnv('PI_SUBAGENT_CHILD', '0');
@@ -876,4 +876,4 @@ it('resumes a completion held during a freeze only after ordinary work is restor
   await f.gate.unfreeze('move-2', 3);
   await vi.runOnlyPendingTimersAsync();
   expect(sent).toHaveBeenCalledTimes(1);
-}, 5000);
+});

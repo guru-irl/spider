@@ -15,8 +15,8 @@ beforeAll(async () => {
     broker.once("exit", code => { clearTimeout(timer); reject(new Error(`fixture broker exit ${code}`)); });
     broker.stdout!.on("data", chunk => { if (String(chunk).includes("Intercom broker started")) { clearTimeout(timer); resolve(); } });
   });
-}, 5000);
-afterAll(async () => { if (broker) await stopTestBroker(broker); }, 5000);
+});
+afterAll(async () => { if (broker) await stopTestBroker(broker); });
 
 function connect() {
   const socket = net.connect(getBrokerSocketPath()), messages: Array<Record<string, unknown>> = [], errors: NodeJS.ErrnoException[] = [];
@@ -48,7 +48,7 @@ it("records raw helper socket errors instead of ignoring them", async () => {
     expect(client.errors).toEqual([error]);
     await expect(client.close()).rejects.toThrow();
   } finally { client.socket.destroy(); await closed; }
-}, 5000);
+});
 
 it("advertises helper exchange in the existing private broker handshake", async () => {
   const client = connect();
@@ -57,7 +57,7 @@ it("advertises helper exchange in the existing private broker handshake", async 
     const reply = await client.take("health_ok");
     expect(reply).toMatchObject({ requestId: "health-1", features: expect.arrayContaining(["intercom-exchange-v1"]) });
   } finally { await client.close(); }
-}, 5000);
+});
 
 it("advertises federation capability in the private broker health response", async () => {
   const client = connect();
@@ -65,7 +65,7 @@ it("advertises federation capability in the private broker health response", asy
     writeMessage(client.socket, { type: "health", requestId: "federation-health" });
     expect(await client.take("health_ok")).toMatchObject({ requestId: "federation-health", implementation: "spider", features: expect.arrayContaining([FEDERATION_FEATURE]) });
   } finally { await client.close(); }
-}, 5000);
+});
 
 it("refuses an ordinary client's helper request without disconnecting its normal traffic", async () => {
   const client = connect(), service = connect();
@@ -81,7 +81,7 @@ it("refuses an ordinary client's helper request without disconnecting its normal
     writeMessage(client.socket, { type: "list", requestId: "list-after-refusal" });
     expect(await client.take("sessions")).toMatchObject({ requestId: "list-after-refusal" });
   } finally { await client.close(); await service.close(); }
-}, 5000);
+});
 
 it("a bridge-authorized helper sends one request to the registered bridge", async () => {
   const service = connect(), helper = connect(), token = "a".repeat(64);
@@ -100,7 +100,7 @@ it("a bridge-authorized helper sends one request to the registered bridge", asyn
     writeMessage(service.socket, { type: "federation_helper_result", requestId: forwarded!.requestId, output: { fixture: "reply" } });
     expect(await helper.take("helper_result")).toMatchObject({ requestId: "request", output: { fixture: "reply" } });
   } finally { await helper.close(); await service.close(); }
-}, 5000);
+});
 
 
 it("the bridge client accepts helper exchanges only after it authorizes the helper", async () => {
@@ -118,7 +118,7 @@ it("the bridge client accepts helper exchanges only after it authorizes the help
     writeMessage(helper.socket, { type: "helper_exchange", requestId: "request", input: { value: 7 }, deadlineMs: 1000 });
     expect(await helper.take("helper_result")).toMatchObject({ requestId: "request", output: { answer: { value: 7 } } });
   } finally { await helper.close(); await service.close(); }
-}, 5000);
+});
 
 it("a socket alone or a stale token cannot authorize a helper", async () => {
   const service = connect(), helper = connect(), token = "c".repeat(64);
@@ -135,7 +135,7 @@ it("a socket alone or a stale token cannot authorize a helper", async () => {
     writeMessage(helper.socket, { type: "helper_register", requestId: "authorized", token });
     expect(await helper.take("helper_registered")).toMatchObject({ requestId: "authorized" });
   } finally { await helper.close(); await service.close(); }
-}, 5000);
+});
 
 it("deadline cancels the bridge request and ignores its late completion", async () => {
   const service = connect(), helper = connect(), token = "d".repeat(64);
@@ -156,7 +156,7 @@ it("deadline cancels the bridge request and ignores its late completion", async 
     writeMessage(service.socket, { type: "federation_helper_result", requestId: next!.requestId, output: { fresh: true } });
     expect(await helper.take("helper_result")).toMatchObject({ requestId: "second", output: { fresh: true } });
   } finally { await helper.close(); await service.close(); }
-}, 5000);
+});
 
 it("oversized helper requests are refused without forwarding or disconnecting", async () => {
   const service = connect(), helper = connect(), token = "e".repeat(64);
@@ -171,7 +171,7 @@ it("oversized helper requests are refused without forwarding or disconnecting", 
     writeMessage(helper.socket, { type: "health", requestId: "still-connected" });
     expect(await helper.take("health_ok")).toMatchObject({ requestId: "still-connected" });
   } finally { await helper.close(); await service.close(); }
-}, 5000);
+});
 
 
 it("accepts a 512 KiB framed request exactly and refuses the next byte without disconnecting", async () => {
@@ -195,7 +195,7 @@ it("accepts a 512 KiB framed request exactly and refuses the next byte without d
     writeMessage(helper.socket, { type: "health", requestId: "alive" });
     expect(await helper.take("health_ok")).toMatchObject({ requestId: "alive" });
   } finally { await helper.close(); await service.close(); }
-}, 5000);
+});
 
 
 it("returns a generic helper failure instead of leaking an unrecognized exception", async () => {
@@ -212,7 +212,7 @@ it("returns a generic helper failure instead of leaking an unrecognized exceptio
     expect(result).toMatchObject({ requestId: "request", reason: "bridge-exchange-failed" });
     expect(JSON.stringify(result)).not.toContain("synthetic confidential body");
   } finally { await helper.close(); await service.close(); }
-}, 5000);
+});
 
 
 it("the broker sanitizes even a forged bridge error before replying to a helper", async () => {
@@ -230,7 +230,7 @@ it("the broker sanitizes even a forged bridge error before replying to a helper"
     expect(result).toMatchObject({ requestId: "request", reason: "bridge-exchange-failed" });
     expect(JSON.stringify(result)).not.toContain("synthetic confidential body");
   } finally { await helper.close(); await service.close(); }
-}, 5000);
+});
 
 
 it("returns a named unsupported topology transition through the authorized helper without exposing exception text", async () => {
@@ -247,7 +247,7 @@ it("returns a named unsupported topology transition through the authorized helpe
     expect(result).toMatchObject({ requestId: "request", reason: "intercom-transition-unsupported" });
     expect(JSON.stringify(result)).not.toContain("synthetic confidential body");
   } finally { await helper.close(); await service.close(); }
-}, 5000);
+});
 
 
 it("publishes a running origin's initial home epoch without replacing its registration", async () => {
@@ -261,4 +261,4 @@ it("publishes a running origin's initial home epoch without replacing its regist
     writeMessage(session.socket, { type: "presence", homeEpoch: 1 });
     expect(await service.take("federation_local_presence")).toMatchObject({ sessions: [expect.objectContaining({ homeEpoch: 1, activationEpoch: "same-process" })] });
   } finally { await session.close(); await service.close(); }
-}, 5000);
+});

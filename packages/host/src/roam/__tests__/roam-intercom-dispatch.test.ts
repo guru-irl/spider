@@ -34,32 +34,32 @@ it("remote spider message writes no mirror body", async () => {
   expect(result.isError).toBe(false);
   expect(result.details).toMatchObject({ messageId: f.sent[0].requestId, delivery: "queued", delivered: true, acceptance: { accepted: true, durable: true } });
   expect(f.db.prepare("SELECT * FROM message_mirror").all()).toEqual([]);
-}, 5000);
+});
 it("bridge-routed legacy row never replays after move to sender machine", async () => {
   const f = fixture(), store = new MessageStore(f.db), messages: unknown[] = [];
   store.enqueue({ toSession: "target", body: "old body", route: { kind: "bridge", messageId: "old-remote" } });
   await pollPendingMessages(f.db, "target", { sendMessage: (m: unknown) => messages.push(m) });
   expect(messages).toEqual([]); expect(store.pending("target")).toHaveLength(1);
-}, 5000);
+});
 it("local offline portable-id row without home still replays", async () => {
   const f = fixture(), store = new MessageStore(f.db), messages: any[] = [];
   const id = "12345678-1234-4321-8765-123456789abc";
   store.enqueue({ toSession: id, body: "local body" });
   await pollPendingMessages(f.db, id, { sendMessage: (m: unknown) => messages.push(m) });
   expect(messages).toHaveLength(1); expect(messages[0].details.body).toBe("local body"); expect(store.pending(id)).toEqual([]);
-}, 5000);
+});
 it("pre-upgrade rows migrate once to local routes without address guessing", async () => {
   const f = fixture(), messages: unknown[] = [];
   f.db.prepare("INSERT INTO message_mirror(to_session,body,created_at) VALUES ('target','unresolved',1)").run();
   await pollPendingMessages(f.db, "target", { sendMessage: (m: unknown) => messages.push(m) });
   expect(messages).toHaveLength(1);
   expect(new MessageStore(f.db).pending("target")).toEqual([]);
-}, 5000);
+});
 it("ambiguous target has zero send and mailbox effects", async () => {
   const f = fixture("ambiguous"); const result = await sendIntercom(f.pi, f.db, { to: "target", message: "synthetic" });
   expect(result).toMatchObject({ delivered: false, queued: false, delivery: "failed" });
   expect(f.sent).toEqual([]); expect(f.db.prepare("SELECT * FROM message_mirror").all()).toEqual([]);
-}, 5000);
+});
 it("shutdown after early ack retains the source", async () => {
   const f = fixture("bridge");
   f.bus.removeAllListeners("subagent:result-intercom");
@@ -67,14 +67,14 @@ it("shutdown after early ack retains the source", async () => {
   const result = await sendIntercom(f.pi, f.db, { to: "target", message: "synthetic" });
   expect(result).toMatchObject({ delivery: "unknown", outcomeKnown: false, acceptance: { accepted: true, durable: true }, recipientAcknowledged: false });
   expect(result.consumption).toBeUndefined(); expect(typeof result.messageId).toBe("string");
-}, 5000);
+});
 
 it("the tool reports uncertain remote delivery without inventing a mailbox", async () => {
   const f = fixture("bridge"); f.bus.removeAllListeners("subagent:result-intercom");
   f.bus.on("subagent:result-intercom", (p: any) => f.bus.emit("subagent:result-intercom-delivery", { requestId: p.requestId, messageId: p.requestId, delivered: false, delivery: "unknown", outcomeKnown: false, retryable: false, acceptance: { accepted: false, durable: false } }));
   const result = await makeMessageHandler()({ to: "target", message: "synthetic" }, { globalDb: f.db, pi: f.pi, sessionId: "sender" });
   expect(result.content).toContain("delivery is unknown"); expect(result.content).not.toContain("message queued"); expect(result.details.queued).toBe(false);
-}, 5000);
+});
 
 it("portable local targets do not select durable bridge routing by id shape", async () => {
   const f = fixture("local"), id = "12345678-1234-4321-8765-123456789abc";
@@ -83,14 +83,14 @@ it("portable local targets do not select durable bridge routing by id shape", as
   const result = await sendIntercom(f.pi, f.db, { to: id, message: "synthetic" });
   expect(result.mirrorId).toBeTypeOf("number"); expect(result.delivery).toBe("broker-accepted");
   expect(f.db.prepare("SELECT body FROM message_mirror").all()).toEqual([{ body: "synthetic" }]);
-}, 5000);
+});
 it("a send-time roaming home selects the bridge even for a resolved local target", async () => {
   const f = fixture("local");
   f.db.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,updated_at) VALUES (?,?,?,?)").run("target", "00000000-0000-4000-8000-000000000001", 1, 1);
   const result = await sendIntercom(f.pi, f.db, { to: "target", message: "synthetic" });
   expect(result.messageId).toBe(f.sent[0].requestId); expect(result.mirrorId).toBeUndefined();
   expect(f.db.prepare("SELECT * FROM message_mirror").all()).toEqual([]);
-}, 5000);
+});
 it("private route evidence contains no body and cannot be reused for a changed row", async () => {
   const f = fixture(), store = new MessageStore(f.db), messages: unknown[] = [];
   const id = store.enqueue({ toSession: "target", body: "synthetic original", route: { kind: "local", messageId: "stable-id" } });
@@ -100,7 +100,7 @@ it("private route evidence contains no body and cannot be reused for a changed r
   f.db.prepare("UPDATE message_mirror SET body=? WHERE id=?").run("changed synthetic", id);
   await pollPendingMessages(f.db, "target", { sendMessage: (m: unknown) => messages.push(m) });
   expect(messages).toEqual([]); expect(store.pending("target")[0].route).toBeUndefined();
-}, 5000);
+});
 it("a symlink cannot turn bridge provenance into replayable local evidence", async () => {
   const f = fixture(), store = new MessageStore(f.db), messages: unknown[] = [];
   store.enqueue({ toSession: "target", body: "synthetic", route: { kind: "bridge", messageId: "bridge-id" } });
@@ -108,4 +108,4 @@ it("a symlink cannot turn bridge provenance into replayable local evidence", asy
   writeFileSync(forged, JSON.stringify({ kind: "local", messageId: "forged-id" }), { mode: 0o600 }); unlinkSync(file); symlinkSync(forged, file);
   await pollPendingMessages(f.db, "target", { sendMessage: (m: unknown) => messages.push(m) });
   expect(messages).toEqual([]); expect(store.pending("target")).toHaveLength(1);
-}, 5000);
+});

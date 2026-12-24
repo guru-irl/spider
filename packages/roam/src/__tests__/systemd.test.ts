@@ -58,19 +58,19 @@ it("renders a private login supervisor without dependencies on the core unit", (
     expect(lines).toContain('Environment="SPIDER_GLOBAL_ROOT=/home/agent/spider-data"');
     expect(readFileSync(coreFile, "utf8")).toBe(coreUnitBefore);
   } finally { rmSync(root, { recursive: true, force: true }); }
-}, 5000);
+});
 
 it("quotes paths without expanding systemd specifiers or environment references", () => {
   const unit = renderSupervisorUnit({ node: '/home/agent/a %n/$node', supervisor: '/home/agent/quote"slash\\run', coreUnit: "herdr-core.service", globalRoot: '/home/agent/data %h' });
   expect(unit.split("\n")).toContain('ExecStart="/home/agent/a %%n/$$node" "/home/agent/quote\\"slash\\\\run"');
   expect(unit.split("\n")).toContain('Environment="SPIDER_GLOBAL_ROOT=/home/agent/data %%h"');
-}, 5000);
+});
 
 it("records the provisioned absolute pi executable for supervisor launches", () => {
   const input = { node: "/home/agent/node", supervisor: "/home/agent/supervisor", coreUnit: "herdr-core.service", globalRoot: "/home/agent/data", pi: "/home/agent/.local/bin/pi" };
   expect(renderSupervisorUnit(input).split("\n")).toContain('Environment="SPIDER_ROAM_PI=/home/agent/.local/bin/pi"');
   expect(() => renderSupervisorUnit({ ...input, pi: "pi" })).toThrow();
-}, 5000);
+});
 
 it("refuses relative paths and unit or line injection", () => {
   const safe = { node: "/home/agent/node", supervisor: "/home/agent/supervisor", coreUnit: "herdr-core.service", globalRoot: "/home/agent/data" };
@@ -79,4 +79,4 @@ it("refuses relative paths and unit or line injection", () => {
   expect(() => renderSupervisorUnit({ ...safe, globalRoot: "/home/agent/data\rEnvironment=BAD" })).toThrow();
   expect(() => renderSupervisorUnit({ ...safe, coreUnit: "herdr-core.service\nBefore=other.service" })).toThrow();
   expect(() => renderSupervisorUnit({ ...safe, coreUnit: "../other.service" })).toThrow();
-}, 5000);
+});

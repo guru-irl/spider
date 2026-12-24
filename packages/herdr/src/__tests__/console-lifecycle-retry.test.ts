@@ -155,7 +155,7 @@ it('does not close a console if its session resumes during a queued lookup', asy
     f.useOwner(A); await f.start('resume'); release(); await settle();
     expect(f.terminals.get(address)?.state).toBe('live');
   } finally { release(); }
-}, 5000);
+});
 
 it('does not reap a queued former orphan after its session resumes', async () => {
   fakeClock(); const f = makeFixture();
@@ -180,7 +180,7 @@ it('does not kill a queued orphan if its session resumes during lookup', async (
     f.useOwner(A); await f.start('resume'); release(); await settle();
     expect(f.terminals.get(address)?.state).toBe('live');
   } finally { release(); }
-}, 5000);
+});
 
 it('rechecks a queued run when its owning session resumes during liveness lookup', async () => {
   fakeClock(); const f = makeFixture();
@@ -196,7 +196,7 @@ it('rechecks a queued run when its owning session resumes during liveness lookup
     resumed = true; f.useOwner(A); await f.start('resume'); hold = false; release(); await settle();
     expect(f.terminals.get(address)?.state).toBe('live');
   } finally { release(); }
-}, 5000);
+});
 
 it('retries a failed quit close while the lifecycle is still alive', async () => {
   fakeClock(); const f = makeFixture(); await f.start();

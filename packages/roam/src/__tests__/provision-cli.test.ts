@@ -184,7 +184,7 @@ it.each([
   const rows = f.journal.read("provision-1").filter(row => row.action === "human-consent");
   expect(rows).toHaveLength(expected ? 1 : 0);
   if (expected) expect(rows[0].result).toMatchObject({ actor: "fixture-user", at: 123, operationId: "provision-1", releaseHash: "a".repeat(64), files: f.request.files });
-}, 5000);
+});
 it("requires consent for every provider in selected credential files", async () => {
   const f = fixture(), request = { ...f.request, providers: ["github-copilot", "demo"] };
   const base = { tty: false, yes: true, consent: "copilot-auth", actor: "fixture-user", now: () => 123, ask: async () => "" };
@@ -193,7 +193,7 @@ it("requires consent for every provider in selected credential files", async () 
   expect(await confirmProvision(f.journal, request, { ...base, consentedProviders: ["demo"] })).toBe(true);
   expect(f.journal.read(request.operationId).find(row => row.action === "human-consent")?.result.providers).toEqual(["demo", "github-copilot"]);
   await expect(confirmProvision(f.journal, { ...request, providers: ["github-copilot", "other"] }, base)).rejects.toThrow("different arguments");
-}, 5000);
+});
 
 it("does not reuse human consent for a different box settings snapshot", async () => {
   const f = fixture(), request = { ...f.request, settingsFingerprint: "a".repeat(64), settingsKeys: ["theme"] };
@@ -204,7 +204,7 @@ it("does not reuse human consent for a different box settings snapshot", async (
   expect(f.journal.read(request.operationId).filter(row => row.action === "human-consent")).toHaveLength(1);
   expect(f.journal.read(request.operationId).find(row => row.action === "human-consent")?.result)
     .toMatchObject({ settingsFingerprint: "a".repeat(64), settingsKeys: ["theme"] });
-}, 5000);
+});
 
 it("names the target and all credential providers in interactive consent", async () => {
   const f = fixture(), request = { ...f.request, providers: ["github-copilot", "demo"] }; let prompt = "";
@@ -212,7 +212,7 @@ it("names the target and all credential providers in interactive consent", async
     async ask(text) { prompt = text; return "y"; } })).toBe(true);
   expect(prompt).toContain("box-1.invalid"); expect(prompt).toContain("copilot-auth"); expect(prompt).toContain("demo");
   expect(prompt).toMatch(/roaming participation/i); expect(prompt).toMatch(/hub is enabled/i);
-}, 5000);
+});
 
 it("stages a regular release override privately with a stable retry path", async () => {
   const f = fixture();
@@ -224,7 +224,7 @@ it("stages a regular release override privately with a stable retry path", async
   expect(await stageProvisionRelease({ root: f.root, operationId: "stable-op", release: f.release, maximum: 1024 })).toEqual(first);
   writeFileSync(f.release, "different");
   await expect(stageProvisionRelease({ root: f.root, operationId: "stable-op", release: f.release, maximum: 1024 })).rejects.toThrow("release-arguments-changed");
-}, 5000);
+});
 
 it("packages the running installed release offline without lifecycle scripts and reuses its snapshot", async () => {
   const f = fixture(), installed = join(f.root, "installed"); mkdirSync(installed, { mode: 0o700 });
@@ -242,7 +242,7 @@ it("packages the running installed release offline without lifecycle scripts and
   expect(staged.sha256).toBe(createHash("sha256").update(readFileSync(staged.file)).digest("hex"));
   expect(await stageProvisionRelease(input)).toEqual(staged);
   expect(statSync(staged.file).ino).toBe(inode);
-}, 5000);
+});
 
 it.each(["auth", "build"])("missing %s refuses before transport", async missing => {
   const f = fixture(), agent = join(f.root, "agent"), installed = join(f.root, "installed");
@@ -259,7 +259,7 @@ it.each(["auth", "build"])("missing %s refuses before transport", async missing 
     { out() {}, err(text) { errors += text; } }, { bundleUrl: new URL(`file://${installed}/dist/roam/cli.mjs`) })).toBe(1);
   expect(errors).toContain(missing === "auth" ? "copilot-auth-unavailable" : "installed-build-unavailable");
   expect(remote).not.toHaveBeenCalled();
-}, 5000);
+});
 
 it.each([
   ["missing feature", "provision-failed (Node's stripTypeScriptTypes feature is unavailable; provisioning needs a Node version that provides it.)"],
@@ -396,7 +396,7 @@ it("previews and records the fixed selection and exact selected Copilot auth byt
     "--yes", "--consent", "copilot-auth", "--operation-id", "preview-json", "--json"], { out(text) { output += text; }, err(text) { errors += text; } })).toBe(0);
   expect(JSON.parse(output)).toMatchObject({ code: 0, reason: "installed", operationId: "preview-json-install", home: null, epoch: null, value: { hostingReady: true } });
   expect(output).not.toContain("selected-fixture"); expect(errors).not.toContain("selected-fixture");
-}, 5000);
+});
 
 it("omits settings from the preview and transfer when requested", async () => {
   const f = fixture(), agent = join(f.root, "agent"); mkdirSync(agent, { mode: 0o700 });
@@ -422,7 +422,7 @@ it("omits settings from the preview and transfer when requested", async () => {
   expect(f.journal.read("no-settings").find(row => row.action === "human-consent")?.result.files)
     .toEqual([{ path: "auth.json", size: expect.any(Number), mode: 0o600 }, { path: "AGENTS.md", size: 12, mode: 0o600 }]);
   expect(errors).toBe("");
-}, 5000);
+});
 
 it("retains private-mode repair evidence in initial and completed CLI JSON", async () => {
   const f = fixture(), agent = join(f.root, "agent"); mkdirSync(agent, { mode: 0o700 });
@@ -450,7 +450,7 @@ it("retains private-mode repair evidence in initial and completed CLI JSON", asy
   output = ""; expect(await main(args, io)).toBe(0);
   expect(JSON.parse(output)).toMatchObject({ code: 0, value: { hostingReady: true, privateModeRepairs } });
   expect(install).toHaveBeenCalledTimes(1);
-}, 5000);
+});
 
 it("prunes the completed source snapshot and safely replays without repacking", async () => {
   const f = fixture(), agent = join(f.root, "agent"); mkdirSync(agent, { mode: 0o700 });
@@ -501,7 +501,7 @@ it("prunes the completed source snapshot and safely replays without repacking", 
   expect(await main(args, io)).toBe(1);
   expect(readFileSync(join(unrelated, "prune-done", "keep"), "utf8")).toBe("unrelated");
   expect(install).toHaveBeenCalledTimes(1);
-}, 5000);
+});
 
 it.each(["success", "failed"] as const)("replays a saved %s enrollment without probing a disabled hub", async releaseReply => {
   const f = enrollmentFixture(); f.remote.releaseReply = releaseReply;
@@ -638,7 +638,7 @@ it("retains the source snapshot while provisioning is pending", async () => {
   expect(JSON.parse(output)).toMatchObject({ code: 3, reason: "release-pending", operationId: "keep-pending-install",
     repairCommand: "spider roam upgrade box-1.invalid --operation-id keep-pending" });
   expect(error).toContain("still finishing on box-1.invalid");
-}, 5000);
+});
 
 it("names the missing adjacent npm path and how to retry", async () => {
   const f = fixture(), agent = join(f.root, "agent"); mkdirSync(agent, { mode: 0o700 });
@@ -657,7 +657,7 @@ it("names the missing adjacent npm path and how to retry", async () => {
   expect(errors).toContain("/home/example/bin/npm");
   expect(errors).toMatch(/install.*npm/i);
   expect(errors).toMatch(/new operation/i);
-}, 5000);
+});
 
 it("names the private npm diagnostic receipt after an installation failure", async () => {
   const f = fixture(), agent = join(f.root, "agent"); mkdirSync(agent, { mode: 0o700 });
@@ -676,7 +676,7 @@ it("names the private npm diagnostic receipt after an installation failure", asy
   expect(errors).toContain("/home/example/.pi/agent/spider/roam/provision/npm-failed-install/release-receipt.json");
   expect(errors).toMatch(/structured/i);
   expect(errors).toMatch(/new operation/i);
-}, 5000);
+});
 
 it("reports shared-parent preview permissions before mutation through the CLI", async () => {
   const previous = process.umask(0o002);
@@ -803,7 +803,7 @@ it("selects only explicitly named skills and includes their supporting files", a
   expect(output).toContain("/home/fixture/.pi/agent/skills/selected/references/guide.md");
   expect(output).not.toContain("skills/other"); expect(output).not.toContain("private skill body"); expect(output).not.toContain("private supporting body");
   expect(errors).toBe("");
-}, 5000);
+});
 
 it("requires a separate noninteractive provider consent for credential-bearing models", async () => {
   const f = fixture(), agent = join(f.root, "agent"); mkdirSync(agent, { mode: 0o700 });
@@ -830,7 +830,7 @@ it("requires a separate noninteractive provider consent for credential-bearing m
   expect(requested).toEqual(["demo", "github-copilot"]);
   expect(f.journal.read("provider-consent").find(row => row.action === "human-consent")?.result.providers).toEqual(["demo", "github-copilot"]);
   expect(output).not.toContain("fixture-secret"); expect(errors).toBe("");
-}, 5000);
+});
 
 it("names the auth file when its selected provider contains a credential command", async () => {
   const f = fixture(), agent = join(f.root, "agent"); mkdirSync(agent, { mode: 0o700 });
@@ -844,7 +844,7 @@ it("names the auth file when its selected provider contains a credential command
   expect(await main(["roam", "provision", f.request.target, "--yes", "--consent", "copilot-auth"], { out() {}, err(text) { errors += text; } })).toBe(1);
   expect(errors).toContain("unsupported-credential-command"); expect(errors).toContain("auth.json");
   expect(errors).not.toContain("private-command"); expect(remote).not.toHaveBeenCalled();
-}, 5000);
+});
 
 it.each(["path", "command"])("reports affected files for a %s refusal before transport", async kind => {
   const f = fixture(), agent = join(f.root, "agent"); mkdirSync(agent, { mode: 0o700 });
@@ -863,7 +863,7 @@ it.each(["path", "command"])("reports affected files for a %s refusal before tra
   expect(errors).toContain("models.json");
   if (kind === "path") expect(errors).toContain("AGENTS.md");
   expect(errors).not.toContain(foreign); expect(errors).not.toContain("private-command"); expect(remote).not.toHaveBeenCalled();
-}, 5000);
+});
 
 it("rejects extra selected-file arguments before contacting a box", async () => {
   const f = fixture(), agent = join(f.root, "agent"); mkdirSync(agent, { mode: 0o700 });
@@ -878,7 +878,7 @@ it("rejects extra selected-file arguments before contacting a box", async () => 
   expect(await main(["roam", "provision", f.request.target, "--release", f.release, "--select", "models.json", "--yes", "--consent", "copilot-auth"], { out() {}, err(text) { errors += text; } })).toBe(2);
   expect(errors).toContain("Invalid box operation arguments"); expect(errors).not.toContain("fixture-secret");
   expect(remote).not.toHaveBeenCalled();
-}, 5000);
+});
 
 it("pins the release hash across retry and refuses a symlink override", async () => {
   const f = fixture();
@@ -888,7 +888,7 @@ it("pins the release hash across retry and refuses a symlink override", async ()
   await expect(confirmProvision(f.journal, { ...f.request, releaseHash: second.sha256 }, { tty: false, yes: true, consent: "copilot-auth", actor: "fixture-user", now: () => 2, ask: async () => "" })).rejects.toThrow("different arguments");
   const link = join(f.root, "linked.tgz"); symlinkSync(f.release, link);
   await expect(pinProvisionRelease(link, 1024)).rejects.toThrow("release");
-}, 5000);
+});
 
 it.each([false, true])("closes the outer and child after successful provision (ordinary=%s)", async ordinary => {
   const f = enrollmentFixture(ordinary);

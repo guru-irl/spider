@@ -68,7 +68,7 @@ it.each([true, false])("delivers a reverse ask and reply promptly with a held po
   expect(f.clock.now() - begun).toBeLessThan(25);
   expect(f.store.edgeState(A, "edge-1").status).toBe("live");
   expect(f.calls()).toBe(0);
-}, 5000);
+});
 it("keeps a quiet responder queue with one diagnostic when polls stop, and fails its ask link-down at the deadline", async () => {
   const f = await fixture(); await f.exchange(1);
   expect(await f.ask("lost-poll-ask", 40_000)).toMatchObject({ delivery: "queued" });
@@ -90,4 +90,4 @@ it("keeps a quiet responder queue with one diagnostic when polls stop, and fails
   await f.exchange(2);
   expect(f.store.edgeState(A, "edge-1").status).toBe("live");
   expect(f.bridge.diagnostics()).toEqual([]);
-}, 5000);
+});

@@ -41,7 +41,7 @@ node dist/roam/cli.mjs roam deploy --release /absolute/path/to/the.tgz
 
 This switches the release and migrates legacy databases. Stores already at schema 15 are checked and reported without re-conversion. Starting this command is the approval. Future runs can use `spider roam deploy --release /absolute/path/to/the.tgz`.
 
-The runner stops the detached usage dashboard and backs up `usage.db` with its WAL and shared-memory files before upgrading it. If the upgrade fails, the runner prints the reason and a command for a later upgrade, and continues when it is safe to do so. A trial skips the usage upgrade and does not replace the live usage files.
+The runner stops the detached usage dashboard. If `usage.db` needs an upgrade, it checks for open files and available space, then backs up the database with its WAL and shared-memory files in the run directory before upgrading. A usage problem warns without stopping the deploy. A trial skips the usage upgrade. The backup stays in the run directory; you can delete it once usage works. If rollback cannot restore usage, the warning names the backup; stop Spider and repair usage before using the old release to collect it.
 
 The runner stops before commit if it finds an unknown or incomplete store, a mismatched catalog binding, or a mixture of active legacy and migrated stores. It names the store in the error. A later schema release needs an explicit conversion path in the deploy runner before it can use this command.
 

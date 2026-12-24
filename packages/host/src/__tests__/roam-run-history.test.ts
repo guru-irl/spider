@@ -80,7 +80,7 @@ it("unavailable historical locators display their origin instead of a matching l
       expect(JSON.stringify(frames)).not.toContain("unrelated local text");
     } finally { reader.dispose(); }
   } finally { target.close(); }
-}, 5000);
+});
 
 it("run history uses a read-only replica without registering a checkout", async () => {
   const global = createReplica("global", machine);
@@ -116,4 +116,4 @@ it("run history uses a read-only replica without registering a checkout", async 
     } finally { data.dispose(); }
     expect(global.db.prepare("SELECT * FROM projects").all()).toEqual(projects);
   } finally { remote.close(); }
-}, 5000);
+});

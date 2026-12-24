@@ -77,7 +77,7 @@ it("runs one poll and one push independently, with separately persisted generati
   expect(execs(f.calls)[1].input.exchange.frames.map((frame: any) => frame.identity.id)).toEqual(["queued"]);
   await f.bridge.stop(); await flush();
   expect(f.clock.tasks.size).toBe(0);
-}, 5000);
+});
 
 it("retries once after one second, preserves one outage, fails in-flight asks, and recovers", async () => {
   const f = await fixture({ mode: "failure" });
@@ -104,7 +104,7 @@ it("retries once after one second, preserves one outage, fails in-flight asks, a
   expect(f.store.edgeState(B, "edge-1").status).toBe("live");
   expect(f.bridge.diagnostics()).toEqual([]);
   expect(f.rosters.at(-1)?.[0]).toMatchObject({ stale: false, reachability: "live" });
-}, 5000);
+});
 
 
 it("probes an unknown route, retries once, and deducts the original ask budget", async () => {
@@ -117,7 +117,7 @@ it("probes an unknown route, retries once, and deducts the original ask budget",
   expect(await pending).toMatchObject({ delivery: "queued", acceptance: { durable: true } });
   expect(execs(f.calls).filter(call => call.input.exchange.frames.some((frame: any) => frame.identity.id === "unknown-ask"))[0]
     .input.exchange.frames[0].message.remainingMs).toBe(4000);
-}, 5000);
+});
 
 it("does not start a second ask probe after the original deadline expires", async () => {
   const f = await fixture({ mode: "failure", initiator: false }); await f.bridge.start();
@@ -127,7 +127,7 @@ it("does not start a second ask probe after the original deadline expires", asyn
   expect(f.store.retained("outbound", "short-ask")).toBeNull();
   const count = execs(f.calls).length;
   expect(count).toBeLessThanOrEqual(1);
-}, 5000);
+});
 
 
 it("expires an ask when the full 20-second push bracket plus allowance exceeds its remaining duration", async () => {
@@ -137,7 +137,7 @@ it("expires an ask when the full 20-second push bracket plus allowance exceeds i
   const push = execs(f.calls).find(call => call.input.exchange.generation.channel === "push");
   expect(push.input.exchange.frames[0]).toMatchObject({ kind: "tombstone", reason: "expired", identity: { id: "short-push" } });
   expect(f.store.retained("outbound", "short-push")).toMatchObject({ state: "expired", payloadRetained: false });
-}, 5000);
+});
 
 
 it("does not charge or send one queued ask in both concurrent channels", async () => {
@@ -147,7 +147,7 @@ it("does not charge or send one queued ask in both concurrent channels", async (
   const copies = execs(f.calls).flatMap(call => call.input.exchange.frames.filter((frame: any) => frame.identity.id === "one-handoff"));
   expect(copies).toHaveLength(1);
   expect(copies[0].message.remainingMs).toBe(275_000);
-}, 5000);
+});
 
 
 it("does not charge a responder poll handoff again in a concurrent push reply", async () => {
@@ -164,7 +164,7 @@ it("does not charge a responder poll handoff again in a concurrent push reply", 
   const audit = openDbReadOnly(join(f.root, "queue", "queue.db"))!;
   try { expect(audit.prepare("SELECT remaining_ms FROM intercom_copies WHERE direction='outbound' AND id='poll-handoff'").get())
     .toEqual({ remaining_ms: reply.exchange.frames[0].message.remainingMs }); } finally { audit.close(); }
-}, 5000);
+});
 
 
 it("coalesces concurrent failures into the 1, 2, 4, 8, 15, 30 second retry sequence", async () => {
@@ -177,7 +177,7 @@ it("coalesces concurrent failures into the 1, 2, 4, 8, 15, 30 second retry seque
   }
   expect(f.bridge.diagnostics()).toHaveLength(1);
   expect(f.store.retained("outbound", "queued")).toMatchObject({ payloadRetained: true });
-}, 5000);
+});
 
 
 it("retains peer names, queued mail, and one diagnostic over ten minutes and service restart", async () => {
@@ -200,7 +200,7 @@ it("retains peer names, queued mail, and one diagnostic over ten minutes and ser
   bridges.push(restarted); await restarted.start();
   expect(restarted.diagnostics()).toEqual([{ ...first, status: "down" }]);
   expect(f.store.retained("outbound", "long-outage")).toMatchObject({ payloadRetained: true });
-}, 5000);
+});
 
 
 it("keeps responder same-pair order while unrelated work uses the next poll", async () => {
@@ -220,7 +220,7 @@ it("keeps responder same-pair order while unrelated work uses the next poll", as
   expect(reply.exchange.frames[0].identity.sequence).toBe(1);
   expect(next.exchange.frames.find((frame: any) => frame.identity.id === "pair-2").identity.sequence).toBe(2);
   expect(execs(f.calls)).toEqual([]);
-}, 5000);
+});
 
 it("expires stale payload during background probes without evicting its metadata", async () => {
   const f = await fixture({ mode: "failure" });
@@ -229,7 +229,7 @@ it("expires stale payload during background probes without evicting its metadata
   await f.clock.advance(24 * 60 * 60 * 1000 + 1);
   expect(f.store.retained("outbound", "expires-down")).toMatchObject({ state: "expired", payloadRetained: false });
   expect(f.bridge.diagnostics()).toHaveLength(1);
-}, 5000);
+});
 
 
 it("uses a 35-second successful-exchange lease, then probes rather than trusting stale presence", async () => {
@@ -244,7 +244,7 @@ it("uses a 35-second successful-exchange lease, then probes rather than trusting
   const ask = stale.bridge.dispatch({ from, to: remote, message: { id: "stale-lease", timestamp: 1, expectsReply: true, remainingMs: 300_000, content: { text: "synthetic" } } });
   await flush(); expect(execs(stale.calls)[0].call.remoteTimeoutMs).toBe(5000);
   await stale.clock.advance(1000); expect(await ask).toMatchObject({ delivery: "failed", reason: "link-down" });
-}, 5000);
+});
 
 it("reuses connected-poll evidence only until that poll's bounded local deadline", async () => {
   const live = await fixture({ mode: "blocked" }); await live.bridge.start(); await flush();
@@ -255,7 +255,7 @@ it("reuses connected-poll evidence only until that poll's bounded local deadline
   const ask = expired.bridge.dispatch({ from, to: remote, message: { id: "poll-expired", timestamp: 1, expectsReply: true, remainingMs: 300_000, content: { text: "synthetic" } } });
   await flush(); expect(execs(expired.calls).map(call => call.call.remoteTimeoutMs)).toEqual([30_000, 5000]);
   await expired.bridge.stop(); expect(await ask).toMatchObject({ delivery: "failed" });
-}, 5000);
+});
 
 
 it("marks cached roster entries stale when the last-success lease expires", async () => {
@@ -265,7 +265,7 @@ it("marks cached roster entries stale when the last-success lease expires", asyn
   await f.clock.advance(35_000);
   expect(f.rosters.at(-1)?.[0]).toMatchObject({ stale: true, reachability: "down" });
   expect(f.bridge.diagnostics()).toHaveLength(1);
-}, 5000);
+});
 
 
 it.each(["machine-mismatch"])("proved %s fails active waits immediately without the one-second retry", async reason => {
@@ -286,7 +286,7 @@ it.each(["machine-mismatch"])("proved %s fails active waits immediately without 
   expect(f.clock.tasks.size).toBe(1); expect(execs(f.calls)).toHaveLength(attempts);
   expect([...f.clock.tasks.values()][0].at - f.clock.now()).toBeGreaterThan(60_000);
   expect(restarted.diagnostics()).toMatchObject([{ reason, status: "down" }]);
-}, 5000);
+});
 
 
 it("retries missing peer enrollment before failing active waits and continues bounded recovery", async () => {
@@ -302,7 +302,7 @@ it("retries missing peer enrollment before failing active waits and continues bo
   expect(execs(f.calls)).toHaveLength(3);
   await f.clock.advance(2000); expect(execs(f.calls)).toHaveLength(4);
   expect(f.failedAsks).toHaveLength(1); expect(f.downs).toHaveLength(1);
-}, 5000);
+});
 
 it("isolates a failed Mac edge while another box edge stays live", async () => {
   const api = await vi.importActual("../intercom-bridge") as { createIntercomBridge: (ports: any) => any };
@@ -326,7 +326,7 @@ it("isolates a failed Mac edge while another box edge stays live", async () => {
   const result = await bridge.dispatch({ from, to: remoteC, message: { id: "unaffected", timestamp: 1, expectsReply: true, remainingMs: 300_000, content: { text: "synthetic" } } });
   expect(result).toMatchObject({ delivery: "queued", acceptance: { durable: true } });
   expect(store.retained("outbound", "unaffected")).toMatchObject({ peer: c, payloadRetained: true });
-}, 5000);
+});
 
 
 it("reports source expiration during an extended outage without claiming remote non-delivery", async () => {
@@ -339,7 +339,7 @@ it("reports source expiration during an extended outage without claiming remote 
   expect(f.expirations).toEqual([{ peer: B, id: "expires-offline", from, to, outcomeKnown: false }]);
   expect(JSON.stringify(f.expirations)).not.toContain("synthetic private body");
   expect(f.store.retained("outbound", "expires-offline")).toMatchObject({ state: "expired", payloadRetained: false });
-}, 5000);
+});
 
 
 it("wakes a held poll before its fake-clock deadline", async () => {
@@ -353,7 +353,7 @@ it("wakes a held poll before its fake-clock deadline", async () => {
     f.bridge.wake(B); await flush(); expect(settled).toBe(true);
     expect((await pending).exchange.frames.map((frame: any) => frame.identity.id)).toEqual(["fake-wake"]);
   } finally { await f.bridge.stop(); await pending.catch(() => {}); }
-}, 5000);
+});
 
 
 it("uses two ten-second admission attempts with one retry and a 21-second cap", async () => {
@@ -377,7 +377,7 @@ it("uses two ten-second admission attempts with one retry and a 21-second cap", 
     await f.clock.advance(1); expect(await pending).toMatchObject({ delivery: "failed", reason: "link-down" });
     expect(f.store.retained("outbound", "long-probe")).toBeNull();
   } finally { await f.bridge.stop(); await pending.catch(() => {}); }
-}, 5000);
+});
 
 
 it("shortens the retry to the original ask deadline instead of extending it", async () => {
@@ -398,7 +398,7 @@ it("shortens the retry to the original ask deadline instead of extending it", as
     await f.clock.advance(1); expect(await pending).toMatchObject({ delivery: "failed" });
     expect(f.store.retained("outbound", "bounded-probe")).toBeNull();
   } finally { await f.bridge.stop(); await pending.catch(() => {}); }
-}, 5000);
+});
 
 
 it("a proved identity failure fences a concurrent late success", async () => {
@@ -425,7 +425,7 @@ it("a proved identity failure fences a concurrent late success", async () => {
     await expect(f.bridge.exchange(withHopRequest({ version: 1, exchange: incoming, holdMs: 0, deadlineMs: 5000 }))).rejects.toMatchObject({ code: "machine-mismatch" });
     expect(f.store.edgeState(B, "edge-1").status).toBe("down");
   } finally { finishPush?.(); await f.bridge.stop(); }
-}, 5000);
+});
 
 
 it("a later proved mismatch replaces a transient reason and cancels its pending retry", async () => {
@@ -445,7 +445,7 @@ it("a later proved mismatch replaces a transient reason and cancels its pending 
     expect(f.clock.tasks.size).toBe(1);
     expect([...f.clock.tasks.values()][0].at - f.clock.now()).toBeGreaterThan(60_000);
   } finally { rejectPoll?.(new Error("closed")); rejectPush?.(new Error("closed")); await f.bridge.stop(); }
-}, 5000);
+});
 
 
 it("expires queued mail and reports it even when a fatal edge never retries", async () => {
@@ -464,7 +464,7 @@ it("expires queued mail and reports it even when a fatal edge never retries", as
   expect(execs(f.calls)).toHaveLength(attempts);
   expect(f.expirations).toEqual([{ peer: B, id: "fatal-expiry", from, to, outcomeKnown: false }]);
   expect(f.store.retained("outbound", "fatal-expiry")).toMatchObject({ state: "expired", payloadRetained: false });
-}, 5000);
+});
 
 
 it("cleans expiry work after a failed start and can start again", async () => {
@@ -480,7 +480,7 @@ it("cleans expiry work after a failed start and can start again", async () => {
   fail = false; await bridge.start(); await flush();
   expect(f.store.retained("outbound", "startup-mail")).toMatchObject({ payloadRetained: true });
   await bridge.stop(); expect(f.clock.tasks.size).toBe(0);
-}, 5000);
+});
 
 
 it("retries a failed local expiry notification without retrying a fatal edge", async () => {
@@ -497,4 +497,4 @@ it("retries a failed local expiry notification without retrying a fatal edge", a
   await f.clock.advance(24 * 60 * 60 * 1000); expect(calls).toBe(1); expect(notices).toEqual([]);
   await f.clock.advance(30_000); expect(calls).toBe(2); expect(notices).toEqual([expect.objectContaining({ id: "notice-retry", outcomeKnown: false })]);
   expect(execs(f.calls)).toHaveLength(attempts);
-}, 5000);
+});

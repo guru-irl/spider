@@ -7,4 +7,4 @@ it('R14 is selected only in headless acceptance and runs serially', () => {
   expect(profileIds.ci).not.toContain('R14');
   expect(storyWorkers({ tier: 'headless', ids: ['R14'] })).toBe(1);
   expect(buildMatrix('ci', [], []).find((row: { id: string }) => row.id === 'R14').result).toBe('not exercised');
-}, 5000);
+});

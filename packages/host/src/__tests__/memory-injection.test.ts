@@ -553,7 +553,7 @@ describe("production memory injection", () => {
     expect(lines).not.toContain("unreadable");
     const repoAfter = openDbReadOnlyAt(f.repoPath)!;
     try { expect(repoAfter.pragma("user_version")).toBe(oldVersion); } finally { repoAfter.close(); }
-  }, 5000);
+  });
 
   it("doctor reports an older repo schema with migration guidance and leaves it unchanged", async () => {
     const f = fixture("old-schema");

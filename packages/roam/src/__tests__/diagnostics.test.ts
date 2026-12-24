@@ -218,7 +218,7 @@ it("enable refuses an older live top-level build", async () => {
   p.records.set(HUB, [presence()]);
   await enable();
   expect(enableServiceCalls).toBe(1);
-}, 5000);
+});
 
 it("reports the actual loaded build for compatible live pi and usage consumers", async () => {
   const p = ports(); p.records.set(HUB, [presence()]);
@@ -230,7 +230,7 @@ it("reports the actual loaded build for compatible live pi and usage consumers",
     expect.objectContaining({ kind: "usage", pid: 201, build: `${target.sha}@${target.builtAt}`, roamSchema: null })]);
   expect(rows.some(row => row.severity === "block")).toBe(false);
   await expect((await guard())(config(), p)).resolves.toBeUndefined();
-}, 5000);
+});
 
 it("does not expose malformed consumer build metadata", async () => {
   const p = ports(); p.records.set(HUB, [presence({ build: { ...target, sha: "fixtureSensitiveValue" } })]);
@@ -244,14 +244,14 @@ it("does not expose malformed consumer build metadata", async () => {
   q.targetBuild = invalid;
   q.records.set(HUB, [presence({ build: invalid })]);
   await expect((await guard())(config(), q)).rejects.toThrow(/verify|build/i);
-}, 5000);
+});
 
 it("refuses matching malformed target and consumer identities", async () => {
   const invalid = { ...target, sha: "fixtureSensitiveValue" }, p = ports();
   p.targetBuild = invalid;
   p.records.set(HUB, [presence({ build: invalid })]);
   await expect((await guard())(config(), p)).rejects.toThrow(/verify|build/i);
-}, 5000);
+});
 
 it("legacy missing build capability refuses until reload", async () => {
   const p = ports();
@@ -259,13 +259,13 @@ it("legacy missing build capability refuses until reload", async () => {
   await expect((await guard())(config(), p)).rejects.toThrow(/reload|build/i);
   p.records.set(HUB, [presence()]);
   await expect((await guard())(config(), p)).resolves.toBeUndefined();
-}, 5000);
+});
 
 it("non-HC top-level sessions are included", async () => {
   const p = ports();
   p.records.set(BOX, [presence({ hcAddress: null, capabilities: { roamSchema: 13 } })]);
   await expect((await guard())(config(), p)).rejects.toThrow(/box-1\.invalid|schema/i);
-}, 5000);
+});
 
 it("dead presence does not block", async () => {
   const p = ports();
@@ -273,14 +273,14 @@ it("dead presence does not block", async () => {
   p.probes.set(101, { kind: "absent" });
   p.probes.set(102, { kind: "live", startIdentity: "recycled-start" });
   await expect((await guard())(config(), p)).resolves.toBeUndefined();
-}, 5000);
+});
 
 it("uncertain owner cannot authorize enable", async () => {
   const p = ports();
   p.records.set(HUB, [presence()]);
   p.probes.set(101, { kind: "unknown" });
   await expect((await guard())(config(), p)).rejects.toThrow(/uncertain|verify/i);
-}, 5000);
+});
 
 it("malformed live process identity cannot masquerade as a recycled PID", async () => {
   const p = ports();
@@ -291,7 +291,7 @@ it("malformed live process identity cannot masquerade as a recycled PID", async 
   p.workers.set(HUB, { pid: 201, processIdentity: "usage-201", serverBuild: `${target.sha}@${target.builtAt}` });
   p.usageProbes.set(201, { kind: "live", startIdentity: "" });
   await expect((await guard())(config(), p)).rejects.toThrow(/uncertain|verify/i);
-}, 5000);
+});
 
 it("a stale box usage worker blocks enable until its build matches", async () => {
   const p = ports();
@@ -299,7 +299,7 @@ it("a stale box usage worker blocks enable until its build matches", async () =>
   await expect((await guard())(config(), p)).rejects.toThrow("Restart the usage dashboard process to load the active Spider release.");
   p.workers.set(BOX, { pid: 201, processIdentity: "usage-201", serverBuild: `${target.sha}@${target.builtAt}` });
   await expect((await guard())(config(), p)).resolves.toBeUndefined();
-}, 5000);
+});
 
 it("unreadable presence inventory and legacy live usage workers cannot authorize enable", async () => {
   const p = ports();
@@ -308,7 +308,7 @@ it("unreadable presence inventory and legacy live usage workers cannot authorize
   const q = ports();
   q.workers.set(HUB, { pid: 201, processIdentity: "usage-201", serverBuild: null });
   await expect((await guard())(config(), q)).rejects.toThrow(/usage|reload/i);
-}, 5000);
+});
 
 it("requires bundled SQLite for capture but not the sqlite3 CLI", async () => {
   const p = ports();
@@ -319,14 +319,14 @@ it("requires bundled SQLite for capture but not the sqlite3 CLI", async () => {
   await expect((await guard())(config(), p)).resolves.toBeUndefined();
   const rows = await diagnostics.doctorLocal(config({ enabled: true }), p);
   expect(rows.filter(row => /sqlite3 CLI/i.test(row.reason))).toEqual([]);
-}, 5000);
+});
 
 it("a missing service executable blocks enable", async () => {
   const p = ports();
   p.executables.push({ label: "Node", file: "/fixture/node" });
   p.badExecutables.add("/fixture/node");
   await expect((await guard())(config(), p)).rejects.toThrow(/node|executable/i);
-}, 5000);
+});
 
 async function doctor() {
   const fn = (diagnostics as unknown as { doctorLocal?: (config: RoamConfig, diagnosticPorts: ReturnType<typeof ports>) => Promise<readonly Diagnostic[]> }).doctorLocal;
@@ -340,7 +340,7 @@ it("a box with hub scheduling disabled still reports capture prerequisites as bl
   expect(rows).toEqual(expect.arrayContaining([
     expect.objectContaining({ severity: "block", reason: expect.stringMatching(/Bundled SQLite.*3\.42/) }),
   ]));
-}, 5000);
+});
 
 it("a non-roamable store is informational while roaming is disabled", async () => {
   const root = mkdtempSync(join(dirname(scratchDbPath("roam-duplicate")), "roam-duplicate-"));
@@ -361,7 +361,7 @@ it("a non-roamable store is informational while roaming is disabled", async () =
     const enabled = await (await doctor())(config({ enabled: true }), p);
     expect(enabled.some(row => row.severity === "block" && /not roamable/i.test(row.reason))).toBe(true);
   } finally { db.close(); }
-}, 5000);
+});
 
 it("reports the recorded reason when a store is not roamable", async () => {
   const worktree = createReplica("worktree", HUB);
@@ -373,7 +373,7 @@ it("reports the recorded reason when a store is not roamable", async () => {
     expect(rows.find(row => /not roamable/i.test(row.reason))).toMatchObject({ severity: "warning", reason: expect.stringContaining("replica identity requires review") });
     expect(worktree.db.prepare("SELECT roamable,problem FROM roam_meta").get()).toEqual(before);
   } finally { worktree.close(); }
-}, 5000);
+});
 
 it("does not expose untrusted private text in a recorded store problem", async () => {
   const worktree = createReplica("worktree", HUB);
@@ -387,7 +387,7 @@ it("does not expose untrusted private text in a recorded store problem", async (
     const forged = await (await doctor())(config(), p);
     expect(forged.map(row => row.reason).join(" ")).not.toContain("fixtureSensitiveValue");
   } finally { worktree.close(); }
-}, 5000);
+});
 
 it("late local writer reports epoch without memory repair", async () => {
   const worktree = createReplica("worktree", HUB), global = createReplica("global", HUB);
@@ -415,7 +415,7 @@ it("late local writer reports epoch without memory repair", async () => {
     expect(memoryAfterDoctor).toEqual(memoryBeforeDoctor);
     expect(worktree.db.prepare("SELECT seq,writer_epoch,change_id FROM roam_changes ORDER BY seq").all()).toEqual(changesBefore);
   } finally { worktree.close(); global.close(); }
-}, 5000);
+});
 
 it("status reads homes, cursors, backlog, warnings, operations, and observation age without writes", async () => {
   const global = createReplica("global", HUB), worktree = createReplica("worktree", HUB);
@@ -463,7 +463,7 @@ it("status reads homes, cursors, backlog, warnings, operations, and observation 
       expect(journalRead.prepare("SELECT * FROM roam_operations ORDER BY operation_id").all()).toEqual(before.journal);
     } finally { globalRead.close(); storeRead.close(); journalRead.close(); }
   } finally { global.close(); worktree.close(); }
-}, 5000);
+});
 
 it("status reports unknown observations and backlog instead of inventing a healthy peer", () => {
   const global = createReplica("global", HUB), worktree = createReplica("worktree", HUB);
@@ -474,7 +474,7 @@ it("status reports unknown observations and backlog instead of inventing a healt
       journalDb: null, now: 5_000, observations: [] }) as { peers: Array<{ backlog: number | null; observationAgeMs: number | null; connected: boolean | null; lastSyncAt: number | null }> };
     expect(result.peers[0]).toMatchObject({ backlog: null, observationAgeMs: null, connected: null, lastSyncAt: null });
   } finally { global.close(); worktree.close(); }
-}, 5000);
+});
 
 it("local doctor reports a registered blocked store when enabled without touching data", async () => {
   const root = mkdtempSync(join(dirname(scratchDbPath("roam-cli-duplicate")), "roam-cli-duplicate-"));
@@ -501,7 +501,7 @@ it("local doctor reports a registered blocked store when enabled without touchin
     expect(err).toEqual([]);
     expect(hashes()).toEqual(before);
   } finally { project.close(); global.close(); }
-}, 5000);
+});
 
 it.each(["missing", "directory"] as const)("doctor gives a runnable pending-snapshot command when the source is %s", async sourceState => {
   const root = mkdtempSync(join(dirname(scratchDbPath("roam-snapshot-doctor")), "roam-snapshot-doctor-"));
@@ -558,7 +558,7 @@ it("local doctor does not require the sqlite3 CLI", async () => {
   expect(out.join("")).not.toMatch(/sqlite3 CLI/i);
   expect(err).toEqual([]);
   expect(existsSync(join(root, "roam", "journal.db"))).toBe(false);
-}, 5000);
+});
 
 it("local doctor detects a removed service Node without running launchctl", async () => {
   const root = mkdtempSync(join(dirname(scratchDbPath("roam-node")), "roam-node-"));
@@ -581,7 +581,7 @@ it("local doctor detects a removed service Node without running launchctl", asyn
   expect(out.join("")).toMatch(/node.*executable.*missing/i);
   expect(readFileSync(service, "utf8")).toBe(definition);
   expect(err).toEqual([]);
-}, 5000);
+});
 
 it("doctor works on an empty local root without creating data", async () => {
   const root = mkdtempSync(join(dirname(scratchDbPath("roam-doctor")), "roam-doctor-"));
@@ -595,7 +595,7 @@ it("doctor works on an empty local root without creating data", async () => {
   expect(err).toEqual([]);
   expect(existsSync(join(root, "roam"))).toBe(false);
   expect(existsSync(join(root, "spider.db"))).toBe(false);
-}, 5000);
+});
 
 it("reports every trigger name in a long drift diagnosis", async () => {
   const root = mkdtempSync(join(dirname(scratchDbPath("roam-drift-all")), "roam-drift-all-")); roots.push(root);
@@ -614,7 +614,7 @@ it("reports every trigger name in a long drift diagnosis", async () => {
     for (const name of names) expect(out.join(""), name).toContain(name);
     expect(err).toEqual([]);
   } finally { project.close(); global.close(); }
-}, 5000);
+});
 
 it("trigger drift reports disabled capture without repair", async () => {
   const root = mkdtempSync(join(dirname(scratchDbPath("roam-drift")), "roam-drift-"));
@@ -637,7 +637,7 @@ it("trigger drift reports disabled capture without repair", async () => {
     expect(db.prepare("SELECT capture_enabled, roamable, problem FROM roam_meta").get()).toEqual(before);
     expect(db.prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name = ?").get(trigger)).toBeUndefined();
   } finally { db.close(); }
-}, 5000);
+});
 
 
 it('cached status lists each pending source cleanup and removes completed work', () => {

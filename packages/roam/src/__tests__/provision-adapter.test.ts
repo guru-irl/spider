@@ -684,7 +684,7 @@ it("reports an other-writable extensions directory without changing it", async (
   await expect(create!(f.options).switchover(f.peer, "op-1")).rejects.toMatchObject({
     code: "destination-permissions-unsafe", details: { path: extensions } });
   expect(lstatSync(extensions).mode & 0o777).toBe(0o757);
-}, 5000);
+});
 
 it("reports an unsafe selected-file parent without changing it", async () => {
   const f = fixture(), themes = join(f.agentDir, "themes"), file = join(themes, "sample.json");
@@ -696,7 +696,7 @@ it("reports an unsafe selected-file parent without changing it", async () => {
   chmodSync(themes, 0o755);
   await expect(adapter.installFiles(f.peer, [selected])).resolves.toBeUndefined();
   expect(readFileSync(file)).toEqual(selected.bytes);
-}, 5000);
+});
 
 it("does not suggest chmod for a symlinked extensions directory", async () => {
   const f = fixture(), target = join(f.root, "outside"), extensions = join(f.agentDir, "extensions");
@@ -708,7 +708,7 @@ it("does not suggest chmod for a symlinked extensions directory", async () => {
   expect(lstatSync(extensions).isSymbolicLink()).toBe(true);
   expect(lstatSync(target).mode & 0o777).toBe(0o775);
   expect(readdirSync(target)).toEqual([]);
-}, 5000);
+});
 
 it("creates the agent extensions directory safely under umask 002", async () => {
   const previous = process.umask(0o002);
@@ -994,7 +994,7 @@ it("enrollment short writes converge after a lost reply and reject a changed hub
   await adapter.enroll(f.peer, hub, "herdr-core.service");
   await expect(adapter.enroll(f.peer, "00000000-0000-4000-8000-000000000003", "herdr-core.service")).rejects.toMatchObject({ code: "operation-arguments-changed" });
   expect(f.requests.filter(row => row.action === "enrollment")).toHaveLength(4);
-}, 5000);
+});
 
 it("remote enrollment refuses malformed matching configuration without replacing it", async () => {
   const f = fixture(), hub = "00000000-0000-4000-8000-000000000001", file = join(f.globalRoot, "roam", "config.json");
@@ -1002,7 +1002,7 @@ it("remote enrollment refuses malformed matching configuration without replacing
   writeFileSync(file, saved, { mode: 0o600 });
   await expect(create!(f.options).enroll(f.peer, hub, "herdr-core.service")).rejects.toMatchObject({ code: "enrollment-conflict" });
   expect(readFileSync(file)).toEqual(saved);
-}, 5000);
+});
 
 it("reconciles a lost release-launch reply and never runs a duplicate installation", async () => {
   expect(create).toBeTypeOf("function"); expect(remoteProgram).toBeTypeOf("string");
@@ -1035,7 +1035,7 @@ it("reconciles a lost release-launch reply and never runs a duplicate installati
   await f.remote.launchRelease(f.peer, "op-1", requestFile);
   expect(f.launches).toHaveLength(2);
   expect(readFileSync(log, "utf8").trim().split("\n")).toHaveLength(2);
-}, 5000);
+});
 
 it.each([
   ["chunk", null, "stat", true],
@@ -1079,7 +1079,7 @@ it.each([
     : { code: "provision-failed", details: { action: "release-observe", cause: { errno: "ENOENT" } } });
   expect(f.launches).toHaveLength(1);
   expect(readFileSync(log, "utf8").trim().split("\n")).toHaveLength(2);
-}, 5000);
+});
 
 it("observes a live release while the worker renames its archive temporary", async () => {
   const f = fixture(); releaseNpm(f);
@@ -1113,7 +1113,7 @@ it("observes a live release while the worker renames its archive temporary", asy
   await expect(create!(f.options).installRelease(f.peer, f.input)).resolves.toMatchObject({ cli: f.peer.cli });
   expect(readFileSync(listed, "utf8")).toBe("renamed");
   expect(JSON.parse(readFileSync(reply, "utf8"))).toEqual({ kind: "provision", version: 1, value: { state: "started" } });
-}, 5000);
+});
 
 it.each(["lock link", "receipt rename"] as const)("observes a release during the worker's %s", async scenario => {
   const f = fixture(); releaseNpm(f);
@@ -1155,7 +1155,7 @@ it.each(["lock link", "receipt rename"] as const)("observes a release during the
   const outcome = await create!(f.options).installRelease(f.peer, f.input).catch(error => ({ code: error.code }));
   expect(readFileSync(touched, "utf8")).toBe(scenario === "lock link" ? "2" : "renamed");
   expect(outcome).toEqual({ pi: f.peer.pi, cli: f.peer.cli, supervisor: f.destination.supervisor });
-}, 5000);
+});
 
 it.each([
   ["sibling operation", "release-observe", "op-2", "release.lock"],
@@ -1186,7 +1186,7 @@ it.each([
     code: "provision-failed", details: { cause: { errno: "ENOENT" } },
   });
   expect(existsSync(file)).toBe(false);
-}, 5000);
+});
 
 it("resumes a prepared release and its short writes without sending a unit directory", async () => {
   const f = fixture(), log = releaseNpm(f), hub = "00000000-0000-4000-8000-000000000001";
@@ -1216,7 +1216,7 @@ it("resumes a prepared release and its short writes without sending a unit direc
   expect(JSON.parse(readFileSync(join(stage, "release-receipt.json"), "utf8"))).toMatchObject({ state: "finished", digest: originalDigest });
   expect(f.writes).toHaveLength(uploads);
   expect(readFileSync(log, "utf8").trim().split("\n")).toHaveLength(2);
-}, 5000);
+});
 
 it("relaunches the same operation only after receipt and terminal evidence are both absent", async () => {
   expect(create).toBeTypeOf("function"); expect(remoteProgram).toBeTypeOf("string");
@@ -1227,7 +1227,7 @@ it("relaunches the same operation only after receipt and terminal evidence are b
   expect(readFileSync(log, "utf8").trim().split("\n")).toHaveLength(2);
   expect(f.requests.filter(item => item.action === "release-prepare")).toHaveLength(1);
   expect(readFileSync(join(f.root, "core-spawns"), "utf8")).toMatch(/\["ls"/);
-}, 5000);
+});
 
 it("does not retry a release launch that is definitely refused", async () => {
   expect(create).toBeTypeOf("function"); expect(remoteProgram).toBeTypeOf("string");
@@ -1237,7 +1237,7 @@ it("does not retry a release launch that is definitely refused", async () => {
   };
   await expect(adapter.installRelease(f.peer, f.input)).rejects.toMatchObject({ code: "consent-required" });
   expect(f.launches).toHaveLength(1);
-}, 5000);
+});
 
 it("does not relaunch when filtered terminal evidence has no returned labels", async () => {
   expect(create).toBeTypeOf("function"); expect(remoteProgram).toBeTypeOf("string");
@@ -1250,7 +1250,7 @@ it("does not relaunch when filtered terminal evidence has no returned labels", a
   expect(f.launches).toHaveLength(1);
   const receipt = JSON.parse(readFileSync(join(f.globalRoot, "roam", "provision", "op-1", "release-receipt.json"), "utf8"));
   expect(receipt).toMatchObject({ state: "failed", reason: "installer-interrupted" });
-}, 5000);
+});
 
 it.each(["ignore", "or"])("refuses label-free terminal evidence when the core uses %s filtering", async filterMode => {
   const f = fixture(), adapter = create!(f.options);
@@ -1351,7 +1351,7 @@ it("blocks another operation while a prior background release is unresolved", as
   const second = create!({ ...f.options, operationId: "op-2", limits });
   await expect(second.cleanupSecrets(f.peer)).rejects.toMatchObject({ code: "release-in-progress" });
   expect(f.launches).toHaveLength(1);
-}, 5000);
+});
 
 // This scenario needs the files npm installs, not npm or Pi startup. The real
 // release worker still checks the staged bytes, installs, and seals its receipt.
@@ -1425,7 +1425,7 @@ it("abandons an old prepared release only after its deadline and an absent termi
   await prepareRelease("op-2");
   expect(await second.installRelease(f.peer, f.input)).toEqual({ pi: f.peer.pi, cli: f.peer.cli, supervisor: f.destination.supervisor });
   expect(readFileSync(log, "utf8").trim().split("\n")).toEqual(["release", "pi"]);
-}, 5000);
+});
 
 it("retains an expired prepared release when a labelled terminal or its core evidence is uncertain", async () => {
   const f = fixture(), first = create!(f.options), second = create!({ ...f.options, operationId: "op-2" });
@@ -1442,7 +1442,7 @@ it("retains an expired prepared release when a labelled terminal or its core evi
   writeFileSync(join(f.bin, "hc"), `#!${process.execPath}\nconsole.log(JSON.stringify({core:{id:'replacement-core'}}));\n`, { mode: 0o700 });
   await expect(second.cleanupSecrets(f.peer)).rejects.toMatchObject({ code: "release-in-progress", details: { blockingOperationId: "op-1" } });
   expect(existsSync(join(stage, "release-receipt.json"))).toBe(false);
-}, 5000);
+});
 
 it("turns an interrupted started receipt into failure when the labelled terminal finished", async () => {
   expect(create).toBeTypeOf("function"); expect(remoteProgram).toBeTypeOf("string");
@@ -1459,7 +1459,7 @@ it("turns an interrupted started receipt into failure when the labelled terminal
   const stage = join(f.globalRoot, "roam", "provision", "op-1");
   expect(JSON.parse(readFileSync(join(stage, "release-receipt.json"), "utf8"))).toMatchObject({ state: "failed" });
   expect(readdirSync(stage).filter(name => /^release-[a-f0-9]{32}-\d+$/.test(name))).toEqual([]);
-}, 5000);
+});
 
 it("records a failed installer and does not repeat it for the same operation", async () => {
   expect(create).toBeTypeOf("function"); expect(remoteProgram).toBeTypeOf("string");
@@ -1471,14 +1471,14 @@ it("records a failed installer and does not repeat it for the same operation", a
   expect(readdirSync(join(f.globalRoot, "roam", "provision", "op-1")).filter(name => /^release-[a-f0-9]{32}-\d+$/.test(name))).toEqual([]);
   await expect(adapter.installRelease(f.peer, f.input)).rejects.toThrow();
   expect(f.launches).toHaveLength(1);
-}, 5000);
+});
 
 it("refuses an unpinned release before any transfer", async () => {
   expect(create).toBeTypeOf("function"); expect(remoteProgram).toBeTypeOf("string");
   const f = fixture(), adapter = create!(f.options);
   await expect(adapter.installRelease(f.peer, { ...f.input, sha256: "f".repeat(64) })).rejects.toThrow();
   expect(f.writes).toEqual([]);
-}, 5000);
+});
 
 it("waits for a live short writer before repeating the same operation", async () => {
   expect(create).toBeTypeOf("function"); expect(remoteProgram).toBeTypeOf("string");
@@ -1500,7 +1500,7 @@ it("waits for a live short writer before repeating the same operation", async ()
   endShortWrite(lockInput, lock.token);
   await expect(prepare()).resolves.toBe(true);
   expect(readFileSync(staged)).toHaveLength(0);
-}, 5000);
+});
 
 it.each([
   { action: "unit-write", unit: "spider-roam-supervisor.service", contents: "replacement" },
@@ -1516,7 +1516,7 @@ it.each([
   expect(readFileSync(core, "utf8")).toBe("original core unit");
   expect(readdirSync(f.unitDir)).toEqual(["herdr-core.service"]);
   expect(existsSync(f.calls)).toBe(false);
-}, 5000);
+});
 
 it("ships JavaScript that needs no remote type stripping", () => {
   const encoded = remoteProgram!.match(/gunzipSync\(Buffer\.from\("([A-Za-z0-9+/=]+)", "base64"\)\)/)?.[1];
@@ -1538,7 +1538,7 @@ it("installs a valid thinking level through the generated destination program", 
   const preview = inspectDestinationSettings({ home: f.home, destinationRoot: f.agentDir, entries: selectedSettingsDigests(file), maximum: 1024 * 1024 });
   await adapter.installFiles(f.peer, [file], preview.fingerprint);
   expect(JSON.parse(readFileSync(join(f.agentDir, "settings.json"), "utf8"))).toEqual({ defaultThinkingLevel: "xhigh" });
-}, 5000);
+});
 
 it("the generated destination program rejects a substituted invalid thinking level", async () => {
   const f = fixture(); f.options.limits.chunkBytes = 1024;
@@ -1556,7 +1556,7 @@ it("the generated destination program rejects a substituted invalid thinking lev
   };
   await expect(adapter.installFiles(f.peer, [file], preview.fingerprint)).rejects.toMatchObject({ code: "invalid-file" });
   expect(existsSync(join(f.agentDir, "settings.json"))).toBe(false);
-}, 5000);
+});
 
 it("refuses unlisted settings at the destination even if a caller bypasses the preview", async () => {
   const f = fixture(), adapter = create!(f.options);
@@ -1567,7 +1567,7 @@ it("refuses unlisted settings at the destination even if a caller bypasses the p
     .rejects.toMatchObject({ code: "selection-not-allowed" });
   expect(existsSync(join(f.agentDir, "settings.json"))).toBe(false);
   expect(readdirSync(join(f.globalRoot, "roam", "provision", "op-1"))).toEqual([]);
-}, 5000);
+});
 
 it("reports invalid box settings by name without writing the file or a backup", async () => {
   const f = fixture(), adapter = create!(f.options), target = join(f.agentDir, "settings.json");
@@ -1576,7 +1576,7 @@ it("reports invalid box settings by name without writing the file or a backup", 
     .rejects.toMatchObject({ code: "invalid-destination-settings" });
   expect(readFileSync(target, "utf8")).toBe("[broken");
   expect(existsSync(`${target}.spider-roam.bak`)).toBe(false);
-}, 5000);
+});
 
 it("merges credential-bearing settings through private staging and the approved fence", async () => {
   const f = fixture(), adapter = create!(f.options), target = join(f.agentDir, "settings.json"), secret = "fixture-secret";
@@ -1587,7 +1587,7 @@ it("merges credential-bearing settings through private staging and the approved 
   expect(JSON.parse(readFileSync(target, "utf8"))).toEqual({ defaultModel: `https://models.invalid/?token=${secret}`, defaultProjectTrust: "never" });
   expect(f.writes).toEqual([]); expect(JSON.stringify(f.requests)).not.toContain(secret);
   expect(readdirSync(join(f.globalRoot, "roam", "provision", "op-1"))).toEqual([]);
-}, 5000);
+});
 
 it("rejects a credential substituted into a public batch at the destination", async () => {
   const f = fixture(), adapter = create!(f.options), remote = f.remote.executeProvision.bind(f.remote);
@@ -1603,7 +1603,7 @@ it("rejects a credential substituted into a public batch at the destination", as
   await expect(adapter.installFiles(f.peer, [{ path: "keybindings.json", bytes: Buffer.from('{"apiKey":"$K"}'), mode: 0o600 }]))
     .rejects.toMatchObject({ code: "credential-file-requires-consent" });
   expect(existsSync(join(f.agentDir, "keybindings.json"))).toBe(false);
-}, 5000);
+});
 
 it("rejects private credentials whose provider was changed after local validation", async () => {
   const f = fixture(), adapter = create!(f.options), remote = f.remote.executeProvision.bind(f.remote);
@@ -1612,7 +1612,7 @@ it("rejects private credentials whose provider was changed after local validatio
   await expect(adapter.installCredentialFiles(f.peer, [{ path: "models.json", bytes, mode: 0o600 }], ["demo"]))
     .rejects.toMatchObject({ code: "provider-consent-required" });
   expect(existsSync(join(f.agentDir, "models.json"))).toBe(false);
-}, 5000);
+});
 
 it.each(["size", "sha256"] as const)("rejects a selected file with a changed chunk %s", async field => {
   const f = fixture(); f.options.limits.chunkBytes = 1024;
@@ -1627,7 +1627,7 @@ it.each(["size", "sha256"] as const)("rejects a selected file with a changed chu
   await expect(adapter.installFiles(f.peer, [{ path: "keybindings.json", bytes: Buffer.from('{"key":"value"}'), mode: 0o600 }]))
     .rejects.toMatchObject({ code: "chunk-mismatch" });
   expect(existsSync(join(f.agentDir, "keybindings.json"))).toBe(false);
-}, 5000);
+});
 
 it("rejects a file assembled from mixed public and private chunks", async () => {
   const f = fixture({ chunkBytes: 32 }), adapter = create!(f.options), remote = f.remote.executeProvision.bind(f.remote);
@@ -1642,7 +1642,7 @@ it("rejects a file assembled from mixed public and private chunks", async () => 
   const bytes = Buffer.from(JSON.stringify({ value: "x".repeat(60) }));
   await expect(adapter.installFiles(f.peer, [{ path: "keybindings.json", bytes, mode: 0o600 }])).rejects.toMatchObject({ code: "invalid-chunks" });
   expect(existsSync(join(f.agentDir, "keybindings.json"))).toBe(false);
-}, 5000);
+});
 
 it("rejects an unguarded settings batch before staging any bytes", async () => {
   const f = fixture(), adapter = create!(f.options);
@@ -1650,7 +1650,7 @@ it("rejects an unguarded settings batch before staging any bytes", async () => {
     .rejects.toMatchObject({ code: "invalid-settings-preview" });
   expect(existsSync(join(f.agentDir, "settings.json"))).toBe(false);
   expect(f.requests.some(call => call.action === "prepare" || call.action === "install-files")).toBe(false); expect(f.writes).toEqual([]);
-}, 5000);
+});
 
 it("rejects a settings write if its fingerprint is stripped in transit", async () => {
   const f = fixture(), adapter = create!(f.options);
@@ -1664,7 +1664,7 @@ it("rejects a settings write if its fingerprint is stripped in transit", async (
   };
   await expect(adapter.installFiles(f.peer, [file], preview.fingerprint)).rejects.toMatchObject({ code: "invalid-settings-preview" });
   expect(existsSync(join(f.agentDir, "settings.json"))).toBe(false);
-}, 5000);
+});
 
 it("preserves precise box-only numbers in the generated destination program", async () => {
   const f = fixture(), adapter = create!(f.options), target = join(f.agentDir, "settings.json");
@@ -1675,7 +1675,7 @@ it("preserves precise box-only numbers in the generated destination program", as
   const result = readFileSync(target, "utf8");
   expect(result).toContain('"large": 9007199254740993'); expect(result).toContain('"huge": 1e400');
   expect(JSON.parse(result).theme).toBe("source-theme");
-}, 5000);
+});
 
 it("fences a settings short write against edits made after preview", async () => {
   const f = fixture(), adapter = create!(f.options), target = join(f.agentDir, "settings.json");
@@ -1685,7 +1685,7 @@ it("fences a settings short write against edits made after preview", async () =>
   const edited = '{"theme":"external-edit","defaultProjectTrust":"never"}'; writeFileSync(target, edited, { mode: 0o600 });
   await expect(adapter.installFiles(f.peer, [file], preview.fingerprint)).rejects.toMatchObject({ code: "settings-preview-changed" });
   expect(readFileSync(target, "utf8")).toBe(edited); expect(existsSync(`${target}.spider-roam.bak`)).toBe(false);
-}, 5000);
+});
 
 it("replays a lost settings merge reply without changing bytes or replacing its backup", async () => {
   const f = fixture(), adapter = create!(f.options), target = join(f.agentDir, "settings.json"), backup = `${target}.spider-roam.bak`;
@@ -1705,7 +1705,7 @@ it("replays a lost settings merge reply without changing bytes or replacing its 
   await adapter.installFiles(f.peer, [file], preview.fingerprint);
   expect(readFileSync(target)).toEqual(first); expect(lstatSync(target).ino).toBe(inode); expect(readFileSync(backup, "utf8")).toBe(original);
   expect(readdirSync(join(f.globalRoot, "roam", "provision", "op-1"))).toEqual([]);
-}, 5000);
+});
 
 it("rejects changed file bytes for the same operation before overwriting the destination", async () => {
   expect(create).toBeTypeOf("function"); expect(remoteProgram).toBeTypeOf("string");
@@ -1716,7 +1716,7 @@ it("rejects changed file bytes for the same operation before overwriting the des
   await expect(adapter.installFiles(f.peer, [{ path: "settings.json", bytes: Buffer.from('{"theme":"second"}'), mode: 0o600 }], preview.fingerprint))
     .rejects.toMatchObject({ code: "operation-arguments-changed" });
   expect(readFileSync(join(f.agentDir, "settings.json"), "utf8")).toBe('{"theme":"first"}');
-}, 5000);
+});
 
 it("replays a lost secret-chunk reply and rejects changed secret bytes under the same operation", async () => {
   expect(create).toBeTypeOf("function"); expect(remoteProgram).toBeTypeOf("string");
@@ -1735,7 +1735,7 @@ it("replays a lost secret-chunk reply and rejects changed secret bytes under the
   await expect(retry.stage(Buffer.alloc(80, 66))).rejects.toMatchObject({ code: "operation-arguments-changed" });
   await retry.remove(null);
   expect(readdirSync(join(f.globalRoot, "roam", "provision", "op-1")).filter(name => name.startsWith("secret-"))).toEqual([]);
-}, 5000);
+});
 
 it("uses bounded hc file writes to install only selected files", async () => {
   expect(create).toBeTypeOf("function"); expect(remoteProgram).toBeTypeOf("string");
@@ -1748,7 +1748,7 @@ it("uses bounded hc file writes to install only selected files", async () => {
   expect(f.writes.length).toBeGreaterThan(1);
   expect(f.writes.every(item => item.bytes.length <= 32)).toBe(true);
   expect(lstatSync(join(f.agentDir, "AGENTS.md")).mode & 0o777).toBe(0o600);
-}, 5000);
+});
 
 it("cleans interrupted secret and doctor staging while retaining unrelated artifacts", async () => {
   expect(create).toBeTypeOf("function"); expect(remoteProgram).toBeTypeOf("string");
@@ -1764,7 +1764,7 @@ it("cleans interrupted secret and doctor staging while retaining unrelated artif
   expect(readdirSync(stage)).toEqual(["public-keep"]);
   expect(readdirSync(prior)).toEqual([]);
   expect(JSON.stringify(f.requests)).not.toContain("fixture-secret");
-}, 5000);
+});
 
 it("replays a lost selected-file reply once without losing the backup or accepting changed bytes", async () => {
   const f = fixture(), adapter = create!(f.options);
@@ -1789,7 +1789,7 @@ it("replays a lost selected-file reply once without losing the backup or accepti
   expect(readFileSync(target)).toEqual(file.bytes); expect(readFileSync(backup, "utf8")).toBe("previous");
   expect(readFileSync(join(f.agentDir, "unrelated"), "utf8")).toBe("keep");
   expect(readdirSync(join(f.globalRoot, "roam", "provision", "op-1"))).toEqual([]);
-}, 5000);
+});
 
 it("refuses a destination symlink without altering its target and cleans transferred chunks", async () => {
   expect(create).toBeTypeOf("function"); expect(remoteProgram).toBeTypeOf("string");
@@ -1799,14 +1799,14 @@ it("refuses a destination symlink without altering its target and cleans transfe
   expect(readFileSync(outside, "utf8")).toBe("keep");
   expect(lstatSync(join(f.agentDir, "AGENTS.md")).isSymbolicLink()).toBe(true);
   expect(readdirSync(join(f.globalRoot, "roam", "provision", "op-1"))).toEqual([]);
-}, 5000);
+});
 
 it.each(["invalid-limits", "invalid-staging-name", "invalid-release-request", "unknown-provision-action", "provision-transport-failed"] as const)
 ("preserves the known adapter error %s", async code => {
   const f = fixture();
   f.remote.executeProvision = async () => { throw Object.assign(new Error("untrusted detail"), { code }); };
   await expect(create!(f.options).switchover(f.peer, "op-1")).rejects.toMatchObject({ code });
-}, 5000);
+});
 
 it("reports the missing Node type-stripping feature to adapter callers", async () => {
   const f = fixture();
@@ -1840,7 +1840,7 @@ it("does not expose credential-like remote error codes or messages", async () =>
   expect(String(caught)).not.toContain("fixture-secret");
   expect(JSON.stringify(caught)).not.toContain("fixture-secret");
   expect(readdirSync(join(f.globalRoot, "roam", "provision", "op-1"))).toEqual([]);
-}, 5000);
+});
 
 it("transfers commented Pi model definitions unchanged when they contain only an environment reference", async () => {
   const f = fixture(), adapter = create!(f.options);
@@ -1848,7 +1848,7 @@ it("transfers commented Pi model definitions unchanged when they contain only an
   await adapter.installFiles(f.peer, [{ path: "models.json", bytes: Buffer.from(models), mode: 0o600 }]);
   expect(readFileSync(join(f.agentDir, "models.json"), "utf8")).toBe(models);
   expect(f.writes.length).toBeGreaterThan(0);
-}, 5000);
+});
 
 it("refuses a credential assignment in a model comment on the public file channel", async () => {
   const f = fixture(), adapter = create!(f.options);
@@ -1856,7 +1856,7 @@ it("refuses a credential assignment in a model comment on the public file channe
   await expect(adapter.installFiles(f.peer, [{ path: "models.json", bytes: Buffer.from(models), mode: 0o600 }]))
     .rejects.toMatchObject({ code: "credential-file-requires-consent" });
   expect(f.writes).toEqual([]); expect(f.requests).toEqual([]);
-}, 5000);
+});
 
 it("snapshots public model bytes before asynchronous staging can change the caller buffer", async () => {
   const f = fixture(), adapter = create!(f.options);
@@ -1868,7 +1868,7 @@ it("snapshots public model bytes before asynchronous staging can change the call
   expect(readFileSync(join(f.agentDir, "models.json"))).toEqual(expected);
   expect(Buffer.concat(f.writes.map(write => write.bytes))).toEqual(expected);
   expect(Buffer.concat(f.writes.map(write => write.bytes)).toString("utf8")).not.toContain("fixture-secret");
-}, 5000);
+});
 
 it("refuses credential-bearing model definitions on the public file channel", async () => {
   const f = fixture(), adapter = create!(f.options);
@@ -1877,7 +1877,7 @@ it("refuses credential-bearing model definitions on the public file channel", as
     .rejects.toMatchObject({ code: "credential-file-requires-consent" });
   expect(f.writes).toEqual([]); expect(f.requests).toEqual([]);
   expect(existsSync(join(f.agentDir, "models.json"))).toBe(false);
-}, 5000);
+});
 
 it("snapshots private model bytes and provider names before asynchronous staging", async () => {
   const f = fixture(), adapter = create!(f.options), providers = ["demo"];
@@ -1893,7 +1893,7 @@ it("snapshots private model bytes and provider names before asynchronous staging
   expect(readFileSync(join(f.agentDir, "models.json"))).toEqual(expected);
   expect(seen.length).toBeGreaterThan(0); expect(seen.every(value => JSON.stringify(value) === '["demo"]')).toBe(true);
   expect(f.writes).toEqual([]);
-}, 5000);
+});
 
 it("refuses private model credentials for a provider omitted from the transfer consent", async () => {
   const f = fixture(), adapter = create!(f.options);
@@ -1902,7 +1902,7 @@ it("refuses private model credentials for a provider omitted from the transfer c
     .rejects.toMatchObject({ code: "provider-consent-required" });
   expect(f.writes).toEqual([]); expect(f.requests).toEqual([]);
   expect(existsSync(join(f.agentDir, "models.json"))).toBe(false);
-}, 5000);
+});
 
 it("uses private stdin rather than hc file writes for credential-bearing settings", async () => {
   expect(create).toBeTypeOf("function"); expect(remoteProgram).toBeTypeOf("string");
@@ -1912,7 +1912,7 @@ it("uses private stdin rather than hc file writes for credential-bearing setting
   expect(f.writes).toEqual([]);
   expect(f.requests.every(item => !JSON.stringify(item.argv).includes("fixture-secret"))).toBe(true);
   expect(readdirSync(join(f.globalRoot, "roam", "provision", "op-1"))).toEqual([]);
-}, 5000);
+});
 
 it("sends auth only through private stdin staging and removes it", async () => {
   expect(create).toBeTypeOf("function"); expect(remoteProgram).toBeTypeOf("string");
@@ -1945,7 +1945,7 @@ it("sends auth only through private stdin staging and removes it", async () => {
     expect(readFileSync(join(intents, name), "utf8")).not.toContain("fixture-secret");
   }
   expect(lstatSync(join(f.agentDir, "auth.json")).mode & 0o777).toBe(0o600);
-}, 5000);
+});
 
 function readyExecutables(f: ReturnType<typeof fixture>, wrongSession = false) {
   const piLog = join(f.root, "pi-calls"), piDir = dirname(f.peer.pi); mkdirSync(piDir, { recursive: true, mode: 0o700 });
@@ -2013,33 +2013,33 @@ it.each([false, true])("recognizes the packaged entry and detects a second Spide
       intercomEvidence: { settings: duplicate ? "settings-spider-duplicate" : "settings-unique", otherExtensions: [] },
     });
   });
-}, 5000);
+});
 
 it("accepts remote readiness when the broker only advertises intercom-link-v1", async () => {
   const f = fixture({ short: true }); readyIntercomDeclarations(f);
   const result = await withReadinessBroker(f, ["intercom-link-v1"], () => create!(f.options).verifyPeer());
   expect(result).toMatchObject({ intercomUnique: true, legacyDrained: true, intercomLink: true,
     intercomEvidence: { settings: "settings-unique", legacy: "legacy-drained-private-agent", intercomLink: "intercom-link-v1", otherExtensions: [] } });
-}, 5000);
+});
 
 it.each(["federation-v1", "intercom-link-poll-v1"])("rejects remote readiness when the broker only advertises %s", async feature => {
   const f = fixture({ short: true }); readyIntercomDeclarations(f);
   const result = await withReadinessBroker(f, [feature], () => create!(f.options).verifyPeer());
   expect(result).toMatchObject({ intercomUnique: true, legacyDrained: false, intercomLink: false,
     intercomEvidence: { legacy: "intercom-link-feature-missing", intercomLink: "intercom-link-feature-missing" } });
-}, 5000);
+});
 
 describe("real remote readiness verification", () => {
   let result: Awaited<ReturnType<ReturnType<Factory>["verifyPeer"]>>;
   beforeAll(async () => {
     const f = fixture({ short: true }); readyIntercomDeclarations(f);
     result = await withReadinessBroker(f, ["intercom-exchange-v1", "intercom-link-v1"], () => create!(f.options).verifyPeer());
-  }, 5000);
+  });
   it.each([
     ["settings-unique", "intercomUnique"], ["legacy broker drained", "legacyDrained"], ["intercom-link-v1", "intercomLink"],
   ] as const)("proves %s through real remote verification", (_label, key) => {
     expect(result[key]).toBe(true);
-  }, 5000);
+  });
 });
 
 it.each([
@@ -2063,7 +2063,7 @@ it.each([
     expect(result[key]).toBe(false);
     expect(result).toMatchObject({ intercomEvidence: { [evidence]: reason } });
   });
-}, 5000);
+});
 
 it("starts the real Spider broker on a fresh box and then proves broker health", async () => {
   const f = fixture({ short: true }); readyIntercomDeclarations(f);
@@ -2091,7 +2091,7 @@ it("starts the real Spider broker on a fresh box and then proves broker health",
     expect(JSON.parse(out.join(""))).toMatchObject({ ok: true, machineId: f.peer.machineId, doctor: { diagnostics: expect.any(Array) } });
     expect(Number(readFileSync(join(f.agentDir, "intercom", "broker.pid"), "utf8"))).toBe(pid);
   } finally { if (pid) try { process.kill(pid, "SIGTERM"); } catch { /* Fixture process already exited. */ } vi.unstubAllEnvs(); }
-}, 5000);
+});
 
 it("proves all three intercom checks against the real compiled Spider broker", async () => {
   const f = fixture({ short: true }); readyIntercomDeclarations(f);
@@ -2106,7 +2106,7 @@ it("proves all three intercom checks against the real compiled Spider broker", a
     expect(await create!(f.options).verifyPeer()).toMatchObject({ intercomUnique: true, legacyDrained: true, intercomLink: true,
       intercomEvidence: { settings: "settings-unique", legacy: "legacy-drained-private-agent", intercomLink: "intercom-link-v1", otherExtensions: [] } });
   } finally { await stopTestBroker(child); }
-}, 5000);
+});
 
 it("rejects two enabled Spider extension declarations", async () => {
   const f = fixture({ short: true }); readyIntercomDeclarations(f);
@@ -2114,7 +2114,7 @@ it("rejects two enabled Spider extension declarations", async () => {
   await withReadinessBroker(f, ["intercom-link-v1"], async () => {
     expect(await create!(f.options).verifyPeer()).toMatchObject({ intercomUnique: false, intercomEvidence: { settings: "settings-spider-duplicate" } });
   });
-}, 5000);
+});
 
 it("detects a legacy package by its installed manifest even under a different directory name", async () => {
   const f = fixture({ short: true }); readyIntercomDeclarations(f);
@@ -2125,7 +2125,7 @@ it("detects a legacy package by its installed manifest even under a different di
   await withReadinessBroker(f, ["intercom-link-v1"], async () => {
     expect(await create!(f.options).verifyPeer()).toMatchObject({ intercomUnique: false, intercomEvidence: { settings: "legacy-extension-declared" } });
   });
-}, 5000);
+});
 
 it("blocks a declared scoped pi-intercom package even when it is not installed", async () => {
   const f = fixture({ short: true }); readyIntercomDeclarations(f);
@@ -2133,7 +2133,7 @@ it("blocks a declared scoped pi-intercom package even when it is not installed",
   await withReadinessBroker(f, ["intercom-link-v1"], async () => {
     expect(await create!(f.options).verifyPeer()).toMatchObject({ intercomUnique: false, intercomEvidence: { settings: "legacy-extension-declared" } });
   });
-}, 5000);
+});
 
 it("allows an unrelated extension but lists it as unclassified", async () => {
   const f = fixture({ short: true }); readyIntercomDeclarations(f);
@@ -2145,7 +2145,7 @@ it("allows an unrelated extension but lists it as unclassified", async () => {
     expect(await create!(f.options).verifyPeer()).toMatchObject({ intercomUnique: true,
       intercomEvidence: { settings: "settings-unique", otherExtensions: ["ordinary-extension"] } });
   });
-}, 5000);
+});
 
 it("does not trust link claims from a non-Spider health response", async () => {
   const f = fixture({ short: true }); readyIntercomDeclarations(f);
@@ -2153,7 +2153,7 @@ it("does not trust link claims from a non-Spider health response", async () => {
     expect(await create!(f.options).verifyPeer()).toMatchObject({ legacyDrained: false, intercomLink: false,
       intercomEvidence: { legacy: "intercom-broker-not-spider", intercomLink: "intercom-broker-not-spider" } });
   }, "legacy");
-}, 5000);
+});
 
 it("verifies offline pi auth, native modules, extension load and exact-session launch", async () => {
   expect(create).toBeTypeOf("function"); expect(remoteProgram).toBeTypeOf("string");
@@ -2167,7 +2167,7 @@ it("verifies offline pi auth, native modules, extension load and exact-session l
   expect(calls.some(args => args.includes("--session") && args.includes("--offline"))).toBe(true);
   expect(JSON.stringify(calls)).not.toContain("fixture-secret");
   expect(readdirSync(join(f.globalRoot, "roam", "provision", "op-1"))).toEqual([]);
-}, 5000);
+});
 
 function installEntryCheckingSdk(sdk: string): void {
   writeFileSync(sdk, `import { pathToFileURL } from 'node:url';
@@ -2187,7 +2187,7 @@ it.each(["missing", "broken"] as const)("marks the extension unready when its pa
     writeFileSync(join(f.releaseRoot, "scripts", "package-extension.ts"), 'throw new Error("bad entry");');
   }
   expect((await create!(f.options).verifyPeer()).extensionLoaded).toBe(false);
-}, 5000);
+});
 
 function skipMissingIntercomResolver(f: ReturnType<typeof fixture>): void {
   // These two cases have no switchover script. Return the same failed probe as
@@ -2225,7 +2225,7 @@ describe("real Pi readiness probes", () => {
     expect(verified.exactSession).toBe(true);
     expect(verified.piSignedIn).toBe(false);
     expect(readdirSync(join(f.globalRoot, "roam", "provision", "op-1"))).toEqual([]);
-  }, 5000);
+  });
 
   it("confirms the exact fixture session with real Pi RPC", async () => {
     const f = fixture(); readyExecutables(f); skipMissingIntercomResolver(f);
@@ -2236,7 +2236,7 @@ describe("real Pi readiness probes", () => {
     const verified = await create!(f.options).verifyPeer();
     expect(verified).toMatchObject({ exactSession: true, extensionLoaded: false, piSignedIn: false });
     expect(readdirSync(join(f.globalRoot, "roam", "provision", "op-1"))).toEqual([]);
-  }, 5000);
+  });
 });
 
 it("does not run credential commands or accept an exact-session mismatch", async () => {
@@ -2249,7 +2249,7 @@ it("does not run credential commands or accept an exact-session mismatch", async
   expect(calls.some(args => args[0] === "auth")).toBe(false);
   expect(JSON.stringify(calls)).not.toContain("fixture-command");
   expect(readdirSync(join(f.globalRoot, "roam", "provision", "op-1"))).toEqual([]);
-}, 5000);
+});
 
 it("activates Spider's own extension after installing filtered settings", async () => {
   const f = fixture(), adapter = create!(f.options), scripts = join(f.releaseRoot, "scripts"), extensionDir = join(f.agentDir, "extensions");
@@ -2271,7 +2271,7 @@ it("activates Spider's own extension after installing filtered settings", async 
     extensions: ["old.ts"], defaultProjectTrust: "never", theme: "sample" });
   expect(readFileSync(join(extensionDir, "spider.ts"), "utf8")).toBe(extensionShim(bundle));
   expect(readFileSync(join(extensionDir, "keep.ts"), "utf8")).toBe("existing extension");
-}, 5000);
+});
 
 // Refuses a v1 rollback target after enabling pins.
 it.each(["no marker", "marker substring only", "version zero", "no generator", "broken generator", "v1 marker", "pin-aware version", "future version"] as const)(
@@ -2321,7 +2321,7 @@ it.each(["no marker", "marker substring only", "version zero", "no generator", "
       expect(readdirSync(extensionDir)).toEqual(["spider.ts"]);
       expect(existsSync(join(f.agentDir, "settings.json.intercom-op-1.bak"))).toBe(false);
     }
-  }, 5000,
+  },
 );
 
 it("uses the existing switchover transaction and retains old package files", async () => {
@@ -2359,7 +2359,7 @@ it("uses the existing switchover transaction and retains old package files", asy
   })).toEqual(originals);
   expect(readFileSync(old, "utf8")).toBe("legacy client");
   expect(existsSync(join(f.agentDir, "extensions", "spider.ts"))).toBe(true);
-}, 5000);
+});
 
 it("explicit authenticated provisioning toggles only the enrolled hub's box flag", async () => {
   const f = fixture(), adapter = create!(f.options), hub = "00000000-0000-4000-8000-000000000001", file = join(f.globalRoot, "roam", "config.json");
@@ -2374,7 +2374,7 @@ it("explicit authenticated provisioning toggles only the enrolled hub's box flag
   expect(JSON.parse(readFileSync(file, "utf8")).enabled).toBe(true);
   await adapter.setEnabled(f.peer, hub, false);
   expect(JSON.parse(readFileSync(file, "utf8")).enabled).toBe(false);
-}, 5000);
+});
 
 it.each([
   { extra: { machineId: "33333333-3333-4333-8333-333333333333" }, valid: false },

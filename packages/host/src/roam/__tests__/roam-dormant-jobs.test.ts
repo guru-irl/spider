@@ -53,4 +53,4 @@ it("dormant inspection finds a job written at the host journal root", async () =
     await store.write({ version: 1, sessionId: sessionId as never, revision: 1, updatedAt: 1, jobs: [job] });
     expect(await inspect(operation)).toMatchObject({ code: 0, value: { blockers: [{ kind: "remote-job", id: "job-1" }] } });
   } finally { await runtime.close(); }
-}, 5000);
+});

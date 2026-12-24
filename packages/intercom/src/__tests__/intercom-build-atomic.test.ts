@@ -33,7 +33,7 @@ it('keeps the existing broker while a new build is incomplete', async () => {
   expect(readFileSync(f.broker, 'utf8')).toBe('new broker');
   if (process.platform !== 'win32') expect(statSync(f.broker).mode & 0o777).toBe(0o700);
   expect(readdirSync(join(f.root, 'dist'))).toEqual(['intercom']);
-}, 5000);
+});
 
 it('leaves the previous broker intact if a build fails', async () => {
   const f = fixture();
@@ -45,4 +45,4 @@ it('leaves the previous broker intact if a build fails', async () => {
   expect(existsSync(f.broker)).toBe(true);
   expect(readFileSync(f.broker, 'utf8')).toBe('previous broker');
   expect(readdirSync(join(f.root, 'dist'))).toEqual(['intercom']);
-}, 5000);
+});

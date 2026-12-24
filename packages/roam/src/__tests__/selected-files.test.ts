@@ -36,7 +36,7 @@ it("does not remove a hard-linked temporary-looking file while previewing the so
   expect(() => f.run(["AGENTS.md"])).toThrow(expect.objectContaining({ code: "unsafe-file", files: ["AGENTS.md"] }));
   expect(existsSync(source)).toBe(true); expect(existsSync(sibling)).toBe(true);
   expect(lstatSync(source).nlink).toBe(2);
-}, 5000);
+});
 
 it("accepts non-writable readable resource directories and normalizes copied modes", () => {
   expect(prepare).toBeTypeOf("function"); expect(install).toBeTypeOf("function");
@@ -52,13 +52,13 @@ it("accepts non-writable readable resource directories and normalizes copied mod
   expect(readFileSync(join(f.destinationRoot, "skills/check/SKILL.md"), "utf8")).toBe("skill");
   expect(lstatSync(join(f.destinationRoot, "AGENTS.md")).mode & 0o777).toBe(0o600);
   expect(lstatSync(f.destinationRoot).mode & 0o777).toBe(0o755);
-}, 5000);
+});
 
 it("refuses credential-bearing settings that are readable by other users", () => {
   expect(prepare).toBeTypeOf("function");
   const f = fixture(); f.write(f.sourceRoot, "models.json", JSON.stringify({ providers: { demo: { apiKey: "fixture-secret" } } }), 0o644);
   expect(() => f.run(["models.json"])).toThrow(expect.objectContaining({ code: "unsafe-file" }));
-}, 5000);
+});
 
 it("selects only allowed files and includes a skill's supporting files", () => {
   expect(prepare).toBeTypeOf("function");
@@ -74,7 +74,7 @@ it("selects only allowed files and includes a skill's supporting files", () => {
   expect(result.files.find(file => file.path.endsWith("run.sh"))?.mode).toBe(0o700);
   expect(result.credentialFiles).toEqual([]);
   expect(result.providers).toEqual([]);
-}, 5000);
+});
 
 it("excludes extensions, prompts, MCP and system prompts inside selected skill trees", () => {
   const f = fixture();
@@ -90,14 +90,14 @@ it("excludes extensions, prompts, MCP and system prompts inside selected skill t
     expect(() => install!({ destinationRoot: f.destinationRoot, files: [{ path, bytes: Buffer.from("excluded"), mode: 0o600 }] }))
       .toThrow(expect.objectContaining({ code: "selection-not-allowed" }));
   }
-}, 5000);
+});
 
 it("refuses a fixed file that is a directory and a theme directory that is a file", () => {
   const first = fixture(); first.write(first.sourceRoot, "settings.json/nested", "not settings");
   expect(() => first.run(["settings.json"])).toThrow(expect.objectContaining({ code: "unsafe-file", files: ["settings.json"] }));
   const second = fixture(); second.write(second.sourceRoot, "themes", "not a directory");
   expect(() => second.run(["themes"])).toThrow(expect.objectContaining({ code: "unsafe-file", files: ["themes"] }));
-}, 5000);
+});
 
 it("does not copy a nested skill unless it is explicitly selected", () => {
   const f = fixture();
@@ -109,7 +109,7 @@ it("does not copy a nested skill unless it is explicitly selected", () => {
   expect(f.run(["skills/outer", "skills/outer/inner"]).files.map(file => file.path)).toEqual([
     "skills/outer/SKILL.md", "skills/outer/inner/SKILL.md", "skills/outer/inner/helper.md", "skills/outer/reference.md",
   ]);
-}, 5000);
+});
 
 it("refuses a skill file or a directory without a skill definition", () => {
   const f = fixture();
@@ -118,7 +118,7 @@ it("refuses a skill file or a directory without a skill definition", () => {
   for (const name of ["skills/check/SKILL.md", "skills/group"]) {
     expect(() => f.run([name])).toThrow(expect.objectContaining({ code: "selection-not-allowed" }));
   }
-}, 5000);
+});
 
 it("copies only the documented default, theme, compaction, and retry settings", () => {
   const f = fixture();
@@ -140,7 +140,7 @@ it("copies only the documented default, theme, compaction, and retry settings", 
     retry: { enabled: true, maxRetries: 2, baseDelayMs: 3, maxAgentDelayMs: 4,
       provider: { timeoutMs: 5, maxRetries: 6, maxRetryDelayMs: 7 } },
   });
-}, 5000);
+});
 
 it("copies only documented default thinking levels", () => {
   const f = fixture();
@@ -151,7 +151,7 @@ it("copies only documented default thinking levels", () => {
   f.write(f.sourceRoot, "settings.json", '{"defaultThinkingLevel":"beyond"}');
   expect(() => f.run(["settings.json"]))
     .toThrow(expect.objectContaining({ code: "invalid-configuration", files: ["settings.json"] }));
-}, 5000);
+});
 
 it("preserves allowed compaction overrides with object-property model names", () => {
   const f = fixture();
@@ -162,7 +162,7 @@ it("preserves allowed compaction overrides with object-property model names", ()
   expect(Object.hasOwn(overrides, "__proto__")).toBe(true);
   expect(overrides["__proto__"]).toEqual({ reserveTokens: 256 });
   expect(overrides.constructor).toEqual({ keepRecentTokens: 512 });
-}, 5000);
+});
 
 it.each([
   { reserveTokens: -1 }, { keepRecentTokens: 1.5 }, { reserveTokens: Number.MAX_SAFE_INTEGER + 1 },
@@ -170,7 +170,7 @@ it.each([
 ])("refuses invalid compaction token values %#", compaction => {
   const f = fixture(); f.write(f.sourceRoot, "settings.json", JSON.stringify({ compaction }));
   expect(() => f.run(["settings.json"])).toThrow(expect.objectContaining({ code: "invalid-configuration", files: ["settings.json"] }));
-}, 5000);
+});
 
 it("excludes resource lists while copying an explicitly selected skill", () => {
   expect(prepare).toBeTypeOf("function");
@@ -183,7 +183,7 @@ it("excludes resource lists while copying an explicitly selected skill", () => {
   expect(settings).toEqual({ theme: "sample" });
   for (const key of ["defaultProjectTrust", "sessionDir", "packages", "extensions", "prompts", "skills"]) expect(settings).not.toHaveProperty(key);
   expect(chosen.files.map(file => file.path)).toEqual(["settings.json", "skills/check/SKILL.md"]);
-}, 5000);
+});
 
 it.each(["extensions/check.ts", "prompts/check.md", "mcp.json", "SYSTEM.md", "APPEND_SYSTEM.md", "skills"]) (
   "refuses forbidden selection and installation of %s", name => {
@@ -192,7 +192,7 @@ it.each(["extensions/check.ts", "prompts/check.md", "mcp.json", "SYSTEM.md", "AP
     expect(() => install!({ destinationRoot: f.destinationRoot, files: [{ path: name, bytes: Buffer.from("not portable"), mode: 0o600 }] }))
       .toThrow(expect.objectContaining({ code: "selection-not-allowed" }));
     expect(existsSync(join(f.destinationRoot, name))).toBe(false);
-  }, 5000,
+  },
 );
 
 it.each(["../auth.json", "/etc/passwd", "auth.json", "trust.json", "sessions/x", "skills/check/.cache/item", "node_modules/pkg/index.js"]) (
@@ -200,7 +200,7 @@ it.each(["../auth.json", "/etc/passwd", "auth.json", "trust.json", "sessions/x",
     expect(prepare).toBeTypeOf("function");
     const f = fixture();
     expect(() => f.run([name])).toThrow(expect.objectContaining({ code: "selection-not-allowed" }));
-  }, 5000,
+  },
 );
 
 it.each(["path", "command"])("ignores %s in settings keys that are not copied", kind => {
@@ -212,13 +212,13 @@ it.each(["path", "command"])("ignores %s in settings keys that are not copied", 
   expect(result.credentialFiles).toEqual([]);
   expect(result.providers).toEqual([]);
   expect(JSON.parse(result.files[0].bytes.toString("utf8"))).toEqual({ theme: "sample", retry: { enabled: true } });
-}, 5000);
+});
 
 it("still refuses a Mac path in a copied settings key", () => {
   const f = fixture(), foreign = ["", "Users", "example", "theme.json"].join("/");
   f.write(f.sourceRoot, "settings.json", JSON.stringify({ theme: foreign, packages: ["safe"] }));
   expect(() => f.run(["settings.json"])).toThrow(expect.objectContaining({ code: "unsupported-path", files: ["settings.json"] }));
-}, 5000);
+});
 
 it("reports selected files with Mac absolute paths without exposing their values", () => {
   expect(prepare).toBeTypeOf("function");
@@ -228,7 +228,7 @@ it("reports selected files with Mac absolute paths without exposing their values
   try { f.run(["models.json"]); } catch (caught) { error = caught; }
   expect(error).toMatchObject({ code: "unsupported-path", files: ["models.json"] });
   expect(String(error)).not.toContain(foreign);
-}, 5000);
+});
 
 it("lists every selected file containing a raw or JSON-escaped Mac path", () => {
   const f = fixture(), foreign = ["", "Users", "example", "private"].join("/");
@@ -239,14 +239,14 @@ it("lists every selected file containing a raw or JSON-escaped Mac path", () => 
   try { f.run(["models.json", "AGENTS.md"]); } catch (caught) { error = caught; }
   expect(error).toMatchObject({ code: "unsupported-path", files: ["AGENTS.md", "models.json"] });
   expect(String(error)).not.toContain(foreign);
-}, 5000);
+});
 
 it("refuses a configured source home even outside the standard Mac home directory", () => {
   const f = fixture(), foreign = "/opt/example-home/private";
   f.write(f.sourceRoot, "AGENTS.md", `avoid ${foreign}`);
   expect(() => prepare!({ sourceRoot: f.sourceRoot, selected: ["AGENTS.md"], maxBytes: 1024, sourceHome: "/opt/example-home" }))
     .toThrow(expect.objectContaining({ code: "unsupported-path", files: ["AGENTS.md"] }));
-}, 5000);
+});
 
 it("names selected instructions and skill files that reference credential commands", () => {
   const f = fixture();
@@ -255,7 +255,7 @@ it("names selected instructions and skill files that reference credential comman
   expect(() => f.run(["AGENTS.md", "skills/check"]))
     .toThrow(expect.objectContaining({ code: "unsupported-credential-command", files: ["AGENTS.md", "skills/check/SKILL.md"] }));
   expect(existsSync(join(f.destinationRoot, "AGENTS.md"))).toBe(false);
-}, 5000);
+});
 
 it("refuses credential commands without executing them", () => {
   expect(prepare).toBeTypeOf("function");
@@ -263,7 +263,7 @@ it("refuses credential commands without executing them", () => {
   f.write(f.sourceRoot, "models.json", JSON.stringify({ providers: { demo: { apiKey: `!touch ${sentinel}` } } }));
   expect(() => f.run(["models.json"])).toThrow(expect.objectContaining({ code: "unsupported-credential-command", files: ["models.json"] }));
   expect(existsSync(sentinel)).toBe(false);
-}, 5000);
+});
 
 it("copies Pi model JSON with line comments and trailing commas without changing its bytes", () => {
   const f = fixture();
@@ -275,7 +275,7 @@ it("copies Pi model JSON with line comments and trailing commas without changing
   expect(result.files[0].bytes.toString("utf8")).toBe(models);
   install!({ destinationRoot: f.destinationRoot, files: result.files });
   expect(readFileSync(join(f.destinationRoot, "models.json"), "utf8")).toBe(models);
-}, 5000);
+});
 
 it("classifies a credential assignment in a model comment as private", () => {
   const f = fixture();
@@ -285,7 +285,7 @@ it("classifies a credential assignment in a model comment as private", () => {
   expect(result.files).toEqual([]);
   expect(result.providers).toEqual(["models.json"]);
   expect(result.credentialFiles[0].bytes.toString("utf8")).toBe(models);
-}, 5000);
+});
 
 it("keeps credential-bearing configuration out of the ordinary artifact", () => {
   expect(prepare).toBeTypeOf("function");
@@ -297,7 +297,7 @@ it("keeps credential-bearing configuration out of the ordinary artifact", () => 
   expect(result.credentialFiles.map(file => file.path)).toEqual(["models.json"]);
   expect(result.providers).toEqual(["demo"]);
   expect(Buffer.concat(result.files.map(file => file.bytes)).toString()).not.toContain("fixture-secret");
-}, 5000);
+});
 
 it("treats literal custom model headers as credentials even when their names are unfamiliar", () => {
   const f = fixture();
@@ -306,14 +306,14 @@ it("treats literal custom model headers as credentials even when their names are
   expect(result.files).toEqual([]);
   expect(result.credentialFiles.map(file => file.path)).toEqual(["models.json"]);
   expect(result.providers).toEqual(["demo"]);
-}, 5000);
+});
 
 it("refuses credential commands in custom model headers without executing them", () => {
   const f = fixture(), sentinel = join(f.root, "sentinel");
   f.write(f.sourceRoot, "models.json", JSON.stringify({ providers: { demo: { headers: { "X-Session": `!touch ${relative(process.cwd(), sentinel)}` } } } }));
   expect(() => f.run(["models.json"])).toThrow(expect.objectContaining({ code: "unsupported-credential-command", files: ["models.json"] }));
   expect(existsSync(sentinel)).toBe(false);
-}, 5000);
+});
 
 it("compares only selected settings leaves without exposing their values or changing the box", () => {
   expect(settingDigests).toBeTypeOf("function"); expect(inspectSettings).toBeTypeOf("function");
@@ -329,7 +329,7 @@ it("compares only selected settings leaves without exposing their values or chan
   expect(preview.fingerprint).toMatch(/^[a-f0-9]{64}$/);
   expect(JSON.stringify(preview)).not.toContain("old-theme"); expect(JSON.stringify(preview)).not.toContain("new-theme");
   expect(readFileSync(target, "utf8")).toBe(original); expect(existsSync(`${target}.spider-roam.bak`)).toBe(false);
-}, 5000);
+});
 
 it("reports all selected settings keys for a missing box directory without creating it", () => {
   expect(settingDigests).toBeTypeOf("function"); expect(inspectSettings).toBeTypeOf("function");
@@ -337,7 +337,7 @@ it("reports all selected settings keys for a missing box directory without creat
   const entries = settingDigests!(f.run(["settings.json"]).files[0]), destinationRoot = join(f.root, "missing", "agent");
   expect(inspectSettings!({ home: f.root, destinationRoot, entries, maximum: 1024 * 1024 }).changedKeys).toEqual(["theme"]);
   expect(existsSync(join(f.root, "missing"))).toBe(false);
-}, 5000);
+});
 
 it("merges selected settings leaves into box settings without deleting box-only values", () => {
   const f = fixture();
@@ -363,7 +363,7 @@ it("merges selected settings leaves into box settings without deleting box-only 
   install!({ destinationRoot: f.destinationRoot, files });
   expect(readFileSync(target)).toEqual(first); expect(lstatSync(target).ino).toBe(inode);
   expect(readFileSync(backup, "utf8")).toBe(original);
-}, 5000);
+});
 
 it("preserves large and high-exponent numbers in box-only settings", () => {
   const f = fixture(); f.write(f.sourceRoot, "settings.json", '{"theme":"source-theme"}');
@@ -374,7 +374,7 @@ it("preserves large and high-exponent numbers in box-only settings", () => {
   const result = readFileSync(target, "utf8");
   expect(result).toContain('"large": 9007199254740993'); expect(result).toContain('"huge": 1e400');
   expect(JSON.parse(result).theme).toBe("source-theme");
-}, 5000);
+});
 
 it.each([["1000", "1e3"], ["0", "0e999999999999999999999"]])("treats numeric spellings %s and %s as the same settings value", (source, box) => {
   const f = fixture(); f.write(f.sourceRoot, "settings.json", `{"retry":{"maxRetries":${source}}}`);
@@ -384,7 +384,7 @@ it.each([["1000", "1e3"], ["0", "0e999999999999999999999"]])("treats numeric spe
   expect(preview.changedKeys).toEqual([]);
   install!({ destinationRoot: f.destinationRoot, files, expectedSettingsFingerprint: preview.fingerprint });
   expect(readFileSync(target, "utf8")).toBe(original); expect(existsSync(`${target}.spider-roam.bak`)).toBe(false);
-}, 5000);
+});
 
 it("reports a selected large number that differs beyond JavaScript integer precision", () => {
   const f = fixture(); f.write(f.sourceRoot, "settings.json", '{"retry":{"maxRetries":9007199254740992}}');
@@ -394,7 +394,7 @@ it("reports a selected large number that differs beyond JavaScript integer preci
   expect(preview.changedKeys).toEqual(["retry.maxRetries"]);
   install!({ destinationRoot: f.destinationRoot, files, expectedSettingsFingerprint: preview.fingerprint });
   expect(readFileSync(target, "utf8")).toContain('"maxRetries": 9007199254740992');
-}, 5000);
+});
 
 it("treats positive and negative JSON zero as the same settings value", () => {
   const f = fixture(); f.write(f.sourceRoot, "settings.json", '{"compaction":{"reserveTokens":0}}');
@@ -404,7 +404,7 @@ it("treats positive and negative JSON zero as the same settings value", () => {
   expect(preview.changedKeys).toEqual([]);
   install!({ destinationRoot: f.destinationRoot, files, expectedSettingsFingerprint: preview.fingerprint });
   expect(readFileSync(target, "utf8")).toBe(original); expect(existsSync(`${target}.spider-roam.bak`)).toBe(false);
-}, 5000);
+});
 
 it("previews an interrupted settings publication without deleting its recovery link", () => {
   const f = fixture(); f.write(f.sourceRoot, "settings.json", '{"theme":"source-theme"}');
@@ -416,7 +416,7 @@ it("previews an interrupted settings publication without deleting its recovery l
   install!({ destinationRoot: f.destinationRoot, files, expectedSettingsFingerprint: preview.fingerprint });
   expect(existsSync(temporary)).toBe(false); expect(readFileSync(target)).toEqual(files[0].bytes);
   expect(existsSync(`${target}.spider-roam.bak`)).toBe(false);
-}, 5000);
+});
 
 it("does not accept an unrelated hard link as an interrupted publication", () => {
   const f = fixture(); f.write(f.sourceRoot, "settings.json", '{"theme":"source-theme"}');
@@ -425,7 +425,7 @@ it("does not accept an unrelated hard link as an interrupted publication", () =>
   expect(() => inspectSettings!({ home: f.root, destinationRoot: f.destinationRoot, entries: settingDigests!(f.run(["settings.json"]).files[0]), maximum: 1024 * 1024 }))
     .toThrow(expect.objectContaining({ code: "unsafe-destination" }));
   expect(existsSync(link)).toBe(true); expect(lstatSync(target).nlink).toBe(2);
-}, 5000);
+});
 
 it("does not undo a concurrent box mode change when selected values already match", () => {
   const f = fixture(); f.write(f.sourceRoot, "settings.json", '{"theme":"same"}');
@@ -436,7 +436,7 @@ it("does not undo a concurrent box mode change when selected values already matc
   expect(() => install!({ destinationRoot: f.destinationRoot, files, expectedSettingsFingerprint: preview.fingerprint }))
     .toThrow(expect.objectContaining({ code: "settings-preview-changed" }));
   expect(lstatSync(target).mode & 0o777).toBe(0o700); expect(existsSync(`${target}.spider-roam.bak`)).toBe(false);
-}, 5000);
+});
 
 it("refuses a stale settings preview without overwriting a concurrent box edit", () => {
   const f = fixture(); f.write(f.sourceRoot, "settings.json", '{"theme":"source-theme"}');
@@ -448,7 +448,7 @@ it("refuses a stale settings preview without overwriting a concurrent box edit",
   expect(() => install!({ destinationRoot: f.destinationRoot, files, expectedSettingsFingerprint: preview.fingerprint }))
     .toThrow(expect.objectContaining({ code: "settings-preview-changed", files: ["settings.json"] }));
   expect(readFileSync(target, "utf8")).toBe(edited); expect(existsSync(`${target}.spider-roam.bak`)).toBe(false);
-}, 5000);
+});
 
 it.each(["{invalid", "[]", "null", "42"]) ("refuses invalid box settings %s without writing or creating a backup", contents => {
   const f = fixture();
@@ -458,7 +458,7 @@ it.each(["{invalid", "[]", "null", "42"]) ("refuses invalid box settings %s with
     .toThrow(expect.objectContaining({ code: "invalid-destination-settings", files: ["settings.json"] }));
   expect(readFileSync(target, "utf8")).toBe(contents);
   expect(existsSync(`${target}.spider-roam.bak`)).toBe(false);
-}, 5000);
+});
 
 it("backs up overwritten files once and replaces only selected files on retry", () => {
   expect(install).toBeTypeOf("function");
@@ -476,7 +476,7 @@ it("backs up overwritten files once and replaces only selected files on retry", 
   expect(readFileSync(join(f.destinationRoot, "settings.json.spider-roam.bak"), "utf8")).toBe(original);
   expect(readFileSync(join(f.destinationRoot, "AGENTS.md"), "utf8")).toBe("leave alone");
   expect(lstatSync(join(f.destinationRoot, "settings.json")).mode & 0o777).toBe(0o600);
-}, 5000);
+});
 
 it("recovers its own leftover publication link on an interrupted retry", () => {
   expect(install).toBeTypeOf("function");
@@ -485,7 +485,7 @@ it("recovers its own leftover publication link on an interrupted retry", () => {
   linkSync(file, temp);
   install!({ destinationRoot: f.destinationRoot, files: [{ path: "AGENTS.md", bytes: Buffer.from("new"), mode: 0o600 }] });
   expect(readFileSync(file, "utf8")).toBe("new"); expect(existsSync(temp)).toBe(false);
-}, 5000);
+});
 
 it("retries safely after an unsafe destination interrupts installation", () => {
   expect(install).toBeTypeOf("function");
@@ -500,7 +500,7 @@ it("retries safely after an unsafe destination interrupts installation", () => {
   install!({ destinationRoot: f.destinationRoot, files });
   expect(readFileSync(join(f.destinationRoot, "AGENTS.md.spider-roam.bak"), "utf8")).toBe("old");
   expect(readFileSync(link, "utf8")).toBe("keys");
-}, 5000);
+});
 
 it("refuses source symlinks and unsafe destination modes", () => {
   expect(prepare).toBeTypeOf("function"); expect(install).toBeTypeOf("function");
@@ -511,7 +511,7 @@ it("refuses source symlinks and unsafe destination modes", () => {
   expect(() => install!({ destinationRoot: f.destinationRoot, files: [{ path: "keybindings.json", bytes: Buffer.from("new"), mode: 0o600 }] })).toThrow();
   expect(readFileSync(dest, "utf8")).toBe("keep");
   expect(lstatSync(dest).mode & 0o777).toBe(0o644);
-}, 5000);
+});
 
 it("does not copy native Mac binaries as supporting files", () => {
   expect(prepare).toBeTypeOf("function");
@@ -519,7 +519,7 @@ it("does not copy native Mac binaries as supporting files", () => {
   f.write(f.sourceRoot, "skills/check/SKILL.md", "skill");
   f.write(f.sourceRoot, "skills/check/bin/helper", Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 0, 0, 0, 0]), 0o700);
   expect(() => f.run(["skills/check"])).toThrow(expect.objectContaining({ code: "unsupported-binary" }));
-}, 5000);
+});
 
 it("holds settings.json.lock while overlaying settings.json and releases it afterwards", () => {
   const f = fixture();
@@ -534,7 +534,7 @@ it("holds settings.json.lock while overlaying settings.json and releases it afte
   install!({ destinationRoot: f.destinationRoot, files });
   expect(JSON.parse(readFileSync(dest, "utf8"))).toEqual({ defaultModel: "new" });
   expect(existsSync(lock)).toBe(false);
-}, 5000);
+});
 
 it("recovers a leftover settings.json temporary hard link and still completes a settings update", () => {
   const f = fixture();
@@ -547,4 +547,4 @@ it("recovers a leftover settings.json temporary hard link and still completes a 
   expect(existsSync(leftover)).toBe(false);
   expect(lstatSync(dest).nlink).toBe(1);
   expect(JSON.parse(readFileSync(dest, "utf8"))).toEqual({ defaultModel: "new" });
-}, 5000);
+});

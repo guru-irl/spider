@@ -35,7 +35,7 @@ beforeAll(async () => {
   bridge = new IntercomFederationClient();
   await bridge.connect({ feature: FEDERATION_FEATURE, agentDir: getAgentDirPath(), credential: authorizeTestBridge(getAgentDirPath(), "machine-1"), machineId: "machine-1", machineAlias: "local.invalid" }, adapter);
   bridge.publishPresence([remote]);
-}, 5000);
+});
 afterAll(async () => {
   try {
     for (const client of clients) await client.disconnect();
@@ -44,7 +44,7 @@ afterAll(async () => {
     if (broker) await stopTestBroker(broker);
     if (fixtureHome) rmSync(fixtureHome, { recursive: true, force: true });
   }
-}, 5000);
+});
 async function session(id: string, name = id, homeEpoch?: number, logicalId = id) {
   const client = new IntercomClient(); clients.push(client);
   await client.connect({ address: { sessionId: logicalId, scopeId: null }, cwd: "/workspace", model: "fixture", pid: process.pid, name, startedAt: 1, lastActivity: 1, activationEpoch: `${id}-activation`, ...(homeEpoch !== undefined ? { homeEpoch } : {}) }, id);
@@ -71,7 +71,7 @@ it.each(['ECONNRESET', 'EPIPE'])('recognizes peer closure %s without accepting a
   const error: NodeJS.ErrnoException = Object.assign(new Error('peer closed'), { code });
   expectRefused(socket, [], [error], true);
   expect(() => expectRefused(socket, [{ type: 'error', requestId: 'must-refuse' }], [error], true)).toThrow();
-}, 5000);
+});
 
 it("broker derives the sender and every client producer reaches one bridge", async () => {
   const client = await session("sender");
@@ -82,7 +82,7 @@ it("broker derives the sender and every client producer reaches one bridge", asy
   }
   expect(frames.slice(-3).map(frame => frame.from)).toEqual(Array(3).fill({ sessionId: "sender", scopeId: null }));
   expect(frames.at(-1).message.content.attachments[0].content).toBe("synthetic attachment");
-}, 5000);
+});
 
 it("blocker inspection does not expire a pending local ask", async () => {
   const sender = await session("inspect-expiry-source"), target = await session("inspect-expiry-target");
@@ -96,7 +96,7 @@ it("blocker inspection does not expire a pending local ask", async () => {
     expect(blockers.asks).toContainEqual(expect.objectContaining({ id: "inspect-no-expire" }));
     expect(existsSync(record)).toBe(true);
   } finally { writeFileSync(clockFile, String(now)); await sender.disconnect(); await target.disconnect(); }
-}, 5000);
+});
 
 it("local presence includes portable epochs and activity but no local handles", async () => {
   const snapshots: any[][] = [], handler = (rows: any[]) => snapshots.push(rows);
@@ -108,7 +108,7 @@ it("local presence includes portable epochs and activity but no local handles", 
     expect(row).toMatchObject({ homeEpoch: 7, activationEpoch: "presence-source-activation", startedAt: 1, lastActivity: 1 });
     expect(row).not.toHaveProperty("pid"); expect(row).not.toHaveProperty("tmuxPane");
   } finally { bridge.off("presence", handler); }
-}, 5000);
+});
 
 it("legacy-client local compatibility hides remote entries", async () => {
   const socket = net.connect(getBrokerSocketPath());
@@ -123,7 +123,7 @@ it("legacy-client local compatibility hides remote entries", async () => {
     expect(messages.find(m => m.type === "sessions").sessions.some((s: any) => s.remote)).toBe(false);
   } finally { socket.destroy(); await closed; }
   expect(errors).toEqual([]);
-}, 5000);
+});
 
 it("remote receipts and cancellation use the single bridge", async () => {
   const client = await session("recipient");
@@ -137,7 +137,7 @@ it("remote receipts and cancellation use the single bridge", async () => {
   await client.send("remote", { messageId: "cancel-me", text: "synthetic" });
   await client.cancelMessage("cancel-me");
   await vi.waitFor(() => expect(controls.at(-1)).toMatchObject({ from: { sessionId: "recipient", scopeId: null }, to: remote.address, control: { action: "cancel", messageId: "cancel-me" } }), { timeout: 2000 });
-}, 5000);
+});
 
 it("a foreign socket cannot clear another recipient's blocker", async () => {
   const sender = await session("local-source"), target = await session("local-target"), foreign = await session("foreign");
@@ -147,7 +147,7 @@ it("a foreign socket cannot clear another recipient's blocker", async () => {
   expect((await bridge.inspectBlockers({ sessionId: "local-source", scopeId: null })).unobservedReceipts).toContain("local-pending");
   await target.disconnect();
   expect((await bridge.inspectBlockers({ sessionId: "local-source", scopeId: null })).unobservedReceipts).toContain("local-pending");
-}, 5000);
+});
 
 it("bridge-delivered receipts are not reflected and survive source disconnect", async () => {
   const source = await session("receipt-source");
@@ -156,7 +156,7 @@ it("bridge-delivered receipts are not reflected and survive source disconnect", 
   bridge.deliverReceipt(remote, { sessionId: "receipt-source", scopeId: null }, { messageId: "receipt-outbound", timestamp: 3, status: "expired" });
   expect((await bridge.inspectBlockers({ sessionId: "receipt-source", scopeId: null })).asks).toEqual([]);
   expect(receipts).toHaveLength(count);
-}, 5000);
+});
 
 it("an exact-target retry keeps the original id and diminishes ask duration", async () => {
   const client = await session("retry-source"), original = adapter.dispatch, seen: any[] = [];
@@ -173,7 +173,7 @@ it("an exact-target retry keeps the original id and diminishes ask duration", as
     expect(seen).toHaveLength(2); expect(seen[0].id).toBe(seen[1].id);
     expect(seen[1].remainingMs).toBeLessThan(seen[0].remainingMs);
   } finally { adapter.dispatch = original; client.cancelAsk("retry-id"); }
-}, 5000);
+});
 
 it("durable completions after broker restart do not disconnect the bridge", async () => {
   const client = await session("restored-recipient"), controls: any[] = [];
@@ -183,13 +183,13 @@ it("durable completions after broker restart do not disconnect the bridge", asyn
   await bridge.inspectBlockers({ sessionId: "restored-recipient", scopeId: null });
   await client.listSessions();
   expect(controls).toEqual([{ from: remote, control: { messageId: "before-broker-restart", action: "cancel", timestamp: 3 } }]);
-}, 5000);
+});
 
 it("a stale home epoch cannot deliver", async () => {
   const client = await session("home-fenced"); let calls = 0; client.on("message", () => { calls++; });
   expect(await bridge.deliver(remote, { address: { sessionId: "home-fenced", scopeId: null }, machineId: "machine-1", homeEpoch: 4, activationEpoch: "home-fenced-activation" }, { id: "old-home", timestamp: 1, content: { text: "synthetic" } })).toMatchObject({ delivery: "failed", code: "E_TARGET_REBOUND" });
   expect(calls).toBe(0);
-}, 5000);
+});
 
 it("a stale endpoint has no socket delivery and blockers expose no payloads", async () => {
   const client = await session("fenced"); let calls = 0; client.on("message", () => { calls++; });
@@ -199,7 +199,7 @@ it("a stale endpoint has no socket delivery and blockers expose no payloads", as
   const blockers = await bridge.inspectBlockers({ sessionId: "fenced", scopeId: null });
   expect(blockers).toMatchObject({ asks: [{ id: "waiting", from: { sessionId: "fenced", scopeId: null }, to: remote.address }], unobservedReceipts: ["waiting"] });
   expect(JSON.stringify(blockers)).not.toContain("private-synthetic");
-}, 5000);
+});
 
 
 it("a locally homed target uses durable federation instead of a second mailbox", async () => {
@@ -209,7 +209,7 @@ it("a locally homed target uses durable federation instead of a second mailbox",
   expect(result, JSON.stringify(result)).toMatchObject({ delivery: "queued", acceptance: { accepted: true, durable: true } });
   expect(frames.at(-1)).toMatchObject({ from: { sessionId: "homed-sender", scopeId: null }, to: { machineId: "machine-1", homeEpoch: 8 } });
   expect(received).toBe(0);
-}, 5000);
+});
 
 it("durable receipts reach a surviving waiter without transient broker route metadata", async () => {
   const client = await session("receipt-after-restart"), observed: any[] = [];
@@ -217,7 +217,7 @@ it("durable receipts reach a surviving waiter without transient broker route met
   bridge.deliverReceipt(remote, { sessionId: "receipt-after-restart", scopeId: null }, { messageId: "ask-before-restart", status: "unknown", timestamp: 2, detail: "link-down" });
   await bridge.inspectBlockers({ sessionId: "receipt-after-restart", scopeId: null }); await client.listSessions();
   expect(observed).toEqual([{ messageId: "ask-before-restart", status: "unknown", timestamp: 2, detail: "link-down" }]);
-}, 5000);
+});
 
 it.each(["runtime", "logical"])("local home dispatch preserves logical identity when addressed by %s id", async selector => {
   const runtimeId = `runtime-${selector}`, logicalId = `logical-${selector}`;
@@ -227,7 +227,7 @@ it.each(["runtime", "logical"])("local home dispatch preserves logical identity 
   expect(result).toMatchObject({ delivery: "queued", acceptance: { accepted: true, durable: true } });
   expect(frames.at(-1)).toMatchObject({ to: { id: logicalId, address: { sessionId: logicalId, scopeId: null } }, message: { id: `alias-mail-${selector}` } });
   expect(received).toBe(0);
-}, 5000);
+});
 
 it("an ordinary local peer cannot claim the bridge before or after the service", async () => {
   const attempt = async (id: string) => {
@@ -245,7 +245,7 @@ it("an ordinary local peer cannot claim the bridge before or after the service",
   await bridge.connect({ feature: FEDERATION_FEATURE, agentDir: getAgentDirPath(), credential: authorizeTestBridge(getAgentDirPath(), "machine-1"), machineId: "machine-1", machineAlias: "local.invalid" }, adapter);
   await attempt("after-service");
   expect(await bridge.inspectBlockers({ sessionId: "before-service", scopeId: null })).toBeDefined();
-}, 5000);
+});
 
 it("a reset during a refused bridge claim still proves the claim was refused", async () => {
   const socket = net.connect(getBrokerSocketPath()), messages: any[] = [];
@@ -255,7 +255,7 @@ it("a reset during a refused bridge claim still proves the claim was refused", a
   writeMessage(socket, { type: "federation_register", feature: FEDERATION_FEATURE, agentDir: getAgentDirPath(), machineId: "squatter", machineAlias: "fake.invalid" });
   expectRefused(socket, messages, errors, await closed);
   expect(errors.map(error => error.code)).toEqual(["ECONNRESET"]);
-}, 5000);
+});
 
 it("does not mistake an unexpected error or registration for a refused claim", async () => {
   const socket = net.connect(getBrokerSocketPath()), messages: any[] = [];
@@ -267,7 +267,7 @@ it("does not mistake an unexpected error or registration for a refused claim", a
   expect(errors.map(error => error.code)).toEqual(["ETIMEDOUT"]);
   expect(() => expectRefused(socket, messages, errors, hadError)).toThrow();
   expect(() => expectRefused(socket, [...messages, { type: "federation_registered" }], [], false)).toThrow();
-}, 5000);
+});
 
 it("unobserved local receipts become bounded unknown markers and expire", async () => {
   const source = await session("retained-source"), target = await session("retained-target");
@@ -282,7 +282,7 @@ it("unobserved local receipts become bounded unknown markers and expire", async 
     expect(result.unobservedReceipts).not.toContain("retained-receipt");
     expect(result.unknownOutcomes).not.toContain("retained-receipt");
   } finally { writeFileSync(clock, now); }
-}, 5000);
+});
 it("even a valid bridge credential is refused when federation is disabled", async () => {
   const file = join(getAgentDirPath(), "roam", "config.json"), config = readFileSync(file, "utf8");
   const credential = JSON.parse(readFileSync(join(getAgentDirPath(), "intercom", "bridge-authority.json"), "utf8")).credential;
@@ -299,7 +299,7 @@ it("even a valid bridge credential is refused when federation is disabled", asyn
     socket.destroy(); writeFileSync(file, config); bridge = new IntercomFederationClient();
     await bridge.connect({ feature: FEDERATION_FEATURE, credential, agentDir: getAgentDirPath(), machineId: "machine-1", machineAlias: "local.invalid" }, adapter);
   }
-}, 5000);
+});
 it("unsafe bridge credential permissions do not authorize a claim", async () => {
   const file = join(getAgentDirPath(), "intercom", "bridge-authority.json"), authority = JSON.parse(readFileSync(file, "utf8"));
   await bridge.close();
@@ -315,7 +315,7 @@ it("unsafe bridge credential permissions do not authorize a claim", async () => 
     socket.destroy(); chmodSync(file, 0o600); bridge = new IntercomFederationClient();
     await bridge.connect({ feature: FEDERATION_FEATURE, credential: authority.credential, agentDir: getAgentDirPath(), machineId: "machine-1", machineAlias: "local.invalid" }, adapter);
   }
-}, 5000);
+});
 
 it("a reloaded local recipient can prove a queued entry from its old activation", async () => {
   const sender = await session("reload-proof-source"), old = await session("reload-proof-old", "old", undefined, "reload-proof-recipient"), receipts: any[] = [];
@@ -326,4 +326,4 @@ it("a reloaded local recipient can prove a queued entry from its old activation"
   current.sendMessageReceipt({ messageId: "reload-proof", status: "injected", timestamp: Date.now(), evidence: { kind: "entry", entryId: "physical-old-queue", sessionId: "reload-proof-recipient", activationEpoch: "reload-proof-old-activation" } });
   await current.listSessions(); await sender.listSessions();
   expect(receipts).toMatchObject([{ messageId: "reload-proof", status: "injected", evidence: { entryId: "physical-old-queue" } }]);
-}, 5000);
+});

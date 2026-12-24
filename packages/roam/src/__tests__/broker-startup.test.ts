@@ -115,7 +115,7 @@ it("box startup returns the final full doctor only after health answers", async 
   const reply = JSON.parse(out.join(""));
   expect(reply).toMatchObject({ ok: true, machineId: f.machineId, doctor: { enabled: false, consumers: [] } });
   expect(reply.doctor.diagnostics.filter((row: { severity: string; reason: string }) => row.severity === "block" && /^intercom-/.test(row.reason))).toEqual([]);
-}, 5000);
+});
 
 it.each([
   [new Error("Broker failed to start within timeout\nBroker stderr: private detail"), "broker-start-timeout"],
@@ -128,13 +128,13 @@ it.each([
   expect(await main(["--global-root", f.root, "roam", "intercom", "start-broker"], { out: text => out.push(text), err: () => {} })).toBe(0);
   expect(JSON.parse(out.join(""))).toEqual({ version: 1, kind: "intercom-broker-start", ok: false, causeCode: expected });
   expect(out.join("")).not.toContain("private");
-}, 5000);
+});
 
 it("box startup reports missing active-release evidence instead of hiding the doctor error", async () => {
   const f = boxFixture(), out: string[] = []; unlinkSync(join(f.root, "roam", "active-release.json"));
   expect(await main(["--global-root", f.root, "roam", "intercom", "start-broker"], { out: text => out.push(text), err: () => {} })).toBe(0);
   expect(JSON.parse(out.join(""))).toMatchObject({ ok: false, causeCode: "active-release-unavailable" });
-}, 5000);
+});
 
 it("changed extension settings do not start a broker or become ready", async () => {
   const input = fixture(); state.settings = "settings-spider-missing";

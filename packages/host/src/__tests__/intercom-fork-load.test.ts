@@ -38,7 +38,7 @@ it('both intercom load orders relay once', async () => {
     expect(h.notices).toContain('Another intercom extension is loaded. Remove its package or extension entry and run /reload.');
     await h.stop();
   }
-}, 5000);
+});
 
 it('project and manual duplicate refuse fork startup', async () => {
   for (const source of ['project', 'manual']) {
@@ -50,7 +50,7 @@ it('project and manual duplicate refuse fork startup', async () => {
     expect(intercomConflict(h.pi)).toBe('intercom-extension-conflict');
     await h.stop();
   }
-}, 5000);
+});
 
 it('repeated factory calls on one extension register one tool and relay', async () => {
   vi.useFakeTimers();
@@ -62,7 +62,7 @@ it('repeated factory calls on one extension register one tool and relay', async 
   expect(h.tools.filter(t => t.name === 'intercom')).toHaveLength(1);
   expect(h.messages).toHaveLength(1);
   await h.stop();
-}, 5000);
+});
 
 it('separate extension event wrappers still prevent duplicate relays with excluded tools', async () => {
   vi.useFakeTimers(); vi.stubEnv('PI_SUBAGENT_CHILD', '1');
@@ -75,7 +75,7 @@ it('separate extension event wrappers still prevent duplicate relays with exclud
   expect(h.tools.filter(t => t.name === 'intercom')).toHaveLength(1);
   expect(h.messages).toHaveLength(1);
   await h.stop();
-}, 5000);
+});
 
 it.each(['print', 'json'])('%s children do not join intercom or register its tools', async mode => {
   vi.useFakeTimers(); vi.stubEnv('PI_SUBAGENT_CHILD', '1');
@@ -88,7 +88,7 @@ it.each(['print', 'json'])('%s children do not join intercom or register its too
   expect(connect).not.toHaveBeenCalled();
   expect(h.messages).toEqual([]);
   await h.stop();
-}, 5000);
+});
 
 it('RPC children continue to register intercom and connect', async () => {
   vi.useFakeTimers(); vi.stubEnv('PI_SUBAGENT_CHILD', '1');
@@ -98,7 +98,7 @@ it('RPC children continue to register intercom and connect', async () => {
   expect(h.tools.some(t => t.name === 'intercom')).toBe(true);
   expect(connect).toHaveBeenCalledOnce();
   await h.stop();
-}, 5000);
+});
 
 it('injected broker port fences the connection effect', async () => {
   vi.useFakeTimers();
@@ -109,7 +109,7 @@ it('injected broker port fences the connection effect', async () => {
   expect(brokerPort).toHaveBeenCalledOnce();
   expect(result.details.error).toBe(true);
   await h.stop();
-}, 5000);
+});
 
 it('unexpected child duplicate refuses readiness', async () => {
   vi.stubEnv('PI_SUBAGENT_CHILD', '1');
@@ -118,4 +118,4 @@ it('unexpected child duplicate refuses readiness', async () => {
   expect(h.ctx.shutdown).toHaveBeenCalledOnce();
   expect(h.tools).toHaveLength(1);
   expect(h.messages).toHaveLength(0);
-}, 5000);
+});

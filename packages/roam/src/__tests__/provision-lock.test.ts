@@ -21,4 +21,4 @@ it("serializes the same peer while allowing a different peer to progress", async
   expect(events).toEqual(["first-start", "other"]);
   release(); await Promise.all([first, second]);
   expect(events).toEqual(["first-start", "other", "first-end", "second"]);
-}, 5000);
+});

@@ -46,7 +46,7 @@ it("forget restores every home through that session's own runtime", async () => 
   expect(result.reason).not.toBe("wrong-dispatch");
   expect(f.mounted).not.toContain("machine-recovery");
   expect(f.restored).toEqual(["session-a:session-a", "session-b:session-b"]);
-}, 5000);
+});
 it("startup recovers pending moves by their journaled sessions, not every catalog row", async () => {
   const f = await fixture();
   for (const sessionId of ["session-a", "session-b"]) {
@@ -56,7 +56,7 @@ it("startup recovers pending moves by their journaled sessions, not every catalo
   await expect(f.service.recover()).resolves.toBeUndefined();
   expect(f.mounted).toEqual(["session-a", "session-b"]);
   expect(f.replayed).toEqual([]);
-}, 5000);
+});
 it("peer recovery mounts only pending moves involving that source or destination", async () => {
   const f = await fixture();
   for (const [sessionId, source, destination] of [["session-a", HUB, BOX], ["session-b", BOX, OTHER], ["session-c", HUB, OTHER]] as const) {
@@ -67,7 +67,7 @@ it("peer recovery mounts only pending moves involving that source or destination
   }
   await f.service.recover(BOX);
   expect(f.mounted).toEqual(["session-a", "session-b"]);
-}, 5000);
+});
 
 it("full peer recovery and cleanup share one writer and coalesce concurrent requests", async () => {
   const f = await fixture();
@@ -88,7 +88,7 @@ it("full peer recovery and cleanup share one writer and coalesce concurrent requ
   release(); await Promise.all([first, second, cleanup]);
   expect(maximum).toBe(1);
   expect(f.mounted).toEqual(["session-a"]);
-}, 5000);
+});
 
 it("a running full peer pass queues exactly one follow-up snapshot", async () => {
   const f = await fixture();
@@ -111,7 +111,7 @@ it("a running full peer pass queues exactly one follow-up snapshot", async () =>
   release(); await Promise.all([first, second, third, fourth]);
   expect(calls).toEqual(["session-a", "session-a", "session-b"]);
   expect(maximum).toBe(1);
-}, 5000);
+});
 
 it("startup replays a completed move's pending source view through only its recorded session", async () => {
   const f = await fixture(), moveId = "present-move-a", taskId = presentationTaskId(moveId);
@@ -160,7 +160,7 @@ it("startup replays a completed move's pending source view through only its reco
   expect(f.journal.lookupOperation(taskId)?.state).toBe("done");
   await service.recover();
   expect(mounted).toHaveLength(1);
-}, 5000);
+});
 
 it.each(["ready", "pending", "successor-pending", "successor-revoked", "successor-started", "successor-claimed", "source-home", "pruned", "source-offline", "concurrent", "home-changes-under-lock", "home-changes-during-presentation"] as const)("superseded source cleanup converges when the successor is %s", async scenario => {
   const f = await fixture(), sessionId = "session-b", firstMove = "move-first", nextMove = "move-second";
@@ -295,7 +295,7 @@ it.each(["ready", "pending", "successor-pending", "successor-revoked", "successo
   await service.recover(); await service.recover();
   expect(count()).toBe(afterCleanup);
   expect(removed).toEqual(["source-terminal"]);
-}, 5000);
+});
 
 it("a superseded remote source accepts only the current hub presentation and original cleanup proof", async () => {
   const f = await fixture(), sessionId = "session-a", firstMove = "remote-first", nextMove = "remote-second", source = f.oldHome!;
@@ -339,7 +339,7 @@ it("a superseded remote source accepts only the current hub presentation and ori
   await service.recover(); await service.recover();
   expect((f.db.prepare("SELECT COUNT(*) AS n FROM roam_operation_actions").get() as { n: number }).n).toBe(count);
   expect(removals).toBe(1);
-}, 5000);
+});
 
 it("a pending presentation repairs an interrupted move journal write without repeated rows", async () => {
   const f = await fixture(), source = f.oldHome!, moveId = "interrupted-presentation", sessionId = source.sessionId;
@@ -361,14 +361,14 @@ it("a pending presentation repairs an interrupted move journal write without rep
   await recoverMovePresentation(ports, moveId);
   expect(f.journal.read(task)).toHaveLength(before);
   expect(f.journal.read(moveId).filter(row => row.action === "handoff-presentation")).toHaveLength(1);
-}, 5000);
+});
 
 it("forget with no affected homes revokes without mounting a placeholder runtime", async () => {
   const f = await fixture();
   const result = await f.service.control({ op: "forget", machine: OTHER, confirmation: `destroyed ${OTHER}` });
   expect(result).toMatchObject({ code: 0, reason: "destroyed-machine-recovered" });
   expect(f.mounted).toEqual([]);
-}, 5000);
+});
 
 it("one interrupted checkout reports a diagnostic and does not prevent later restore replay", async () => {
   const attempts: string[] = [];
@@ -378,7 +378,7 @@ it("one interrupted checkout reports a diagnostic and does not prevent later res
   const result = await recoverWorkspaceRestores(restores);
   expect(attempts).toEqual(["missing", "available"]);
   expect(result).toEqual([{ destination: "missing", reason: "workspace-recovery-pending" }, { destination: "available", reason: "workspace-recovery-pending" }]);
-}, 5000);
+});
 
 it("disabled service allows only forget among move controls", async () => {
   const f = await fixture(); f.ports.config.enabled = false;
@@ -387,7 +387,7 @@ it("disabled service allows only forget among move controls", async () => {
     expect(await f.service.control(request)).toMatchObject({ code: 1, reason: "roaming-disabled" });
   }
   expect(f.mounted).toEqual([]);
-}, 5000);
+});
 
 it("restore inventory excludes completed transitions before any path or ownership lock", async () => {
   const f = await fixture();
@@ -401,7 +401,7 @@ it("restore inventory excludes completed transitions before any path or ownershi
   expect(pendingWorkspaceTransitions(f.db, f.journal, "session-a")).toEqual([]);
   await f.service.recover();
   expect(f.replayed).toEqual(["session-b"]);
-}, 5000);
+});
 
 it("reconnect retries a completed move's queued cleanup under its own session", async () => {
   const f = await fixture(), id = abortCleanupId("move-a");
@@ -412,7 +412,7 @@ it("reconnect retries a completed move's queued cleanup under its own session", 
   expect(f.journal.lookupOperation(id)?.state).toBe("done");
   await f.service.recoverCleanup(OTHER);
   expect(f.cleaned).toHaveLength(1);
-}, 5000);
+});
 
 
 it('sync cleanup does no work without pending operations and joins overlapping runs', async () => {
@@ -448,7 +448,7 @@ it("source cleanup ignores synchronization with a different machine", async () =
   expect(f.mounted).toEqual([]);
   await f.service.recoverCleanup(BOX);
   expect(f.mounted).toEqual(["session-a"]);
-}, 5000);
+});
 
 it("cleanup coalesces evidence arriving during a flight into one trailing run", async () => {
   const f = await fixture();
@@ -470,7 +470,7 @@ it("cleanup coalesces evidence arriving during a flight into one trailing run", 
   release(); await Promise.all([first, second, third]);
   expect(f.journal.lookupOperation("second-cleanup")?.state).toBe("done");
   expect(calls).toBe(2);
-}, 5000);
+});
 
 it.each(["outcome", "throw"] as const)("source cleanup exposes its %s reason in cached diagnostics", async mode => {
   const { readLocal } = await import("@spider/db-core/roam/local-state"), { readStatus } = await import("../diagnostics"), f = await fixture();
@@ -487,7 +487,7 @@ it.each(["outcome", "throw"] as const)("source cleanup exposes its %s reason in 
   expect(readLocal(f.global.db, "recovery-diagnostic", operation.id)).toEqual({ reason });
   const status = readStatus(f.ports.config, { globalDb: f.global.db, journalDb: f.db, stores: [], now: 10, observations: [] });
   expect(status.diagnostics).toContainEqual({ severity: "warning", reason: expect.stringContaining(`Move recovery pending: ${operation.id}: ${reason}.`), repairCommand: null });
-}, 5000);
+});
 
 it("cleanup does not lose a request at the final microtask boundary of its flight", async () => {
   const f = await fixture(), operation = { id: "last-flight-request", machineId: HUB, kind: "move", expectedEpoch: 1, args: { sessionId: "session-a", destinationMachine: OTHER } };
@@ -505,4 +505,4 @@ it("cleanup does not lose a request at the final microtask boundary of its fligh
   const first = service.recoverCleanup(BOX); await requestArrived;
   await Promise.all([first, trailing]);
   expect(calls).toBe(2);
-}, 5000);
+});

@@ -37,7 +37,7 @@ it("pins the presented system key without invoking sshd", async () => {
   };
   expect(await inspectServedSshIdentity(options(run))).toEqual({ targetMachineId: B, sshUser: "fixture", hostKeys: [key(7)] });
   expect(calls).toEqual([argv]);
-}, 5000);
+});
 
 it.each([
   ["older OpenSSH", `${line(key(7))}\n`],
@@ -65,7 +65,7 @@ it("selects ed25519, then ecdsa, then rsa regardless of scan order", async () =>
   for (const lines of [[line(ec384), line(ec)], [line(ec), line(ec384)]]) {
     expect((await inspectServedSshIdentity(options(async () => ({ code: 0, stdout: lines.join("\n") })))).hostKeys).toEqual([ec]);
   }
-}, 5000);
+});
 
 it("accepts only the host fields emitted by OpenSSH for the configured port", async () => {
   const ed = key(7);
@@ -78,7 +78,7 @@ it("accepts only the host fields emitted by OpenSSH for the configured port", as
   await expect(scan(22, "[127.0.0.1]:22")).rejects.toThrow("intercom-ssh-host-unavailable");
   await expect(scan(2222, "127.0.0.1")).rejects.toThrow("intercom-ssh-host-unavailable");
   await expect(scan(2222, "[127.0.0.1]:2223")).rejects.toThrow("intercom-ssh-host-unavailable");
-}, 5000);
+});
 
 it.each([
   ["empty", ""],
@@ -96,7 +96,7 @@ it.each([
   ["oversized", "x".repeat(65537)],
 ])("rejects %s scan output", async (_label, stdout) => {
   await expect(inspectServedSshIdentity(options(async () => ({ code: 0, stdout })))).rejects.toThrow("intercom-ssh-host-unavailable");
-}, 5000);
+});
 
 it("rejects a failed or timed out scan and invalid identity inputs", async () => {
   await expect(inspectServedSshIdentity(options(async () => ({ code: 1, stdout: line(key(7)) })))).rejects.toThrow("intercom-ssh-host-unavailable");
@@ -105,9 +105,9 @@ it("rejects a failed or timed out scan and invalid identity inputs", async () =>
   await expect(inspectServedSshIdentity({ ...valid, sshUser: "-bad" })).rejects.toThrow("intercom-ssh-host-unavailable");
   await expect(inspectServedSshIdentity({ ...valid, keyscan: "relative" })).rejects.toThrow("intercom-ssh-host-unavailable");
   await expect(inspectServedSshIdentity({ ...valid, sshPort: 0 })).rejects.toThrow("intercom-ssh-host-unavailable");
-}, 5000);
+});
 
 it("a changed SSH host key is named and never treated as an automatic repair", () => {
   expect(compareSshHostKey(key(7), key(7))).toBe("match");
   expect(compareSshHostKey(key(7), key(8))).toBe("host-key-changed");
-}, 5000);
+});

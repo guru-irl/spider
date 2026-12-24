@@ -28,19 +28,19 @@ it.each([[false, true], [true, false]])("requires both B closure=%s and key remo
   const { f, pair, resources, run } = await enrolled(), before = f.calls.length;
   expect(await removePairMachineRoute(pair, resources, { run, hostClosed, keyRemoved })).toBe("unknown");
   expect(f.calls).toHaveLength(before); expect(f.machines()).toHaveLength(1);
-}, 5000);
+});
 it("an empty B-local list allows only its exact reserved route to be removed", async () => {
   const { f, pair, resources, run } = await enrolled();
   expect(await removePairMachineRoute(pair, resources, { run, hostClosed: true, keyRemoved: true, terminalInventory: { machineId: B, targetCoreId: "core-b", status: "empty" } })).toBe("removed");
   expect(f.machines()).toEqual([]);
-}, 5000);
+});
 it.each(["live", "finished", "starting"])("the fallback route inventory handles %s rows without labels", async state => {
   const { f, pair, resources, run } = await enrolled();
   f.terminals([{ address: "spider-pair-pair-1/ta", state }]);
   expect(await removePairMachineRoute(pair, resources, { run, hostClosed: true, keyRemoved: true })).toBe(
     state === "finished" ? "removed" : state === "live" ? "shared-jobs" : "unknown");
   expect(f.machines()).toHaveLength(state === "finished" ? 0 : 1);
-}, 5000);
+});
 it.each([
   ["local row", { address: "t1" }, "removed"],
   ["unrelated routed row", { address: "box-1.invalid/t1", state: "finished", reason: "killed", signal: 9 }, "removed"],
@@ -57,7 +57,7 @@ it.each([
   }) } : run(argv, options);
   expect(await removePairMachineRoute(pair, resources, { run: guarded, hostClosed: true, keyRemoved: true })).toBe(expected);
   expect(f.machines()).toHaveLength(expected === "removed" ? 0 : 1);
-}, 5000);
+});
 
 it.each([
   { machineId: A, targetCoreId: "core-b", status: "empty" as const },
@@ -67,7 +67,7 @@ it.each([
   const { f, pair, resources, run } = await enrolled();
   expect(await removePairMachineRoute(pair, resources, { run, hostClosed: true, keyRemoved: true, terminalInventory })).toBe("unknown");
   expect(f.calls.some(call => call.includes("machine rm"))).toBe(false);
-}, 5000);
+});
 it.each(["missing", "ambiguous", "hidden", "duplicate"])("a %s terminal inventory stays pending", async issue => {
   const { f, pair, resources, run } = await enrolled();
   const guarded = async (argv: readonly string[], options: Parameters<typeof run>[1]) => argv[1] === "ls" ? { code: 0, stdout: JSON.stringify({
@@ -76,4 +76,4 @@ it.each(["missing", "ambiguous", "hidden", "duplicate"])("a %s terminal inventor
   }) } : run(argv, options);
   expect(await removePairMachineRoute(pair, resources, { run: guarded, hostClosed: true, keyRemoved: true })).toBe("unknown");
   expect(f.calls.some(call => call.includes("machine rm"))).toBe(false);
-}, 5000);
+});

@@ -67,7 +67,7 @@ it.each([
   }
   for (const handler of hooks.get("session_shutdown") ?? []) await handler({ reason: "quit" }, ctx);
   if (!refused) expect(own).toMatchObject({ kind: "top-level", hcAddress: null, build: LOADED_BUILD, capabilities: { roamSchema: 15 } });
-}, 5000);
+});
 
 it("legacy presence without build metadata remains unmarked", async () => {
   const presence = createProcessPresence(makeRoot());
@@ -75,7 +75,7 @@ it("legacy presence without build metadata remains unmarked", async () => {
   const [entry] = await presence.list();
   expect(entry.build).toBeUndefined();
   expect(entry.capabilities).toBeUndefined();
-}, 5000);
+});
 
 it("a repeated presence record retains the currently supplied build", async () => {
   const presence = createProcessPresence(makeRoot());
@@ -83,4 +83,4 @@ it("a repeated presence record retains the currently supplied build", async () =
   await presence.record(old);
   await presence.record({ ...old, build: LOADED_BUILD, capabilities: { roamSchema: 15 } });
   expect(await presence.list()).toEqual([expect.objectContaining({ build: LOADED_BUILD, capabilities: { roamSchema: 15 } })]);
-}, 5000);
+});

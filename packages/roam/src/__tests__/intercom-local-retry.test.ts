@@ -39,7 +39,7 @@ it("coalesces two same-transition callers into one promise and one underlying ru
   const first = f.delivery.ready(to, "ready"), second = f.delivery.ready(to, "ready");
   expect(second).toBe(first); release(); await Promise.all([first, second]);
   expect(calls).toBe(1); expect(f.starts()).toBe(1); expect(f.errors).toEqual([]);
-}, 5000);
+});
 
 it("coalesces concurrent later transitions and drains the latest readiness once", async () => {
   let entered!: () => void, release!: () => void, calls = 0;
@@ -49,7 +49,7 @@ it("coalesces concurrent later transitions and drains the latest readiness once"
   const second = f.delivery.ready(to, "later"), third = f.delivery.ready(to, "later");
   expect(second).toBe(first); expect(third).toBe(first); release(); await Promise.all([first, second, third]);
   expect(calls).toBe(1); expect(f.starts()).toBe(2); expect(f.errors).toEqual([]);
-}, 5000);
+});
 
 it.each([false, true])("retries a broker request proved never sent, activation changes=%s", async changed => {
   const client = new IntercomFederationClient(); let healthy = false, calls = 0;
@@ -71,7 +71,7 @@ it.each([false, true])("retries a broker request proved never sent, activation c
   await f.delivery.ready(to, "connected"); await f.delivery.ready(to, "again");
   expect(calls).toBe(2); expect(received).toEqual(["local-retry"]);
   expect(f.inbox.retained("inbound", "local-retry")).toMatchObject({ state: "injected", payloadRetained: false, latestAttempt: changed ? 1 : 2 });
-}, 5000);
+});
 
 it("never retries an unknown-send error even if its message says disconnected", async () => {
   let calls = 0;
@@ -79,14 +79,14 @@ it("never retries an unknown-send error even if its message says disconnected", 
   await f.delivery.ready(to, "first"); await f.delivery.ready(to, "later");
   expect(calls).toBe(1);
   expect(f.inbox.retained("inbound", "local-retry")).toMatchObject({ state: "unknown", payloadRetained: true, latestAttempt: 1 });
-}, 5000);
+});
 
 it("does not requeue a different dispatch attempt or endpoint as never sent", async () => {
   const f = fixture(async () => handedOff); await f.delivery.ready(to, "ready");
   expect(() => f.inbox.retryKnownNotSent({ id: "local-retry", endpoint: f.endpoint(), attempt: 2 })).toThrow(/does not match dispatch/);
   expect(() => f.inbox.retryKnownNotSent({ id: "local-retry", endpoint: { ...f.endpoint(), activationEpoch: "other" }, attempt: 1 })).toThrow(/does not match dispatch/);
   expect(f.inbox.retained("inbound", "local-retry")).toMatchObject({ state: "unknown", latestAttempt: 1 });
-}, 5000);
+});
 
 it("reruns when inbound mail arrives as an empty drain is completing", async () => {
   const received: string[] = []; let scheduled = false;
@@ -97,4 +97,4 @@ it("reruns when inbound mail arrives as an empty drain is completing", async () 
   });
   await f.delivery.ready(to, "ready");
   expect(received).toEqual(["arrived"]); expect(f.errors).toEqual([]);
-}, 5000);
+});

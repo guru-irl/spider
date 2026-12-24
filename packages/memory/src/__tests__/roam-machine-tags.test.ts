@@ -26,4 +26,4 @@ it("machine tags filter injection without editing prose", () => {
   expect(text).not.toContain(elsewhere.content);
   tagMemory(repo.db, elsewhere.uuid, null);
   expect(assembleSnapshot({ repo: repo.db }, { machineId: local })).toContain(elsewhere.content);
-}, 5000);
+});

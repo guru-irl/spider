@@ -62,7 +62,7 @@ it("routes an enrolled epoch-bound location query through the real agent boundar
   move.mockClear();
   expect(await handleAgentOperation({ ...request, args: { ...request.args, sourceMachine: BOX } }, f.ports)).toMatchObject({ code: 1, reason: "move-authority-unavailable" });
   expect(move).not.toHaveBeenCalled();
-}, 5000);
+});
 
 async function stagedImport() {
   const destination = fixture("worktree");
@@ -101,7 +101,7 @@ it("bundles the agent and db-core subpaths as a loadable fixture", async () => {
   const loaded = await import(pathToFileURL(output).href);
   expect(typeof loaded.handleAgentOperation).toBe("function");
   expect(typeof loaded.dispatchArtifactCommand).toBe("function");
-}, 5000);
+});
 
 it("reports a store inventory without exposing its local path", async () => {
   const { db, ports, storeKey, root } = fixture();
@@ -111,7 +111,7 @@ it("reports a store inventory without exposing its local path", async () => {
     protocol: 1, schema: 15, machineId: BOX, storeKey, stream, through: 0, captureEnabled: false,
   } });
   expect(JSON.stringify(result)).not.toContain(root);
-}, 5000);
+});
 
 it("bounds refusal replies even when the operation ID consumes the budget", async () => {
   const { ports, storeKey } = fixture();
@@ -119,7 +119,7 @@ it("bounds refusal replies even when the operation ID consumes the budget", asyn
   const result = await handleAgentOperation(operation("x".repeat(128), "inventory", { storeKey }), ports);
   expect(result.code).not.toBe(0);
   expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(140);
-}, 5000);
+});
 
 it("refuses an unrepresentable reply budget before opening or journaling a store", async () => {
   const { ports, storeKey, opened } = fixture();
@@ -128,7 +128,7 @@ it("refuses an unrepresentable reply budget before opening or journaling a store
   await expect(handleAgentOperation(request, ports)).rejects.toThrow(/reply limit/i);
   expect(opened).toEqual([]);
   expect(ports.journal.read(request.id)).toEqual([]);
-}, 5000);
+});
 
 it("a cached result never exceeds a lowered reply limit", async () => {
   const { ports, storeKey } = fixture();
@@ -142,7 +142,7 @@ it("a cached result never exceeds a lowered reply limit", async () => {
   expect(Buffer.byteLength(JSON.stringify(limited))).toBeLessThanOrEqual(180);
   ports.config.limits.replyBytes = DEFAULT_LIMITS.replyBytes;
   expect(await handleAgentOperation(request, ports)).toEqual(first);
-}, 5000);
+});
 
 it("same operation returns committed evidence", async () => {
   const { db, ports, storeKey } = fixture();
@@ -153,7 +153,7 @@ it("same operation returns committed evidence", async () => {
   const replay = await handleAgentOperation(request, ports);
   expect(replay).toEqual(first);
   expect(ports.journal.read(request.id).filter(row => row.action === "done")).toHaveLength(1);
-}, 5000);
+});
 
 it("changed arguments refuse before effects", async () => {
   const { ports, opened, storeKey } = fixture();
@@ -164,7 +164,7 @@ it("changed arguments refuse before effects", async () => {
   expect(changed.code).toBe(2);
   expect(opened).toEqual(before);
   expect(ports.journal.read(request.id).filter(row => row.action === "done")).toHaveLength(1);
-}, 5000);
+});
 
 it("rejects the wrong machine or epoch before opening a store or reserving an operation", async () => {
   const { ports, opened, storeKey } = fixture();
@@ -173,7 +173,7 @@ it("rejects the wrong machine or epoch before opening a store or reserving an op
   expect((await handleAgentOperation({ ...request, expectedEpoch: 1 }, ports)).code).toBe(2);
   expect(opened).toEqual([]);
   expect(ports.journal.begin(request)).toEqual({ kind: "new", result: null });
-}, 5000);
+});
 
 it("imports an assembled batch once and returns the committed digest receipt", async () => {
   const { destination, batch, manifest, installedFile, request } = await stagedImport();
@@ -187,7 +187,7 @@ it("imports an assembled batch once and returns the committed digest receipt", a
     .get(HUB, batch.header.senderStream)).toEqual({ last_seq: batch.header.through });
   expect(destination.notices).toEqual([destination.storeKey]);
   expect(existsSync(installedFile)).toBe(false);
-}, 5000);
+});
 
 it("lost import result reconciles exact receipt", async () => {
   const { destination, batch, installedFile, request } = await stagedImport();
@@ -212,7 +212,7 @@ it("lost import result reconciles exact receipt", async () => {
   expect(applyCalls).toHaveBeenCalledTimes(1);
   expect(destination.notices).toEqual([destination.storeKey]);
   expect(existsSync(installedFile)).toBe(false);
-}, 5000);
+});
 
 it("replayed receipt after crash has null apply time and identical digest fields", async () => {
   const { destination, batch, installedFile, request } = await stagedImport();
@@ -247,7 +247,7 @@ it("replayed receipt after crash has null apply time and identical digest fields
   expect(applyCalls).toHaveBeenCalledTimes(1);
   expect(destination.notices).toEqual([destination.storeKey]);
   expect(existsSync(installedFile)).toBe(false);
-}, 5000);
+});
 
 it("reconciles a committed store receipt even when staging is unavailable", async () => {
   const { destination, request, batch } = await stagedImport();
@@ -270,7 +270,7 @@ it("reconciles a committed store receipt even when staging is unavailable", asyn
   expect(readFileSync(peerRoot, "utf8")).toBe("unavailable");
   expect(readFileSync(lockRoot, "utf8")).toBe("unavailable");
   expect(existsSync(`${peerRoot}-saved`)).toBe(true);
-}, 5000);
+});
 
 it("returns a journaled receipt when a cleanup lease is unavailable", async () => {
   const { destination, request } = await stagedImport();
@@ -281,7 +281,7 @@ it("returns a journaled receipt when a cleanup lease is unavailable", async () =
   writeFileSync(lockRoot, "unavailable");
   expect(await handleAgentOperation(request, destination.ports)).toEqual(first);
   expect(readFileSync(lockRoot, "utf8")).toBe("unavailable");
-}, 5000);
+});
 
 it("rejects a journaled import result whose digest conflicts with the request", async () => {
   const { destination, request, batch } = await stagedImport();
@@ -291,7 +291,7 @@ it("rejects a journaled import result whose digest conflicts with the request", 
   expect((await handleAgentOperation(request, destination.ports)).code).toBe(1);
   expect(destination.db.prepare("SELECT * FROM roam_receipts").all()).toEqual([]);
   expect(destination.db.prepare("SELECT * FROM roam_cursors").all()).toEqual([]);
-}, 5000);
+});
 
 it("a killed agent reconciles a committed import in a fresh process", async () => {
   const { destination, batch, request, installedFile } = await stagedImport();
@@ -366,7 +366,7 @@ it("a killed agent reconciles a committed import in a fresh process", async () =
     .get(HUB, batch.header.senderStream)).toEqual({ last_seq: batch.header.through });
   expect(destination.notices).toEqual([]);
   expect(existsSync(installedFile)).toBe(false);
-}, 5000);
+});
 
 it("refuses an import before applying when its receipt cannot fit the reply limit", async () => {
   const { destination, request, installedFile } = await stagedImport();
@@ -377,7 +377,7 @@ it("refuses an import before applying when its receipt cannot fit the reply limi
   expect(destination.db.prepare("SELECT * FROM roam_cursors").all()).toEqual([]);
   expect(destination.db.prepare("SELECT * FROM roam_receipts").all()).toEqual([]);
   expect(existsSync(installedFile)).toBe(true);
-}, 5000);
+});
 
 it("does not echo an oversized invalid operation ID", async () => {
   const { ports, opened, storeKey } = fixture();
@@ -387,7 +387,7 @@ it("does not echo an oversized invalid operation ID", async () => {
   expect(result.operationId).toBe("");
   expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(512);
   expect(opened).toEqual([]);
-}, 5000);
+});
 
 it("conflicting digest for a committed batch never changes its cursor", async () => {
   const { destination, request, batch } = await stagedImport();
@@ -398,7 +398,7 @@ it("conflicting digest for a committed batch never changes its cursor", async ()
     .get(HUB, batch.header.senderStream)).toEqual({ last_seq: batch.header.through });
   expect(destination.db.prepare("SELECT count(*) AS n FROM roam_receipts").get()).toEqual({ n: 1 });
   expect(destination.ports.journal.read(changed.id).filter(row => row.action === "done")).toEqual([]);
-}, 5000);
+});
 
 it("a mapping fence returns a retryable refusal naming the store", async () => {
   const { destination, request, batch, installedFile } = await stagedImport();
@@ -410,7 +410,7 @@ it("a mapping fence returns a retryable refusal naming the store", async () => {
     .get(HUB, batch.header.senderStream)).toBeUndefined();
   expect(destination.db.prepare("SELECT * FROM roam_receipts").all()).toEqual([]);
   expect(existsSync(installedFile)).toBe(true);
-}, 5000);
+});
 
 it("header mismatch leaves all rows and receipts unchanged", async () => {
   const { destination, request, installedFile } = await stagedImport();
@@ -421,7 +421,7 @@ it("header mismatch leaves all rows and receipts unchanged", async () => {
   expect(destination.db.prepare("SELECT * FROM roam_receipts").all()).toEqual([]);
   expect(destination.db.prepare("SELECT * FROM run_events").all()).toEqual([]);
   expect(existsSync(installedFile)).toBe(true);
-}, 5000);
+});
 
 it("concurrent imports of one operation commit one receipt", async () => {
   const { destination, request } = await stagedImport();
@@ -432,7 +432,7 @@ it("concurrent imports of one operation commit one receipt", async () => {
   expect(durable.code).toBe(0);
   expect(destination.db.prepare("SELECT count(*) AS n FROM roam_receipts").get()).toEqual({ n: 1 });
   expect(destination.db.prepare("SELECT uuid FROM run_events WHERE type='note'").all()).toEqual([{ uuid: "note-a" }]);
-}, 5000);
+});
 
 it("a peer lease keeps an in-flight import pending without mutation", async () => {
   const { destination, request } = await stagedImport();
@@ -443,7 +443,7 @@ it("a peer lease keeps an in-flight import pending without mutation", async () =
     expect(destination.db.prepare("SELECT * FROM roam_cursors").all()).toEqual([]);
   } finally { lease!(); }
   expect((await handleAgentOperation(request, destination.ports)).code).toBe(0);
-}, 5000);
+});
 
 it("reclaims an interrupted validation copy only while holding its peer lease", async () => {
   const { destination, request, manifest, installedFile } = await stagedImport();
@@ -462,7 +462,7 @@ it("reclaims an interrupted validation copy only while holding its peer lease", 
   expect((await handleAgentOperation(request, destination.ports)).code).toBe(0);
   expect(existsSync(output)).toBe(false);
   expect(destination.db.prepare("SELECT count(*) AS n FROM roam_receipts").get()).toEqual({ n: 1 });
-}, 5000);
+});
 
 it("a missing durable receipt keeps the staging claim protected from sweep", async () => {
   const { destination, request, batch, manifest, installedFile } = await stagedImport();
@@ -477,7 +477,7 @@ it("a missing durable receipt keeps the staging claim protected from sweep", asy
   } finally { staging.close(); }
   expect(existsSync(installedFile)).toBe(true);
   expect(destination.db.prepare("SELECT * FROM roam_receipts").all()).toEqual([]);
-}, 5000);
+});
 
 it("a receipt never removes another operation's referenced artifact", async () => {
   const { destination, request, manifest, installedFile } = await stagedImport();
@@ -490,7 +490,7 @@ it("a receipt never removes another operation's referenced artifact", async () =
   try { resumed.release(manifest.id, "other-claim"); } finally { resumed.close(); }
   expect(await handleAgentOperation(request, destination.ports)).toEqual(result);
   expect(existsSync(installedFile)).toBe(false);
-}, 5000);
+});
 
 it("a batch near the peer quota is refused before validation", async () => {
   const { destination, manifest, installedFile, request } = await stagedImport();
@@ -503,7 +503,7 @@ it("a batch near the peer quota is refused before validation", async () => {
   expect(destination.db.prepare("SELECT * FROM roam_cursors").all()).toEqual([]);
   expect(destination.db.prepare("SELECT * FROM roam_receipts").all()).toEqual([]);
   expect(existsSync(installedFile)).toBe(true);
-}, 5000);
+});
 
 it("agent accepts private artifact IDs not wire paths", async () => {
   const { destination, request } = await stagedImport();
@@ -515,7 +515,7 @@ it("agent accepts private artifact IDs not wire paths", async () => {
   expect(readFileSync(wirePath, "utf8")).toBe("unchanged");
   expect(destination.db.prepare("SELECT * FROM roam_cursors").all()).toEqual([]);
   expect((await handleAgentOperation(request, destination.ports)).code).toBe(0);
-}, 5000);
+});
 
 it("corrupt staged bytes leave the cursor and receipt untouched", async () => {
   const { destination, installedFile, request } = await stagedImport();
@@ -527,7 +527,7 @@ it("corrupt staged bytes leave the cursor and receipt untouched", async () => {
   expect(destination.db.prepare("SELECT * FROM roam_receipts").all()).toEqual([]);
   expect(destination.db.prepare("SELECT * FROM roam_changes").all()).toEqual([]);
   expect(existsSync(installedFile)).toBe(true);
-}, 5000);
+});
 
 it("cursor inspection reports only committed progress", async () => {
   const { destination, batch, request } = await stagedImport();
@@ -537,7 +537,7 @@ it("cursor inspection reports only committed progress", async () => {
   expect((await handleAgentOperation(request, destination.ports)).code).toBe(0);
   expect((await handleAgentOperation(operation("cursor-after", "cursor", args), destination.ports)).value)
     .toEqual({ lastSeq: batch.header.through, bulkStoreV1: DEFAULT_LIMITS.bulkMaxBytes });
-}, 5000);
+});
 
 it("receipt inspection stays pending until the store commits", async () => {
   const { destination, batch, request } = await stagedImport();
@@ -548,7 +548,7 @@ it("receipt inspection stays pending until the store commits", async () => {
   expect(await handleAgentOperation(inspect, destination.ports)).toMatchObject({ code: 0, value: {
     batchId: "batch-a", stream: batch.header.senderStream, through: batch.header.through, sha256: batch.sha256, applyMs: null,
   } });
-}, 5000);
+});
 
 it("enable-capture seeds memory once and captures later writes", async () => {
   const { db, ports, storeKey } = fixture();
@@ -562,7 +562,7 @@ it("enable-capture seeds memory once and captures later writes", async () => {
   expect(await handleAgentOperation(request, ports)).toEqual(first);
   db.prepare("INSERT INTO memory(uuid, category, content, status, source, created_at) VALUES ('memory-b', 'insight', 'later', 'active', 'user', 2)").run();
   expect(db.prepare("SELECT row_key FROM roam_changes ORDER BY seq").all()).toEqual([{ row_key: "memory-a" }, { row_key: "memory-b" }]);
-}, 5000);
+});
 
 it("enable-capture refuses an unsafe layout and invalid worktree key", async () => {
   const { db, ports, storeKey, opened } = fixture();
@@ -577,7 +577,7 @@ it("enable-capture refuses an unsafe layout and invalid worktree key", async () 
   expect(db.prepare("SELECT capture_enabled FROM roam_meta").get()).toEqual({ capture_enabled: 0 });
   expect(db.prepare("SELECT * FROM roam_changes").all()).toEqual([]);
   expect(ports.journal.read(request.id).filter(row => row.action === "done")).toEqual([]);
-}, 5000);
+});
 
 it("capture is not enabled when its result cannot fit the reply budget", async () => {
   const { db, ports, storeKey } = fixture();
@@ -589,7 +589,7 @@ it("capture is not enabled when its result cannot fit the reply budget", async (
   expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(140);
   expect(db.prepare("SELECT capture_enabled FROM roam_meta").get()).toEqual({ capture_enabled: 0 });
   expect(db.prepare("SELECT * FROM roam_changes").all()).toEqual([]);
-}, 5000);
+});
 
 it("capture enablement resumes after its journal result is lost", async () => {
   const { db, ports, storeKey, root } = fixture();
@@ -604,7 +604,7 @@ it("capture enablement resumes after its journal result is lost", async () => {
   ports.journal = openJournal(join(root, "operations", "journal.db"));
   expect((await handleAgentOperation(request, ports)).code).toBe(0);
   expect(db.prepare("SELECT entity, row_key FROM roam_changes").all()).toEqual([{ entity: "memory", row_key: "memory-a" }]);
-}, 5000);
+});
 
 it("exports immutable batches and serves bounded linked manifest pages", async () => {
   const { db, ports, storeKey, root } = fixture();
@@ -637,7 +637,7 @@ it("exports immutable batches and serves bounded linked manifest pages", async (
   expect(manifest.sha256).toBe(artifact.sha256);
   const bytes = Buffer.concat(manifest.chunks.map(chunk => readPrivate(sourceChunk(ports.root, manifest.id, chunk.index, chunk.sha256), chunk.rawLength)));
   expect(JSON.parse(bytes.toString("utf8").split("\n")[0])).toEqual(header);
-}, 5000);
+});
 
 it("an oversized export names the row without staging a partial batch", async () => {
   const { db, ports, storeKey } = fixture();
@@ -650,7 +650,7 @@ it("an oversized export names the row without staging a partial batch", async ()
   expect(result.reason).toContain("memory/large-row");
   expect(ports.journal.read(request.id).filter(row => row.action === "done")).toEqual([]);
   expect(existsSync(join(ports.root, "outgoing", request.id))).toBe(false);
-}, 5000);
+});
 
 it("export does not create a snapshot if its descriptor cannot fit the reply budget", async () => {
   const { db, ports, storeKey } = fixture();
@@ -663,7 +663,7 @@ it("export does not create a snapshot if its descriptor cannot fit the reply bud
   expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(140);
   expect(ports.journal.read(request.id)).toEqual([]);
   expect(existsSync(join(ports.root, "outgoing"))).toBe(false);
-}, 5000);
+});
 
 it("a completed export does not report unavailable staged chunks as usable", async () => {
   const { db, ports, storeKey } = fixture();
@@ -684,7 +684,7 @@ it("a completed export does not report unavailable staged chunks as usable", asy
   expect((await handleAgentOperation(request, ports)).code).toBe(3);
   expect(exports).not.toHaveBeenCalled();
   expect(ports.journal.read(request.id).filter(row => row.action === "done")).toHaveLength(1);
-}, 5000);
+});
 
 it.skipIf(process.platform === "win32")("export cleanup refuses a replaced snapshot directory", async () => {
   const { db, ports, storeKey, root } = fixture();
@@ -708,7 +708,7 @@ it.skipIf(process.platform === "win32")("export cleanup refuses a replaced snaps
   } };
   expect((await handleAgentOperation(request, ports)).code).toBe(0);
   expect(readFileSync(sentinel, "utf8")).toBe("untouched");
-}, 5000);
+});
 
 it("snapshots operation identity and arguments before asynchronous work", async () => {
   const { db, ports, storeKey } = fixture();
@@ -722,7 +722,7 @@ it("snapshots operation identity and arguments before asynchronous work", async 
   expect(result).toMatchObject({ code: 0, operationId: "stable-export", value: { header: { batchId: "stable-batch", through: 1 } } });
   expect(ports.journal.read("stable-export").filter(row => row.action === "done")).toHaveLength(1);
   expect(ports.journal.read("changed-after-dispatch")).toEqual([]);
-}, 5000);
+});
 
 it("box exports share the enrolled hub's transfer lease", async () => {
   const { ports, storeKey } = fixture(), release = acquireTransferLease(ports.root, HUB, ports.config.limits.peerConcurrency)!;
@@ -730,7 +730,7 @@ it("box exports share the enrolled hub's transfer lease", async () => {
   try { expect((await handleAgentOperation(request, ports)).code).toBe(3); }
   finally { release(); }
   expect((await handleAgentOperation(request, ports)).code).toBe(0);
-}, 5000);
+});
 it("an overlapping export waits for the peer lease and leaves no unrecorded snapshots", async () => {
   const { db, ports, storeKey } = fixture();
   await handleAgentOperation(operation("enable-overlap", "enable-capture", { storeKey }), ports);
@@ -745,7 +745,7 @@ it("an overlapping export waits for the peer lease and leaves no unrecorded snap
   expect(retry.code).toBe(3); expect(completed.code).toBe(0);
   expect(await handleAgentOperation(request, ports)).toEqual(completed);
   expect(readdirSync(join(dirname(db.raw.name), ".roam-batches")).filter(name => name.endsWith(".ndjson"))).toEqual([]);
-}, 5000);
+});
 it("a delayed export cannot recreate an artifact after release-export", async () => {
   const { db, ports, storeKey, root } = fixture();
   await handleAgentOperation(operation("enable-delayed", "enable-capture", { storeKey }), ports);
@@ -767,7 +767,7 @@ it("a delayed export cannot recreate an artifact after release-export", async ()
   expect(duplicate.code).toBe(3); expect(early.code).toBe(3); expect(completed.code).toBe(0);
   expect(released.code).toBe(0); expect(replay.code).toBe(3);
   expect(existsSync(join(ports.root, "outgoing", request.id))).toBe(false);
-}, 5000);
+});
 it("a stale export deletes its own snapshot when another result is already committed", async () => {
   const { db, ports, storeKey } = fixture(), journal = ports.journal;
   ports.journal = { ...journal, record(id, action, result) {
@@ -778,7 +778,7 @@ it("a stale export deletes its own snapshot when another result is already commi
   expect((await handleAgentOperation(request, ports)).code).toBe(3);
   expect(readdirSync(join(dirname(db.raw.name), ".roam-batches")).filter(name => name.endsWith(".ndjson"))).toEqual([]);
   expect((await handleAgentOperation(request, ports)).code).toBe(0);
-}, 5000);
+});
 it("a stale import cleans receipted staging even when it loses the journal result race", async () => {
   const { destination, installedFile, request } = await stagedImport(), journal = destination.ports.journal;
   destination.ports.journal = { ...journal, record(id, action, result) {
@@ -791,7 +791,7 @@ it("a stale import cleans receipted staging even when it loses the journal resul
   destination.ports.journal = journal;
   expect((await handleAgentOperation(request, destination.ports)).code).toBe(0);
   expect(destination.db.prepare("SELECT count(*) AS n FROM roam_receipts").get()).toEqual({ n: 1 });
-}, 5000);
+});
 it("concurrent exports reuse one committed result and clean every recorded snapshot", async () => {
   const { db, ports, storeKey } = fixture();
   expect((await handleAgentOperation(operation("enable-concurrent", "enable-capture", { storeKey }), ports)).code).toBe(0);
@@ -804,7 +804,7 @@ it("concurrent exports reuse one committed result and clean every recorded snaps
   const snapshots = ports.journal.read(request.id).filter(row => row.action === "export-snapshot");
   expect(snapshots.length).toBeGreaterThan(0);
   for (const saved of snapshots) expect(existsSync(saved.result.file as string)).toBe(false);
-}, 5000);
+});
 
 it("an export snapshot survives a lost journal acknowledgement before staging", async () => {
   const { db, ports, storeKey, root } = fixture();
@@ -824,7 +824,7 @@ it("an export snapshot survives a lost journal acknowledgement before staging", 
   expect(replay.code).toBe(0);
   expect((replay.value!.header as JsonObject).through).toBe(1);
   expect(exports).toHaveBeenCalledTimes(1);
-}, 5000);
+});
 
 it("pending export reuses its snapshot after later store writes", async () => {
   const { db, ports, storeKey, root } = fixture();
@@ -846,7 +846,7 @@ it("pending export reuses its snapshot after later store writes", async () => {
   expect(replay.value).toEqual(first);
   expect((replay.value!.header as JsonObject).through).toBe(1);
   expect(exports).toHaveBeenCalledTimes(1);
-}, 5000);
+});
 
 it("empty exports have no artifact or import receipt", async () => {
   const { db, ports, storeKey } = fixture();
@@ -854,7 +854,7 @@ it("empty exports have no artifact or import receipt", async () => {
   expect(result).toMatchObject({ code: 0, value: { header: { after: 0, through: 0, count: 0 }, artifact: null } });
   expect(db.prepare("SELECT * FROM roam_receipts").all()).toEqual([]);
   expect(existsSync(join(ports.root, "outgoing", "empty-export"))).toBe(false);
-}, 5000);
+});
 
 it("assembles a claimed incoming artifact without exposing a path", async () => {
   const { destination, manifest } = await stagedImport();
@@ -865,7 +865,7 @@ it("assembles a claimed incoming artifact without exposing a path", async () => 
   expect(JSON.stringify(result)).not.toContain(destination.root);
   expect(await handleAgentOperation(request, destination.ports)).toEqual(result);
   expect(destination.db.prepare("SELECT * FROM roam_cursors").all()).toEqual([]);
-}, 5000);
+});
 
 it("an assembly replay reconstructs missing output and refuses missing chunks", async () => {
   const { destination, manifest, installedFile } = await stagedImport();
@@ -883,7 +883,7 @@ it("an assembly replay reconstructs missing output and refuses missing chunks", 
   renameSync(chunk, `${chunk}-missing`);
   expect((await handleAgentOperation(request, destination.ports)).code).toBe(3);
   expect(existsSync(installedFile)).toBe(false);
-}, 5000);
+});
 
 it("assembly does not reconstruct an artifact when its reply cannot fit", async () => {
   const { destination, manifest, installedFile } = await stagedImport();
@@ -896,7 +896,7 @@ it("assembly does not reconstruct an artifact when its reply cannot fit", async 
   expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(140);
   expect(existsSync(installedFile)).toBe(false);
   expect(destination.ports.journal.read(request.id)).toEqual([]);
-}, 5000);
+});
 
 it("dispatches artifact receive with raw bytes under the authenticated source", async () => {
   const destination = fixture();
@@ -930,7 +930,7 @@ it("dispatches artifact receive with raw bytes under the authenticated source", 
     expect(readFileSync(staging.assemble(manifest))).toEqual(bytes);
   } finally { staging.close(); }
   expect(existsSync(join(destination.ports.root, "incoming", BOX))).toBe(false);
-}, 5000);
+});
 
 it("two agents export transfer and import one committed batch", async () => {
   const destination = fixture("repo");
@@ -975,7 +975,7 @@ it("two agents export transfer and import one committed batch", async () => {
   expect(destination.db.prepare("SELECT uuid, content FROM memory").all()).toEqual([{ uuid: "memory-a", content: "portable" }]);
   expect(destination.db.prepare("SELECT last_seq FROM roam_cursors WHERE peer_machine = ?").get(HUB)).toEqual({ last_seq: 1 });
   expect(destination.db.prepare("SELECT count(*) AS n FROM roam_receipts").get()).toEqual({ n: 1 });
-}, 5000);
+});
 
 it("a hub pulls an agent export using the served manifest pages", async () => {
   const box = fixture("repo");
@@ -1018,7 +1018,7 @@ it("a hub pulls an agent export using the served manifest pages", async () => {
   expect((await handleAgentOperation(request, hubPorts)).code).toBe(0);
   expect(hub.db.prepare("SELECT uuid, content FROM memory").all()).toEqual([{ uuid: "memory-a", content: "portable" }]);
   expect(hub.db.prepare("SELECT last_seq FROM roam_cursors WHERE peer_machine = ?").get(BOX)).toEqual({ last_seq: 1 });
-}, 5000);
+});
 
 it("artifact receive reports staging exhaustion as retryable and resumes the same operation", async () => {
   const destination = fixture();
@@ -1041,7 +1041,7 @@ it("artifact receive reports staging exhaustion as retryable and resumes the sam
   destination.ports.config.limits.stagingBytes = 1000;
   const resumed = JSON.parse((await handleAgentArtifactRequest(put, pages.pages[0], HUB, destination.ports)).toString("utf8"));
   expect(resumed.code).toBe(0);
-}, 5000);
+});
 
 it("rejects an artifact operation from an unenrolled but self-consistent source", async () => {
   const destination = fixture();
@@ -1057,7 +1057,7 @@ it("rejects an artifact operation from an unenrolled but self-consistent source"
   const reply = JSON.parse((await handleAgentArtifactRequest(request, undefined, stranger, destination.ports)).toString("utf8"));
   expect(reply.code).toBe(2);
   expect(existsSync(destination.ports.root)).toBe(false);
-}, 5000);
+});
 
 it("the legacy box command refuses an unscoped transcript before staging", async () => {
   const destination = fixture();
@@ -1084,7 +1084,7 @@ it("rejects malformed or duplicate-key artifact command arguments before staging
     expect(JSON.parse(reply.toString("utf8")).code).toBe(2);
   }
   expect(existsSync(destination.ports.root)).toBe(false);
-}, 5000);
+});
 
 it("production agent ports share the default peer lease", async () => {
   const destination = fixture();
@@ -1099,7 +1099,7 @@ it("production agent ports share the default peer lease", async () => {
     expect(JSON.parse(result.toString("utf8")).code).toBe(3);
     expect(ports.journal.read("leased")).toEqual([]);
   } finally { lease!(); }
-}, 5000);
+});
 
 it("artifact receive rejects an untrusted source before opening staging", async () => {
   const destination = fixture();
@@ -1108,7 +1108,7 @@ it("artifact receive rejects an untrusted source before opening staging", async 
   expect(JSON.parse(reply.toString("utf8")).code).toBe(2);
   expect(existsSync(join(destination.ports.root, "incoming"))).toBe(false);
   expect(destination.ports.journal.read("send-b")).toEqual([]);
-}, 5000);
+});
 
 it("artifact receive reports a full staging quota as retryable", async () => {
   const destination = fixture();
@@ -1129,7 +1129,7 @@ it("artifact receive reports a full staging quota as retryable", async () => {
   destination.ports.config.limits.stagingBytes = pages.pages[0].length + 8;
   const retry = await handleAgentArtifactRequest({ operation: transfer, action: "page", index: 0 }, pages.pages[0], HUB, destination.ports);
   expect(JSON.parse(retry.toString("utf8"))).toMatchObject({ code: 0, state: "pending" });
-}, 5000);
+});
 
 it("malformed manifest errors never expose raw incoming content", async () => {
   const destination = fixture();
@@ -1144,7 +1144,7 @@ it("malformed manifest errors never expose raw incoming content", async () => {
   expect(JSON.parse(page.toString("utf8")).code).toBe(1);
   expect(page.toString("utf8")).not.toContain(sensitive);
   expect(destination.ports.journal.read(transfer.id).filter(row => row.action === "done")).toEqual([]);
-}, 5000);
+});
 
 it("advertises schema 15 in discovery and rejects an old empty batch before import", async () => {
   const { ports, db, storeKey } = fixture("global");

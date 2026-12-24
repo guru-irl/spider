@@ -89,7 +89,7 @@ it("inbound and outbound asks block without cancellation", async () => {
   expect(observed.cancelledWork).toEqual([]);
   expect(f.store.retained("inbound", "inbound-ask")).toMatchObject({ state: "queued", payloadRetained: true });
   expect(f.store.retained("outbound", "outbound-ask")).toMatchObject({ state: "queued", payloadRetained: true });
-}, 5000);
+});
 it("unknown and unobserved receipts return exact ids", async () => {
   const f = await fixture(); await f.send("unknown-id");
   f.store.beginDispatch({ id: "unknown-id", endpoint: { address, machineId: A, homeEpoch: 2, activationEpoch: "old" }, readiness: "ready" });
@@ -99,7 +99,7 @@ it("unknown and unobserved receipts return exact ids", async () => {
   expect(observed.blockers).toContainEqual(expect.objectContaining({ kind: "intercom-receipt", id: "unknown-id" }));
   expect(observed.cancelledWork).toEqual([]);
   expect(observed.warnings).toEqual(["Route to box-9.invalid is unavailable."]);
-}, 5000);
+});
 it("incoming ask cannot race final freeze", async () => {
   const f = await fixture(true, true, true);
   expect(f.connection!.supportsFeature(MOVE_FENCE_FEATURE)).toBe(true);
@@ -113,7 +113,7 @@ it("incoming ask cannot race final freeze", async () => {
   const after = await f.client!.send("recipient", { messageId: "after-close", text: "synthetic", expectsReply: true, remainingMs: 2000 });
   expect(after).toMatchObject({ delivered: false, reason: "intercom-frozen" });
   expect(f.socketMessages).toEqual(result.delivered ? ["socket-race"] : []);
-}, 5000);
+});
 it("abort and committed readiness honor closure generation", async () => {
   const f = await fixture(false, true, false, true); const closure = await f.ports.close(address, "move-1", 2);
   await expect(f.ports.abort({ ...closure, generation: "stale" })).rejects.toThrow();
@@ -127,12 +127,12 @@ it("abort and committed readiness honor closure generation", async () => {
   expect(ready).toEqual({ intercomAddress: "box-2.invalid/helper", warnings: ["Route to box-9.invalid is unavailable."] });
   expect(ready).not.toHaveProperty("lostPeers");
   expect(f.store.retained("outbound", "move-queued")).toMatchObject({ identity: { id: "move-queued", to: address }, endpoint: { machineId: B, homeEpoch: 3, activationEpoch: "next" }, payloadRetained: true });
-}, 5000);
+});
 it("old brokers and disabled roaming refuse moves with a named blocker", async () => {
   const f = await fixture(true, false);
   expect(f.connection!.supportsFeature(MOVE_FENCE_FEATURE)).toBe(false);
   await expect(f.ports.close(address, "move-1", 2)).rejects.toMatchObject({ blockers: [{ kind: "intercom-fence-unsupported", id: "recipient", detail: expect.any(String) }] });
-}, 5000);
+});
 
 async function freezeFixture() {
   const f = await fixture(), replica = createReplica("worktree", A); cleanups.push(() => replica.close());
@@ -168,7 +168,7 @@ it("freeze acknowledgement includes and rechecks the atomic closure generation",
   const closure = { address, moveId: "move-1", expectedEpoch: 2, generation: ack.intercomGeneration };
   await f.bridge.intake!("open", closure);
   await expect(freezeParticipant(f.operation, f.ports)).rejects.toThrow();
-}, 5000);
+});
 it("a changed final generation prevents acknowledgement", async () => {
   const f = await freezeFixture();
   f.ports.ingestThrough = async () => {
@@ -177,7 +177,7 @@ it("a changed final generation prevents acknowledgement", async () => {
   };
   await expect(freezeParticipant(f.operation, f.ports)).rejects.toThrow();
   expect(f.journal.read(f.operation.id).some(row => row.action === "done")).toBe(false);
-}, 5000);
+});
 it("intercom fencing retains pipeline and job blockers", async () => {
   const f = await freezeFixture();
   f.ports.inspect = async () => ({ file: "unused", cwd: "/fixture", leaf: "unused", owner: null, blockers: [
@@ -189,12 +189,12 @@ it("intercom fencing retains pipeline and job blockers", async () => {
     { kind: "remote-job", id: "job-9", detail: "A remote job is still active." },
   ] });
   expect(f.ports.gate.inspect().kind).toBe("control-only");
-}, 5000);
+});
 it("missing intake ports fail closed instead of freezing unfenced", async () => {
   const f = await freezeFixture(); delete f.ports.intercom;
   await expect(freezeParticipant(f.operation, f.ports)).rejects.toMatchObject({ blockers: [expect.objectContaining({ kind: "intercom-fence-unsupported", id: "recipient" })] });
   expect(f.ports.gate.inspect().kind).toBe("control-only");
-}, 5000);
+});
 
 it("ordinary local socket mail is retained behind the joint fence", async () => {
   const f = await fixture(true), closure = await f.ports.close(address, "move-1", 2);
@@ -202,14 +202,14 @@ it("ordinary local socket mail is retained behind the joint fence", async () => 
   expect(f.socketMessages).toEqual([]);
   expect(f.store.retained("inbound", "socket-queued")).toMatchObject({ payloadRetained: true, state: "queued" });
   expect((await f.ports.inspect(closure)).blockers).toEqual([]);
-}, 5000);
+});
 it("dormant closure requires positive ownership and never reopens an unowned activation", async () => {
   const f = await fixture(); f.setAdmitted(false); f.setOwned(false);
   await expect(f.ports.close(address, "move-1", 2)).rejects.toMatchObject({ blockers: [expect.objectContaining({ kind: "intercom-owner-unknown", id: "recipient" })] });
   f.setOwned(true); const closure = await f.ports.close(address, "move-1", 2);
   f.setOwned(false); await expect(f.ports.abort(closure)).rejects.toThrow();
   await f.send("dormant-mail"); expect(f.incoming).toEqual([]);
-}, 5000);
+});
 it("later moves get a new generation and stale reopen cannot affect them", async () => {
   const f = await fixture(), old = await f.ports.close(address, "move-1", 2);
   await f.ports.abort(old);
@@ -217,7 +217,7 @@ it("later moves get a new generation and stale reopen cannot affect them", async
   expect(next.generation).not.toBe(old.generation);
   await expect(f.ports.abort(old)).rejects.toThrow();
   await f.send("next-move-mail"); expect(f.incoming).toEqual([]);
-}, 5000);
+});
 
 it("the final inspection cannot hide a generation change while awaiting evidence", async () => {
   const f = await freezeFixture(), intercom = f.ports.intercom!.ports, inspect = intercom.inspect;
@@ -229,14 +229,14 @@ it("the final inspection cannot hide a generation change while awaiting evidence
   };
   await expect(freezeParticipant(f.operation, f.ports)).rejects.toThrow();
   expect(f.journal.read(f.operation.id).some(row => row.action === "done")).toBe(false);
-}, 5000);
+});
 
 it("broker restart is not evidence of a surviving closure generation", async () => {
   const f = await fixture(true), closure = await f.ports.close(address, "move-1", 2);
   await f.restartBroker();
   await expect(f.ports.checkGeneration(closure)).rejects.toMatchObject({ blockers: [expect.objectContaining({ kind: "intercom-generation-changed", id: "recipient" })] });
   expect((await f.ports.inspect(closure)).blockers).toContainEqual(expect.objectContaining({ kind: "intercom-generation-changed", id: "recipient" }));
-}, 5000);
+});
 it("broker rejects a stale generation even if the bridge echoes it", async () => {
   const f = await fixture(true, true, true), closure = await f.ports.close(address, "move-1", 2);
   await f.connection!.close();
@@ -247,12 +247,12 @@ it("broker rejects a stale generation even if the bridge echoes it", async () =>
   expect(await f.connection!.intake("open", { ...closure, moveId: "other" })).toBeNull();
   expect(await f.client!.send("recipient", { messageId: "still-fenced", text: "synthetic", expectsReply: true, remainingMs: 2000 })).toMatchObject({ delivered: false, reason: "intercom-frozen" });
   expect(f.socketMessages).toEqual([]);
-}, 5000);
+});
 
 it("unavailable home evidence refuses with the exact session id", async () => {
   const f = await fixture(); f.setHomeError(true);
   await expect(f.ports.close(address, "move-1", 2)).rejects.toMatchObject({ blockers: [expect.objectContaining({ kind: "intercom-owner-unknown", id: "recipient" })] });
-}, 5000);
+});
 it("bridge read failure retains known broker blocker ids", async () => {
   const f = await fixture(), closure = await f.ports.close(address, "move-1", 2);
   f.setBrokerSnapshot({ asks: [], pendingDispatch: [], unknownOutcomes: ["broker-known"], unobservedReceipts: [] });
@@ -260,7 +260,7 @@ it("bridge read failure retains known broker blocker ids", async () => {
   const observed = await f.ports.inspect(closure);
   expect(observed.blockers).toContainEqual(expect.objectContaining({ kind: "intercom-unknown", id: "broker-known" }));
   expect(observed.blockers).toContainEqual(expect.objectContaining({ kind: "blocker-source-unavailable", id: "bridge" }));
-}, 5000);
+});
 
 it("warning read failure retains known blockers rather than losing their ids", async () => {
   const f = await fixture(), closure = await f.ports.close(address, "move-1", 2);
@@ -268,13 +268,13 @@ it("warning read failure retains known blockers rather than losing their ids", a
   const observed = await f.ports.inspect(closure);
   expect(observed.blockers).toContainEqual(expect.objectContaining({ kind: "intercom-unknown", id: "known-unknown" }));
   expect(observed.blockers).toContainEqual(expect.objectContaining({ kind: "blocker-source-unavailable", id: "intercom-warnings" }));
-}, 5000);
+});
 it("unavailable destination admission keeps the exact closure closed", async () => {
   const f = await fixture(), closure = await f.ports.close(address, "move-1", 2), endpoint = { address, machineId: B, homeEpoch: 3, activationEpoch: "next" };
   f.setHome(3); f.setEndpoint(endpoint); f.setAdmissionError(true);
   await expect(f.ports.ready(closure, endpoint)).rejects.toMatchObject({ blockers: [expect.objectContaining({ kind: "intercom-readiness-unproved", id: "recipient" })] });
   await f.ports.checkGeneration(closure);
-}, 5000);
+});
 
 it("ready and abort reload the source owner and presence name after process restart", async () => {
   const f = await fixture(false, true, false, true);
@@ -285,13 +285,13 @@ it("ready and abort reload the source owner and presence name after process rest
   const endpoint = { address, machineId: B, homeEpoch: 3, activationEpoch: "new" };
   f.setEndpoint(endpoint);
   expect(await f.recreate().ready(fence, endpoint)).toMatchObject({ intercomAddress: expect.any(String) });
-}, 5000);
+});
 
 it("ready refuses a different committed move even with the same endpoint and epoch", async () => {
   const f = await fixture(false, true, false, true), fence = await f.ports.close(address, "foreign-move", 2);
   f.setHome(3); const endpoint = { address, machineId: B, homeEpoch: 3, activationEpoch: "new" }; f.setEndpoint(endpoint);
   await expect(f.ports.ready(fence, endpoint)).rejects.toMatchObject({ blockers: [expect.objectContaining({ kind: "intercom-readiness-unproved" })] });
-}, 5000);
+});
 
 it("broker restart never directly delivers mail to a homeless frozen recipient", async () => {
   const f = await fixture(true, true, true);
@@ -301,4 +301,4 @@ it("broker restart never directly delivers mail to a homeless frozen recipient",
   expect(await f.client!.send("recipient", { messageId: "restart-mail", text: "synthetic" })).toMatchObject({ delivered: false, reason: "stale-home-epoch" });
   expect(await f.client!.send("recipient", { messageId: "restart-ask", text: "synthetic", expectsReply: true, remainingMs: 2000 })).toMatchObject({ delivered: false, reason: "intercom-frozen" });
   expect(f.socketMessages).toEqual([]);
-}, 5000);
+});

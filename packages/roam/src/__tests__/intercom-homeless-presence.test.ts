@@ -54,7 +54,7 @@ it.each([H, C])("refuses an unknown homeless claim at %s until its origin syncs"
   expect((await f.send([presence], [f.frame("after-sync", 2)])).exchange.refusals ?? []).toEqual([]);
   expect(f.published).toMatchObject([{ address, machineId: B }]);
   expect(f.inbound).toEqual(["after-sync"]);
-}, 5000);
+});
 
 it("refuses a homeless claim whose synced origin names another machine", async () => {
   const f = await fixture(C); f.origins.set(address.sessionId, H);
@@ -62,7 +62,7 @@ it("refuses a homeless claim whose synced origin names another machine", async (
   expect(f.published).toEqual([]);
   expect(f.store.presenceOwner(address)).toBeNull();
   expect(f.bridge.diagnostics()).toContainEqual(expect.objectContaining({ reason: "intercom-presence-origin-mismatch" }));
-}, 5000);
+});
 
 it("keeps unknown homeless claims unreachable while the hub link is down", async () => {
   const f = await fixture(C);
@@ -74,7 +74,7 @@ it("keeps unknown homeless claims unreachable while the hub link is down", async
   f.origins.set(address.sessionId, B); await f.send();
   expect(f.published).toMatchObject([{ address, machineId: B }]);
   expect(f.store.edgeState(H, "edge").status).toBe("down");
-}, 5000);
+});
 
 it("rechecks the synced origin of cached homeless presence after restart", async () => {
   const f = await fixture(); f.origins.set(address.sessionId, B); await f.send();
@@ -82,4 +82,4 @@ it("rechecks the synced origin of cached homeless presence after restart", async
   f.origins.clear(); await f.restart();
   expect(f.published).toEqual([]);
   expect(f.bridge.diagnostics()).toContainEqual(expect.objectContaining({ reason: "intercom-presence-origin-unknown" }));
-}, 5000);
+});

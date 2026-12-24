@@ -38,7 +38,7 @@ test('a Mac-only refusal exposes only the fixed placement message', async () => 
     expect(await client.openView('agents')).toEqual({ ok: false, code: 'refused', message: 'This view is available on the Mac.' });
     expect(reported).toEqual([]);
   } finally { client.dispose(); await endpoint.dispose(); await rm(root, { recursive: true, force: true }); }
-}, 5000);
+});
 
 test('openRun reports the original server error but returns only a safe action code', async () => {
   const root = resolve('.spider/scratch/h', `ip7-${randomBytes(3).toString('hex')}`);

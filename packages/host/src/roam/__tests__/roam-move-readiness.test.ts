@@ -54,7 +54,7 @@ it("the exact launch readiness completes the launcher's tuple wait and records t
     await publishOwnedMoveReadiness(f.input);
     expect(f.journal.read("launch-a").filter(row => row.action === "readiness-intent")).toHaveLength(1);
   } finally { f.close(); }
-}, 5000);
+});
 
 it.each([false, true])("an unadopted pending handoff has no readiness even with an older receipt: %s", async olderReceipt => {
   const f = await launchReadinessFixture();
@@ -65,7 +65,7 @@ it.each([false, true])("an unadopted pending handoff has no readiness even with 
       probe: async () => { throw new OwnershipFailure("ownership-handoff-pending"); } },
       { sessionId: "session-a", launchId: "launch-a", epoch: 4 })).toBeNull();
   } finally { f.close(); }
-}, 5000);
+});
 
 it("an adopted ready launch still refuses an unreadable owner", async () => {
   const f = await launchReadinessFixture();
@@ -75,7 +75,7 @@ it("an adopted ready launch still refuses an unreadable owner", async () => {
       probe: async () => { throw new OwnershipFailure("ownership-process-unavailable"); } },
       { sessionId: "session-a", launchId: "launch-a", epoch: 4 })).rejects.toThrow("ownership-process-unavailable");
   } finally { f.close(); }
-}, 5000);
+});
 
 it.each(["absent", "uncertain", "other-pid", "other-start"] as const)("an adopted readiness receipt cannot hide an %s owner", async mode => {
   const f = await launchReadinessFixture();
@@ -86,7 +86,7 @@ it.each(["absent", "uncertain", "other-pid", "other-start"] as const)("an adopte
         : { kind: "live", identity: { bootId: "boot-a", pid: mode === "other-pid" ? 43 : 42, startTime: mode === "other-start" ? "replacement-start" : "owned-start" } } },
       { sessionId: "session-a", launchId: "launch-a", epoch: 4 })).toBeNull();
   } finally { f.close(); }
-}, 5000);
+});
 
 it("another launch for the same intent cannot complete the awaited launch", async () => {
   const f = await launchReadinessFixture();
@@ -103,7 +103,7 @@ it("another launch for the same intent cannot complete the awaited launch", asyn
     f.lock.operationId = "launch-b";
     expect(await f.wait()).toBeNull();
   } finally { f.close(); }
-}, 5000);
+});
 
 it.each(["valid", "other-intent", "older-epoch", "unrecorded"] as const)("restart readiness follows only the recorded same-intent chain: %s", async mode => {
   const f = await launchReadinessFixture();
@@ -117,4 +117,4 @@ it.each(["valid", "other-intent", "older-epoch", "unrecorded"] as const)("restar
     const ready = await publishOwnedMoveReadiness(f.input);
     expect(await f.wait()).toEqual(mode === "valid" ? ready : null);
   } finally { f.close(); }
-}, 5000);
+});

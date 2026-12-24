@@ -31,7 +31,7 @@ it("stamps origin at source acceptance and preserves it across restart and relay
   expect(forwarded.originMachineId).toBe(A);
   expect(dest.acceptInbound({ peer: HUB, frame: forwarded }).kind).toBe("accepted");
   expect(dest.beginDispatch({ id: "one", endpoint, readiness: "idle" }).originMachineId).toBe(A);
-}, 5000);
+});
 
 it("rejects a duplicate which changes a previously recorded origin", () => {
   const dir = root(), source = open(join(dir, "source.db"), A), relay = open(join(dir, "relay.db"), HUB);
@@ -39,4 +39,4 @@ it("rejects a duplicate which changes a previously recorded origin", () => {
   const frame = source.pending({ kind: "outbound", peer: HUB, hopBudgetMs: 100 })[0];
   relay.acceptInbound({ peer: A, frame });
   expect(() => relay.acceptInbound({ peer: A, frame: { ...frame, originMachineId: B } })).toThrow(/origin/i);
-}, 5000);
+});

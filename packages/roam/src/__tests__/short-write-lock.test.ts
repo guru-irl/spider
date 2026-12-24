@@ -46,7 +46,7 @@ it("serializes concurrent writes and allows the same operation to retry after re
   finish!(f, first.token); const retry = begin!(f, () => "live"); expect(retry.kind).toBe("acquired");
   if (retry.kind !== "acquired") throw new Error("retry lock not acquired");
   finish!(f, retry.token);
-}, 5000);
+});
 
 it("competing stale reapers never remove a fresh writer's lock", () => {
   const f = fixture(), stale = begin(f, () => "live");
@@ -68,7 +68,7 @@ it("competing stale reapers never remove a fresh writer's lock", () => {
   expect(begin(f, () => "live")).toEqual({ kind: "busy" });
   finish(f, claims[0].token);
   expect(begin(f, () => "live").kind).toBe("acquired");
-}, 5000);
+});
 
 it("a failed ticket publication does not strand a live choosing writer", () => {
   const f = fixture();
@@ -82,7 +82,7 @@ it("a failed ticket publication does not strand a live choosing writer", () => {
   if (retry.kind !== "acquired") throw new Error("lock not acquired");
   finish(f, retry.token);
   expect(readdirSync(f.directory)).toEqual([]);
-}, 5000);
+});
 
 it("a choosing writer blocks a contender before either enters its critical section", () => {
   const f = fixture();
@@ -98,7 +98,7 @@ it("a choosing writer blocks a contender before either enters its critical secti
   if (first.kind !== "acquired") throw new Error("lock not acquired");
   finish(f, first.token);
   expect(begin(f, () => "live").kind).toBe("acquired");
-}, 5000);
+});
 
 it("recovers after a reaper exits at stale-lock removal without deleting another writer", async () => {
   const f = fixture(), stale = begin(f, () => "live");
@@ -131,7 +131,7 @@ it("recovers after a reaper exits at stale-lock removal without deleting another
     finish(f, recovered.token);
     expect(readdirSync(f.directory).filter(name => name.endsWith(".lock"))).toEqual([]);
   } finally { if (child.exitCode === null) child.kill("SIGKILL"); await exited; }
-}, 5000);
+});
 
 it("reclaims only a proved-dead writer and refuses unknown or corrupted ownership", () => {
   expect(begin).toBeTypeOf("function"); expect(finish).toBeTypeOf("function");
@@ -144,4 +144,4 @@ it("reclaims only a proved-dead writer and refuses unknown or corrupted ownershi
   finish!(f, recovered.token);
   writeFileSync(join(f.directory, "write-11111111-1111-4111-8111-111111111111.lock"), "not-json", { mode: 0o600 });
   expect(() => begin!(f, () => "absent")).toThrow();
-}, 5000);
+});

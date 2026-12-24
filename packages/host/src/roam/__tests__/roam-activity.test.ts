@@ -56,7 +56,7 @@ it("inspects a direct shell without consuming its completion evidence", async ()
     a.entries.push(result);
     expect(await a.blockers()).toEqual([]);
   } finally { await a.emit("session_shutdown"); a.replica.close(); }
-}, 5000);
+});
 
 it("reads nested prompt depth without changing the reload tracker", async () => {
   const a = activation("owner");
@@ -72,7 +72,7 @@ it("reads nested prompt depth without changing the reload tracker", async () => 
     await a.emit("ui_prompt_end");
     expect(await a.blockers()).toEqual([]);
   } finally { await a.emit("session_shutdown"); a.replica.close(); }
-}, 5000);
+});
 
 it("tracks commands and detached overlays in their own activation", async () => {
   const a = activation("owner"), b = activation("other");
@@ -97,4 +97,4 @@ it("tracks commands and detached overlays in their own activation", async () => 
     a.closeOverlay(); await overlay;
     expect(await a.blockers()).toEqual([]);
   } finally { await a.emit("session_shutdown"); await b.emit("session_shutdown"); a.replica.close(); b.replica.close(); }
-}, 5000);
+});

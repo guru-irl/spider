@@ -58,7 +58,7 @@ it("does not run connector or key commands without separate human approval", asy
   expect(result).toMatchObject({ code: 1, reason: "peer-consent-required" });
   expect(f.calls.every(call => call.command === "observe-fence")).toBe(true);
   expect(f.previews).toHaveLength(1);
-}, 5000);
+});
 
 async function retiredPair(f: ReturnType<typeof fixture>) {
   const { createIntercomRegistry } = await import("../intercom-registry"), { pairResources } = await import("../intercom-pair-resources");
@@ -83,7 +83,7 @@ it.each([[C, D], [A, D]])("fresh endpoints reuse a completed pair ID with null c
   expect(await provisionIntercomEnrollment(f.request, input)).toMatchObject({ code: 0, reason: "intercom-enrolled" });
   expect(f.journal.read("production-1").find(row => row.action === "intercom-peer-consent")?.result.fences).toEqual({ "pair-1": null });
   expect(await registry.get("pair-1")).toMatchObject({ state: "active", fenceId: null, pair: { source: { machineId: sourceId }, target: { machineId: targetId }, edgeEpoch: "edge-2" } });
-}, 5000);
+});
 
 it("names a revoked row without its completion epoch and refreshes consent after cleanup completes", async () => {
   const f = fixture(true), registry = await retiredPair(f), file = join(f.root, "roam", "intercom", "enrollments", "pair-1.json");
@@ -100,7 +100,7 @@ it("names a revoked row without its completion epoch and refreshes consent after
   f.approved = true;
   expect(await provisionIntercomEnrollment(f.request, input)).toMatchObject({ code: 0, reason: "intercom-enrolled" });
   expect(f.journal.read("production-1").filter(row => row.action === "intercom-peer-consent").at(-1)?.result.fences).toEqual({ "pair-1": null });
-}, 5000);
+});
 
 it.each(["active", "revoked", "pending"] as const)("names a conflicting %s central fence when both endpoint fences are null", async state => {
   const f = fixture(true), registry = await retiredPair(f), file = join(f.root, "roam", "intercom", "enrollments", "pair-1.json");
@@ -108,7 +108,7 @@ it.each(["active", "revoked", "pending"] as const)("names a conflicting %s centr
   const before = readFileSync(file);
   expect(await provisionIntercomEnrollment(f.request, await ports(f))).toMatchObject({ code: 3, reason: "intercom-pair-fence-conflict" });
   expect(readFileSync(file)).toEqual(before); expect(f.calls.every(call => call.command === "observe-fence")).toBe(true);
-}, 5000);
+});
 
 it("does not reuse a live central fence for different endpoints", async () => {
   const f = fixture(true); await retiredPair(f);
@@ -116,14 +116,14 @@ it("does not reuse a live central fence for different endpoints", async () => {
   saved.state = "active"; writeFileSync(file, JSON.stringify(saved), { mode: 0o600 });
   f.request.pairs[0] = { ...f.request.pairs[0], source: peer(C, "box-3.invalid", f.root), target: peer(D, "box-4.invalid", f.root), edgeEpoch: "edge-2" };
   expect(await (await ports(f)).readPairFences(f.request.pairs)).toEqual({ "pair-1": "intercom-pair-fence-conflict" });
-}, 5000);
+});
 
 it.each(["intercom-revocation-cleanup-pending", "intercom-revocation-unconfirmed"] as const)("keeps a central cleanup obligation pending: %s", async reason => {
   const f = fixture(true), registry = await retiredPair(f);
   await registry.finishRevocation("pair-1", reason);
   expect(await provisionIntercomEnrollment(f.request, await ports(f))).toMatchObject({ code: 3, reason: "revocation-pending" });
   expect(f.calls).toEqual([]); expect(f.previews).toEqual([]);
-}, 5000);
+});
 
 it.each([null, "intercom-revocation-cleanup-pending", "intercom-revocation-unconfirmed"] as const)(
   "checks the central predecessor of a fresh pair with cleanup reason %s", async cleanupReason => {
@@ -148,7 +148,7 @@ it.each([null, "intercom-revocation-cleanup-pending", "intercom-revocation-uncon
       expect(f.previews).toEqual([]); expect(f.calls).toEqual([]);
     }
     expect(await registry.get("pair-1")).toEqual(before); expect(await registry.get("pair-fresh")).toBeNull();
-  }, 5000);
+  });
 
 it.each(["missing-epoch", "wrong-epoch", "wrong-fence", "missing-owner", "wrong-closed-fence", "endpoint-epoch-conflict"] as const)(
   "requires the central owner of a retained predecessor fence: %s", async failure => {
@@ -171,7 +171,7 @@ it.each(["missing-epoch", "wrong-epoch", "wrong-fence", "missing-owner", "wrong-
     expect(await provisionIntercomEnrollment(f.request, await ports(f)))
       .toMatchObject({ code: 3, reason: "revocation-pending" });
     expect(f.previews).toEqual([]); expect(await registry.get("pair-fresh")).toBeNull(); expect(await registry.list()).toEqual(before);
-  }, 5000);
+  });
 
 it("retains a same-operation pending fence only after recorded command approval", async () => {
   const f = fixture(true), registry = await retiredPair(f);
@@ -180,14 +180,14 @@ it("retains a same-operation pending fence only after recorded command approval"
   f.journal.begin(f.request.operation);
   f.journal.record(f.request.operation.id, "intercom-setup", { pairId: "pair-1", stage: "fence-approved" });
   expect(await (await ports(f)).readPairFences(f.request.pairs)).toEqual({ "pair-1": "00000000-0000-4000-8000-000000000006" });
-}, 5000);
+});
 
 it("refuses a same-operation pending fence without recorded command approval", async () => {
   const f = fixture(true), registry = await retiredPair(f);
   const next = { ...f.request.pairs[0], edgeEpoch: "edge-2" };
   await registry.register(next, f.request.operation.id, "b".repeat(64)); f.request.pairs[0] = next;
   expect(await (await ports(f)).readPairFences(f.request.pairs)).toEqual({ "pair-1": "intercom-pair-fence-conflict" });
-}, 5000);
+});
 
 it("keeps endpoint revocation pending even when the other fence observation fails", async () => {
   const f = fixture(true);
@@ -199,7 +199,7 @@ it("keeps endpoint revocation pending even when the other fence observation fail
   };
   expect(await provisionIntercomEnrollment(f.request, await ports(f))).toMatchObject({ code: 3, reason: "revocation-pending" });
   expect(f.previews).toEqual([]);
-}, 5000);
+});
 
 it.each(["unequal", "central-mismatch"] as const)("names %s endpoint fence conflicts without enrollment effects", async kind => {
   const f = fixture(true); await retiredPair(f);
@@ -213,7 +213,7 @@ it.each(["unequal", "central-mismatch"] as const)("names %s endpoint fence confl
   };
   expect(await provisionIntercomEnrollment(f.request, await ports(f))).toMatchObject({ code: 3, reason: "intercom-pair-fence-conflict" });
   expect(await (await import("../intercom-registry")).createIntercomRegistry(f.root).get("pair-1")).toMatchObject({ state: "revoked", operationId: "retired-1" });
-}, 5000);
+});
 
 function cliGraph(f: ReturnType<typeof fixture>): string {
   const config = { enabled: true, role: "hub", machineId: HUB, hubMachineId: HUB, coreUnit: "fixture.service", peers: [f.request.pairs[0].source, f.request.pairs[0].target] };
@@ -238,7 +238,7 @@ it("the operator CLI refuses noninteractive approval and displays the exact grap
   expect(await main(["--global-root", f.root, "roam", "intercom", "enroll", "--graph", graph, "--operation", "production-1"], io,
     { intercomOptions: { ...options, tty: false } } as any)).toBe(1);
   expect(err).toContain("peer-consent-required");
-}, 5000);
+});
 
 it("retries a transient unreachable route within one approved enrollment", async () => {
   const f = fixture(true), original = f.transport.transport.exec, timeouts: number[] = [], clock = retryClock();
@@ -262,7 +262,7 @@ it("retries a transient unreachable route within one approved enrollment", async
   expect(approvals).toBe(1);
   expect(f.calls.filter(call => call.input.action === "verify-transport")).toHaveLength(1);
   expect(JSON.stringify(result)).not.toContain("private route details");
-}, 5000);
+});
 
 it.each([["invalid_params", 1], ["unreachable", 8]] as const)("reports %s after at most %i route attempts", async (kind, expectedAttempts) => {
   const f = fixture(true), original = f.transport.transport.exec, clock = retryClock(); let attempts = 0;
@@ -281,7 +281,7 @@ it.each([["invalid_params", 1], ["unreachable", 8]] as const)("reports %s after 
   expect(clock.waits.every(wait => wait > 0 && wait <= 2000)).toBe(true);
   expect(f.calls.some(call => call.input.action === "verify-transport")).toBe(false);
   expect(JSON.stringify(result)).not.toContain("private route details");
-}, 5000);
+});
 
 it("does not start another route attempt after its deadline is nearly exhausted", async () => {
   const f = fixture(true), original = f.transport.transport.exec, clock = retryClock(); let attempts = 0;
@@ -296,7 +296,7 @@ it("does not start another route attempt after its deadline is nearly exhausted"
   const result = await provisionIntercomEnrollment(f.request, await ports(f, clock));
   expect(result).toMatchObject({ code: 3, value: { pending: [{ pairId: "pair-1", causeCode: "unreachable" }] } });
   expect(attempts).toBe(1); expect(clock.waits).toEqual([]);
-}, 5000);
+});
 
 it.each([[34_901, 1, "unreachable"], [34_900, 2, null]] as const)(
   "requires a five-second route budget after backoff (elapsed %i)", async (elapsed, expectedAttempts, expectedCause) => {
@@ -317,7 +317,7 @@ it.each([[34_901, 1, "unreachable"], [34_900, 2, null]] as const)(
     else expect(result).toMatchObject({ code: 0, reason: "intercom-enrolled" });
     expect(attempts).toBe(expectedAttempts);
     if (expectedAttempts === 2) expect(timeouts[1]).toBe(5_000);
-  }, 5000);
+  });
 
 it("does not start a short route attempt when backoff oversleeps", async () => {
   const f = fixture(true), original = f.transport.transport.exec, clock = retryClock(); let attempts = 0;
@@ -347,7 +347,7 @@ it("prints a bounded cause when the final enrollment receipt fails", async () =>
   expect(code).toBe(3);
   expect(err).toContain("intercom-enrollment-pending [EACCES]");
   expect(err).not.toContain("private receipt details");
-}, 5000);
+});
 
 it("names unpublished local WAL frames after successful retry fence observations", async () => {
   const f = fixture(true), graph = cliGraph(f), original = f.transport.transport.exec;
@@ -381,7 +381,7 @@ it("names unpublished local WAL frames after successful retry fence observations
   expect(err).toContain("pair-1: intercom-enrollment-pending [diagnostic-snapshot-wal-unpublished]");
   expect(err).not.toContain("WAL frames");
   expect(err).not.toContain(f.root);
-}, 5000);
+});
 
 it.each([
   ["EACCES", "EACCES"],
@@ -416,7 +416,7 @@ it.each([
   expect(err).toContain(`pair-1: intercom-enrollment-pending [${expectedCause}]`);
   expect(err).not.toContain("cannot open");
   expect(err).not.toContain("/private/fixture.key");
-}, 5000);
+});
 
 it("explains an unverified listener key to the operator", async () => {
   const f = fixture(true), config = { enabled: true, role: "hub", machineId: HUB, hubMachineId: HUB, coreUnit: "fixture.service", peers: [f.request.pairs[0].source, f.request.pairs[0].target] };
@@ -436,7 +436,7 @@ it("explains an unverified listener key to the operator", async () => {
   expect(err).toContain("intercom-ssh-host-unverified");
   expect(err).toContain("The key presented on the pair's port is not one of this machine's system host keys");
   expect(err).toContain("Check the SSH listener and its system host keys");
-}, 5000);
+});
 
 it.each(["host-key-changed", "revocation-pending", "fresh-peer-consent-required"])("does not append a cause code to the precise operator reason %s", async reason => {
   const f = fixture(true), graph = cliGraph(f), original = f.transport.transport.exec;
@@ -451,7 +451,7 @@ it.each(["host-key-changed", "revocation-pending", "fresh-peer-consent-required"
     { transport: f.transport as never, journal: f.journal, tty: true, ask: async () => "approve" })).toBe(3);
   expect(err).toContain(`pair-1: ${reason}\n`);
   expect(err).not.toContain("[");
-}, 5000);
+});
 
 it("reports connector-not-pair-scoped before creating any credentials or routes", async () => {
   const f = fixture(true), original = f.transport.transport.exec;
@@ -463,7 +463,7 @@ it("reports connector-not-pair-scoped before creating any credentials or routes"
   };
   expect(await provisionIntercomEnrollment(f.request, await ports(f))).toMatchObject({ code: 3, value: { pending: [{ pairId: "pair-1", reason: "connector-not-pair-scoped" }] } });
   expect(f.calls.some(call => ["ensure-key", "write-route", "authorize", "add-machine", "publish-config"].includes(call.input.action))).toBe(false);
-}, 5000);
+});
 
 // Disabled 2026-11-25: flaky in CI (test timed out at 5000 ms).
 it.skip("enrolls a first hub-only pair and switches only after hub custody drains", async () => {
@@ -541,7 +541,7 @@ it.skip("enrolls a first hub-only pair and switches only after hub custody drain
       expect((await createIntercomRegistry(peer.globalRoot).list())).toHaveLength(1);
     }
   } finally { await f.close(); }
-}, 5000);
+});
 
 it("refuses a wrong-hub relay rather than replacing it during approved publication", async () => {
   const f = await firstPairFixture();
@@ -570,7 +570,7 @@ it("refuses a wrong-hub relay rather than replacing it during approved publicati
     for (const peer of [f.source, f.target]) expect(f.queues.get(peer.machineId)!.topology().mode).toBe("hub-only");
     expect(f.hubQueue.topology().transition).toBeNull();
   } finally { await f.close(); }
-}, 5000);
+});
 
 it("keeps a first pair pending when its box has no direct hub edge", async () => {
   const f = await firstPairFixture();
@@ -585,7 +585,7 @@ it("keeps a first pair pending when its box has no direct hub edge", async () =>
     expect(f.readConfig(f.source)).toEqual(before);
     expect(f.hubQueue.topology().transition).toBeNull();
   } finally { await f.close(); }
-}, 5000);
+});
 
 it("composes both endpoint operations only after journaled exact-graph approval", async () => {
   const f = fixture(true); const result = await provisionIntercomEnrollment(f.request, await ports(f));
@@ -595,4 +595,4 @@ it("composes both endpoint operations only after journaled exact-graph approval"
   expect(setup.every(call => call.input.approval?.approved === true && call.input.approval.operationId === "production-1")).toBe(true);
   expect(setup.filter(call => call.input.action === "enroll-live").map(call => call.machine)).toEqual([B, A]);
   expect(setup.filter(call => call.input.action === "enroll-live").every(call => call.input.expectedFenceId === null)).toBe(true);
-}, 5000);
+});

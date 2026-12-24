@@ -77,7 +77,7 @@ it("can still send to a connected resident while the local home lookup is unavai
   expect((await f.execute({ action: "send", to: "local", message: "hello" })).details.delivered).toBe(true);
   expect((await f.execute({ action: "send", to: "peer", message: "hello" })).content[0].text).toContain("home-unavailable");
   expect(sends).toEqual(["local"]);
-}, 5000);
+});
 
 it("asks the production host to reconcile a restored owner before replay", async () => {
   const owner = { address: { sessionId: "own", scopeId: null }, machineId: "machine-local", homeEpoch: 1, activationEpoch: "old" };
@@ -89,7 +89,7 @@ it("asks the production host to reconcile a restored owner before replay", async
   await vi.advanceTimersByTimeAsync(0);
   expect(calls).toEqual([{ id: "recover", previous: owner }]);
   expect(state.receipts).toMatchObject([{ messageId: "recover", status: "not_injected", evidence: { excludedGeneration: "old" } }]);
-}, 5000);
+});
 
 it("reconciles an uncertain handoff absent from the session's entries", async () => {
   const owner = { address: { sessionId: "own", scopeId: null }, machineId: "machine-local", homeEpoch: 1, activationEpoch: "old" };
@@ -102,7 +102,7 @@ it("reconciles an uncertain handoff absent from the session's entries", async ()
   await vi.advanceTimersByTimeAsync(0);
   expect(calls).toEqual([{ id: "before-entry", previous: owner }]);
   expect(state.receipts).toMatchObject([{ messageId: "before-entry", status: "not_injected" }]);
-}, 5000);
+});
 
 it("ends a remote ask promptly when its frame is rejected for missing origin", async () => {
   const f = await fixture(); let ask: any, settled = false;
@@ -112,7 +112,7 @@ it("ends a remote ask promptly when its frame is rejected for missing origin", a
   f.client.emit("broker_message", { type: "message_receipt", from: remote, receipt: { messageId: ask.messageId, status: "cancelled", timestamp: 2, detail: "missing-origin" } });
   await vi.advanceTimersByTimeAsync(0); expect(settled).toBe(true);
   const outcome = await result; expect(outcome.content[0].text).toContain("missing-origin"); expect(outcome.details.reason).toBe("missing-origin");
-}, 5000);
+});
 
 it("ends a remote ask promptly when its pair is revoked", async () => {
   const f = await fixture(); let ask: any, settled = false;
@@ -122,7 +122,7 @@ it("ends a remote ask promptly when its pair is revoked", async () => {
   f.client.emit("broker_message", { type: "message_receipt", from: remote, receipt: { messageId: ask.messageId, status: "cancelled", timestamp: 2, detail: "peer-revoked" } });
   await vi.advanceTimersByTimeAsync(0); expect(settled).toBe(true);
   const outcome = await result; expect(outcome.content[0].text).toContain("peer-revoked"); expect(outcome.details.reason).toBe("peer-revoked");
-}, 5000);
+});
 
 it("replies by session ID after its sender moves to a different machine", async () => {
   const f = await fixture(), sent: any[] = []; f.client.on("send", (...args: any[]) => sent.push(args));
@@ -131,7 +131,7 @@ it("replies by session ID after its sender moves to a different machine", async 
   state.sessions = [state.sessions[0], { ...remote, machineId: "machine-new", machineAlias: "new.invalid", homeEpoch: 2, activationEpoch: "new-generation", endpointEpoch: "new-generation" }];
   const result = await f.execute({ action: "reply", replyTo: "original-ask", message: "answer" });
   expect(result.details.delivered).toBe(true); expect(sent.at(-1)[0]).toBe("peer"); expect(sent.at(-1)[1].replyTo).toBe("original-ask");
-}, 5000);
+});
 
 
 it("promptly republishes the original session after its owner formalizes the first home", async () => {
@@ -145,7 +145,7 @@ it("promptly republishes the original session after its owner formalizes the fir
   firstHome = true;
   await vi.advanceTimersByTimeAsync(2000);
   expect(updates).toContainEqual(expect.objectContaining({ homeEpoch: 1 }));
-}, 5000);
+});
 
 
 it.each(["always", "never"])("uses the %s idle policy for a compacting recipient, not busy steering", async trigger => {

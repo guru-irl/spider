@@ -87,7 +87,7 @@ it("stages immutable binary chunks with exact lengths and hashes", async () => {
     ],
   });
   if (process.platform !== "win32") expect(lstatSync(staging).mode & 0o777).toBe(0o700);
-}, 5000);
+});
 
 it.each([
   ["batch", "hardBatchBytes"], ["session", "sessionBytes"], ["workspace", "workspaceBytes"],
@@ -96,13 +96,13 @@ it.each([
   const { source, staging } = fixture();
   writeFileSync(source, Buffer.alloc(5));
   await expect(stageArtifact(source, kind, { ...DEFAULT_LIMITS, [key]: 4 }, { root: staging })).rejects.toThrow(/limit|large|size/i);
-}, 5000);
+});
 
 it.each(["../outside", "a/b", "a\\b", "", ".", "..", "x".repeat(256)])("rejects unsafe artifact ID %s", async artifactId => {
   const { source, staging } = fixture();
   writeFileSync(source, "safe");
   await expect(stageArtifact(source, "agent", DEFAULT_LIMITS, { root: staging, artifactId })).rejects.toThrow(/artifact|id/i);
-}, 5000);
+});
 
 it("refuses conflicting content for an existing artifact ID", async () => {
   const { source, staging } = fixture();
@@ -111,7 +111,7 @@ it("refuses conflicting content for an existing artifact ID", async () => {
   await stageArtifact(source, "agent", DEFAULT_LIMITS, options);
   writeFileSync(source, "modified");
   await expect(stageArtifact(source, "agent", DEFAULT_LIMITS, options)).rejects.toThrow(/conflict|changed/i);
-}, 5000);
+});
 
 it("manifest pages obey byte and digest bounds", async () => {
   const { source, staging } = fixture();
@@ -127,14 +127,14 @@ it("manifest pages obey byte and digest bounds", async () => {
   expect(() => readManifestPages(head, corrupted, limits)).toThrow(/digest|manifest|page/i);
   expect(() => readManifestPages(head, [...pages].reverse(), limits)).toThrow(/digest|manifest|page/i);
   expect(() => readManifestPages(head, pages.slice(0, -1), limits)).toThrow(/digest|manifest|page/i);
-}, 5000);
+});
 
 it("stops reading manifest pages as soon as a chunk descriptor is invalid", () => {
   const page = Buffer.from(JSON.stringify({ version: 1, artifact: { id: "invalid-page", kind: "agent", byteLength: 1, sha256: "0".repeat(64) },
     index: 0, next: "0".repeat(64), chunks: [null] }));
   function* pages(): Iterable<Buffer> { yield page; throw new Error("read beyond invalid page"); }
   expect(() => readManifestPages(digest(page), pages(), DEFAULT_LIMITS)).toThrow(/invalid artifact chunk/i);
-}, 5000);
+});
 
 it("rejects a dense malformed manifest page without argument overflow", () => {
   const limits = { ...DEFAULT_LIMITS, manifestBytes: 1024 * 1024, replyBytes: 1024 * 1024 };
@@ -142,7 +142,7 @@ it("rejects a dense malformed manifest page without argument overflow", () => {
     index: 0, next: null, chunks: Array(130_000).fill(null) }));
   expect(page.length).toBeLessThanOrEqual(limits.manifestBytes);
   expect(() => readManifestPages(digest(page), [page], limits)).toThrow(/invalid artifact chunk/i);
-}, 5000);
+});
 
 it("ignores untrusted path fields in manifest pages", async () => {
   const { source, staging } = fixture();
@@ -154,7 +154,7 @@ it("ignores untrusted path fields in manifest pages", async () => {
   const bytes = Buffer.from(JSON.stringify(page));
   const result = readManifestPages(createHash("sha256").update(bytes).digest("hex"), [bytes], DEFAULT_LIMITS);
   expect(result).toEqual(manifest);
-}, 5000);
+});
 
 const hubId = "00000000-0000-4000-8000-000000000001";
 const boxId = "00000000-0000-4000-8000-000000000002";
@@ -284,7 +284,7 @@ it("a pending transfer keeps its manifest page layout when limits change", async
     expect(resumed.code).toBe(0); expect(resumed.operationId).toBe(ports.operationId);
     expect(readFileSync(resumed.value!.file)).toEqual(readFileSync(source));
   } finally { remote.close(); }
-}, 5000);
+});
 it("an existing transfer digest keeps its arguments while acquiring a pinned layout", async () => {
   const { root, source, staging } = fixture(); writeFileSync(source, Buffer.alloc(24, 7));
   const limits = { ...DEFAULT_LIMITS, chunkBytes: 1, manifestBytes: 512, retryDelaysMs: [] };
@@ -301,7 +301,7 @@ it("an existing transfer digest keeps its arguments while acquiring a pinned lay
     const resumed = await transferArtifact(remote.peer, manifest, { ...ports, limits: { ...limits, manifestBytes: 1024 } });
     expect(resumed.code).toBe(0); expect(readFileSync(resumed.value!.file)).toEqual(readFileSync(source));
   } finally { remote.close(); }
-}, 5000);
+});
 it.each([2, 8])("committed staging keeps its original chunk layout when chunkBytes becomes %i", async chunkBytes => {
   const { source, staging } = fixture(); writeFileSync(source, "abcdefghij");
   const limits = { ...DEFAULT_LIMITS, chunkBytes: 4 }, options = { root: staging, artifactId: "pinned-stage" };
@@ -309,7 +309,7 @@ it.each([2, 8])("committed staging keeps its original chunk layout when chunkByt
   expect(await stageArtifact(source, "agent", { ...limits, chunkBytes }, options)).toEqual(original);
   writeFileSync(source, "0123456789");
   await expect(stageArtifact(source, "agent", { ...limits, chunkBytes }, options)).rejects.toThrow(/conflict|changed/i);
-}, 5000);
+});
 it("interrupted staging keeps its prepared chunk layout after a limit change", async () => {
   const { source, staging } = fixture(); writeFileSync(source, "abcdefghij");
   const limits = { ...DEFAULT_LIMITS, chunkBytes: 4 }, options = { root: staging, artifactId: "prepared-stage" };
@@ -321,7 +321,7 @@ it("interrupted staging keeps its prepared chunk layout after a limit change", a
   const result = await stageArtifact(source, "agent", { ...limits, chunkBytes: 2 }, options);
   expect(result.chunks.map(chunk => chunk.rawLength)).toEqual([4, 4, 2]);
   expect(result.sha256).toBe(digest(readFileSync(source)));
-}, 5000);
+});
 it("a pending transfer resumes after sender and receiver lower their layout limits", async () => {
   const { root, source, staging } = fixture(); writeFileSync(source, Buffer.alloc(64, 7));
   const limits = { ...DEFAULT_LIMITS, chunkBytes: 4, manifestBytes: 1024, retryDelaysMs: [] };
@@ -335,7 +335,7 @@ it("a pending transfer resumes after sender and receiver lower their layout limi
     expect(readFileSync(resumed.value!.file)).toEqual(readFileSync(source));
     expect(remote.sent).not.toContain(0);
   } finally { remote.close(); }
-}, 5000);
+});
 function largeArtifactRamRoot(): string | undefined {
   if (process.platform !== "linux") return;
   try {
@@ -388,7 +388,7 @@ describe.each(["agent", "session"] as const)("artifact above 64 MiB (%s)", kind 
       }
     } finally { closeSync(out); }
     expected = sourceHash.digest("hex");
-  }, 5000);
+  });
   afterAll(() => {
     try { if (files) rmSync(files.root, { recursive: true, force: true }); }
     finally { largeFixtureIo.root = ""; largeFixtureIo.fds.clear(); }
@@ -410,7 +410,7 @@ describe.each(["agent", "session"] as const)("artifact above 64 MiB (%s)", kind 
       expect(remote.largestChunk()).toBeLessThanOrEqual(384 * 1024);
       expect(remote.largestReply()).toBeLessThanOrEqual(1024 * 1024);
     } finally { remote.close(); }
-  }, 5000);
+  });
 });
 
 it("resume reuses verified immutable chunks", async () => {
@@ -436,7 +436,7 @@ it("resume reuses verified immutable chunks", async () => {
     expect(remote.resolved()).toBe(2);
     expect(remote.largestReply()).toBeLessThanOrEqual(limits.replyBytes);
   } finally { remote.close(); }
-}, 5000);
+});
 
 it("never overlaps transfers to the same peer", async () => {
   const { root, source, staging } = fixture();
@@ -459,7 +459,7 @@ it("never overlaps transfers to the same peer", async () => {
     expect((await transferArtifact(remote.peer, manifest, { ...ports, operationId: "active-2" })).code).toBe(0);
     expect(remote.sent).toEqual([]);
   } finally { paused.release(); await first; remote.close(); }
-}, 5000);
+});
 
 it("admits at most two peer transfers and leaves the third pending", async () => {
   const { root, source, staging } = fixture();
@@ -492,7 +492,7 @@ it("admits at most two peer transfers and leaves the third pending", async () =>
     await first; await second;
     remotes.forEach(remote => remote.close());
   }
-}, 5000);
+});
 
 it("a transfer ID cannot be reused for a different artifact", async () => {
   const { root, source, staging } = fixture();
@@ -510,7 +510,7 @@ it("a transfer ID cannot be reused for a different artifact", async () => {
     expect(result.code).toBe(2);
     expect(remote.calls).toEqual(calls);
   } finally { remote.close(); }
-}, 5000);
+});
 
 it("invalid transfer IDs refuse before journaling or transport", async () => {
   const { root, source, staging } = fixture();
@@ -524,7 +524,7 @@ it("invalid transfer IDs refuse before journaling or transport", async () => {
     expect(remote.calls).toEqual([]);
     expect(remote.localJournal.read("../outside")).toEqual([]);
   } finally { remote.close(); }
-}, 5000);
+});
 
 it.skipIf(process.platform === "win32")("repairs an outgoing artifact parent before transfer", async () => {
   const { root, source, staging } = fixture();
@@ -539,7 +539,7 @@ it.skipIf(process.platform === "win32")("repairs an outgoing artifact parent bef
     expect(result.code).toBe(0);
     expect(lstatSync(directory).mode & 0o777).toBe(0o700);
   } finally { remote.close(); }
-}, 5000);
+});
 
 it("rejects a replaced source parent symlink before contacting the peer", async () => {
   const { root, source, staging } = fixture();
@@ -556,7 +556,7 @@ it("rejects a replaced source parent symlink before contacting the peer", async 
     expect(remote.resolved()).toBe(0);
     expect(remote.sent).toEqual([]);
   } finally { remote.close(); }
-}, 5000);
+});
 
 it("missing staged source is a refusal without a remote command", async () => {
   const { root, source, staging } = fixture();
@@ -570,7 +570,7 @@ it("missing staged source is a refusal without a remote command", async () => {
     expect(result.code).toBe(1);
     expect(remote.calls).toEqual([]);
   } finally { remote.close(); }
-}, 5000);
+});
 
 it("retries the same immutable chunk after one, two, and four seconds", async () => {
   const { root, source, staging } = fixture();
@@ -597,7 +597,7 @@ it("retries the same immutable chunk after one, two, and four seconds", async ()
     expect(new Set(remote.payloads).size).toBe(1);
     expect((await pending).code).toBe(3);
   } finally { remote.close(); }
-}, 5000);
+});
 
 it("the file deadline bounds a transport that ignores its timeout", async () => {
   const { root, source, staging } = fixture();
@@ -619,7 +619,7 @@ it("the file deadline bounds a transport that ignores its timeout", async () => 
     expect(result.code).toBe(3);
     expect(Date.now() - start).toBeLessThan(500);
   } finally { settle(Buffer.from("late reply")); await new Promise(resolve => setImmediate(resolve)); remote.close(); }
-}, 5000);
+});
 
 it("separate staging roots have independent peer-transfer locks", async () => {
   const { root, source, staging } = fixture();
@@ -638,7 +638,7 @@ it("separate staging roots have independent peer-transfer locks", async () => {
     expect(other.code).toBe(0);
     expect(readFileSync(other.value!.file, "utf8")).toBe("bytes");
   } finally { pause.release(); await first; firstRemote.close(); otherRemote.close(); }
-}, 5000);
+});
 
 it("a timed-out remote call keeps the peer lease until it settles", async () => {
   const { root, source, staging } = fixture();
@@ -663,7 +663,7 @@ it("a timed-out remote call keeps the peer lease until it settles", async () => 
     await new Promise(resolve => setImmediate(resolve));
     expect((await transferArtifact(remote.peer, manifest, { ...ports, operationId: "waiting" })).code).toBe(0);
   } finally { settle(Buffer.from("late reply")); await new Promise(resolve => setImmediate(resolve)); remote.close(); }
-}, 5000);
+});
 
 it("the total transfer deadline includes source verification", async () => {
   const { root, source, staging } = fixture();
@@ -678,7 +678,7 @@ it("the total transfer deadline includes source verification", async () => {
     expect(result.code).toBe(3);
     expect(remote.resolved()).toBe(0);
   } finally { clock.mockRestore(); remote.close(); }
-}, 5000);
+});
 
 it("concurrent processes can stage the same artifact without duplicate partial files", async () => {
   const { root, source, staging } = fixture();
@@ -736,7 +736,7 @@ it("concurrent processes can stage the same artifact without duplicate partial f
   expect(a).toMatchObject({ ok: true });
   expect(b).toMatchObject({ ok: true });
   expect(a.manifest).toEqual(b.manifest);
-}, 5000);
+});
 
 it("peer exclusion and concurrency survive separate hub processes", async () => {
   const { root, source, staging } = fixture();
@@ -851,7 +851,7 @@ it("peer exclusion and concurrency survive separate hub processes", async () => 
     if (second) { writeFileSync(second.release, "1"); await second.result; }
     await first.result;
   }
-}, 5000);
+});
 
 it("a backward wall clock cannot extend the transfer deadline", async () => {
   const { root, source, staging } = fixture();
@@ -896,7 +896,7 @@ it("a backward wall clock cannot extend the transfer deadline", async () => {
     await new Promise(resolve => setImmediate(resolve));
     remote.close();
   }
-}, 5000);
+});
 
 it("pulls byte-exact chunks into private local staging", async () => {
   const { root, source } = fixture();
@@ -932,7 +932,7 @@ it("pulls byte-exact chunks into private local staging", async () => {
   expect(resolved).toBe(1);
   rmSync(result.value!.file);
   expect((await pullArtifact(peer, manifest, ports)).code).toBe(3);
-}, 5000);
+});
 
 it("a disconnected pull resumes without reading verified chunks again", async () => {
   const { root, source } = fixture();
@@ -964,7 +964,7 @@ it("a disconnected pull resumes without reading verified chunks again", async ()
   expect(resumed.code).toBe(0);
   expect(readFileSync(resumed.value!.file, "utf8")).toBe("abcdefghij");
   expect(reads).toEqual(manifest.chunks.slice(1).map(chunk => sourceChunk(join(peerRoot, "roam", "staging"), manifest.id, chunk.index, chunk.sha256)));
-}, 5000);
+});
 
 it("corrupt inbound bytes cannot install or advance a replica cursor", async () => {
   const { root, source } = fixture();
@@ -1027,7 +1027,7 @@ it("corrupt inbound bytes cannot install or advance a replica cursor", async () 
       expect(existsSync(recovered.value!.file)).toBe(false);
     } finally { store.close(); }
   } finally { replica.close(); }
-}, 5000);
+});
 
 it("journal I/O failure is a refusal and never starts a transfer", async () => {
   const { root, source, staging } = fixture();
@@ -1046,7 +1046,7 @@ it("journal I/O failure is a refusal and never starts a transfer", async () => {
     expect(inbound.code).toBe(1);
     expect(remote.resolved()).toBe(0);
   } finally { remote.close(); }
-}, 5000);
+});
 
 it("a full peer quota retains chunks and retries the same operation", async () => {
   const { root, source, staging } = fixture();
@@ -1069,7 +1069,7 @@ it("a full peer quota retains chunks and retries the same operation", async () =
     expect(remote.sent).toEqual([]);
     expect(readFileSync(retry.value!.file)).toEqual(bytes);
   } finally { remote.close(); }
-}, 5000);
+});
 
 it("a growing session resends only the new suffix and preserves its prefix", async () => {
   const { root, source, staging } = fixture();
@@ -1091,7 +1091,7 @@ it("a growing session resends only the new suffix and preserves its prefix", asy
     expect(readFileSync(initial.value!.file, "utf8")).toBe("abcdef");
     expect(readFileSync(result.value!.file, "utf8")).toBe("abcdefghij");
   } finally { remote.close(); }
-}, 5000);
+});
 
 it("three-argument staging and the default operation ID remain usable", async () => {
   const { root, source } = fixture();
@@ -1109,7 +1109,7 @@ it("three-argument staging and the default operation ID remain usable", async ()
     expect(replay.operationId).toBe(first.operationId);
     expect(readFileSync(replay.value!.file, "utf8")).toBe("default-root");
   } finally { remote.close(); }
-}, 5000);
+});
 
 it("a malformed success reply cannot advance the transfer", async () => {
   const { root, source, staging } = fixture();
@@ -1127,7 +1127,7 @@ it("a malformed success reply cannot advance the transfer", async () => {
     expect(result.code).toBe(3);
     expect(actions).toEqual(["begin"]);
   } finally { remote.close(); }
-}, 5000);
+});
 
 it("a completion reply cannot select another staged artifact path", async () => {
   const { root, source, staging } = fixture();
@@ -1148,7 +1148,7 @@ it("a completion reply cannot select another staged artifact path", async () => 
     expect(result.value).toBeNull();
     expect(remote.localJournal.read("forged-path").some(row => row.action === "done")).toBe(false);
   } finally { remote.close(); }
-}, 5000);
+});
 
 it("a lost assembly reply reconciles the original operation", async () => {
   const { root, source, staging } = fixture();
@@ -1167,7 +1167,7 @@ it("a lost assembly reply reconciles the original operation", async () => {
     expect(remote.sent).toEqual([]);
     expect(readFileSync(result.value!.file, "utf8")).toBe("verified content");
   } finally { remote.close(); }
-}, 5000);
+});
 
 it("transfer expiry is durable pending and reuses the operation", async () => {
   const { root, source, staging } = fixture();
@@ -1191,7 +1191,7 @@ it("transfer expiry is durable pending and reuses the operation", async () => {
     const resumed = await transferArtifact(remote.peer, manifest, { ...ports, limits: { ...limits, transferMs: 100 } });
     expect(resumed.code, resumed.reason).toBe(0);
   } finally { clock.mockRestore(); remote.close(); }
-}, 5000);
+});
 
 it("restages a growing session only when its original prefix is unchanged", async () => {
   const { source, staging } = fixture();
@@ -1206,4 +1206,4 @@ it("restages a growing session only when its original prefix is unchanged", asyn
   expect(next.sha256).toBe(digest(Buffer.from("abcdefghij")));
   writeFileSync(source, "abXdefghij");
   await expect(stageArtifact(source, "session", limits, options)).rejects.toThrow(/prefix|changed|conflict/i);
-}, 5000);
+});

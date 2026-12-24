@@ -353,7 +353,7 @@ it.each([
   const outcome = await provision!(f.request(`known-${code}`), f.ports);
   expect(outcome).toMatchObject({ code: 3, reason: code });
   expect(JSON.stringify(outcome)).not.toContain("untrusted detail");
-}, 5000);
+});
 
 it("quotes an unsafe destination path in the repair command", async () => {
   const f = fixture(); f.write(f.source, "settings.json", "{}");
@@ -362,7 +362,7 @@ it("quotes an unsafe destination path in the repair command", async () => {
   }); };
   expect(await provision!(f.request("quoted-permissions"), f.ports)).toMatchObject({ code: 3, reason: "destination-permissions-unsafe",
     repairCommand: "chmod go-w '/home/fixture/.pi/agent/user'\\''s themes'" });
-}, 5000);
+});
 
 it.each(["/home/fixture-other/private", "/home/fixture/.pi/agent/../private", "/home/fixture/.pi/agent/unsafe\nname"])
 ("does not offer a permission repair outside the destination for %s", async path => {
@@ -373,13 +373,13 @@ it.each(["/home/fixture-other/private", "/home/fixture/.pi/agent/../private", "/
   const outcome = await provision!(f.request("bad-permission-path"), f.ports);
   expect(outcome.repairCommand).toBeNull();
   expect(JSON.stringify(outcome)).not.toContain(path);
-}, 5000);
+});
 
 it("does not expose an unknown coded error", async () => {
   const f = fixture(); f.write(f.source, "settings.json", "{}");
   f.ports.transfer.switchover = async () => { throw Object.assign(new Error("untrusted detail"), { code: "fixture-private" }); };
   expect(await provision!(f.request("unknown-code"), f.ports)).toMatchObject({ code: 3, reason: "provision-failed" });
-}, 5000);
+});
 
 it("gives a repair command for an unsafe configured agent directory before mutation", async () => {
   const f = fixture();
@@ -389,7 +389,7 @@ it("gives a repair command for an unsafe configured agent directory before mutat
   expect(await provision!(f.request("agent-permissions"), f.ports)).toMatchObject({ code: 1, reason: "destination-permissions-unsafe",
     repairCommand: "chmod go-w '/home/fixture/.pi/agent'" });
   expect(f.events).not.toContain("identity");
-}, 5000);
+});
 
 it("checks selected file parents before consent and enrollment", async () => {
   const f = fixture(); f.write(f.source, "skills/sample/SKILL.md", "sample");
@@ -420,37 +420,37 @@ it("gives a repair command for an unsafe retained release path", async () => {
   }); };
   expect(await provision!(f.request("release-permissions"), f.ports)).toMatchObject({ code: 3, reason: "destination-permissions-unsafe",
     repairCommand: "chmod go-w '/home/fixture/.local/spider-releases/partial'" });
-}, 5000);
+});
 
 it("preserves a known agent-directory probe error", async () => {
   const f = fixture();
   f.ports.bootstrap.probeAgentDirectory = async () => { throw Object.assign(new Error("untrusted detail"), { code: "invalid-bootstrap-reply" }); };
   expect(await provision!(f.request("probe-code"), f.ports)).toMatchObject({ code: 3, reason: "invalid-bootstrap-reply" });
-}, 5000);
+});
 
 it("preserves a known peer-lock error", async () => {
   const f = fixture();
   f.ports.withPeerLock = async () => { throw Object.assign(new Error("untrusted detail"), { code: "core-changed" }); };
   expect(await provision!(f.request("lock-code"), f.ports)).toMatchObject({ code: 1, reason: "core-changed" });
-}, 5000);
+});
 
 it("preserves the missing adjacent npm failure in the provisioning outcome", async () => {
   const f = fixture(); f.write(f.source, "settings.json", "{}");
   f.ports.transfer.installRelease = async () => { throw Object.assign(new Error("missing npm"), { code: "npm-not-found" }); };
   expect(await provision!(f.request("missing-npm"), f.ports)).toMatchObject({ code: 3, reason: "npm-not-found" });
-}, 5000);
+});
 
 it("preserves the unfiltered release evidence refusal in the provisioning outcome", async () => {
   const f = fixture(); f.write(f.source, "settings.json", "{}");
   f.ports.transfer.installRelease = async () => { throw Object.assign(new Error("unfiltered"), { code: "release-evidence-unfiltered" }); };
   expect(await provision!(f.request("unfiltered"), f.ports)).toMatchObject({ code: 3, reason: "release-evidence-unfiltered" });
-}, 5000);
+});
 
 it("preserves the npm installation failure in the provisioning outcome", async () => {
   const f = fixture(); f.write(f.source, "settings.json", "{}");
   f.ports.transfer.installRelease = async () => { throw Object.assign(new Error("npm failed"), { code: "npm-install-failed" }); };
   expect(await provision!(f.request("npm-failed"), f.ports)).toMatchObject({ code: 3, reason: "npm-install-failed" });
-}, 5000);
+});
 
 it("checks replacement idleness and journals both identities before continuing installation", async () => {
   const f = fixture(); f.write(f.source, "settings.json", "{}");
@@ -489,14 +489,14 @@ it("names the earlier operation that blocks provisioning", async () => {
   expect(await provision!(f.request("blocked-operation"), f.ports)).toMatchObject({
     reason: "release-in-progress (previous-op)",
   });
-}, 5000);
+});
 
 it("persists box enrollment between identity claim and release launch", async () => {
   const f = fixture(); f.write(f.source, "settings.json", "{}");
   expect(await provision!(f.request("enrollment-order"), f.ports)).toMatchObject({ code: 0 });
   expect(f.events.indexOf("enrollment")).toBeGreaterThan(f.events.indexOf("identity"));
   expect(f.events.indexOf("enrollment")).toBeLessThan(f.events.indexOf("release"));
-}, 5000);
+});
 
 it("refuses custom pi agent directories before consent or provisioning effects", async () => {
   expect(provision).toBeTypeOf("function");
@@ -512,7 +512,7 @@ it("refuses custom pi agent directories before consent or provisioning effects",
   expect(detected).toMatchObject({ code: 1, reason: "custom-agent-directory-unsupported" });
   expect(environment.events).toEqual(["lock", "agent-directory-probe", "unlock"]);
   expect(environment.journal.read("custom-environment")).toEqual([]);
-}, 5000);
+});
 
 it("names an explicit agent-directory mismatch before consent or effects", async () => {
   const f = fixture(); f.state.agentDirectory = "custom";
@@ -521,7 +521,7 @@ it("names an explicit agent-directory mismatch before consent or effects", async
   expect(await provision!({ ...request, peer: { ...request.peer, agentDir: f.ports.destination.agentDir } }, f.ports)).toMatchObject({ code: 1, reason: "agent-directory-mismatch" });
   expect(f.events).toEqual(["lock", "agent-directory-probe", "unlock"]);
   expect(f.journal.read("directory-mismatch")).toEqual([]);
-}, 5000);
+});
 
 it("refuses a supervisor executable outside the pinned installation prefix", async () => {
   expect(provision).toBeTypeOf("function");
@@ -530,7 +530,7 @@ it("refuses a supervisor executable outside the pinned installation prefix", asy
   f.journal.record("bad-unit-dir", "unrelated", { exists: true });
   expect(await provision!(f.request("bad-supervisor-path"), f.ports)).toMatchObject({ code: 1, reason: "invalid-provision-destination" });
   expect(f.events).toEqual([]); expect(f.journal.read("bad-supervisor-path")).toEqual([]);
-}, 5000);
+});
 
 it("fails closed when the target agent directory cannot be verified", async () => {
   expect(provision).toBeTypeOf("function");
@@ -546,7 +546,7 @@ it("fails closed when the target agent directory cannot be verified", async () =
   expect(JSON.stringify(unavailable)).not.toContain("fixture-secret");
   expect(failed.events).toEqual(["lock", "agent-directory-probe", "unlock"]);
   expect(failed.journal.read("failed-environment")).toEqual([]);
-}, 5000);
+});
 
 it("refuses a core replacement during consent before publishing an identity", async () => {
   expect(provision).toBeTypeOf("function");
@@ -555,7 +555,7 @@ it("refuses a core replacement during consent before publishing an identity", as
   expect(outcome).toMatchObject({ code: 3, reason: "core-changed" });
   expect(existsSync(join(f.global, "roam", "machine.json"))).toBe(false);
   expect(f.events).not.toContain("identity"); expect(f.events).not.toContain("release"); expect(f.events).not.toContain("files");
-}, 5000);
+});
 
 it("holds a per-peer lock and clears interrupted credential staging before installation", async () => {
   expect(provision).toBeTypeOf("function");
@@ -565,7 +565,7 @@ it("holds a per-peer lock and clears interrupted credential staging before insta
   expect(f.events.at(-1)).toBe("unlock");
   expect(f.events.indexOf("cleanup-secrets")).toBeGreaterThan(f.events.indexOf("identity"));
   expect(f.events.indexOf("cleanup-secrets")).toBeLessThan(f.events.indexOf("release"));
-}, 5000);
+});
 
 it.each([false, true])("installs with blocked verification without touching a supervisor (hub enabled: %s)", async hubEnabled => {
   const f = fixture(); f.write(f.source, "settings.json", "{}");
@@ -625,7 +625,7 @@ it.each([0, 17, 1_000_000])("reports and replays the permission-tightening count
   const retry = await provision!(request, f.ports);
   expect(retry).toEqual(first);
   expect(f.events.filter(event => event === "permission-summary")).toHaveLength(1);
-}, 5000);
+});
 
 it("uses null for historical completed counts and rejects corrupt saved values", async () => {
   const f = fixture(); f.write(f.source, "settings.json", "{}"); f.state.verified = true;
@@ -644,7 +644,7 @@ it("uses null for historical completed counts and rejects corrupt saved values",
   const corrupt = await provision!(request, f.ports);
   expect(corrupt).toMatchObject({ code: 3, reason: "invalid-journal-result", value: null });
   expect(JSON.stringify(corrupt)).not.toContain("/fixture/private");
-}, 5000);
+});
 
 it("provision while the hub is disabled clears a previously enabled box without starting hosting", async () => {
   const f = fixture(); f.write(f.source, "settings.json", "{}");
@@ -653,7 +653,7 @@ it("provision while the hub is disabled clears a previously enabled box without 
   expect(f.state.boxEnabled).toBe(false);
   expect(f.events).toContain("enabled:false"); expect(f.events).not.toContain("enabled:true");
   expect(f.systemctl).toEqual([]);
-}, 5000);
+});
 
 it("disabled provision leaves no offline RPC probe process or session behind", async () => {
   const f = fixture(); f.write(f.source, "settings.json", "{}"); f.state.hubEnabled = false;
@@ -683,7 +683,7 @@ console.log(JSON.stringify({id:'probe',type:'response',command:'get_state',succe
   expect(existsSync(join(agent, "intercom/broker.sock"))).toBe(false);
   expect(f.systemctl).toEqual([]);
   expect(f.state.boxEnabled).toBe(false);
-}, 5000);
+});
 
 it("a completed provisioning retry clears the box flag when the hub was disabled", async () => {
   const f = fixture(); f.write(f.source, "settings.json", "{}"); f.state.verified = true;
@@ -700,7 +700,7 @@ it("a completed provisioning retry clears the box flag when the hub was disabled
   expect(f.journal.read(request.operation.id)).toEqual(receipts);
   expect(readFileSync(oldUnit, "utf8")).toBe("unrelated to this retry");
   expect(f.systemctl).toEqual([]);
-}, 5000);
+});
 
 it("without auth install succeeds but hosting remains disabled", async () => {
   expect(provision).toBeTypeOf("function");
@@ -719,7 +719,7 @@ it("without auth install succeeds but hosting remains disabled", async () => {
   expect(settings).toEqual({});
   expect(settings).not.toHaveProperty("packages");
   expect(f.preview).toHaveLength(1);
-}, 5000);
+});
 
 it("installs selected Pi files and previews their metadata without their contents", async () => {
   const f = fixture();
@@ -750,7 +750,7 @@ it("installs selected Pi files and previews their metadata without their content
   ], settingsKeys: ["defaultModel"] });
   expect(JSON.stringify({ result, preview: f.preview, events: f.events })).not.toContain("instruction contents");
   expect(JSON.stringify({ result, preview: f.preview, events: f.events })).not.toContain("support contents");
-}, 5000);
+});
 
 it("preserves precise box-only numbers when switchover removes legacy intercom", async () => {
   const f = fixture(); f.write(f.source, "settings.json", '{"theme":"source-theme"}');
@@ -759,7 +759,7 @@ it("preserves precise box-only numbers when switchover removes legacy intercom",
   const result = readFileSync(target, "utf8");
   expect(result).toContain('"large": 9007199254740993'); expect(result).toContain('"huge": 1e400');
   expect(JSON.parse(result).packages).toEqual(["npm:other"]); expect(JSON.parse(result).theme).toBe("old-theme");
-}, 5000);
+});
 
 it("previews only settings keys whose values will actually change on the box", async () => {
   const f = fixture();
@@ -772,7 +772,7 @@ it("previews only settings keys whose values will actually change on the box", a
   expect(f.preview[0]).toMatchObject({ settingsKeys: ["compaction.modelOverrides.demo/a.reserveTokens", "compaction.reserveTokens"] });
   expect(JSON.stringify(f.preview)).not.toContain("new-theme"); expect(JSON.stringify(f.preview)).not.toContain("old-theme");
   expect(JSON.parse(readFileSync(join(f.destination, "settings.json"), "utf8"))).toMatchObject({ defaultProjectTrust: "never", theme: "old-theme" });
-}, 5000);
+});
 
 it("refuses invalid box settings before identity, release, or file changes", async () => {
   const f = fixture(); f.write(f.source, "settings.json", '{"defaultModel":"sample"}');
@@ -782,7 +782,7 @@ it("refuses invalid box settings before identity, release, or file changes", asy
   for (const action of ["confirm", "identity", "enrollment", "cleanup-secrets", "release", "files", "switchover"]) expect(f.events).not.toContain(action);
   expect(readFileSync(target, "utf8")).toBe("[invalid");
   expect(existsSync(`${target}.spider-roam.bak`)).toBe(false);
-}, 5000);
+});
 
 it("checks box settings before provisioning even when the Mac has no settings file", async () => {
   const f = fixture(); f.write(f.source, "AGENTS.md", "fixture instructions");
@@ -791,7 +791,7 @@ it("checks box settings before provisioning even when the Mac has no settings fi
   expect(outcome).toMatchObject({ code: 1, reason: "invalid-destination-settings" });
   for (const action of ["confirm", "identity", "enrollment", "cleanup-secrets", "release", "files", "switchover"]) expect(f.events).not.toContain(action);
   expect(readFileSync(target, "utf8")).toBe("[invalid"); expect(existsSync(join(f.destination, "AGENTS.md"))).toBe(false);
-}, 5000);
+});
 
 it("rechecks box settings after consent even without a source settings file", async () => {
   const f = fixture(); f.write(f.source, "AGENTS.md", "fixture instructions");
@@ -801,7 +801,7 @@ it("rechecks box settings after consent even without a source settings file", as
   expect(outcome).toMatchObject({ code: 1, reason: "invalid-destination-settings" });
   for (const action of ["identity", "enrollment", "cleanup-secrets", "release", "files", "switchover"]) expect(f.events).not.toContain(action);
   expect(readFileSync(target, "utf8")).toBe("[invalid"); expect(existsSync(join(f.destination, "AGENTS.md"))).toBe(false);
-}, 5000);
+});
 
 it("refuses a box settings change made during consent before target-side mutation", async () => {
   const f = fixture(); f.write(f.source, "settings.json", '{"defaultModel":"source-model"}');
@@ -814,7 +814,7 @@ it("refuses a box settings change made during consent before target-side mutatio
   for (const action of ["identity", "enrollment", "cleanup-secrets", "release", "files", "switchover"]) expect(f.events).not.toContain(action);
   expect(readFileSync(target, "utf8")).toBe('{"defaultModel":"other-model","defaultProjectTrust":"never"}');
   expect(existsSync(`${target}.spider-roam.bak`)).toBe(false);
-}, 5000);
+});
 
 it("does not overwrite a box edit made after the final preview and before the settings write", async () => {
   const f = fixture(); f.write(f.source, "settings.json", '{"defaultModel":"source-model"}');
@@ -827,7 +827,7 @@ it("does not overwrite a box edit made after the final preview and before the se
   expect(await provision!(f.request("settings-late-race"), f.ports)).toMatchObject({ code: 3, reason: "settings-preview-changed" });
   expect(readFileSync(target, "utf8")).toBe('{"defaultModel":"late-edit","defaultProjectTrust":"never"}');
   expect(existsSync(`${target}.spider-roam.bak`)).toBe(false); expect(f.events).not.toContain("switchover");
-}, 5000);
+});
 
 it("reports done without changing bytes when the box settings file was initially missing", async () => {
   const f = fixture(); f.write(f.source, "settings.json", '{"defaultModel":"source-model"}');
@@ -838,7 +838,7 @@ it("reports done without changing bytes when the box settings file was initially
   expect(await provision!(request, f.ports)).toMatchObject({ code: 0 });
   expect(readFileSync(target)).toEqual(first); expect(f.events.filter(value => value === "files")).toHaveLength(firstFileWrites);
   expect(existsSync(`${target}.spider-roam.bak`)).toBe(false); expect(f.confirmations).toHaveLength(1);
-}, 5000);
+});
 
 it("retries a lost settings-write reply using the approved preview and first backup", async () => {
   const f = fixture(); f.write(f.source, "settings.json", '{"defaultModel":"source-model"}');
@@ -854,7 +854,7 @@ it("retries a lost settings-write reply using the approved preview and first bac
   expect(await provision!(f.request("settings-retry"), f.ports)).toMatchObject({ code: 0 });
   expect(readFileSync(target)).toEqual(first); expect(readFileSync(backup, "utf8")).toBe(original);
   expect(f.confirmations).toHaveLength(1);
-}, 5000);
+});
 
 it("does not reuse consent after a box settings edit between interrupted retries", async () => {
   const f = fixture(); f.write(f.source, "settings.json", '{"defaultModel":"source-model"}');
@@ -869,7 +869,7 @@ it("does not reuse consent after a box settings edit between interrupted retries
   expect(await provision!(f.request("settings-retry-edited"), f.ports)).toMatchObject({ code: 1, reason: "settings-preview-changed" });
   expect(readFileSync(target, "utf8")).toBe('{"defaultModel":"external-edit"}');
   expect(f.confirmations).toHaveLength(1); expect(f.events.filter(value => value === "identity")).toHaveLength(1);
-}, 5000);
+});
 
 it("copies credential-bearing settings through the private consented merge", async () => {
   const f = fixture(), secret = "fixture-secret", model = `https://models.invalid/?token=${secret}`;
@@ -882,7 +882,7 @@ it("copies credential-bearing settings through the private consented merge", asy
   expect(outcome).toMatchObject({ code: 0 }); expect(f.events).toContain("credential-files");
   expect(JSON.parse(readFileSync(target, "utf8"))).toEqual({ defaultModel: model, defaultProjectTrust: "never" });
   expect(JSON.stringify({ outcome, preview: f.preview, events: f.events })).not.toContain(secret);
-}, 5000);
+});
 
 it("copies credential-bearing model definitions only after consent for their provider", async () => {
   const f = fixture(), models = JSON.stringify({ providers: { demo: { apiKey: "fixture-secret" } } });
@@ -898,7 +898,7 @@ it("copies credential-bearing model definitions only after consent for their pro
   expect(readFileSync(join(f.destination, "models.json"), "utf8")).toBe(models);
   expect(JSON.stringify({ denied, approved, preview: f.preview, events: f.events })).not.toContain("fixture-secret");
   expect(JSON.stringify({ denied, approved, preview: f.preview, events: f.events })).not.toContain("auth-secret");
-}, 5000);
+});
 
 it.each([false, true])("clears credential configuration bytes after transfer (failure: %s)", async fail => {
   const f = fixture();
@@ -916,7 +916,7 @@ it.each([false, true])("clears credential configuration bytes after transfer (fa
   expect(retained).toHaveLength(1);
   expect(retained[0].length).toBeGreaterThan(0);
   expect(retained[0].every(byte => byte === 0)).toBe(true);
-}, 5000);
+});
 
 it("includes the selected auth payload in the metadata-only preview", async () => {
   const f = fixture(); f.write(f.source, "settings.json", "{}");
@@ -925,7 +925,7 @@ it("includes the selected auth payload in the metadata-only preview", async () =
   const size = Buffer.byteLength('{"github-copilot":{"type":"oauth","access":"fixture-secret"}}\n');
   expect(f.preview[0]).toMatchObject({ selectedFiles: expect.arrayContaining([{ path: "auth.json", size, mode: 0o600 }]) });
   expect(JSON.stringify(f.preview)).not.toContain("fixture-secret"); expect(JSON.stringify(f.preview)).not.toContain("other-secret");
-}, 5000);
+});
 
 it("refused provider consent leaves identity and auth unmodified", async () => {
   expect(provision).toBeTypeOf("function");
@@ -937,14 +937,14 @@ it("refused provider consent leaves identity and auth unmodified", async () => {
   expect(f.events).not.toContain("auth-stage");
   expect(existsSync(join(f.global, "roam", "machine.json"))).toBe(false);
   expect(existsSync(join(f.destination, "auth.json"))).toBe(false);
-}, 5000);
+});
 
 it("changed selected files after preview are refused before consent and target-side effects", async () => {
   const f = fixture(); f.write(f.source, "settings.json", '{"defaultModel":"changed"}');
   const result = await provision!({ ...f.request("files-changed"), expectedFiles: [{ path: "settings.json", size: 1, mode: 0o600 }] }, f.ports);
   expect(result).toMatchObject({ code: 1, reason: "selected-files-changed" });
   expect(f.events).not.toContain("confirm"); expect(f.events).not.toContain("identity"); expect(f.events).not.toContain("files");
-}, 5000);
+});
 
 it("refuses selected bytes that differ from the preview even when their size matches", async () => {
   const f = fixture(); f.write(f.source, "settings.json", '{"defaultModel":"later"}');
@@ -955,7 +955,7 @@ it("refuses selected bytes that differ from the preview even when their size mat
     expectedFiles: [{ path: "settings.json", size: previewBytes.length, mode: 0o600 }] }, f.ports);
   expect(outcome).toMatchObject({ code: 1, reason: "selected-files-changed" });
   expect(f.events).not.toContain("confirm"); expect(f.events).not.toContain("identity"); expect(f.events).not.toContain("files");
-}, 5000);
+});
 
 it("changed auth after preview is refused before target-side effects", async () => {
   const f = fixture(); f.write(f.source, "settings.json", "{}");
@@ -967,7 +967,7 @@ it("changed auth after preview is refused before target-side effects", async () 
   expect(result).toMatchObject({ code: 1, reason: "auth-preview-changed" });
   expect(f.events).not.toContain("identity"); expect(f.events).not.toContain("release"); expect(f.events).not.toContain("auth-stage");
   expect(JSON.stringify({ result, events: f.events })).not.toContain("longer-changed-fixture");
-}, 5000);
+});
 
 it("auth changed during release installation is not staged", async () => {
   const f = fixture(); f.write(f.source, "settings.json", "{}");
@@ -983,7 +983,7 @@ it("auth changed during release installation is not staged", async () => {
   const result = await provision!({ ...f.request("auth-changed-later", true, ["github-copilot"]), expectedAuthBytes }, f.ports);
   expect(result).toMatchObject({ code: 3, reason: "auth-preview-changed" });
   expect(f.events).toContain("release"); expect(f.events).not.toContain("auth-stage"); expect(f.events).not.toContain("auth-install");
-}, 5000);
+});
 
 it("secret commands are never executed and consented auth staging is removed", async () => {
   expect(provision).toBeTypeOf("function");
@@ -998,7 +998,7 @@ it("secret commands are never executed and consented auth staging is removed", a
   expect(f.events.indexOf("auth-stage")).toBeGreaterThan(f.events.indexOf("confirm"));
   expect(f.secretCollectionCalls).toEqual([]);
   expect(JSON.stringify({ result, events: f.events, preview: f.preview, diagnostics: f.diagnostics })).not.toContain("fixture-secret");
-}, 5000);
+});
 
 it("ready reprovision backs up once without changing supervisor units", async () => {
   expect(provision).toBeTypeOf("function");
@@ -1014,7 +1014,7 @@ it("ready reprovision backs up once without changing supervisor units", async ()
   expect(readdirSync(f.units).sort()).toEqual(["herdr-core.service", "spider-roam-supervisor-v0.service"]);
   expect(readFileSync(v0Unit, "utf8")).toBe("existing v0 unit");
   expect(f.systemctl).toEqual([]);
-}, 5000);
+});
 
 it("provisions when a recorded diagnostic core unit has vanished", async () => {
   const f = fixture(); f.write(f.source, "settings.json", "{}"); f.state.verified = true;
@@ -1034,7 +1034,7 @@ it("core unit bytes and terminals remain unchanged", async () => {
   expect(readFileSync(f.coreFile)).toEqual(core);
   expect(readFileSync(f.terminals)).toEqual(terminals);
   expect(f.systemctl).toEqual([]);
-}, 5000);
+});
 
 it("reports a pending release and resumes the same operation without repeating consent", async () => {
   expect(provision).toBeTypeOf("function");
@@ -1049,7 +1049,7 @@ it("reports a pending release and resumes the same operation without repeating c
   expect(await provision!(f.request("pending-release"), f.ports)).toMatchObject({ code: 0 });
   expect(f.confirmations).toHaveLength(1);
   expect(f.events.filter(event => event === "identity")).toHaveLength(2);
-}, 5000);
+});
 
 it("refuses changed selected-file contents on a retry of the same operation", async () => {
   expect(provision).toBeTypeOf("function");
@@ -1060,7 +1060,7 @@ it("refuses changed selected-file contents on a retry of the same operation", as
   expect(await provision!(f.request("retry-file"), f.ports)).toMatchObject({ code: 1, reason: "operation-arguments-changed" });
   expect(f.confirmations).toHaveLength(1);
   expect(f.events.filter(event => event === "identity")).toHaveLength(1);
-}, 5000);
+});
 
 it("does not reuse consent when a retry observes a different permanent core", async () => {
   expect(provision).toBeTypeOf("function");
@@ -1071,7 +1071,7 @@ it("does not reuse consent when a retry observes a different permanent core", as
   expect(await provision!(f.request("retry-core"), f.ports)).toMatchObject({ code: 1, reason: "operation-arguments-changed" });
   expect(f.confirmations).toHaveLength(1);
   expect(f.events.filter(event => event === "identity")).toHaveLength(1);
-}, 5000);
+});
 
 it("refuses an identity mismatch before release or file installation", async () => {
   expect(provision).toBeTypeOf("function");
@@ -1081,7 +1081,7 @@ it("refuses an identity mismatch before release or file installation", async () 
   expect(f.events).not.toContain("release");
   expect(f.events).not.toContain("files");
   expect(JSON.parse(readFileSync(join(f.global, "roam", "machine.json"), "utf8"))).toEqual({ machineId: f.state.existingId });
-}, 5000);
+});
 
 it("lists files with unsupported paths or credential commands without exposing their values", async () => {
   expect(provision).toBeTypeOf("function");
@@ -1096,7 +1096,7 @@ it("lists files with unsupported paths or credential commands without exposing t
   expect(commandError.reason).not.toContain("fixture-command"); expect(f.events).not.toContain("identity");
   const invalid = await provision!(f.request("bad-selection", false, [], [foreign]), f.ports);
   expect(invalid.reason).toBe("selection-not-allowed"); expect(invalid.reason).not.toContain(foreign);
-}, 5000);
+});
 
 it("refuses a release hash mismatch before identity creation", async () => {
   expect(provision).toBeTypeOf("function");
@@ -1105,7 +1105,7 @@ it("refuses a release hash mismatch before identity creation", async () => {
   expect(result).toMatchObject({ code: 1, reason: "release-digest-mismatch" });
   expect(f.events).not.toContain("identity");
   expect(f.events).not.toContain("release");
-}, 5000);
+});
 
 it("requires every readiness check before declaring hosting ready", async () => {
   expect(provision).toBeTypeOf("function");
@@ -1117,7 +1117,7 @@ it("requires every readiness check before declaring hosting ready", async () => 
     intercomEvidence: { settings: "settings-unique", legacy: "legacy-pending-asks", intercomLink: "intercom-link-v1", otherExtensions: [] } });
   const blocked = await provision!(f.request("legacy"), f.ports);
   expect(blocked).toMatchObject({ code: 0, value: { hostingReady: false } });
-}, 5000);
+});
 
 
 it.each(["missing", "unsafe", "ready"] as const)("checks destination sign-in metadata before effects: %s", async status => {
@@ -1129,7 +1129,7 @@ it.each(["missing", "unsafe", "ready"] as const)("checks destination sign-in met
   expect(result).toMatchObject(status === "ready" ? { code: 0 } : { code: 1, reason: status === "missing" ? "destination-auth-missing" : "destination-auth-unsafe" });
   expect(f.events.includes("identity")).toBe(status === "ready");
   expect(f.events).not.toContain("auth-stage"); expect(f.events).not.toContain("auth-install");
-}, 5000);
+});
 
 it("accepts an explicitly configured private agent directory", async () => {
   const f = fixture(); f.write(f.source, "settings.json", "{}");
@@ -1137,4 +1137,4 @@ it("accepts an explicitly configured private agent directory", async () => {
   f.ports.destination.agentDir = agentDir;
   expect(await provision!({ ...f.request("explicit-agent"), peer: { ...bootstrapPeer, agentDir } }, f.ports)).toMatchObject({ code: 0 });
   expect(f.events).toContain("files");
-}, 5000);
+});

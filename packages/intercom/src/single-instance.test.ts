@@ -17,7 +17,7 @@ it('a foreign registry-ready signal disables the fork before tool or relay regis
   expect(tools).toEqual([]);
   expect(bus.listenerCount('subagent:result-intercom')).toBe(0);
   expect(notices).toHaveLength(1);
-}, 5000);
+});
 
 it.each([
   { label: 'without restored deliveries', entries: [], hostCallback: false },
@@ -62,4 +62,4 @@ it.each([
   } finally {
     vi.unstubAllEnvs();
   }
-}, 5000);
+});

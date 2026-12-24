@@ -70,7 +70,7 @@ it("composes target-fenced ports, peer locking and durable launcher configuratio
   await ports.setParticipation(bootstrapPeer, true);
   await ports.setParticipation(bootstrapPeer, null);
   expect(participation).toEqual([false, false, true]);
-}, 5000);
+});
 
 it.each([
   ["incoming moving home", "moving", false, true],

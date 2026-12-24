@@ -27,7 +27,7 @@ it("inspection of a missing registry is read-only", async () => {
   const f = fixture(), state = await registry(f.root);
   expect(await state.list()).toEqual([]); expect(await state.get("pair-1")).toBeNull();
   expect(existsSync(join(f.root, "roam"))).toBe(false);
-}, 5000);
+});
 
 it("persists pair identities and a named cleanup obligation without changing other pairs", async () => {
   const f = fixture(), state = await registry(f.root), fenceId = "00000000-0000-4000-8000-000000000004";
@@ -40,7 +40,7 @@ it("persists pair identities and a named cleanup obligation without changing oth
   const file = join(f.root, "roam", "intercom", "enrollments", "pair-1.json"), before = readFileSync(file);
   await reopened.finishRevocation("pair-1", "intercom-revocation-peer-unreachable");
   expect(readFileSync(file)).toEqual(before); expect(lstatSync(file).mode & 0o777).toBe(0o600);
-}, 5000);
+});
 
 it("local doctor reports persisted remote cleanup without changing the registry", async () => {
   const f = fixture(), state = await registry(f.root), fenceId = "00000000-0000-4000-8000-000000000004";
@@ -52,7 +52,7 @@ it("local doctor reports persisted remote cleanup without changing the registry"
   expect(report.diagnostics).toContainEqual(expect.objectContaining({ reason: expect.stringContaining("intercom-revocation-peer-unreachable") }));
   expect(report.diagnostics.find(item => item.reason.includes("intercom-revocation-peer-unreachable"))?.reason).toContain("pair-1");
   expect(readFileSync(file)).toEqual(before);
-}, 5000);
+});
 
 it("requires a fresh operation and edge epoch before a revoked pair can be repinned", async () => {
   const f = fixture(), state = await registry(f.root), fenceId = "00000000-0000-4000-8000-000000000004";
@@ -65,7 +65,7 @@ it("requires a fresh operation and edge epoch before a revoked pair can be repin
   expect(await state.fences([next])).toEqual({ "pair-1": fenceId });
   await state.bind({ ...f.pair, edgeEpoch: "edge-2", hostKeyAlias: `spider-${"b".repeat(32)}` }, "approval-2");
   await state.activate("pair-1", "approval-2"); expect(await state.fences([next])).toEqual({ "pair-1": null });
-}, 5000);
+});
 
 it("reuses a completed revoked pair ID for new endpoints without inheriting its fence or resources", async () => {
   const f = fixture(), state = await registry(f.root), fenceId = "00000000-0000-4000-8000-000000000004";
@@ -82,7 +82,7 @@ it("reuses a completed revoked pair ID for new endpoints without inheriting its 
   expect(saved).toMatchObject({ state: "pending", pair: next, operationId: "approval-2", graphDigest: "b".repeat(64), fenceId: null, cleanupReason: null });
   expect(saved?.resources).toBeUndefined(); expect(saved?.revocationEpoch).toBeUndefined();
   await expect(state.register(next, "approval-2", "b".repeat(64))).resolves.toBeUndefined();
-}, 5000);
+});
 
 it("does not reassign a revoked pair ID without its completion epoch", async () => {
   const f = fixture(), state = await registry(f.root), fenceId = "00000000-0000-4000-8000-000000000004";
@@ -93,7 +93,7 @@ it("does not reassign a revoked pair ID without its completion epoch", async () 
   const before = readFileSync(file), next = { ...f.plan, target: { ...f.plan.target, machineId: "00000000-0000-4000-8000-000000000005" }, edgeEpoch: "edge-2" };
   await expect(state.register(next, "approval-2", "b".repeat(64))).rejects.toThrow("intercom-pair-conflict");
   expect(readFileSync(file)).toEqual(before);
-}, 5000);
+});
 
 it("checks the new peer's durable fence before reassigning a completed pair ID", async () => {
   const f = fixture(), state = await registry(f.root), fenceId = "00000000-0000-4000-8000-000000000004", nextPeer = "00000000-0000-4000-8000-000000000005";
@@ -106,7 +106,7 @@ it("checks the new peer's durable fence before reassigning a completed pair ID",
     await expect(state.register(next, "approval-2", "b".repeat(64))).rejects.toThrow("revocation-pending");
     expect(await state.get("pair-1")).toEqual(before); expect(queue.pairFence(nextPeer)).toEqual(fence);
   } finally { queue.close(); }
-}, 5000);
+});
 
 it.each(["intercom-revocation-unconfirmed", "intercom-revocation-cleanup-pending"] as const)("never replaces a pending revocation obligation %s", async reason => {
   const f = fixture(), state = await registry(f.root), fenceId = "00000000-0000-4000-8000-000000000004";
@@ -116,7 +116,7 @@ it.each(["intercom-revocation-unconfirmed", "intercom-revocation-cleanup-pending
   expect(readFileSync(file)).toEqual(before); expect(await state.get("pair-1")).toMatchObject({ state: "revoked", fenceId, cleanupReason: reason });
   await state.finishRevocation("pair-1", null); await state.register({ ...f.plan, edgeEpoch: "edge-2" }, "approval-2", "b".repeat(64));
   expect(await state.get("pair-1")).toMatchObject({ state: "pending", operationId: "approval-2", cleanupReason: null });
-}, 5000);
+});
 it("rechecks the durable queue fence at the write boundary after a preflight-to-write crash", async () => {
   const f = fixture(), state = await registry(f.root); await state.register(f.plan, "approval-1", "a".repeat(64)); await state.bind(f.pair, "approval-1");
   const queue = openIntercomStore({ file: join(f.root, "roam", "intercom", "queue.db"), machineId: A, clock: { now: () => 1000 } });
@@ -127,7 +127,7 @@ it("rechecks the durable queue fence at the write boundary after a preflight-to-
     await expect(reopened.register(f.plan, "approval-1", "a".repeat(64))).rejects.toThrow("revocation-pending");
     expect(readFileSync(file)).toEqual(before); expect(queue.pairFence(B)?.fenceId).toBe(fence.fenceId); expect(await reopened.revocationPending("pair-1")).toBe(true);
   } finally { queue.close(); }
-}, 5000);
+});
 
 it("enroll and revoke racing on the same peer finish without deadlock or a fence-to-write gap", async () => {
   const f = fixture(), state = await registry(f.root), { withIntercomPeerLock } = await import("../intercom-registry");
@@ -143,7 +143,7 @@ it("enroll and revoke racing on the same peer finish without deadlock or a fence
     expect(events).toEqual(["enrolled", "revoking"]); expect(await state.revocationPending("pair-1")).toBe(true);
     await expect(state.register(f.plan, "approval-1", "a".repeat(64))).rejects.toThrow("revocation-pending");
   } finally { queue.close(); }
-}, 5000);
+});
 
 it("the peer lock reclaims a predecessor ticket after its PID is reused", async () => {
   const f = fixture(), { withIntercomPeerLock } = await import("../intercom-registry");
@@ -153,7 +153,7 @@ it("the peer lock reclaims a predecessor ticket after its PID is reused", async 
   let ran = false;
   await expect(withIntercomPeerLock(f.root, B, A, async () => { ran = true; })).resolves.toBeUndefined();
   expect(ran).toBe(true); expect(existsSync(ticket)).toBe(false);
-}, 5000);
+});
 
 it("an older revoked record never overrides a newer fence", async () => {
   const f = fixture(), state = await registry(f.root), old = "00000000-0000-4000-8000-000000000004";
@@ -165,7 +165,7 @@ it("an older revoked record never overrides a newer fence", async () => {
     await expect(state.register({ ...f.plan, edgeEpoch: "edge-3" }, "approval-3", "c".repeat(64))).rejects.toThrow("revocation-pending");
     expect(readFileSync(file)).toEqual(before); expect(queue.pairFence(B)).toEqual(fence);
   } finally { queue.close(); }
-}, 5000);
+});
 
 it("a fence without a registry record blocks a different enrollment epoch", async () => {
   const f = fixture(), state = await registry(f.root), queue = openIntercomStore({ file: join(f.root, "roam", "intercom", "queue.db"), machineId: A, clock: { now: () => 1000 } });
@@ -174,7 +174,7 @@ it("a fence without a registry record blocks a different enrollment epoch", asyn
     await expect(state.register({ ...f.plan, edgeEpoch: "edge-2" }, "approval-2", "b".repeat(64))).rejects.toThrow("revocation-pending");
     expect(await state.get("pair-1")).toBeNull(); expect(queue.pairFence(B)).toEqual(fence);
   } finally { queue.close(); }
-}, 5000);
+});
 
 it("refuses a symlinked registry record without changing its target", async () => {
   const f = fixture(), state = await registry(f.root); await state.register(f.plan, "approval-1", "a".repeat(64));
@@ -183,7 +183,7 @@ it("refuses a symlinked registry record without changing its target", async () =
   await expect(state.get("pair-1")).rejects.toThrow();
   await expect(state.register(f.plan, "approval-1", "a".repeat(64))).rejects.toThrow();
   expect(readFileSync(target, "utf8")).toBe("untouched");
-}, 5000);
+});
 
 
 it("retains explicit agent directories as part of the approved peer identity", async () => {
@@ -191,4 +191,4 @@ it("retains explicit agent directories as part of the approved peer identity", a
   await state.register(plan, "approval-1", "a".repeat(64));
   expect((await state.get(plan.pairId))?.pair.source.agentDir).toBe(plan.source.agentDir);
   await expect(state.register({ ...plan, source: { ...plan.source, agentDir: "/fixture/other-agent" } }, "approval-1", "a".repeat(64))).rejects.toThrow("intercom-pair-conflict");
-}, 5000);
+});

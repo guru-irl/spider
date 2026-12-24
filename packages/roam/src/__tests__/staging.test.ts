@@ -67,13 +67,13 @@ it.each(["quota.db", "quota.db-wal", "quota.db-shm"])("reserved quota file name 
   const root = fixture(), file = join(dirname(root), "empty"); writeFileSync(file, "", { mode: 0o600 });
   await expect(stageArtifact(file, "session", DEFAULT_LIMITS, { root, artifactId: id })).rejects.toThrow(/artifact ID/i);
   expect(existsSync(join(root, "outgoing", "quota.db"))).toBe(false);
-}, 5000);
+});
 it("reading a removed artifact does not recreate its parent directories", () => {
   const root = fixture();
   const file = sourceChunk(root, "removed", 0, "a".repeat(64));
   expect(() => readPrivate(file, 4)).toThrow();
   expect(existsSync(join(root, "outgoing"))).toBe(false);
-}, 5000);
+});
 it("discarded files remove claim and page rows and retention removes cleaned history", () => {
   const root = fixture(), bytes = Buffer.from("abcdefgh"), manifest = makeManifest("cleaned", bytes);
   const limits = { ...DEFAULT_LIMITS, retentionMs: 1000 }, store = openStaging(root, peer, limits);
@@ -92,7 +92,7 @@ it("discarded files remove claim and page rows and retention removes cleaned his
     expect(db.prepare("SELECT count(*) AS n FROM staging_versions").get()).toEqual({ n: 0 });
     expect(db.prepare("SELECT count(*) AS n FROM staging_artifacts").get()).toEqual({ n: 0 });
   } finally { db.close(); store.close(); }
-}, 5000);
+});
 it("bounded incoming sweeps advance past retained claims after reopening", () => {
   const root = fixture(), limits = { ...DEFAULT_LIMITS, retentionMs: 1000 };
   let store = openStaging(root, peer, limits);
@@ -104,7 +104,7 @@ it("bounded incoming sweeps advance past retained claims after reopening", () =>
   store = openStaging(root, peer, limits);
   try { expect(store.sweep(now, id => id !== "zz-orphan")).toEqual(["zz-orphan"]); }
   finally { store.close(); }
-}, 5000);
+});
 it("explicit cancellation discards only the inactive incoming artifact", () => {
   const root = fixture(), store = openStaging(root, peer, DEFAULT_LIMITS), manifest = makeManifest("cancelled", Buffer.from("abcd"));
   try {
@@ -116,7 +116,7 @@ it("explicit cancellation discards only the inactive incoming artifact", () => {
     expect(existsSync(file)).toBe(false);
     expect(store.manifestFor("held-transfer").id).toBe("held");
   } finally { store.close(); }
-}, 5000);
+});
 it("a proved inactive abandoned incoming claim can be swept", () => {
   const root = fixture(), bytes = Buffer.from("abcd"), manifest = makeManifest("abandoned", bytes);
   const limits = { ...DEFAULT_LIMITS, retentionMs: 1000 }, store = openStaging(root, peer, limits);
@@ -127,7 +127,7 @@ it("a proved inactive abandoned incoming claim can be swept", () => {
     expect(store.sweep(Date.now() + 2000, () => false)).toEqual([manifest.id]);
     expect(existsSync(file)).toBe(false);
   } finally { store.close(); }
-}, 5000);
+});
 it.each(["missing", "truncated", "misindexed", "corrupt"] as const)("missing truncated misindexed or corrupt chunks cannot install (%s)", mode => {
   const root = fixture();
   const bytes = Buffer.from("abcdefgh");
@@ -145,7 +145,7 @@ it.each(["missing", "truncated", "misindexed", "corrupt"] as const)("missing tru
     store.receive(manifest, 1, bytes.subarray(4));
     expect(readFileSync(store.assemble(manifest))).toEqual(bytes);
   } finally { store.close(); }
-}, 5000);
+});
 
 it("quota and disk-full retain referenced evidence", () => {
   const root = fixture();
@@ -170,7 +170,7 @@ it("quota and disk-full retain referenced evidence", () => {
     expect(store.missing(manifest)).toEqual([]);
     expect(readFileSync(store.assemble(manifest))).toEqual(bytes);
   } finally { store.close(); }
-}, 5000);
+});
 
 it("restart resumes private reconstruction without counting it twice", () => {
   const root = fixture();
@@ -193,7 +193,7 @@ it("restart resumes private reconstruction without counting it twice", () => {
     expect(readFileSync(file)).toEqual(bytes);
     if (process.platform !== "win32") expect(lstatSync(file).mode & 0o777).toBe(0o600);
   } finally { store.close(); }
-}, 5000);
+});
 
 it("symlink replacement cannot escape private staging", () => {
   const root = fixture();
@@ -210,7 +210,7 @@ it("symlink replacement cannot escape private staging", () => {
     expect(readFileSync(outside, "utf8")).toBe("untouched");
     expect(() => store.assemble(manifest)).toThrow();
   } finally { store.close(); }
-}, 5000);
+});
 
 it.skipIf(process.platform === "win32" || typeof process.getuid !== "function")("refuses a foreign-owned staging root without changing it", () => {
   const root = fixture();
@@ -221,7 +221,7 @@ it.skipIf(process.platform === "win32" || typeof process.getuid !== "function")(
   try { expect(() => openStaging(root, peer, DEFAULT_LIMITS)).toThrow(/unsafe|foreign/i); }
   finally { identity.mockRestore(); }
   expect(existsSync(root)).toBe(true);
-}, 5000);
+});
 
 it.skipIf(process.platform === "win32")("repairs permissive incoming parent directories before reading", () => {
   const root = fixture();
@@ -236,7 +236,7 @@ it.skipIf(process.platform === "win32")("repairs permissive incoming parent dire
     expect(store.missing(manifest)).toEqual([]);
     expect(lstatSync(parent).mode & 0o777).toBe(0o700);
   } finally { store.close(); }
-}, 5000);
+});
 
 it("rejects a replaced incoming chunk parent instead of following it", () => {
   const root = fixture();
@@ -251,7 +251,7 @@ it("rejects a replaced incoming chunk parent instead of following it", () => {
     symlinkSync(`${directory}-moved`, directory);
     expect(() => store.missing(manifest)).toThrow(/symlink|unsafe/i);
   } finally { store.close(); }
-}, 5000);
+});
 
 it("outgoing staging has a per-root quota and never evicts another artifact", async () => {
   const root = fixture();
@@ -270,7 +270,7 @@ it("outgoing staging has a per-root quota and never evicts another artifact", as
   expect(await stageArtifact(firstFile, "agent", limits, { root, artifactId: "first" })).toEqual(first);
   writeFileSync(secondFile, "two");
   expect((await stageArtifact(secondFile, "agent", limits, { root, artifactId: "second" })).byteLength).toBe(3);
-}, 5000);
+});
 
 it("outgoing prepared files share chunk quota without double-counting retries", async () => {
   const root = fixture(), source = join(dirname(root), "source"), other = join(dirname(root), "other");
@@ -292,7 +292,7 @@ it("outgoing prepared files share chunk quota without double-counting retries", 
     expect(existsSync(file)).toBe(false);
     expect((await stageArtifact(other, "agent", limits, { root, artifactId: "extra" })).byteLength).toBe(1);
   } finally { store.close(); }
-}, 5000);
+});
 
 it("outgoing prepared file quota refusal happens before the writer runs", async () => {
   const root = fixture(), source = join(dirname(root), "source"), other = join(dirname(root), "other");
@@ -308,7 +308,7 @@ it("outgoing prepared file quota refusal happens before the writer runs", async 
     expect(existsSync(join(root, "outgoing", "full", "prepared", "output.jsonl"))).toBe(false);
     expect((await stageArtifact(other, "agent", limits, { root, artifactId: "other" })).byteLength).toBe(3);
   } finally { store.close(); }
-}, 5000);
+});
 
 it("outgoing prepared reservations survive interruption and sweep with their artifact", async () => {
   const root = fixture(), source = join(dirname(root), "source"), other = join(dirname(root), "other");
@@ -333,7 +333,7 @@ it("outgoing prepared reservations survive interruption and sweep with their art
     expect(existsSync(prepared)).toBe(false);
     expect((await stageArtifact(other, "agent", limits, { root, artifactId: "other" })).byteLength).toBe(1);
   } finally { store.close(); }
-}, 5000);
+});
 
 it("outgoing prepared reservations reject unsafe names and conflicting sizes", async () => {
   const root = fixture(), source = join(dirname(root), "source");
@@ -351,7 +351,7 @@ it("outgoing prepared reservations reject unsafe names and conflicting sizes", a
     store.withPreparedFile("session", "output.jsonl", 4, path => writeFileSync(path, "copy"));
     expect(() => store.withPreparedFile("session", "output.jsonl", 5, () => undefined)).toThrow(/conflict/i);
   } finally { store.close(); }
-}, 5000);
+});
 
 it("source staging does not publish before its parent directories are durable", async () => {
   const root = fixture();
@@ -363,7 +363,7 @@ it("source staging does not publish before its parent directories are durable", 
   fault.directory = null;
   const manifest = await stageArtifact(source, "agent", DEFAULT_LIMITS, options);
   expect(manifest.sha256).toBe(digest(Buffer.from("bytes")));
-}, 5000);
+});
 
 it("an interrupted source stage keeps its quota reservation and refuses a different artifact under the same ID", async () => {
   const root = fixture();
@@ -379,7 +379,7 @@ it("an interrupted source stage keeps its quota reservation and refuses a differ
   const resumed = await stageArtifact(source, "agent", limits, { root, artifactId: "fixed" });
   expect(resumed.sha256).toBe(digest(Buffer.from("data")));
   expect(await stageArtifact(source, "agent", limits, { root, artifactId: "fixed" })).toEqual(resumed);
-}, 5000);
+});
 
 it("an older stage cannot clear a pending session extension", async () => {
   const root = fixture();
@@ -396,7 +396,7 @@ it("an older stage cannot clear a pending session extension", async () => {
   } finally { store.close(); }
   writeFileSync(source, "abcdefgh");
   expect(await stageArtifact(source, "session", limits, { root, artifactId: first.id })).toEqual(next);
-}, 5000);
+});
 
 it("an old session retry cannot roll back a newer committed version", async () => {
   const root = fixture();
@@ -412,7 +412,7 @@ it("an old session retry cannot roll back a newer committed version", async () =
     expect(() => store.commit(first)).not.toThrow();
     expect(store.inspect(first.id).current).toEqual(next);
   } finally { store.close(); }
-}, 5000);
+});
 
 it("startup sweep removes only old outgoing artifacts with no journal operation", async () => {
   const root = fixture();
@@ -433,7 +433,7 @@ it("startup sweep removes only old outgoing artifacts with no journal operation"
     expect(existsSync(file(live))).toBe(true);
     expect(existsSync(file(orphan))).toBe(false);
   } finally { store.close(); }
-}, 5000);
+});
 
 it.each(["chunk", "reconstruction"])("concurrent processes safely publish the same incoming %s", async phase => {
   const root = fixture({ ownCleanup: true });
@@ -523,7 +523,7 @@ it.each(["chunk", "reconstruction"])("concurrent processes safely publish the sa
   expect(a.ok && b.ok).toBe(true);
   const verify = openStaging(root, peer, limits);
   try { expect(readFileSync(verify.assemble(manifest))).toEqual(bytes); } finally { verify.close(); }
-}, 5000);
+});
 
 it("reconstruction does not commit before its parent directories are durable", () => {
   const root = fixture();
@@ -538,7 +538,7 @@ it("reconstruction does not commit before its parent directories are durable", (
     fault.directory = null;
     expect(readFileSync(store.assemble(manifest))).toEqual(bytes);
   } finally { store.close(); }
-}, 5000);
+});
 
 it("reopens a verified completed artifact without depending on another directory sync", () => {
   const root = fixture(), bytes = Buffer.from("data"), manifest = makeManifest("completed", bytes);
@@ -558,7 +558,7 @@ it("reopens a verified completed artifact without depending on another directory
     writeFileSync(file, "bad!");
     expect(() => store.assemble(manifest)).toThrow(/digest|corrupt/i);
   } finally { store.close(); }
-}, 5000);
+});
 
 it("restart recovers a renamed reconstruction when recording completion failed", () => {
   const root = fixture();
@@ -582,7 +582,7 @@ it("restart recovers a renamed reconstruction when recording completion failed",
     fault.directory = null;
     expect(readFileSync(store.assemble(manifest))).toEqual(bytes);
   } finally { store.close(); control.close(); }
-}, 5000);
+});
 
 it("validation copies reserve quota once per attempt before writing", () => {
   const root = fixture();
@@ -629,7 +629,7 @@ it("validation copies reserve quota once per attempt before writing", () => {
     store.removeAfterReceipt(manifest, { artifactId: manifest.id, sha256: manifest.sha256 }, () => true);
     expect(existsSync(reconstructed)).toBe(false);
   } finally { store.close(); }
-}, 5000);
+});
 
 it("validation cleanup rejects a replaced parent without deleting evidence", () => {
   const root = fixture();
@@ -648,7 +648,7 @@ it("validation cleanup rejects a replaced parent without deleting evidence", () 
     expect(existsSync(input)).toBe(true);
     expect(readFileSync(reconstructed)).toEqual(bytes);
   } finally { store.close(); }
-}, 5000);
+});
 
 it("a pre-existing reconstruction cannot bypass the session prefix check", () => {
   const root = fixture();
@@ -668,7 +668,7 @@ it("a pre-existing reconstruction cannot bypass the session prefix check", () =>
     expect(() => store.assemble(next)).toThrow(/prefix/i);
     expect(readFileSync(original)).toEqual(oldBytes);
   } finally { store.close(); }
-}, 5000);
+});
 
 it("an undeclared page transfer still binds its artifact kind", () => {
   const root = fixture();
@@ -683,7 +683,7 @@ it("an undeclared page transfer still binds its artifact kind", () => {
     const changed: ArtifactManifest = { ...makeManifest(first.id, Buffer.from("data!")), kind: "agent" };
     expect(() => store.declare(changed, "other-op-2")).toThrow(/conflict/i);
   } finally { store.close(); }
-}, 5000);
+});
 
 it("rejects a conflicting artifact ID before receiving pages", () => {
   const root = fixture();
@@ -698,7 +698,7 @@ it("rejects a conflicting artifact ID before receiving pages", () => {
       .toThrow(/conflict/i);
     expect(store.missing(first)).toEqual([0, 1]);
   } finally { store.close(); }
-}, 5000);
+});
 
 it("one peer's quota does not consume another peer's staging budget", () => {
   const root = fixture();
@@ -717,7 +717,7 @@ it("one peer's quota does not consume another peer's staging budget", () => {
     expect(() => first.assemble(manifest)).toThrow(/quota/i);
     expect(second.missing(manifest)).toEqual([]);
   } finally { first.close(); second.close(); }
-}, 5000);
+});
 
 it("retention cleanup rejects a replaced artifacts parent before deletion", () => {
   const root = fixture();
@@ -737,7 +737,7 @@ it("retention cleanup rejects a replaced artifacts parent before deletion", () =
     expect(() => store.sweep(2000)).toThrow(/symlink|unsafe/i);
     expect(existsSync(chunk)).toBe(true);
   } finally { store.close(); clock.mockRestore(); }
-}, 5000);
+});
 
 it("retains active evidence and starts its retention window when released", () => {
   const root = fixture();
@@ -756,7 +756,7 @@ it("retains active evidence and starts its retention window when released", () =
     expect(existsSync(store.chunkFile(manifest, 0))).toBe(true);
     expect(store.sweep(11_000)).toEqual([manifest.id]);
   } finally { store.close(); clock.mockRestore(); }
-}, 5000);
+});
 
 it("sweeps an abandoned session extension after its completed prefix is receipted", () => {
   const root = fixture();
@@ -777,7 +777,7 @@ it("sweeps an abandoned session extension after its completed prefix is receipte
     expect(store.sweep(2000)).toEqual([first.id]);
     expect(existsSync(file)).toBe(false);
   } finally { store.close(); clock.mockRestore(); }
-}, 5000);
+});
 
 it("expires only old unreferenced incomplete staging and requires a matching receipt for complete files", () => {
   const root = fixture();
@@ -808,4 +808,4 @@ it("expires only old unreferenced incomplete staging and requires a matching rec
     store.removeAfterReceipt(complete, { artifactId: "complete", sha256: complete.sha256 }, () => true);
     expect(existsSync(installed)).toBe(false);
   } finally { store.close(); }
-}, 5000);
+});

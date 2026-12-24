@@ -256,7 +256,7 @@ it("records private participant transfer diagnostics before reply normalization"
 it("move preflight accepts the mixed store list written by the catalog", async () => {
   const f = await fixture();
   expect((await f.ports.check({ operation: f.operation, sessionId: SESSION, destinationMachine: BOX })).storeKeys).toEqual(["global", REPO, WT]);
-}, 5000);
+});
 
 it("preflight reads the current remote source location before mapping a return move", async () => {
   const f = await fixture(), remote = { file: "/fixture/remote/session.jsonl", cwd: "/fixture/remote/checkout/nested", stores: ["global", REPO, WT] };
@@ -274,7 +274,7 @@ it("preflight reads the current remote source location before mapping a return m
   const check = await f.ports.check({ operation: { ...f.operation, id: "return" }, sessionId: SESSION, destinationMachine: HUB });
   expect(check).toMatchObject({ source: home, sourceRoot: "/fixture/remote/checkout", sourceFile: remote.file, sourceCwd: remote.cwd, destinationCwd: join(f.repo, "nested") });
   expect(requests[0]).toMatchObject({ kind: "move-location", machineId: BOX, expectedEpoch: 2 });
-}, 5000);
+});
 
 it.each(["file", "cwd", "stores"])("remote source location refuses malformed %s before mapping or effects", async field => {
   const f = await fixture(), home = casHome(f.global.db, f.home, BOX, "outward", HUB);
@@ -286,7 +286,7 @@ it.each(["file", "cwd", "stores"])("remote source location refuses malformed %s 
   };
   await expect(f.ports.check({ operation: f.operation, sessionId: SESSION, destinationMachine: HUB })).rejects.toMatchObject({ code: field === "stores" ? "participant-stores-unavailable" : "participant-location-unavailable" });
   expect(f.events).toEqual([]);
-}, 5000);
+});
 
 it("the location query returns only the current participant's authoritative location", async () => {
   const f = await fixture();
@@ -294,7 +294,7 @@ it("the location query returns only the current participant's authoritative loca
   expect(await handleMoveParticipantOperation(operation, f.journal, f.bindings)).toMatchObject({ code: 0, epoch: 1, value: { file: f.file, cwd: f.repo, stores: ["global", REPO, WT] } });
   casHome(f.global.db, f.home, BOX, "outward", HUB);
   await expect(handleMoveParticipantOperation(operation, f.journal, f.bindings)).rejects.toMatchObject({ code: "participant-home-mismatch" });
-}, 5000);
+});
 
 it.each(["null", "object", "string", "empty", "non-string", "unknown kind", "missing repository", "missing worktree repository", "missing workspace", "missing separator", "duplicate", "invalid JSON"])(
   "move preflight refuses a %s location list before effects", async kind => {
@@ -307,7 +307,7 @@ it.each(["null", "object", "string", "empty", "non-string", "unknown kind", "mis
   await expect(f.ports.check({ operation: f.operation, sessionId: SESSION, destinationMachine: BOX })).rejects.toMatchObject({ code: "participant-stores-unavailable" });
   expect(f.events).toEqual([]);
   expect(sessionHome(f.global.db, SESSION)).toEqual(f.home);
-}, 5000);
+});
 
 it("real adapters preserve expected epoch and exact file", async () => {
   const f = await fixture(BOX);
@@ -326,7 +326,7 @@ it("real adapters preserve expected epoch and exact file", async () => {
   expect(result.code).toBe(0);
   expect((await createRunningIntentAuthority(f.global.db).get(SESSION))?.file).toBe(f.file);
   expect(readLocal<{ owner: unknown }>(f.global.db, "participant-intent", SESSION)?.owner).toEqual({ kind: "box-participant", machineId: BOX, hubMachineId: HUB });
-}, 5000);
+});
 
 it.each(["local", "remote"] as const)("keeps a %s wake launch conflict as a typed refusal", async side => {
   const f = await fixture(side === "remote" ? BOX : HUB);
@@ -344,7 +344,7 @@ it.each(["local", "remote"] as const)("keeps a %s wake launch conflict as a type
   expect(await f.ports.start(home, { session: f.sourceManifest, workspace: f.sourceWorkspace } as PreparedMove, f.operation))
     .toMatchObject({ code: 1, reason: "participant-launch-conflict", operationId: f.operation.id, epoch: home.epoch, value: null });
   expect(f.journal.read(`${f.operation.id}-session-start-${home.machineId}`).some(row => row.action === "participant-launch")).toBe(false);
-}, 5000);
+});
 
 it("start before pi uses roaming participant ports not socket", async () => {
   const f = await fixture();
@@ -355,7 +355,7 @@ it("start before pi uses roaming participant ports not socket", async () => {
   expect(f.events).toEqual(["wake"]);
   expect(result.value?.file).toBe(f.file);
   expect(f.worktree.db.prepare("SELECT state,epoch FROM roam_sessions WHERE session_id=?").get(SESSION)).toEqual({ state: "active", epoch: 3 });
-}, 5000);
+});
 
 it("live freeze uses session socket", async () => {
   const f = await fixture(), identity = { bootId: "fixture-boot", pid: 42, startTime: "fixture-start" };
@@ -372,7 +372,7 @@ it("live freeze uses session socket", async () => {
   expect((socketOperation as Operation | null)?.expectedEpoch).toBe(1);
   expect(ack.owner).toEqual(identity);
   expect(f.events).toEqual(["handoff"]);
-}, 5000);
+});
 
 it("all MovePorts effects have real composition", async () => {
   const f = await fixture();
@@ -383,7 +383,7 @@ it("all MovePorts effects have real composition", async () => {
   const hostImports = readFileSync(join(import.meta.dirname, "../move-ports.ts"), "utf8").split("\n").filter(line => /^import .*(@spider\/host|host\/src)/.test(line));
   expect(hostImports).toEqual([]);
   expect(f.ports.recovery.revocationDb).toBe(f.privateDb);
-}, 5000);
+});
 
 it("three argument composition refuses every unbound effect without opening state", async () => {
   const f = await fixture(), ports = createMovePorts(f.config, f.transport, f.journal);
@@ -391,7 +391,7 @@ it("three argument composition refuses every unbound effect without opening stat
   await expect(ports.power()).rejects.toMatchObject({ code: "adapter-unbound:power" });
   await expect(ports.freeze(f.home, f.operation)).rejects.toMatchObject({ code: "adapter-unbound:freeze" });
   expect(f.events).toEqual([]);
-}, 5000);
+});
 
 it("dormant freeze uses real control under both ownership locks", async () => {
   const f = await fixture();
@@ -401,21 +401,21 @@ it("dormant freeze uses real control under both ownership locks", async () => {
   expect(ack.barriers.map(b => b.storeKey)).toEqual(["global", REPO, WT]);
   expect(f.worktree.db.prepare("SELECT state,epoch FROM roam_sessions WHERE session_id=?").get(SESSION)).toEqual({ state: "frozen", epoch: 1 });
   expect(f.events).toEqual(["handoff", "ingest"]);
-}, 5000);
+});
 
 it.each(["bridge", "settlement", "onHubRestored", "authorizeAbort", "authorizeRetire"] as const)("missing %s evidence stays fail closed", async name => {
   const f = await fixture(); delete f.bindings.evidence![name];
   await expect(f.ports.freeze(f.home, f.operation)).rejects.toMatchObject({ code: `adapter-unbound:evidence.${name}` });
   expect(f.worktree.db.prepare("SELECT state FROM roam_sessions WHERE session_id=?").get(SESSION)).toEqual({ state: "active" });
   expect(f.events).toEqual([]);
-}, 5000);
+});
 
 it("non-durable handoff refuses before freeze and never creates a target", async () => {
   const f = await fixture(); f.bindings.handoff!.prepareHandoff = async () => ({ capture: "refused", reason: "capture-unavailable" });
   await expect(f.ports.freeze(f.home, f.operation)).rejects.toMatchObject({ code: "handoff-capture-unavailable" });
   expect(f.targets).toEqual([]);
   expect(f.worktree.db.prepare("SELECT state FROM roam_sessions WHERE session_id=?").get(SESSION)).toEqual({ state: "active" });
-}, 5000);
+});
 
 // TODO 971: remove in old-path step 4, OLD-PATH-inventory.md:318.
 it.skip("presentation waits for a valid destination and observes it before source view retirement", async () => {
@@ -430,7 +430,7 @@ it.skip("presentation waits for a valid destination and observes it before sourc
   const home = sessionHome(f.global.db, SESSION) as Home, endpoint = await f.ports.intercom.destinationEndpoint(home), fence = { ...f.fence, moveId: operation.id };
   await expect(f.ports.intercom.ports.ready(fence, { ...endpoint, homeEpoch: 3 })).rejects.toMatchObject({ code: "intercom-endpoint-not-ready" });
   expect(f.targets).toHaveLength(1);
-}, 5000);
+});
 
 async function rollbackFixture() {
   const f = await fixture();
@@ -457,7 +457,7 @@ it("readmitSource checks both receipts, advances membership and reuses untouched
   const repeated = await f.ports.readmitSource(f.home, f.restored, f.operation);
   expect(repeated).toEqual(result);
   expect(f.events).toEqual(["wake", "reopen"]);
-}, 5000);
+});
 
 it.each(["home", "commit", "rollback", "ownership", "retirement", "cancellation", "generation", "move", "receipt"])("readmitSource refuses missing or mismatched %s proof without effects", async bad => {
   const f = await rollbackFixture();
@@ -478,7 +478,7 @@ it.each(["home", "commit", "rollback", "ownership", "retirement", "cancellation"
   expect(f.events).toEqual([]);
   expect(f.reopened()).toBe(false);
   expect(f.worktree.db.prepare("SELECT state,epoch FROM roam_sessions WHERE session_id=?").get(SESSION)).toEqual({ state: "frozen", epoch: 1 });
-}, 5000);
+});
 
 it("unknown original process stays fenced during rollback", async () => {
   const f = await rollbackFixture(); f.owner({ kind: "uncertain" });
@@ -486,7 +486,7 @@ it("unknown original process stays fenced during rollback", async () => {
   expect(result.code).toBe(3);
   expect(f.events).toEqual([]);
   expect(f.reopened()).toBe(false);
-}, 5000);
+});
 
 it("rollback release rechecks home after readmission before reopening", async () => {
   const f = await rollbackFixture();
@@ -494,12 +494,12 @@ it("rollback release rechecks home after readmission before reopening", async ()
   const result = await f.ports.readmitSource(f.home, f.restored, f.operation);
   expect(result.code).toBe(3);
   expect(f.reopened()).toBe(false);
-}, 5000);
+});
 
 it("startup restore roster is required even with no pending moves", async () => {
   const f = await fixture(); delete f.bindings.recovery!.workspaceRestores;
   await expect(recoverMoveAdapters(f.ports, f.bindings)).rejects.toMatchObject({ code: "adapter-unbound:recovery.workspaceRestores" });
-}, 5000);
+});
 
 it("startup discovers done moves with unreleased reservations", async () => {
   const f = await fixture();
@@ -511,7 +511,7 @@ it("startup discovers done moves with unreleased reservations", async () => {
   f.journal.record(slot, "reserved", { moveId: f.operation.id, destinationMachine: BOX });
   await recoverMoveAdapters(f.ports, f.bindings);
   expect(readMoveReservation(SESSION, f.journal)).toBeNull();
-}, 5000);
+});
 
 it.each(["epoch", "file"])("hub start refuses a different %s before local authority", async bad => {
   const f = await fixture(), outgoing = casHome(f.global.db, f.home, BOX, "outgoing", HUB), home = casHome(f.global.db, outgoing, HUB, f.operation.id, HUB);
@@ -520,7 +520,7 @@ it.each(["epoch", "file"])("hub start refuses a different %s before local author
   await expect(f.ports.start(bad === "epoch" ? { ...home, epoch: 2 } : home, prepared, f.operation)).rejects.toMatchObject({ code: bad === "epoch" ? "participant-home-mismatch" : "participant-file-mismatch" });
   expect(await createRunningIntentAuthority(f.global.db).get(SESSION)).toBeNull();
   expect(f.events).toEqual([]);
-}, 5000);
+});
 
 it("box participant cannot take the local authority path", async () => {
   const f = await fixture();
@@ -529,7 +529,7 @@ it("box participant cannot take the local authority path", async () => {
   await expect(f.ports.start(f.home, prepared, f.operation)).rejects.toMatchObject({ code: "participant-config-unavailable" });
   expect(await createRunningIntentAuthority(f.global.db).get(SESSION)).toBeNull();
   expect(f.events).toEqual([]);
-}, 5000);
+});
 
 it("workspace lookups use mapped common repository and persisted cross-move baseline", async () => {
   const f = await fixture(), gitPorts = { ...f.bindings.participant!.git, journal: f.journal, limits: f.config.limits };
@@ -542,7 +542,7 @@ it("workspace lookups use mapped common repository and persisted cross-move base
   expect(await ports.lastExportedSnapshot({ repoKey: f.check.repoKey, workspaceId: f.check.workspaceId, root: f.repo })).toEqual(snapshot);
   expect(await ports.resolveCommonRepository({ repoKey: f.check.repoKey, workspaceId: f.check.workspaceId, destination: join(f.root, "unmapped") })).toBeNull();
   expect(await ports.lastExportedSnapshot({ repoKey: f.check.repoKey, workspaceId: "missing", root: f.repo })).toBeNull();
-}, 5000);
+});
 
 it("verified artifact lookup requires the exact peer operation and manifest version", async () => {
   const f = await fixture(), manifest = await stageArtifact(f.file, "session", f.config.limits, { root: f.root, artifactId: "session-artifact" });
@@ -555,7 +555,7 @@ it("verified artifact lookup requires the exact peer operation and manifest vers
   const wrong = createMoveWorkspacePorts(f.global.db, gitPorts, f.root, [{ artifactId: manifest.id, peer: BOX, operationId: "foreign-operation", sha256: manifest.sha256 }]);
   await expect(wrong.verifiedArtifactPath(manifest.id)).rejects.toMatchObject({ code: "workspace-artifact-unavailable" });
   expect(await ports.verifiedArtifactPath("unknown-artifact")).toBeNull();
-}, 5000);
+});
 
 it("public start and freeze replies preserve the caller operation identity", async () => {
   const f = await fixture(), outgoing = casHome(f.global.db, f.home, BOX, "outgoing", HUB), home = casHome(f.global.db, outgoing, HUB, f.operation.id, HUB);
@@ -567,7 +567,7 @@ it("public start and freeze replies preserve the caller operation identity", asy
   f.owner({ kind: "absent" });
   const ack = await f.ports.freeze(home, f.operation);
   expect(ack.operationId).toBe(f.operation.id);
-}, 5000);
+});
 
 it("completeness inventory detects nested missing intercom and workspace ports", async () => {
   const f = await fixture();
@@ -575,7 +575,7 @@ it("completeness inventory detects nested missing intercom and workspace ports",
   expect(unboundMoveEffects(incomplete)).toContain("intercom.ready");
   await expect(createMovePorts(f.config, f.transport, f.journal, incomplete).intercom.ports.ready(f.fence, await f.ports.intercom.destinationEndpoint(f.home)))
     .rejects.toMatchObject({ code: "adapter-unbound:intercom.ready" });
-}, 5000);
+});
 
 async function transferFixture(homeless = false, sessionOnly = false) {
   const f = await fixture(HUB, homeless), destination = join(f.root, "destination"), target = join(f.root, "destination-session.jsonl"), remoteRoot = join(f.root, "remote");
@@ -682,7 +682,7 @@ beforeEach(async context => {
   if (context.task.name.startsWith("real Git artifacts")) preparedFixture = await transferFixture();
   if (context.task.name.startsWith("destroyed mirror")) mirrorFixture = await fixture();
   if (appCases.some(prefix => context.task.name.startsWith(prefix))) interruptedSetup = await prepareAppAbsentFixture({ sessionOnly: true });
-}, 5000);
+});
 let transferArtifacts: string[] = [];
 beforeEach(async context => {
   if (appCases.some(prefix => context.task.name.startsWith(prefix))) interruptedFixture = await interruptedSetup.run();
@@ -700,7 +700,7 @@ beforeEach(async context => {
       segment: { version: 1, moveId: f.operation.id, epoch: 2, previousMachine: HUB, nextMachine: BOX, historyMachine: HUB, parentRef: null } }, join(f.root, "mirror-source"));
     expect(gitCalls - gitAtStart, "mirror setup must not transfer a Git workspace").toBe(0);
   }
-}, 5000);
+});
 beforeEach(async context => {
   if (!appCases.some(prefix => context.task.name.startsWith(prefix))) return;
   const gitAtStart = gitCalls;
@@ -713,7 +713,7 @@ beforeEach(async context => {
   await recoverMoveAdapters(f.ports, f.bindings);
   f.journal.record = record;
   expect(gitCalls - gitAtStart, "presentation setup must not transfer a Git workspace").toBe(0);
-}, 5000);
+});
 beforeEach(async context => {
   if (!appCases.some(prefix => context.task.name.startsWith(prefix))) return;
   const gitAtStart = gitCalls;
@@ -727,7 +727,7 @@ beforeEach(async context => {
   f.journal.record = record;
   interruptedFixture.initial = outcomes.find(row => row.operationId === operation.id)!;
   expect(gitCalls - gitAtStart, "presentation setup must not transfer a Git workspace").toBe(0);
-}, 5000);
+});
 
 
 it("real Git artifacts prepare and transfer into the exact installed manifest file", async () => {
@@ -754,7 +754,7 @@ it("real Git artifacts prepare and transfer into the exact installed manifest fi
   writeFileSync(f.file, original);
   writeFileSync(join(f.repo, "tracked.txt"), "late workspace change\n");
   await expect(f.ports.verifySource(ack, final.workspace.snapshot)).rejects.toThrow();
-}, 5000);
+});
 
 it(appAbsenceCase, async () => {
   const { f, operation } = interruptedFixture;
@@ -765,7 +765,7 @@ it(appAbsenceCase, async () => {
   expect(f.journal.read(operation.id).filter(row => row.action === "handoff-capture").map(row => row.result.presentationStatus)).toEqual(["pending"]);
   expect(f.journal.read(operation.id).filter(row => row.action === "handoff-presentation").map(row => row.result.status)).toEqual(["pending"]);
   expect(f.events).not.toContain("view-close");
-}, 5000);
+});
 
 async function prepareAppAbsentFixture(options: { homeless?: boolean; skipCrash?: boolean; sessionOnly?: boolean; beforeMove?(f: Awaited<ReturnType<typeof transferFixture>>, operation: Operation): Promise<void> } = {}) {
   const f = await transferFixture(options.homeless, options.sessionOnly);
@@ -868,7 +868,7 @@ it("app-absent end-to-end move retires source ownership and preserves pending pa
   expect(git(f.destination, ["for-each-ref", "--format=%(refname)", `refs/spider-roam/${operation.id}/`]).toString().trim()).toBe("");
   expect(existsSync(f.target)).toBe(true);
   expect(f.events).not.toContain("view-close");
-}, 5000);
+});
 
 it("readmission refuses unavailable fresh authoritative rollback evidence", async () => {
   const f = await rollbackFixture(); f.bindings.evidence!.rollback = async () => null;
@@ -876,7 +876,7 @@ it("readmission refuses unavailable fresh authoritative rollback evidence", asyn
   expect(result.code).toBe(3);
   expect(f.events).toEqual([]);
   expect(f.reopened()).toBe(false);
-}, 5000);
+});
 
 it("rollback readmission preserves the caller epoch and operation id", async () => {
   const f = await rollbackFixture(), operation = { ...f.operation, id: "readmit-a", kind: "session-readmit", expectedEpoch: 3, args: { sessionId: SESSION, moveId: "move-a" } };
@@ -884,7 +884,7 @@ it("rollback readmission preserves the caller epoch and operation id", async () 
   expect(result.code).toBe(0);
   expect(result.operationId).toBe(operation.id);
   expect(result.epoch).toBe(f.restored.epoch);
-}, 5000);
+});
 
 it("readmission replay after source readiness does not wake or admit a second owner", async () => {
   const f = await rollbackFixture();
@@ -895,7 +895,7 @@ it("readmission replay after source readiness does not wake or admit a second ow
   const retry = await f.ports.readmitSource(f.home, f.restored, f.operation);
   expect(retry.code).toBe(0);
   expect(f.events).toEqual(["wake", "reopen"]);
-}, 5000);
+});
 
 it("local barriers use real heads rather than asking sync for a peer named hub", async () => {
   const f = await fixture();
@@ -903,14 +903,14 @@ it("local barriers use real heads rather than asking sync for a peer named hub",
   const required = f.bindings.stores!.head(WT);
   expect(await f.ports.barriers(HUB, [required])).toBe(true);
   expect(await f.ports.barriers(HUB, [{ ...required, through: required.through + 100 }])).toBe(false);
-}, 5000);
+});
 
 it("already gathered source barriers do not repeat all-peer synchronization", async () => {
   const f = await fixture(), stream = "00000000-0000-4000-8000-000000000010";
   f.worktree.db.prepare("INSERT INTO roam_cursors(peer_machine,peer_stream,last_seq) VALUES (?,?,?)").run(BOX, stream, 5);
   expect(await f.ports.barriers(HUB, [{ storeKey: WT, stream, through: 5 }])).toBe(true);
   expect(f.events).toEqual([]);
-}, 5000);
+});
 it("missing source barriers still gather and recheck the exact enrolled cursor", async () => {
   const f = await fixture(), stream = "00000000-0000-4000-8000-000000000010";
   f.worktree.db.prepare("INSERT INTO roam_cursors(peer_machine,peer_stream,last_seq) VALUES (?,?,?)").run(BOX, stream, 4);
@@ -923,7 +923,7 @@ it("missing source barriers still gather and recheck the exact enrolled cursor",
   expect(await f.ports.barriers(HUB, required)).toBe(true);
   f.worktree.db.prepare("UPDATE roam_cursors SET peer_machine=? WHERE peer_stream=?").run("00000000-0000-4000-8000-000000000011", stream);
   expect(await f.ports.barriers(HUB, required)).toBe(false);
-}, 5000);
+});
 it("gathers source barriers after a transient shortcut failure", async () => {
   const f = await fixture(), stream = "00000000-0000-4000-8000-000000000010";
   f.worktree.db.prepare("INSERT INTO roam_cursors(peer_machine,peer_stream,last_seq) VALUES (?,?,?)").run(BOX, stream, 4);
@@ -936,7 +936,7 @@ it("gathers source barriers after a transient shortcut failure", async () => {
   };
   expect(await f.ports.barriers(HUB, [{ storeKey: WT, stream, through: 5 }])).toBe(true);
   expect(failed).toBe(true);
-}, 5000);
+});
 
 it("destination start retains the enrolled hub even when the caller targets the box", async () => {
   const f = await fixture(BOX), home = casHome(f.global.db, f.home, BOX, f.operation.id, HUB);
@@ -947,7 +947,7 @@ it("destination start retains the enrolled hub even when the caller targets the 
   const reply = await start;
   expect(reply.code).toBe(0);
   expect(f.remoteOperations[0].args.sourceMachine).toBe(HUB);
-}, 5000);
+});
 
 it.each(["valid", "generation", "move", "home", "receipt", "broker"])("production rollback release checks %s evidence and opens only the original fence", async bad => {
   const f = await rollbackFixture(); f.journal.beginFreeze(SESSION, f.operation.id, f.home.epoch); f.journal.bindIntercomFence(f.fence);
@@ -966,7 +966,7 @@ it.each(["valid", "generation", "move", "home", "receipt", "broker"])("productio
     await expect(rollback.reopen(fence, home, receipt)).rejects.toMatchObject({ code: "move-rollback-proof-missing" });
     expect(actions).toEqual(bad === "broker" ? ["broker-open"] : []);
   }
-}, 5000);
+});
 
 it("start rechecks the real prepared workspace before admitting ownership", async () => {
   const f = await fixture(), home = casHome(f.global.db, f.home, HUB, f.operation.id, HUB);
@@ -974,7 +974,7 @@ it("start rechecks the real prepared workspace before admitting ownership", asyn
   await expect(f.ports.start(home, { session: f.sourceManifest, workspace: f.sourceWorkspace } as PreparedMove, f.operation)).rejects.toThrow("workspace-verification-failed");
   expect(readFileSync(join(f.repo, "tracked.txt"), "utf8")).toBe("a late destination edit\n");
   expect(f.events).not.toContain("wake");
-}, 5000);
+});
 
 it("hub evidence binds real abort cancellation and fresh retirement receipts", async () => {
   const f = await fixture(), request = { operation: f.operation, sessionId: SESSION, destinationMachine: BOX };
@@ -987,7 +987,7 @@ it("hub evidence binds real abort cancellation and fresh retirement receipts", a
   expect(await feeds.authorizeAbort(abort)).toEqual({ home: f.home, cancelledMoveId: f.operation.id });
   f.config.role = "box";
   expect(await feeds.authorizeAbort(abort)).toBeNull();
-}, 5000);
+});
 
 it("hub retirement authorization refuses a restored or unbound home", async () => {
   const f = await fixture(), committed = casHome(f.global.db, f.home, BOX, f.operation.id, HUB);
@@ -996,7 +996,7 @@ it("hub retirement authorization refuses a restored or unbound home", async () =
   expect(await feeds.authorizeRetire(retire)).toEqual(committed);
   casHome(f.global.db, committed, HUB, rollbackMoveId(f.operation.id), HUB);
   expect(await feeds.authorizeRetire(retire)).toBeNull();
-}, 5000);
+});
 
 it.each(["power", "stores", "git"])("incomplete nested %s binding is listed and refuses with a named blocker", async missing => {
   const f = await fixture();
@@ -1007,7 +1007,7 @@ it.each(["power", "stores", "git"])("incomplete nested %s binding is listed and 
   expect(unboundMoveEffects(f.bindings)).toContain(effect);
   const call = missing === "power" ? f.ports.power() : missing === "stores" ? f.ports.barriers(HUB, []) : f.ports.prepare(f.check, f.operation);
   await expect(call).rejects.toMatchObject({ code: `adapter-unbound:${effect}` });
-}, 5000);
+});
 
 // Covers the old move path, which v0 relocation replaces. It timed out on CI
 // (7.4 s against 5 s). Delete this case with the old move path.
@@ -1020,7 +1020,7 @@ it.skip("app presentation failure persists pending intent without reversing owne
   expect(f.worktree.db.prepare("SELECT state FROM roam_sessions WHERE session_id=?").get(SESSION)).toEqual({ state: "retired" });
   expect(sessionHome(f.global.db, SESSION)).toMatchObject({ machineId: BOX, epoch: 2 });
   expect(f.events).not.toContain("view-close");
-}, 5000);
+});
 
 it("destroyed mirror restores through real adapters and preserves original segment history", async () => {
   const f = mirrorFixture, moved = mirrorSession;
@@ -1040,7 +1040,7 @@ it("destroyed mirror restores through real adapters and preserves original segme
   expect(readFileSync(f.file, "utf8")).not.toContain("spider-roam-segment");
   expect(restored.cwd).toBe(f.repo);
   expect(await f.ports.recovery.mirror(SESSION, 2)).toMatchObject({ file: mirror.file, sha256: mirror.sha256, size: mirror.size, leaf: mirror.leaf });
-}, 5000);
+});
 
 it.each([false, true])("recovery without a workspace is named and pending (enabled=%s)", async enabled => {
   const f = await fixture(); f.config.enabled = enabled;
@@ -1051,7 +1051,7 @@ it.each([false, true])("recovery without a workspace is named and pending (enabl
   expect(result).toMatchObject({ code: 3, reason: "recovery-workspace-unavailable", results: [{ sessionId: SESSION, code: 3, reason: "recovery-workspace-unavailable" }] });
   expect(sessionHome(f.global.db, SESSION)).toMatchObject({ machineId: HUB, epoch: 2 });
   expect(f.events).not.toContain("wake");
-}, 5000);
+});
 
 it("disabled forget installs an active recovered home but durably defers launch and prints the exact resume command", async () => {
   const f = await fixture(); f.config.enabled = false; f.bindings.participant!.pi = null;
@@ -1071,7 +1071,7 @@ it("disabled forget installs an active recovered home but durably defers launch 
   expect(f.journal.read(`${(sessionHome(f.global.db, SESSION) as Home).moveId}-move-restore-${HUB}`).filter(row => row.action === "recovery-launch-pending")).toHaveLength(1);
   expect(await forgetMachine(request, f.ports)).toMatchObject({ code: 3, reason: "recovery-launch-pending" });
   expect(f.events).not.toContain("wake");
-}, 5000);
+});
 
 it("disabled restore preserves a changed-identity refusal instead of printing an unsafe resume command", async () => {
   const f = await fixture(); f.config.enabled = false;
@@ -1084,7 +1084,7 @@ it("disabled restore preserves a changed-identity refusal instead of printing an
   expect(result).toMatchObject({ code: 1, reason: "participant-config-changed", results: [{ repairCommand: "spider roam doctor" }] });
   expect(await createRunningIntentAuthority(f.global.db).get(SESSION)).toBeNull();
   expect(f.events).not.toContain("wake");
-}, 5000);
+});
 
 it("startup recovers real interrupted workspace settings even without pending move ids", async () => {
   const f = await fixture(), config = "[core]\n\tsparseCheckout = true\n\tsparseCheckoutCone = true\n", patterns = "/*\n!/*/\n", common = join(f.repo, ".git");
@@ -1120,7 +1120,7 @@ it("startup recovers real interrupted workspace settings even without pending mo
   expect(existsSync(join(common, "info", "sparse-checkout"))).toBe(false);
   expect(readFileSync(join(common, "index"))).toEqual(realIndex);
   expect(readFileSync(join(f.repo, "tracked.txt"), "utf8")).toBe("fixture\n");
-}, 5000);
+});
 
 it("foreign readiness cannot be normalized into this move's receipt", async () => {
   const f = await fixture(), home = casHome(f.global.db, f.home, BOX, f.operation.id, HUB);
@@ -1128,7 +1128,7 @@ it("foreign readiness cannot be normalized into this move's receipt", async () =
   f.bindings.participant!.observation = async () => ({ home, owner: { kind: "absent" }, launchFailure: null, retired: false,
     readiness: { origin: "hub-operation", opId: "another-move", sessionId: SESSION, epoch: home.epoch, file: f.file, cwd: f.repo, core: "core-a", terminal: "terminal-a" } });
   await expect(f.ports.inspect(home, f.operation)).rejects.toMatchObject({ code: "participant-readiness-invalid" });
-}, 5000);
+});
 
 it("foreign freeze acknowledgement cannot be normalized into this operation", async () => {
   const f = await fixture(), source = { ...f.home, machineId: BOX };
@@ -1136,7 +1136,7 @@ it("foreign freeze acknowledgement cannot be normalized into this operation", as
     repairCommand: null, value: { ...f.sourceManifest, operationId: "another-move", epoch: source.epoch, owner: null, barriers: [], intercomGeneration: "fence-a" } })); };
   await expect(f.ports.freeze(source, f.operation)).rejects.toMatchObject({ code: "participant-reply-invalid" });
   expect(f.worktree.db.prepare("SELECT state FROM roam_sessions WHERE session_id=?").get(SESSION)).toEqual({ state: "active" });
-}, 5000);
+});
 
 it("file mutation during workspace readiness cannot reach running intent", async () => {
   const f = await fixture(), home = casHome(f.global.db, f.home, HUB, f.operation.id, HUB), run = f.bindings.participant!.git.run;
@@ -1148,7 +1148,7 @@ it("file mutation during workspace readiness cannot reach running intent", async
   await expect(f.ports.start(home, { session: f.sourceManifest, workspace: f.sourceWorkspace } as PreparedMove, f.operation)).rejects.toMatchObject({ code: "participant-file-mismatch" });
   expect(await createRunningIntentAuthority(f.global.db).get(SESSION)).toBeNull();
   expect(f.events).not.toContain("wake");
-}, 5000);
+});
 
 it("move engine retains the named missing-evidence blocker", async () => {
   const f = await fixture(); delete f.bindings.evidence!.bridge;
@@ -1158,7 +1158,7 @@ it("move engine retains the named missing-evidence blocker", async () => {
   if (result.ok) throw new Error("Expected missing-evidence refusal");
   expect(result.refusal.blockers).toEqual(["adapter-unbound:evidence.bridge"]);
   expect(f.events).toEqual([]);
-}, 5000);
+});
 
 it("cleanup requires durable destination readiness and source absence before deleting refs", async () => {
   const f = await fixture(), ref = `refs/spider-roam/${f.operation.id}/keep`;
@@ -1166,7 +1166,7 @@ it("cleanup requires durable destination readiness and source absence before del
   await expect(f.ports.cleanup(f.check, f.operation)).rejects.toMatchObject({ code: "move-cleanup-unproved" });
   expect(git(f.repo, ["rev-parse", ref]).toString().trim()).toBe(f.sourceWorkspace.snapshot.head);
   expect(f.events).toEqual([]);
-}, 5000);
+});
 
 it("cleanup retries recognize their removed staging without changing installed files", async () => {
   const { f, operation } = interruptedFixture;
@@ -1187,7 +1187,7 @@ it("cleanup retries recognize their removed staging without changing installed f
   expect(readMoveReservation(SESSION, f.journal)).toBeNull();
   expect(readFileSync(f.target)).toEqual(installed);
   expect(sessionHome(f.global.db, SESSION)).toMatchObject({ machineId: BOX, epoch: 2 });
-}, 5000);
+});
 
 it.each(["hub-home", "forward-epoch", "receipt-machine", "retirement-home", "readiness", "freeze-epoch", "freeze-file", "check-source"])("rollback refuses mismatched fresh %s evidence even with a matching local home", async bad => {
   const f = await rollbackFixture(), read = f.bindings.evidence!.rollback!, other = join(f.root, "other-source.jsonl");
@@ -1210,7 +1210,7 @@ it.each(["hub-home", "forward-epoch", "receipt-machine", "retirement-home", "rea
   expect(f.reopened()).toBe(false);
   expect(sessionHome(f.global.db, SESSION)).toEqual(f.restored);
   expect(f.worktree.db.prepare("SELECT state,epoch FROM roam_sessions WHERE session_id=?").get(SESSION)).toEqual({ state: "frozen", epoch: 1 });
-}, 5000);
+});
 
 it("recovery adapter records app absence as pending presentation rather than claiming completion", async () => {
   const f = await fixture(); f.bindings.handoff!.presentReadyTarget = async () => { throw new Error("app-absent"); };
@@ -1221,7 +1221,7 @@ it("recovery adapter records app absence as pending presentation rather than cla
   expect(presented.status).toBe("pending");
   expect(presented.reason).toBe("presentation-unavailable");
   expect(sessionHome(f.global.db, SESSION)).toEqual(f.home);
-}, 5000);
+});
 
 it("destroyed mirror with pending presentation returns typed recovery success without another commit", async () => {
   const f = mirrorFixture, moved = mirrorSession;
@@ -1242,7 +1242,7 @@ it("destroyed mirror with pending presentation returns typed recovery success wi
   expect(readLocal<{ owner: unknown }>(f.global.db, "participant-intent", SESSION)?.owner).toEqual({ kind: "hub-restoration", machineId: HUB, moveId: recovered.value[0].moveId, revokedMachineId: BOX });
   expect(await forgetMachineWithAdapters(input, f.ports)).toEqual(recovered);
   expect(f.global.db.prepare("SELECT COUNT(*) AS count FROM roam_home_actions WHERE session_id=? AND expected_epoch=2").get(SESSION)).toEqual({ count: 1 });
-}, 5000);
+});
 
 it("destroyed mirror partial recovery never reports uncommitted homes as success", async () => {
   const f = mirrorFixture, moved = mirrorSession;
@@ -1261,7 +1261,7 @@ it("destroyed mirror partial recovery never reports uncommitted homes as success
   expect(result.recovered).toHaveLength(1);
   expect(result.recovered[0]).toMatchObject({ ok: true, presentation: "pending", home: { sessionId: SESSION, machineId: HUB, epoch: 3 } });
   expect(sessionHome(f.global.db, "session-b")).toMatchObject({ machineId: BOX, epoch: 1 });
-}, 5000);
+});
 
 async function mountFirstMoveSource(f: Awaited<ReturnType<typeof transferFixture>>, order: string[]) {
   f.global.db.prepare("UPDATE projects SET real_path=? WHERE project_key='source'").run(f.repo);
@@ -1339,7 +1339,7 @@ beforeEach(async context => {
     f.ports.verifySource = async ack => { const actual = await inspectSession(ack.file, ack.sessionId, ack.leaf, f.config.limits); expect(actual.size).toBe(ack.size); expect(actual.sha256).toBe(ack.sha256); expect(actual.historySha256).toBe(f.sourceManifest.historySha256); await verifyFrozenSession(actual, f.config.limits); };
     f.ports.cleanup = async () => {};
   } });
-}, 5000);
+});
 // Real seed, sync, admission, and on-disk freeze can exceed 5 s in CI even without Git transfer.
 // Delete this case with the old move path.
 it.skip("never-homed persistent Mac session seeds syncs admits freezes and moves to a fake box", async () => {
@@ -1355,7 +1355,7 @@ it.skip("never-homed persistent Mac session seeds syncs admits freezes and moves
   const ledger = openUsageLedger(join(f.root, "usage.db"));
   try { expect(ledger.getImportState(f.file)).toMatchObject({ offset: ack.size, size: ack.size }); }
   finally { ledger.close(); }
-}, 5000);
+});
 it("a conflict marker refuses the first move and names explicit claim before seeding or freeze", async () => {
   const f = await fixture(HUB, true);
   f.global.db.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,move_id,updated_at) VALUES (?,'',1,NULL,1)").run(SESSION);
@@ -1364,7 +1364,7 @@ it("a conflict marker refuses the first move and names explicit claim before see
   expect(result.repairCommand).toContain("spider roam claim");
   expect(f.events).toEqual([]);
   expect(readSessionState(f.worktree.db, SESSION)).toBeNull();
-}, 5000);
+});
 it.each(["missing-seed", "missing-sync", "stale-seed"])("first move refuses %s before freeze without assigning a home itself", async mode => {
   const order: string[] = [];
   const { f, initial } = await appAbsentFixture({ homeless: true, skipCrash: true, beforeMove: async f => {
@@ -1377,7 +1377,7 @@ it.each(["missing-seed", "missing-sync", "stale-seed"])("first move refuses %s b
   expect(order).not.toContain("freeze");
   expect(order).not.toContain("start");
   expect(sessionHome(f.global.db, SESSION)).toBeNull();
-}, 5000);
+});
 
 it.each(["pi-auth-missing", "tool-auth-missing"])("destination %s is checked before freeze and tool warnings remain nonblocking", async reason => {
   const f = await fixture();
@@ -1385,14 +1385,14 @@ it.each(["pi-auth-missing", "tool-auth-missing"])("destination %s is checked bef
   if (reason === "pi-auth-missing") await expect(f.ports.check({ operation: f.operation, sessionId: SESSION, destinationMachine: BOX })).rejects.toMatchObject({ code: "participant-auth-unavailable" });
   else expect((await f.ports.check({ operation: f.operation, sessionId: SESSION, destinationMachine: BOX })).warnings).toContain(reason);
   expect(f.events).toEqual([]);
-}, 5000);
+});
 
 it("freeze completeness requires the handoff dependency", async () => {
   const f = await fixture(); delete f.bindings.handoff;
   expect(unboundMoveEffects(f.bindings)).toContain("freeze");
   await expect(f.ports.freeze(f.home, f.operation)).rejects.toMatchObject({ code: "adapter-unbound:freeze" });
   expect(f.events).toEqual([]);
-}, 5000);
+});
 
 it("ready refuses a foreign move binding before any intake operation", async () => {
   const f = await fixture();
@@ -1400,7 +1400,7 @@ it("ready refuses a foreign move binding before any intake operation", async () 
   let called = false; f.bindings.intercom!.ports.ready = async () => { called = true; return { intercomAddress: SESSION, warnings: [] }; };
   await expect(f.ports.intercom.ports.ready(f.fence, await f.ports.intercom.destinationEndpoint(home))).rejects.toMatchObject({ code: "intercom-endpoint-not-ready" });
   expect(called).toBe(false);
-}, 5000);
+});
 
 it.each([true, false])("box source view cleanup requires hub presentation, not its local journal (proved %s)", async proved => {
   const { presentationTaskId } = await import("../move-ports");
@@ -1434,7 +1434,7 @@ it.each([true, false])("box source view cleanup requires hub presentation, not i
   if (proved) { expect((await result).code).toBe(0); expect(f.events).toEqual(["terminal-cleanup"]); }
   else { await expect(result).rejects.toMatchObject({ code: "destination-presentation-unproved" }); expect(f.events).toEqual([]); }
   expect(hubQueries).toBe(1); expect(sourceJournal.read(f.operation.id)).toEqual([]);
-}, 5000);
+});
 
 it("box source fence inspection and readiness use only the broker that closed it", async () => {
   const f = await fixture(), source = casHome(f.global.db, f.home, BOX, "previous", HUB);
@@ -1460,7 +1460,7 @@ it("box source fence inspection and readiness use only the broker that closed it
   await f.ports.start(destination, { session: f.sourceManifest, workspace: f.sourceWorkspace } as PreparedMove, f.operation);
   await f.ports.intercom.ports.ready(fence, await f.ports.intercom.destinationEndpoint(destination));
   expect(calls).toEqual(["inspect", "check", "ready"]);
-}, 5000);
+});
 
 it("pending readiness reuses the same session-bound local launch without relaunching", async () => {
   const f = await fixture(), away = casHome(f.global.db, f.home, BOX, "outgoing", HUB), home = casHome(f.global.db, away, HUB, f.operation.id, HUB);
@@ -1480,7 +1480,7 @@ it("pending readiness reuses the same session-bound local launch without relaunc
   expect(await f.ports.start(home, prepared, f.operation)).toMatchObject({ code: 0, value: { opId: f.operation.id, sessionId: SESSION } });
   expect(wakes).toEqual([{ sessionId: SESSION, operationId: `${f.operation.id}-session-start-${HUB}` }]);
   expect(queries).toEqual(Array(2).fill({ sessionId: SESSION, launchId: "local-launch-a", epoch: home.epoch }));
-}, 5000);
+});
 
 it("first seed uses bounded configured batches and yields while historical rows remain", async () => {
   const f = await fixture(HUB, true); let tick = false, rowsAtYield = 0;
@@ -1499,20 +1499,20 @@ it("first seed uses bounded configured batches and yields while historical rows 
   const returnedBeforeYield = !tick; await yielded;
   expect(yielded).not.toBeNull(); expect(returnedBeforeYield).toBe(false); expect(rowsAtYield).toBeGreaterThan(0); expect(rowsAtYield).toBeLessThanOrEqual(32);
   expect(f.worktree.db.prepare("SELECT count(*) AS n FROM roam_versions WHERE entity='runs'").get()).toEqual({ n: 64 });
-}, 5000);
+});
 
 it("busy first seed exposes a valid named retryable blocker", async () => {
   const f = await fixture(HUB, true);
   f.worktree.db.prepare("INSERT INTO runs(id,session_id,agent,status,task) VALUES('busy',?,'worker','running',?)").run(SESSION, "x".repeat(17 * 1024 * 1024));
   await expect(f.ports.seed(f.check)).rejects.toMatchObject({ code: "session-too-busy-to-seed" });
-}, 5000);
+});
 
 it("an unrelated offline sync peer cannot reject an exactly established initial home", async () => {
   const f = await fixture(HUB, true);
   f.bindings.sync!.sync = async () => { assignInitialHome(f.global.db, SESSION, HUB, HUB); return [{ code: 1, reason: "peer-unreachable", operationId: "sync-other", home: null, epoch: null, repairCommand: null, value: null }]; };
   expect(await f.ports.seed(f.check)).toHaveLength(3);
   expect(sessionHome(f.global.db, SESSION)).toMatchObject({ machineId: HUB, epoch: 1, moveId: null });
-}, 5000);
+});
 
 it("destination cleanup while its owner is live preserves concurrent session and checkout writes", async () => {
   const { claimIdLock } = await import("@spider/herdr/sessions/id-lock");
@@ -1545,7 +1545,7 @@ it("destination cleanup while its owner is live preserves concurrent session and
     expect(readFileSync(lockFile)).toEqual(lockBytes);
     expect(f.remoteWorktree.db.prepare("SELECT state,epoch FROM roam_sessions WHERE session_id=?").get(SESSION)).toEqual({ state: "active", epoch: 2 });
   } finally { await lock?.release(); }
-}, 5000);
+});
 
 it("pending presentation survives completed ownership and retires the source view once", async () => {
   const { presentationTaskId } = await import("../move-ports"), f = await fixture();
@@ -1571,7 +1571,7 @@ it("pending presentation survives completed ownership and retires the source vie
   expect(f.journal.lookupOperation(taskId)?.state).toBe("done");
   await recoverMoveAdapters(f.ports, f.bindings);
   expect(f.events).toEqual(["terminal-cleanup"]);
-}, 5000);
+});
 
 it("cleanup presents the destination before a remote source removes its view", async () => {
   const f = await fixture(), THIRD = "00000000-0000-4000-8000-000000000003";
@@ -1594,7 +1594,7 @@ it("cleanup presents the destination before a remote source removes its view", a
   await f.ports.cleanup(check, f.operation);
   expect(f.events).toEqual(["present", "terminal-cleanup"]);
   expect(sourceJournal.read(f.operation.id)).toEqual([]);
-}, 5000);
+});
 
 it.each(["mirrors", "retireOnly", "supervisorHandshake"] as const)("missing recovery %s is diagnosed and forget refuses before revocation", async port => {
   const f = await fixture();
@@ -1602,7 +1602,7 @@ it.each(["mirrors", "retireOnly", "supervisorHandshake"] as const)("missing reco
   expect(unboundMoveEffects(f.bindings)).toContain(`recovery.${port}`);
   expect(await forgetMachine({ machineId: BOX, confirmation: `destroyed ${BOX}` }, f.ports)).toMatchObject({ code: 1, reason: `adapter-unbound:recovery.${port}` });
   expect(f.privateDb.prepare("SELECT 1 FROM sqlite_master WHERE name='roam_machine_revocations'").get()).toBeUndefined();
-}, 5000);
+});
 
 it("dormant rollback waits for observed readiness and retries the same launch after its owner becomes live", async () => {
   const f = await rollbackFixture(), identity = { bootId: "fixture-boot", pid: 4242, startTime: "readmitted-owner" };
@@ -1629,7 +1629,7 @@ it("dormant rollback waits for observed readiness and retries the same launch af
   expect(launches).toBe(1);
   expect(await f.ports.readmitSource(f.home, f.restored, f.operation)).toEqual(outcome);
   expect(readFileSync(f.file, "utf8")).not.toContain("spider-roam-segment");
-}, 5000);
+});
 it("hub-role rollback launches only after releasing the real ID and file locks", async () => {
   const f = await rollbackFixture();
   let ready: HubOperationReadiness | null = null;
@@ -1642,14 +1642,14 @@ it("hub-role rollback launches only after releasing the real ID and file locks",
   f.bindings.participant!.readiness = async () => ready;
   expect(await f.ports.readmitSource(f.home, f.restored, f.operation)).toMatchObject({ code: 0 });
   expect(f.events).toContain("launch-locks-acquired");
-}, 5000);
+});
 it("a same-generation fence changed during readmission never reopens intake", async () => {
   const f = await rollbackFixture(), fence = f.bindings.intercom!.rollback.currentFence;
   let reads = 0;
   f.bindings.intercom!.rollback.currentFence = async (...args) => { const current = await fence(...args); return ++reads === 1 ? current : { ...current!, address: { ...current!.address, scopeId: "changed-scope" } }; };
   expect(await f.ports.readmitSource(f.home, f.restored, f.operation)).toMatchObject({ code: 3 });
   expect(f.reopened()).toBe(false);
-}, 5000);
+});
 
 it("readmission cannot reopen a replaced fence even when a fresh proof now names its generation", async () => {
   const f = await rollbackFixture(), proof = f.bindings.evidence!.rollback!, fence = f.bindings.intercom!.rollback.currentFence;
@@ -1664,7 +1664,7 @@ it("readmission cannot reopen a replaced fence even when a fresh proof now names
   expect(await f.ports.readmitSource(f.home, f.restored, f.operation)).toMatchObject({ code: 3 });
   expect(f.events).toContain("wake");
   expect(f.reopened()).toBe(false);
-}, 5000);
+});
 
 let abortPrepared: Awaited<ReturnType<typeof transferFixture>>;
 let resumeAbortPrepare: () => void;
@@ -1674,7 +1674,7 @@ beforeEach(async context => {
   const f = abortPrepared;
   f.remoteGlobal.db.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,move_id,updated_at) VALUES (?,?,?,?,?)").run(SESSION, HUB, f.home.epoch, null, f.home.updatedAt);
   writeFileSync(join(f.repo, "tracked.txt"), "local edit\n");
-}, 5000);
+});
 beforeEach(async context => {
   if (!context.task.name.startsWith("cancel aborts") && !context.task.name.startsWith("fresh move after cancel") && !context.task.name.startsWith("cancel cleanup")) return;
   const f = abortPrepared;
@@ -1685,7 +1685,7 @@ beforeEach(async context => {
   };
   resumeAbortPrepare = () => { f.transport.exec = exec; };
   await expect(f.ports.prepare(f.check, f.operation)).rejects.toThrow("fixture-paused-before-import");
-}, 5000);
+});
 beforeEach(async context => {
   if (!context.task.name.startsWith("cancel aborts") && !context.task.name.startsWith("fresh move after cancel") && !context.task.name.startsWith("cancel cleanup")) return;
   const f = abortPrepared;
@@ -1693,10 +1693,10 @@ beforeEach(async context => {
   await f.ports.prepare(f.check, f.operation);
   f.journal.record(f.operation.id, "move-request", { sessionId: SESSION, destinationMachine: BOX, operation: f.operation as unknown as JsonObject });
   f.journal.record(f.operation.id, "move-action-complete", { action: "check", value: f.check as unknown as JsonObject });
-}, 5000);
+});
 beforeEach(async context => {
   if (context.task.name.startsWith("fresh move after cancel")) expect(await cancelMove(abortPrepared.operation.id, abortPrepared.ports)).toMatchObject({ code: 0 });
-}, 5000);
+});
 it("cancel aborts a prestaged destination and removes snapshot refs and staging", async () => {
   const f = abortPrepared;
   expect(await cancelMove(f.operation.id, f.ports)).toMatchObject({ code: 0, reason: "cancelled" });
@@ -1705,18 +1705,18 @@ it("cancel aborts a prestaged destination and removes snapshot refs and staging"
   const pool = openOutgoingStaging(join(f.root, "roam", "staging"), f.config.limits, false);
   try { expect(pool.inspect("move-a-session").current).toBeNull(); } finally { pool.close(); }
   expect(existsSync(f.target)).toBe(false);
-}, 5000);
+});
 it("fresh move after cancel prepares the same destination successfully", async () => {
   const f = abortPrepared, operation = { ...f.operation, id: "move-after-cancel" }; f.journal.begin(operation);
   const next = await f.ports.prepare(f.check, operation);
   expect(next.workspace.snapshot.moveId).toBe(operation.id);
   expect(readFileSync(join(f.destination, "tracked.txt"), "utf8")).toBe("local edit\n");
-}, 5000);
+});
 
 it("an absent production mirror is reported as lost history, not a forever-pending transfer", async () => {
   const f = await fixture();
   expect(await f.ports.recovery.mirror(SESSION, f.home.epoch)).toBeNull();
-}, 5000);
+});
 
 it("completed readmission returns the same receipt after its original fence has opened", async () => {
   const f = await rollbackFixture(), first = await f.ports.readmitSource(f.home, f.restored, f.operation);
@@ -1724,7 +1724,7 @@ it("completed readmission returns the same receipt after its original fence has 
   f.bindings.intercom!.rollback.currentFence = async () => null;
   expect(await f.ports.readmitSource(f.home, f.restored, f.operation)).toEqual(first);
   expect(f.events.filter(value => value === "wake")).toHaveLength(1);
-}, 5000);
+});
 
 it.each(["file", "cwd", "sessionId", "epoch", "opId", "origin"] as const)("readmission refuses an observed readiness with a mismatched %s", async field => {
   const f = await rollbackFixture(), observe = f.bindings.participant!.readiness;
@@ -1734,7 +1734,7 @@ it.each(["file", "cwd", "sessionId", "epoch", "opId", "origin"] as const)("readm
   };
   expect(await f.ports.readmitSource(f.home, f.restored, f.operation)).toMatchObject({ code: 3 });
   expect(f.reopened()).toBe(false);
-}, 5000);
+});
 it("cached readmission readiness cannot reopen intake after a different owner takes the session", async () => {
   const f = await rollbackFixture(); let reopenCalls = 0;
   f.bindings.intercom!.rollback.reopen = async () => { reopenCalls++; throw new Error("release reply unavailable"); };
@@ -1742,7 +1742,7 @@ it("cached readmission readiness cannot reopen intake after a different owner ta
   f.owner({ kind: "live", identity: { bootId: "fixture-boot", pid: 88, startTime: "unrelated-owner" } });
   expect(await f.ports.readmitSource(f.home, f.restored, f.operation)).toMatchObject({ code: 3 });
   expect(reopenCalls).toBe(1);
-}, 5000);
+});
 
 it("cancel before destination preparation completes cleanup without accessing an absent checkout", async () => {
   const f = await transferFixture();
@@ -1753,7 +1753,7 @@ it("cancel before destination preparation completes cleanup without accessing an
   expect(await cancelMove(f.operation.id, f.ports)).toMatchObject({ code: 0 });
   expect(f.journal.lookupOperation?.(abortCleanupId(f.operation.id))?.state).toBe("done");
   expect(existsSync(f.destination)).toBe(false);
-}, 5000);
+});
 
 it("cancel cleanup retries after the original receipt is complete and the destination reconnects", async () => {
   const f = abortPrepared, exec = f.transport.exec; let connected = false;
@@ -1770,7 +1770,7 @@ it("cancel cleanup retries after the original receipt is complete and the destin
   expect(await recoverMove(f.operation.id, f.ports)).toMatchObject({ code: 0 });
   expect(f.journal.lookupOperation?.(abortCleanupId(f.operation.id))?.state).toBe("done");
   expect(readFileSync(join(f.destination, "tracked.txt"), "utf8")).toBe("fixture\n");
-}, 5000);
+});
 
 it("cancel cleanup resumes its source checkpoint after the original receipt is immutable", async () => {
   const f = abortPrepared, record = f.journal.record; let lost = false;
@@ -1784,7 +1784,7 @@ it("cancel cleanup resumes its source checkpoint after the original receipt is i
   expect(await recoverMove(f.operation.id, f.ports)).toMatchObject({ code: 0 });
   expect(f.journal.lookupOperation?.(abortCleanupId(f.operation.id))?.state).toBe("done");
   expect(readFileSync(join(f.destination, "tracked.txt"), "utf8")).toBe("fixture\n");
-}, 5000);
+});
 
 
 it("records normal hub-return provenance tied to the committed move", async () => {
@@ -1793,7 +1793,7 @@ it("records normal hub-return provenance tied to the committed move", async () =
   const prepared = { session: f.sourceManifest, workspace: f.sourceWorkspace } as PreparedMove;
   expect((await f.ports.start(home, prepared, f.operation)).code).toBe(0);
   expect(readLocal<{ owner: unknown }>(f.global.db, "participant-intent", SESSION)?.owner).toEqual({ kind: "hub-return", machineId: HUB, moveId: f.operation.id });
-}, 5000);
+});
 
 
 it.each(['ready', 'owner-changed', 'home-changed'] as const)('destroyed mirror restoration replay %s checks durable ownership before installation', async mode => {
@@ -1826,7 +1826,7 @@ it.each(['ready', 'owner-changed', 'home-changed'] as const)('destroyed mirror r
       expect(install).toHaveBeenCalledTimes(0);
     }
   } finally { install.mockRestore(); }
-}, 5000);
+});
 
 
 it("destroyed mirror relaunches twice after exact failed launches through production handoff control", async () => {
@@ -1896,7 +1896,7 @@ it("destroyed mirror relaunches twice after exact failed launches through produc
     expect(restarts.map(row => row.result.sequence)).toEqual([1, 2]);
     expect(restarts.map(row => row.result.previousLaunchId)).toEqual(launched.slice(0, 2));
   } finally { await lifecycle.stop(); await mounted.close(); vi.restoreAllMocks(); vi.unstubAllEnvs(); }
-}, 5000);
+});
 
 it("cleanup retries follow a destination restart while source cleanup is pending", async () => {
   const { f, operation } = interruptedFixture;
@@ -1920,7 +1920,7 @@ it("cleanup retries follow a destination restart while source cleanup is pending
   const result = await recoverMove(operation.id, f.ports);
   expect(result).toMatchObject({ code: 0, reason: "moved", value: { sourceCleanup: { status: "done" } } });
   expect(f.journal.lookupOperation(operation.id)?.state).toBe("done");
-}, 5000);
+});
 
 it("destroyed mirror completed restoration replays its start receipt after the owner exits", async () => {
   const f = mirrorFixture;
@@ -1936,7 +1936,7 @@ it("destroyed mirror completed restoration replays its start receipt after the o
   const before = f.events.filter(event => event === "wake").length;
   expect(await f.ports.recovery.restore(home, mirror, operation)).toMatchObject({ code: 0, reason: "ready", value: { sessionId: SESSION, epoch: 3 } });
   expect(f.events.filter(event => event === "wake")).toHaveLength(before);
-}, 5000);
+});
 
 it.each([70, 90])("participant exit proof at %s ms leaves room inside the transport budget", async exitAt => {
   const f = await fixture(), p = f.bindings.participant!;
@@ -1951,7 +1951,7 @@ it.each([70, 90])("participant exit proof at %s ms leaves room inside the transp
       args: { sessionId: SESSION, sourceMachine: HUB, moveId: f.operation.id } }, f.journal, f.bindings);
     expect(result).toMatchObject(exitAt === 70 ? { code: 0, reason: "shutdown-complete" } : { code: 3, reason: "process-exit-unproven" });
   } finally { await server.close(); }
-}, 5000);
+});
 
 it("duplicate store keys from a peer are refused before import staging", async () => {
   const f = await fixture();
@@ -1959,7 +1959,7 @@ it("duplicate store keys from a peer are refused before import staging", async (
     args: { sessionId: SESSION, sourceMachine: HUB, moveId: f.operation.id, parent: { ...f.operation }, check: { storeKeys: ["global", "global"], destinationRoot: "/fixture/destination" }, exported: { workspace: { moveId: f.operation.id } }, claims: [] } };
   await expect(handleMoveParticipantOperation(operation, f.journal, f.bindings)).rejects.toThrow("Invalid roaming location stores");
   expect(f.journal.read(f.operation.id).some(row => row.action === "move-import-intent")).toBe(false);
-}, 5000);
+});
 
 
 it.each([false, true])("destination activation enables capture before exact hosting with several maps, already activated=%s", async alreadyActivated => {

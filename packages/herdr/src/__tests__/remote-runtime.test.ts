@@ -10,7 +10,7 @@ import { createHerdrHarness } from './testutil.js';
 import { withRuntimeLocationProbe } from './runtime-location-fixture.js';
 import { buildRuntimeArtifact } from './runtime-artifact.js';
 let runtimeArtifact: Buffer;
-beforeAll(async () => { runtimeArtifact = await buildRuntimeArtifact(); }, 5000);
+beforeAll(async () => { runtimeArtifact = await buildRuntimeArtifact(); });
 import { probeRuntimeDirectory, installRuntimeDirectory, verifyProgramMarker, pruneSettledPrograms, readBoundedFile } from '../remote/runtime.js';
 import type { HcClient, MachineName } from '../contracts.js';
 const roots: string[] = [];

@@ -76,7 +76,7 @@ it("store adapter catalogs only committed sessions and ignores wire paths", asyn
   expect(receipt.through).toBe(2);
   expect(stores.cursor(source.storeKey, BOX, batch.header.senderStream)).toBe(2);
   expect(stores.openStore(source.storeKey).db.prepare("SELECT name FROM sessions_fts WHERE sessions_fts MATCH 'portable'").all()).toHaveLength(1);
-}, 5000);
+});
 it("records successful SQLite export and lexical apply durations", async () => {
   const { source, stores } = fixture();
   const started = performance.now();
@@ -89,7 +89,7 @@ it("records successful SQLite export and lexical apply durations", async () => {
   expect(receipt.applyMs).not.toBeNull();
   expect(stores.openStore(source.storeKey).db.prepare("SELECT count(*) AS n FROM sessions_fts WHERE sessions_fts MATCH 'portable'").get()).toEqual({ n: 1 });
   if (process.env.SPIDER_ROAM_TIMING === "1") process.stdout.write(`${JSON.stringify({ bytes: batch.byteLength, exportMs, importMs, applyMs: receipt.applyMs })}\n`);
-}, 5000);
+});
 it("agent store effects catalog only after the actual apply commits", async () => {
   const { global, source, stores } = fixture();
   const batch = await exportBatch(source.db, { after: 0, targetBytes: 4096, batchId: "agent-apply" }, policy);
@@ -98,7 +98,7 @@ it("agent store effects catalog only after the actual apply commits", async () =
   expect(global.db.prepare("SELECT session_id FROM roam_locations").all()).toEqual([]);
   applyApi.applyBatch(target.db, valid, { hubMachine: HUB, effects: target.effects, now: Date.now(), sessionHome: () => null });
   expect(global.db.prepare("SELECT session_id FROM roam_locations").all()).toEqual([{ session_id: "session-a" }]);
-}, 5000);
+});
 it("startup catalog recovery finds committed unmapped sessions", async () => {
   const { global, source, stores } = fixture();
   const batch = await exportBatch(source.db, { after: 0, targetBytes: 4096, batchId: "batch-a" }, policy);
@@ -106,7 +106,7 @@ it("startup catalog recovery finds committed unmapped sessions", async () => {
   global.db.prepare("DELETE FROM roam_locations").run();
   stores.recoverCatalog(); stores.recoverCatalog();
   expect(global.db.prepare("SELECT session_id,stores_json FROM roam_locations").all()).toEqual([{ session_id: "session-a", stores_json: JSON.stringify([source.storeKey]) }]);
-}, 5000);
+});
 it("startup catalog recovery never catalogs a retained replica when the mapped target is unavailable", async () => {
   const { global, source, stores } = fixture();
   const batch = await exportBatch(source.db, { after: 0, targetBytes: 4096, batchId: "catalog-fenced" }, policy);
@@ -116,7 +116,7 @@ it("startup catalog recovery never catalogs a retained replica when the mapped t
   writeLocal(global.db, "mapping-redirect", source.storeKey, join(global.root, "missing.db"));
   stores.recoverCatalog();
   expect(global.db.prepare("SELECT session_id FROM roam_locations").all()).toEqual([]);
-}, 5000);
+});
 
 it("startup catalog recovery reads the mapped target instead of a retained replica", async () => {
   const { global, source, stores } = fixture();
@@ -129,7 +129,7 @@ it("startup catalog recovery reads the mapped target instead of a retained repli
   writeLocal(global.db, "mapping-redirect", source.storeKey, target.db.raw.name);
   stores.recoverCatalog();
   expect(global.db.prepare("SELECT session_id FROM roam_locations ORDER BY session_id").all()).toEqual([{ session_id: "session-target" }]);
-}, 5000);
+});
 
 it("catalog recovery skips a future mapped schema without changing it", async () => {
   const { global, source, stores } = fixture();
@@ -144,7 +144,7 @@ it("catalog recovery skips a future mapped schema without changing it", async ()
   stores.recoverCatalog();
   expect(global.db.prepare("SELECT session_id FROM roam_locations").all()).toEqual([]);
   expect(Number(target.db.pragma("user_version"))).toBe(16);
-}, 5000);
+});
 
 it("mapping fences re-resolve placement before retrying the same batch", async () => {
   const { global, source, stores } = fixture();
@@ -162,7 +162,7 @@ it("mapping fences re-resolve placement before retrying the same batch", async (
   expect(old.prepare("SELECT id FROM sessions").all()).toEqual([]);
   expect(target.db.prepare("SELECT id FROM sessions").all()).toEqual([{ id: "session-a" }]);
   expect(stores.cursor(source.storeKey, "", "mapping-fence")).toBe(0);
-}, 5000);
+});
 it("unrelated older registered checkouts do not block healthy replica placement", async () => {
   const { global, source, stores } = fixture();
   const old = openDb(join(global.root, "older.db"));
@@ -174,7 +174,7 @@ it("unrelated older registered checkouts do not block healthy replica placement"
     expect(old.pragma("user_version")).toBe(13);
     expect(old.prepare("SELECT name FROM sqlite_master WHERE name='roam_meta'").all()).toEqual([]);
   } finally { old.close(); }
-}, 5000);
+});
 it("unsafe and corrupt unrelated registrations are reported without blocking a new store", () => {
   const { global, source, stores } = fixture();
   const link = join(global.root, "linked.db"); symlinkSync(source.db.raw.name, link);
@@ -184,7 +184,7 @@ it("unsafe and corrupt unrelated registrations are reported without blocking a n
   ).run(id, global.root, file);
   expect(stores.openStore("worktree:healthy:workspace").db.prepare("SELECT store_key FROM roam_meta").get()).toEqual({ store_key: "worktree:healthy:workspace" });
   expect(localEntries(global.db, "store-problem").map(row => row.key).sort()).toEqual([corrupt, link]);
-}, 5000);
+});
 it("registered store discovery is cached until the registry changes", () => {
   const { global, stores } = fixture();
   const local = createReplica("repo", HUB); fixtures.push(local);
@@ -195,7 +195,7 @@ it("registered store discovery is cached until the registry changes", () => {
   const added = createReplica("worktree", HUB); fixtures.push(added);
   global.db.prepare("INSERT INTO projects(project_key,real_path,db_path,created_at,last_seen_at) VALUES ('added',?,?,1,1)").run(added.root, added.db.raw.name);
   expect(stores.openStore(added.storeKey).db.raw.name).toBe(added.db.raw.name);
-}, 5000);
+});
 it("registered repository memory resolves to its existing store", async () => {
   const { global, source, stores } = fixture(); const repo = createReplica("repo", HUB, { file: "spider/repo.db" }); fixtures.push(repo);
   repo.db.prepare("INSERT INTO memory(uuid,category,content,created_at) VALUES ('memory-a','convention','portable',1)").run();
@@ -206,7 +206,7 @@ it("registered repository memory resolves to its existing store", async () => {
   const batch = await stores.export(repo.storeKey, 0, 4096, "repository-batch");
   expect(batch.header.count).toBe(1);
   expect(stores.openStore(repo.storeKey).db.raw.name).toBe(file);
-}, 5000);
+});
 it("oversized singleton exports name the row and leave it untrimmed", async () => {
   const { source, stores, config } = fixture();
   source.db.prepare("UPDATE runs SET task=? WHERE id='run-a'").run("x".repeat(4096));
@@ -215,18 +215,18 @@ it("oversized singleton exports name the row and leave it untrimmed", async () =
   config.limits.hardBatchBytes = 2048;
   await expect(stores.export(source.storeKey, 2, 1024, "singleton")).rejects.toThrow(/Roaming row runs\/run-a exceeds the configured batch limit/);
   expect(stores.openStore(source.storeKey).db.prepare("SELECT length(task) AS n FROM runs").get()).toEqual({ n: 4096 });
-}, 5000);
+});
 it("a future global schema refuses before application queries", () => {
   const { global, config } = fixture(); global.db.pragma("user_version=16");
   const prepare = vi.spyOn(global.db, "prepare");
   expect(() => createStorePort(config, global.db)).toThrow();
   expect(prepare).not.toHaveBeenCalled(); global.db.pragma("user_version=15");
-}, 5000);
+});
 it("store adapters reject a mismatched global identity before mutation", () => {
   const { global, config } = fixture();
   expect(() => createStorePort({ ...config, machineId: BOX }, global.db)).toThrow(/identity/i);
   expect(global.db.prepare("SELECT count(*) AS n FROM roam_changes").get()).toEqual({ n: 0 });
-}, 5000);
+});
 it("an incoming staging-open failure releases its peer lease", async () => {
   const { global, source, stores, config } = fixture();
   const root = join(global.root, "roam", "staging"); vi.spyOn(stagingApi, "defaultStagingRoot").mockReturnValue(root);
@@ -236,7 +236,7 @@ it("an incoming staging-open failure releases its peer lease", async () => {
   await expect(stores.accept(source.storeKey, { ...batch, file: join(directory, "artifacts", "staging-failure", "complete", "f".repeat(64)) })).rejects.toThrow();
   const lease = stagingApi.acquireTransferLease(root, BOX, config.limits.peerConcurrency);
   expect(typeof lease).toBe("function"); lease?.();
-}, 5000);
+});
 it("receipt replay cleans staging after a post-commit cleanup failure", async () => {
   const { global, source, stores, config } = fixture();
   const root = join(global.root, "roam", "staging"); vi.spyOn(stagingApi, "defaultStagingRoot").mockReturnValue(root);
@@ -261,7 +261,7 @@ it("receipt replay cleans staging after a post-commit cleanup failure", async ()
   try { expect(quota.prepare("SELECT count(*) AS n FROM staging_allocations").get()).toEqual({ n: 0 }); }
   finally { quota.close(); }
   expect(stores.openStore(source.storeKey).db.prepare("SELECT count(*) AS n FROM roam_receipts").get()).toEqual({ n: 1 });
-}, 5000);
+});
 it("catalog failures after apply cannot refuse a committed import or its replay", async () => {
   const { source, stores } = fixture();
   const batch = await exportBatch(source.db, { after: 0, targetBytes: 4096, batchId: "catalog-busy" }, policy);
@@ -269,14 +269,14 @@ it("catalog failures after apply cannot refuse a committed import or its replay"
   expect((await stores.accept(source.storeKey, batch)).through).toBe(2);
   expect((await stores.accept(source.storeKey, batch)).through).toBe(2);
   expect(stores.cursor(source.storeKey, BOX, batch.header.senderStream)).toBe(2);
-}, 5000);
+});
 it("empty exports allocate no receipt and remove their private file", async () => {
   const { global, stores } = fixture();
   const batch = await stores.export("global", 0, 4096, "empty");
   expect(batch.header.count).toBe(0);
   expect(existsSync(batch.file)).toBe(false);
   expect(global.db.prepare("SELECT * FROM roam_receipts").all()).toEqual([]);
-}, 5000);
+});
 it("new hub replicas are private and unrelated registered symlinks are skipped", () => {
   const { global, source, stores } = fixture();
   const file = stores.openStore(source.storeKey).db.raw.name;
@@ -285,7 +285,7 @@ it("new hub replicas are private and unrelated registered symlinks are skipped",
   const link = join(global.root, "linked.db"); symlinkSync(source.db.raw.name, link);
   global.db.prepare("INSERT INTO projects(project_key,real_path,db_path,created_at,last_seen_at) VALUES ('symlink',?,?,1,1)").run(global.root, link);
   expect(stores.openStore("worktree:other:workspace").db.raw.name).toBe(replicaPath(global.db, "worktree:other:workspace"));
-}, 5000);
+});
 it("startup sweeps reclaim orphan staging but retain journal references", async () => {
   const { global, stores, config } = fixture();
   const root = join(global.root, "roam", "staging");
@@ -309,7 +309,7 @@ it("startup sweeps reclaim orphan staging but retain journal references", async 
   expect(incoming.missing(referenced)).toEqual([0]); incoming.close();
   expect((await stageArtifact(source, "batch", config.limits, { artifactId: "replacement" })).byteLength).toBe(5);
   expect(() => sweepStoreArtifacts(stores, config, { now, referenced() { throw new Error("unavailable"); }, active: () => false })).toThrow(/unavailable/);
-}, 5000);
+});
 it("orphan sweeps retain active and journal-referenced snapshots", () => {
   const { global } = fixture(); const directory = join(global.root, ".roam-batches"); mkdirSync(directory, { mode: 0o700 });
   const names = ["00000000-0000-4000-8000-000000000001.ndjson", "00000000-0000-4000-8000-000000000002.ndjson", "00000000-0000-4000-8000-000000000003.ndjson"];
@@ -321,7 +321,7 @@ it("orphan sweeps retain active and journal-referenced snapshots", () => {
   expect(readdirSync(directory).sort()).toEqual(names.slice(1));
   expect(() => sweepBatchFiles([directory], { ...options, maxAgeMs: Number.NaN })).toThrow(/age|sweep/i);
   expect(readdirSync(directory).sort()).toEqual(names.slice(1));
-}, 5000);
+});
 
 
 it("replication migrates a linked pre-O worktree outside the catalog fence without activating session rows", () => {

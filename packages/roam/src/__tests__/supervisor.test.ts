@@ -197,7 +197,7 @@ it.each(["absent", "live", "uncertain", "launching", "frozen"] as const)("a retu
   } else {
     expect((await f.state()).supervision).toMatchObject({ kind: proof === "launching" ? "launching" : "live" });
   }
-}, 5000);
+});
 
 it("launch requires local home and active state in every store", async () => {
   const module = await supervisorModule(); if (!module) return;
@@ -214,7 +214,7 @@ it("launch requires local home and active state in every store", async () => {
     await module.createSupervisor(f.ports).reconcile();
     expect(f.launches, mode).toHaveLength(0);
   }
-}, 5000);
+});
 
 it("never launches when authoritative intent is stopped but its local view is stale", async () => {
   const module = await supervisorModule(); if (!module) return;
@@ -222,7 +222,7 @@ it("never launches when authoritative intent is stopped but its local view is st
   await module.createSupervisor(f.ports).reconcile();
   expect(f.launches).toHaveLength(0);
   expect((await f.state()).intent.desired).toBe("stopped");
-}, 5000);
+});
 
 it("clears stop escalation state when the owner is absent or intent resumes", async () => {
   const module = await supervisorModule(); if (!module) return;
@@ -233,7 +233,7 @@ it("clears stop escalation state when the owner is absent or intent resumes", as
   expect(cancelled).toEqual([intent.sessionId]);
   f.setAuthoritative({ ...intent }); await supervisor.reconcile();
   expect(cancelled).toEqual([intent.sessionId, intent.sessionId]);
-}, 5000);
+});
 
 it("reconciles other sessions when one authoritative intent is unreadable", async () => {
   const module = await supervisorModule(); if (!module) return;
@@ -242,7 +242,7 @@ it("reconciles other sessions when one authoritative intent is unreadable", asyn
   f.ports.runningIntents.get = async id => { if (id === "unreadable") throw new Error("fixture read failed"); return get(id); };
   await expect(module.createSupervisor(f.ports).reconcile()).resolves.toBeUndefined();
   expect(f.launches).toHaveLength(1);
-}, 5000);
+});
 
 it("does not launch if authority becomes suspended during admission", async () => {
   const module = await supervisorModule(); if (!module) return;
@@ -250,7 +250,7 @@ it("does not launch if authority becomes suspended during admission", async () =
   f.ports.runningIntents.get = async () => ++reads === 1 ? { ...intent } : { ...intent, suspended: "doctor required" };
   await module.createSupervisor(f.ports).reconcile();
   expect(f.launches).toHaveLength(0);
-}, 5000);
+});
 
 it("rebuilds a missing supervisor view only from authoritative intent", async () => {
   const module = await supervisorModule(); if (!module) return;
@@ -258,14 +258,14 @@ it("rebuilds a missing supervisor view only from authoritative intent", async ()
   await module.createSupervisor(f.ports).reconcile();
   expect(f.launches).toHaveLength(1);
   expect((await f.state()).intent).toEqual(intent);
-}, 5000);
+});
 
 it("does not launch a local view whose authoritative intent is missing", async () => {
   const module = await supervisorModule(); if (!module) return;
   const f = fixture(); f.setAuthoritative(null);
   await module.createSupervisor(f.ports).reconcile();
   expect(f.launches).toHaveLength(0);
-}, 5000);
+});
 
 it("reconciles an invoking reservation on restart without creating a fresh one", async () => {
   const module = await supervisorModule(); if (!module) return;
@@ -277,7 +277,7 @@ it("reconciles an invoking reservation on restart without creating a fresh one",
   await module.createSupervisor(f.ports).reconcile();
   expect(modes).toEqual(["reconcile:launch-1"]);
   expect((await f.state()).supervision).toEqual({ kind: "launching", operationId: "launch-1", phase: "invoking" });
-}, 5000);
+});
 
 it("checks adoption of the reserved operation before accepting a live owner", async () => {
   const module = await supervisorModule(); if (!module) return;
@@ -291,7 +291,7 @@ it("checks adoption of the reserved operation before accepting a live owner", as
   expect(modes).toEqual(["reconcile"]);
   expect((await f.state()).supervision).toEqual({ kind: "live", identity, stableSince: f.now() });
   expect(f.launches).toHaveLength(0);
-}, 5000);
+});
 
 it("new box origin restarts before first sync with hub offline", async () => {
   const module = await supervisorModule(); if (!module) return;
@@ -301,7 +301,7 @@ it("new box origin restarts before first sync with hub offline", async () => {
   const foreign = fixture(); foreign.setHome(null); foreign.setOrigin(remote);
   await module.createSupervisor(foreign.ports).reconcile();
   expect(foreign.launches).toHaveLength(0);
-}, 5000);
+});
 
 it("unfinished freeze and uncertain owner suspend without launching", async () => {
   const module = await supervisorModule(); if (!module) return;
@@ -313,7 +313,7 @@ it("unfinished freeze and uncertain owner suspend without launching", async () =
     expect((await f.state()).intent.suspended).not.toBeNull();
     expect(f.notices).toHaveLength(1);
   }
-}, 5000);
+});
 
 it("crash backoff suspends at five in ten minutes", async () => {
   const module = await supervisorModule(); if (!module) return;
@@ -338,7 +338,7 @@ it("crash backoff suspends at five in ten minutes", async () => {
   expect(restartDelays).toEqual([5_000, 15_000, 60_000, 300_000]);
   expect(f.notices).toHaveLength(1);
   await supervisor.reconcile(); expect(f.launches).toHaveLength(4);
-}, 5000);
+});
 
 it("counts owners that exit before readiness as crashes and suspends after five", async () => {
   const module = await supervisorModule(); if (!module) return;
@@ -363,7 +363,7 @@ it("counts owners that exit before readiness as crashes and suspends after five"
   }
   expect(attempts).toBe(5);
   expect(f.notices).toHaveLength(1);
-}, 5000);
+});
 
 it("does not suspend for five short-lived owners whose crashes are eleven minutes apart", async () => {
   const module = await supervisorModule(); if (!module) return;
@@ -379,7 +379,7 @@ it("does not suspend for five short-lived owners whose crashes are eleven minute
   }
   expect(f.notices).toEqual([]);
   expect(f.launches).toHaveLength(4);
-}, 5000);
+});
 
 it("ten stable minutes clear failures", async () => {
   const module = await supervisorModule(); if (!module) return;
@@ -393,7 +393,7 @@ it("ten stable minutes clear failures", async () => {
   f.setOwner({ kind: "absent" }); await supervisor.reconcile();
   const state = await f.state();
   expect(state.supervision).toEqual({ kind: "idle", nextAttemptAt: f.now() + 5_000 });
-}, 5000);
+});
 
 it("deliberate stop survives restart", async () => {
   const module = await supervisorModule(); if (!module) return;
@@ -408,7 +408,7 @@ it("deliberate stop survives restart", async () => {
   await module.createSupervisor(f.ports).reconcile();
   expect((await f.state()).intent.desired).toBe("stopped");
   expect(f.launches).toHaveLength(0);
-}, 5000);
+});
 
 it("reload preserves one terminal", async () => {
   const module = await supervisorModule(); if (!module) return;
@@ -416,7 +416,7 @@ it("reload preserves one terminal", async () => {
   await first.reconcile(); await first.stop();
   await module.createSupervisor(f.ports).reconcile();
   expect(f.launches).toHaveLength(1);
-}, 5000);
+});
 
 it("missed, duplicate, and reordered hints converge and stop removes timers", async () => {
   const module = await supervisorModule(); if (!module) return;
@@ -440,7 +440,7 @@ it("missed, duplicate, and reordered hints converge and stop removes timers", as
   expect(f.listeners.size).toBe(0);
   expect(f.intentListeners.size).toBe(0);
   expect(f.timers.filter(timer => !timer.cancelled)).toEqual([]);
-}, 5000);
+});
 
 it("releases an unused reservation when home changes before the launch call", async () => {
   const module = await supervisorModule(); if (!module) return;
@@ -453,7 +453,7 @@ it("releases an unused reservation when home changes before the launch call", as
   f.setHome({ sessionId: intent.sessionId, machineId: local, epoch: 1, moveId: null, updatedAt: 1 });
   await supervisor.reconcile();
   expect(f.launches).toHaveLength(1);
-}, 5000);
+});
 
 it("missing authentication suspends immediately and never retries", async () => {
   const module = await supervisorModule(); if (!module) return;
@@ -467,7 +467,7 @@ it("missing authentication suspends immediately and never retries", async () => 
   f.advance(600_000); await supervisor.reconcile();
   expect(attempts).toBe(1);
   expect(f.notices).toHaveLength(1);
-}, 5000);
+});
 
 it("retire-only reconnect prevents supervisor inspection and ordinary launch", async () => {
   const module = await supervisorModule(), f = fixture(), actions: string[] = [];
@@ -482,7 +482,7 @@ it("retire-only reconnect prevents supervisor inspection and ordinary launch", a
   await service.reconcile();
   expect(actions).toEqual(["handshake", "stop-sessions"]);
   expect(f.launches).toEqual([]);
-}, 5000);
+});
 
 
 it.each(["inspection", "running-intent", "restart", "launch"] as const)("reports a persistent %s failure once per streak without stopping intent", async check => {

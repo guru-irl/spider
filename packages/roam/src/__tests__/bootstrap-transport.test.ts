@@ -60,7 +60,7 @@ it("inventories an unenrolled peer using only the before-and-after core fence", 
   expect(test.calls).toHaveLength(1);
   await expect(test.transport.resolve(bootstrapPeer)).rejects.toMatchObject({ code: "machine-not-enrolled" });
   await expect(test.transport.exec(bootstrapPeer, ["status"], { timeoutMs: 1000, maxBytes: 1024 })).rejects.toMatchObject({ code: "unresolved-peer" });
-}, 5000);
+});
 
 it("refuses bootstrap under peer policy before contacting hc", async () => {
   const policy: RoamConfig = {
@@ -72,7 +72,7 @@ it("refuses bootstrap under peer policy before contacting hc", async () => {
   await expect(test.transport.bootstrapProbe(bootstrapPeer, "inventory")).rejects.toMatchObject({ code: "machine-not-enrolled" });
   expect(test.events).toEqual([]);
   expect(test.calls).toEqual([]);
-}, 5000);
+});
 
 it("refuses an unavailable or ambiguous hc alias before probing", async () => {
   const missing = fixture([], []);
@@ -82,7 +82,7 @@ it("refuses an unavailable or ambiguous hc alias before probing", async () => {
   const duplicate = fixture([bootstrapPeer, { ...bootstrapPeer }], []);
   await expect(duplicate.transport.bootstrapProbe(bootstrapPeer, "inventory")).rejects.toMatchObject({ code: "machine-ambiguous" });
   expect(duplicate.calls.filter(call => call.argv.includes("--stdin"))).toHaveLength(0);
-}, 5000);
+});
 
 it("keeps ordinary roaming calls dependent on the identity file", async () => {
   const test = fixture(); test.state.identityMissing = true;
@@ -92,7 +92,7 @@ it("keeps ordinary roaming calls dependent on the identity file", async () => {
   await expect(test.transport.bootstrapProbe(bootstrapPeer, "inventory")).resolves.toEqual(healthyInventory());
   expect(test.calls.slice(before)).toHaveLength(1);
   expect(test.calls.at(-1)?.argv).toContain("--stdin");
-}, 5000);
+});
 
 it("reports an existing machine ID without treating it as prior enrollment", async () => {
   const test = fixture(), existing = "00000000-0000-4000-8000-000000000002";
@@ -103,7 +103,7 @@ it("reports an existing machine ID without treating it as prior enrollment", asy
   test.state.reply = Buffer.from(JSON.stringify({ version: 1, kind: "inventory", value }));
   const { alias, node, pi, cli, core, globalRoot } = bootstrapPeer;
   await expect(test.transport.bootstrapProbe({ alias, node, pi, cli, core, globalRoot }, "inventory")).resolves.toEqual(value);
-}, 5000);
+});
 
 it("runs one constant inventory script through hc without interpolating input", async () => {
   const second = { ...bootstrapPeer, machineId: "00000000-0000-4000-8000-000000000002", alias: "box-2.invalid", cli: "/home/fixture/not-in-script-';-input/cli.mjs" };
@@ -132,7 +132,7 @@ it("runs one constant inventory script through hc without interpolating input", 
   for (const value of [bootstrapPeer.alias, second.alias, bootstrapPeer.pi, bootstrapPeer.cli, second.cli, bootstrapPeer.globalRoot]) {
     expect(scripts[0]).not.toContain(value);
   }
-}, 5000);
+});
 
 it.each(["peer-core-unit-required", "peer-core-unit-ambiguous"])("preserves the named discovery refusal %s", async code => {
   const test = fixture();
@@ -157,7 +157,7 @@ it("passes configured checks only as data and binds their boolean-only results",
   expect(script).not.toContain(configured[0].authFile!);
   expect(script).not.toContain("session-host.service");
   expect(JSON.stringify(value)).not.toContain("/home/fixture/.config");
-}, 5000);
+});
 
 it.each([
   ["relative executable", [{ name: "tool", executable: "bin/tool", authFile: null }]],
@@ -169,14 +169,14 @@ it.each([
   const handle = bootstrapPeer;
   await expect(test.transport.bootstrapProbe(handle, "inventory", { timeoutMs: 30_000, maxBytes: 1024, configuredClis })).rejects.toMatchObject({ code: "invalid-bootstrap-request" });
   expect(test.calls.filter(call => call.argv.includes("--stdin"))).toHaveLength(0);
-}, 5000);
+});
 
 it("rejects an oversized aggregate request before contacting hc", async () => {
   const test = fixture(), file = "/" + "\\".repeat(4095);
   const configuredClis = Array.from({ length: 32 }, (_, i) => ({ name: `tool${i}`, executable: file, authFile: file }));
   await expect(test.transport.bootstrapProbe(bootstrapPeer, "inventory", { timeoutMs: 30_000, maxBytes: 65_536, configuredClis })).rejects.toMatchObject({ code: "invalid-bootstrap-request" });
   expect(test.events).toEqual([]);
-}, 5000);
+});
 
 it.each([
   ["relative node", { ...bootstrapPeer, node: "node" }],
@@ -186,7 +186,7 @@ it.each([
   const test = fixture();
   await expect(test.transport.bootstrapProbe(target, "inventory")).rejects.toMatchObject({ code: "invalid-bootstrap-request" });
   expect(test.events).toEqual([]);
-}, 5000);
+});
 
 it("includes the destination pair inventory in a core-fenced bootstrap", async () => {
   const test = fixture();
@@ -256,14 +256,14 @@ it("rejects a reply for a different configured core unit", async () => {
   const test = fixture();
   const handle = bootstrapPeer;
   await expect(test.transport.bootstrapProbe(handle, "inventory", { timeoutMs: 30_000, maxBytes: 65_536, coreUnit: "session-host.service" })).rejects.toMatchObject({ code: "invalid-bootstrap-reply" });
-}, 5000);
+});
 
 it("names a fixed-probe failure without copying arbitrary details", async () => {
   const test = fixture();
   test.state.reply = Buffer.from(JSON.stringify({ version: 1, kind: "inventory", error: "bootstrap-probe-failed" }));
   const handle = bootstrapPeer;
   await expect(test.transport.bootstrapProbe(handle, "inventory")).rejects.toMatchObject({ code: "bootstrap-probe-failed" });
-}, 5000);
+});
 
 it("rejects malformed or extra probe fields without exposing their values", async () => {
   const test = fixture();
@@ -272,7 +272,7 @@ it("rejects malformed or extra probe fields without exposing their values", asyn
   const error = await test.transport.bootstrapProbe(handle, "inventory").catch(value => value);
   expect(error).toMatchObject({ code: "invalid-bootstrap-reply" });
   expect(String(error)).not.toContain("fixture-secret");
-}, 5000);
+});
 
 it.each([
   ["missing resource", (value: Record<string, unknown>) => { delete value.inotifyWatches; }],
@@ -295,21 +295,21 @@ it.each([
   test.state.reply = Buffer.from(JSON.stringify({ version: 1, kind: "inventory", value }));
   const handle = bootstrapPeer;
   await expect(test.transport.bootstrapProbe(handle, "inventory")).rejects.toMatchObject({ code: "invalid-bootstrap-reply" });
-}, 5000);
+});
 
 it("refuses an unrecognised probe kind and keeps ordinary calls handle-fenced", async () => {
   const test = fixture();
   await expect(test.transport.exec(bootstrapPeer, ["status"], { timeoutMs: 1000, maxBytes: 1024 })).rejects.toMatchObject({ code: "unresolved-peer" });
   await expect(test.transport.bootstrapProbe(bootstrapPeer, "other" as "inventory")).rejects.toMatchObject({ code: "invalid-bootstrap-kind" });
   expect(test.calls.filter(call => call.argv.includes("--stdin"))).toHaveLength(0);
-}, 5000);
+});
 
 it("discards a probe reply when the peer core identity changes during execution", async () => {
   const test = fixture();
   const handle = bootstrapPeer;
   test.state.changeIdentity = true;
   await expect(test.transport.bootstrapProbe(handle, "inventory")).rejects.toMatchObject({ code: "core-changed" });
-}, 5000);
+});
 
 it("discards a reply when the core cannot be observed after the probe", async () => {
   const test = fixture();
@@ -319,7 +319,7 @@ it("discards a reply when the core cannot be observed after the probe", async ()
   expect(String(error)).not.toContain("fixture-secret");
   expect(JSON.stringify(error)).not.toContain("fixture-secret");
   expect(test.calls.filter(call => call.argv.includes("--stdin"))).toHaveLength(1);
-}, 5000);
+});
 
 it("rejects output above the configured reply cap", async () => {
   const test = fixture();
@@ -327,7 +327,7 @@ it("rejects output above the configured reply cap", async () => {
   const handle = bootstrapPeer;
   await expect(test.transport.bootstrapProbe(handle, "inventory", { timeoutMs: 30_000, maxBytes: 1024 })).rejects.toMatchObject({ code: "reply-too-large" });
   expect(test.calls.at(-1)?.maxBytes).toBe(1024);
-}, 5000);
+});
 
 it("names a remote execution failure without returning its stderr", async () => {
   const test = fixture();
@@ -336,7 +336,7 @@ it("names a remote execution failure without returning its stderr", async () => 
   const error = await test.transport.bootstrapProbe(handle, "inventory").catch(value => value);
   expect(error).toMatchObject({ code: "cli-exit", details: { exitCode: 17 } });
   expect(JSON.stringify(error)).not.toContain("fixture-secret");
-}, 5000);
+});
 
 it("sanitizes failures from the surrounding core-identity checks", async () => {
   const test = fixture();
@@ -346,7 +346,7 @@ it("sanitizes failures from the surrounding core-identity checks", async () => {
   expect(error).toMatchObject({ code: "cli-exit" });
   expect(String(error)).not.toContain("fixture-secret");
   expect(JSON.stringify(error)).not.toContain("fixture-secret");
-}, 5000);
+});
 
 it("reports cli-timeout when the fixed probe exceeds its deadline", async () => {
   const test = fixture();
@@ -358,7 +358,7 @@ it("reports cli-timeout when the fixed probe exceeds its deadline", async () => 
   expect(await result).toMatchObject({ code: "cli-timeout", retryable: true });
   expect(test.calls.at(-1)?.argv).toContain("--timeout");
   expect(vi.getTimerCount()).toBe(0);
-}, 5000);
+});
 
 const exactBox = { name: "build-box.invalid", id: "box-core", state: "connected", host: "build-box.invalid", target: "demo@build-box.invalid" };
 it.each([

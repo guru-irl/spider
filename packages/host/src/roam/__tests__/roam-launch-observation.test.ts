@@ -60,7 +60,7 @@ it.each(["launch", "core", "boot", "epoch", "session"] as const)("launch-scoped 
       expect(journal.read("move-a")).toEqual(rows);
     }
   } finally { fixture.close(); }
-}, 5000);
+});
 
 
 it.each(["unadopted-exit", "running", "adopted-readiness", "adopted-ownership", "durable-readiness", "other-launch", "other-terminal", "missing-terminal-record"] as const)("an exact started launch with %s uses only its own no-live-owner proof", async state => {

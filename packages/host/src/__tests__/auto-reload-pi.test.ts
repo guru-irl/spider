@@ -126,7 +126,7 @@ it("runs the registered command through pi and reloads without input or model tu
   expect(errors).toEqual([]);
   await vi.advanceTimersByTimeAsync(60_000);
   expect(reloads).toBe(1);
-}, 5000);
+});
 
 
 it.each(["unchanged", "changed addon"] as const)("reports a box update on A and preflights a %s same-release rebind", async native => {
@@ -213,7 +213,7 @@ it.each(["unchanged", "changed addon"] as const)("reports a box update on A and 
   expect(provider.state.callCount).toBe(0);
   expect(session.sessionManager.getEntries()).toHaveLength(before);
   expect(errors).toEqual([]);
-}, 5000);
+});
 
 
 it.each(["reload", "startup"] as const)("shows the SQLite refusal notice through Pi on %s", async phase => {
@@ -364,5 +364,5 @@ it.each(["Mac preflight keeps the old runner", "Mac stock reload refuses unprove
     expect(errors).toEqual([]);
     expect(loader.getExtensions().errors).toEqual([]);
     expect(provider.state.callCount).toBe(0);
-  }, 5000,
+  },
 );

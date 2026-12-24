@@ -6,7 +6,7 @@ it("acknowledgement before teardown is not consumption", () => {
   observer.register("mail", "generation-1");
   observer.accept("mail", "generation-1");
   expect(observer.settle("mail", "generation-1")).toMatchObject({ accepted: true, observed: false, state: "unknown" });
-}, 5000);
+});
 
 it("sendMessage return and queue removal are not injection", () => {
   const observer = createDeliveryObserver<string>();
@@ -16,14 +16,14 @@ it("sendMessage return and queue removal are not injection", () => {
   expect(observer.snapshot("mail")).toMatchObject({ accepted: true, observed: false, state: "pending" });
   observer.observe("mail", "generation-1", "physical-entry");
   expect(observer.settle("mail", "generation-1")).toMatchObject({ accepted: true, observed: true, state: "injected", evidence: "physical-entry" });
-}, 5000);
+});
 
 it("abort before entry emits not_injected only with excluded-generation proof", () => {
   const observer = createDeliveryObserver<string>();
   observer.register("mail", "generation-1");
   expect(observer.settle("mail", "generation-1", { excludedGeneration: "other", complete: true })).toMatchObject({ state: "unknown" });
   expect(observer.settle("mail", "generation-1", { excludedGeneration: "generation-1", complete: true })).toMatchObject({ state: "not_injected" });
-}, 5000);
+});
 
 it("busy steer reload before drain keeps payload for same-id redelivery", () => {
   const observer = createDeliveryObserver<string>();
@@ -37,7 +37,7 @@ it("busy steer reload before drain keeps payload for same-id redelivery", () => 
   observer.observe("mail", "generation-2", "new-entry");
   expect(observer.register("mail", "generation-3")).toBe(false);
   expect(observer.snapshot("mail")).toMatchObject({ state: "injected", evidence: "new-entry" });
-}, 5000);
+});
 
 it("an early physical entry does not fabricate a protocol acknowledgement", () => {
   const observer = createDeliveryObserver<string>(); observer.register("mail", "generation");
@@ -46,4 +46,4 @@ it("an early physical entry does not fabricate a protocol acknowledgement", () =
   observer.accept("mail", "generation");
   expect(observer.snapshot("mail")).toMatchObject({ accepted: true, observed: true });
   expect(observer.settle("mail", "generation")).toMatchObject({ accepted: true, observed: true, state: "injected" });
-}, 5000);
+});

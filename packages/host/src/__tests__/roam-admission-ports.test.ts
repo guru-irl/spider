@@ -218,7 +218,7 @@ it.each([false, true])('re-admits the same live session after enable, capture an
     for (let i = 0; i < 10; i++) await f.gate.refreshInitialHome();
     expect(load).not.toHaveBeenCalled();
   } finally { await f.gate.close(); }
-}, 5000);
+});
 
 it('a disabled hub stays ordinary after capture and home changes without new refresh DB reads', async () => {
   vi.stubEnv('PI_SUBAGENT_CHILD', '0');
@@ -232,7 +232,7 @@ it('a disabled hub stays ordinary after capture and home changes without new ref
     expect(f.gate.inspect()).toEqual({ kind: 'ordinary', home: null, blockers: [] });
     expect(load).not.toHaveBeenCalled(); expect(open).not.toHaveBeenCalled(); expect(lock).not.toHaveBeenCalled();
   } finally { await f.gate.close(); }
-}, 5000);
+});
 
 it('an enabled uncaptured session does not perform a full admission lookup on unchanged ticks', async () => {
   vi.stubEnv('PI_SUBAGENT_CHILD', '0');
@@ -244,7 +244,7 @@ it('an enabled uncaptured session does not perform a full admission lookup on un
     expect(load).not.toHaveBeenCalled(); expect(open).not.toHaveBeenCalled();
     expect(f.gate.inspect()).toEqual({ kind: 'ordinary', home: null, blockers: [] });
   } finally { await f.gate.close(); }
-}, 5000);
+});
 
 it.each([[0, null], [1, 'excluded by policy'], [0, 'excluded by policy']] as const)('a policy-excluded worktree (%s, %s) remains outside admission even after an initial home appears', async (roamable, problem) => {
   vi.stubEnv('PI_SUBAGENT_CHILD', '0');
@@ -258,7 +258,7 @@ it.each([[0, null], [1, 'excluded by policy'], [0, 'excluded by policy']] as con
     expect(f.gate.inspect()).toEqual({ kind: 'ordinary', home: null, blockers: [] });
     expect(load).not.toHaveBeenCalled(); expect(lock).not.toHaveBeenCalled();
   } finally { await f.gate.close(); }
-}, 5000);
+});
 
 it("reads active membership and origin from the real migrated worktree", async () => {
   const f = fixture();
@@ -266,7 +266,7 @@ it("reads active membership and origin from the real migrated worktree", async (
   expect(state).toMatchObject({ participating: true, origin: f.machine, captureSafe: true, initialConflict: false, unfinishedFreeze: false });
   expect(state.states).toEqual([{ sessionId: "session-1", epoch: 1, state: "active", moveId: null, freezeSeq: null }]);
   expect(await f.ports.localMachine()).toBe(f.machine);
-}, 5000);
+});
 
 it.each([
   ["box-local", "missing", "participant-config-unavailable"], ["hub-intent", "missing", "participant-config-unavailable"],
@@ -298,7 +298,7 @@ it.each([
   expect(gate.inspect()).toMatchObject({ kind: "blocked", blockers: [{ detail: expect.stringContaining(reason) }] });
   expect(lock).not.toHaveBeenCalled();
   await gate.close();
-}, 5000);
+});
 
 it("admits a nonparticipant when capture is off and enrollment is unreadable", async () => {
   vi.stubEnv("PI_SUBAGENT_CHILD", "0");
@@ -313,7 +313,7 @@ it("admits a nonparticipant when capture is off and enrollment is unreadable", a
   expect(gate.inspect()).toMatchObject({ kind: "ordinary", blockers: [] });
   expect(lock).not.toHaveBeenCalled();
   await gate.close();
-}, 5000);
+});
 
 it("checks the separate bound worktree as well as the current worktree", async () => {
   const f = fixture();
@@ -325,7 +325,7 @@ it("checks the separate bound worktree as well as the current worktree", async (
   bound.prepare("UPDATE roam_sessions SET state = 'retired' WHERE session_id = ?").run("session-1");
   state = await f.ports.load("session-1");
   expect(state.states.map(row => row.state).sort()).toEqual(["active", "retired"]);
-}, 5000);
+});
 
 it("an absent membership in an affected bound worktree is not treated as active", async () => {
   const f = fixture();
@@ -335,7 +335,7 @@ it("an absent membership in an affected bound worktree is not treated as active"
   const state = await f.ports.load("session-1");
   expect(state.participating).toBe(true);
   expect(state.captureSafe).toBe(false);
-}, 5000);
+});
 
 it("other journal tables never block admission", async () => {
   const f = fixture();
@@ -348,7 +348,7 @@ it("other journal tables never block admission", async () => {
   await hooks.get("session_start")!({ reason: "resume" }, f.ctx);
   expect(gate.inspect().kind).toBe("ordinary");
   await gate.close();
-}, 5000);
+});
 
 it("pending operations in the shared journal do not block admission", async () => {
   const f = fixture();
@@ -362,7 +362,7 @@ it("pending operations in the shared journal do not block admission", async () =
   await hooks.get("session_start")!({ reason: "resume" }, f.ctx);
   expect(gate.inspect().kind).toBe("ordinary");
   await gate.close();
-}, 5000);
+});
 
 it("unfinished freeze row blocks the participant", async () => {
   const f = fixture();
@@ -377,7 +377,7 @@ it("unfinished freeze row blocks the participant", async () => {
   expect(gate.inspect().kind).toBe("control-only");
   expect(lock).not.toHaveBeenCalled();
   await gate.close();
-}, 5000);
+});
 
 it.each(["complete", "aborted"])("complete or aborted freeze rows do not block: %s", async terminal => {
   const f = fixture();
@@ -390,21 +390,21 @@ it.each(["complete", "aborted"])("complete or aborted freeze rows do not block: 
   await hooks.get("session_start")!({ reason: "resume" }, f.ctx);
   expect(gate.inspect().kind).toBe("ordinary");
   await gate.close();
-}, 5000);
+});
 
 it("SQLite identifier casing does not hide an unfinished freeze", async () => {
   const f = fixture();
   const journal = openDb(join(f.globalRoot, "roam", "journal.db")); dbs.push(journal);
   journal.exec("CREATE TABLE FREEZE_JOURNAL(SESSION_ID TEXT, STATE TEXT); INSERT INTO FREEZE_JOURNAL VALUES ('session-1', 'freezing')");
   expect((await f.ports.load("session-1")).unfinishedFreeze).toBe(true);
-}, 5000);
+});
 
 it("a nonterminal row remains blocking alongside a completed row", async () => {
   const f = fixture();
   const journal = openDb(join(f.globalRoot, "roam", "journal.db")); dbs.push(journal);
   journal.exec("CREATE TABLE freeze_journal(session_id TEXT, state TEXT); INSERT INTO freeze_journal VALUES ('session-1', 'complete'), ('session-1', 'freezing')");
   expect((await f.ports.load("session-1")).unfinishedFreeze).toBe(true);
-}, 5000);
+});
 
 it.each([null, "COMPLETE", "ABORTED"])("a malformed or nonterminal state %s blocks its session", async state => {
   const f = fixture();
@@ -412,14 +412,14 @@ it.each([null, "COMPLETE", "ABORTED"])("a malformed or nonterminal state %s bloc
   journal.exec("CREATE TABLE freeze_journal(session_id TEXT, state TEXT COLLATE NOCASE)");
   journal.prepare("INSERT INTO freeze_journal VALUES (?, ?)").run("session-1", state);
   expect((await f.ports.load("session-1")).unfinishedFreeze).toBe(true);
-}, 5000);
+});
 
 it("freeze rows use exact session identity even if the table has a different collation", async () => {
   const f = fixture();
   const journal = openDb(join(f.globalRoot, "roam", "journal.db")); dbs.push(journal);
   journal.exec("CREATE TABLE freeze_journal(session_id TEXT COLLATE NOCASE, state TEXT); INSERT INTO freeze_journal VALUES ('SESSION-1', 'frozen')");
   expect((await f.ports.load("session-1")).unfinishedFreeze).toBe(false);
-}, 5000);
+});
 
 it.each([
   "CREATE TABLE freeze_journal(session_id TEXT)",
@@ -437,7 +437,7 @@ it.each([
   expect(gate.inspect().kind).toBe("blocked");
   expect(lock).not.toHaveBeenCalled();
   await gate.close();
-}, 5000);
+});
 
 it("an unreadable freeze journal blocks a known participant", async () => {
   const f = fixture();
@@ -453,7 +453,7 @@ it("an unreadable freeze journal blocks a known participant", async () => {
   expect(gate.inspect().kind).toBe("blocked");
   expect(lock).not.toHaveBeenCalled();
   await gate.close();
-}, 5000);
+});
 
 it("the empty home marker is an initial conflict, not an assigned home", async () => {
   const f = fixture();
@@ -462,7 +462,7 @@ it("the empty home marker is an initial conflict, not an assigned home", async (
   expect(state.home).toBeNull();
   expect(state.initialConflict).toBe(true);
   expect(state.participating).toBe(true);
-}, 5000);
+});
 
 it("explicit unfreeze rechecks the real session context before reopening", async () => {
   const f = fixture();
@@ -476,7 +476,7 @@ it("explicit unfreeze rechecks the real session context before reopening", async
   await gate.unfreeze("move-1", 1);
   expect(gate.inspect().kind).toBe("ordinary");
   await gate.close();
-}, 5000);
+});
 
 it("a local home remains admitted without a hub connection", async () => {
   const f = fixture();
@@ -487,7 +487,7 @@ it("a local home remains admitted without a hub connection", async () => {
   await hooks.get("session_start")!({ reason: "resume" }, f.ctx);
   expect(gate.inspect()).toMatchObject({ kind: "ordinary", home: { machineId: f.machine, epoch: 1 } });
   await gate.close();
-}, 5000);
+});
 
 it("a worktree read failure cannot hide an existing global home", async () => {
   const f = fixture();
@@ -504,7 +504,7 @@ it("a worktree read failure cannot hide an existing global home", async () => {
   expect(f.ports.knownParticipant("session-1")).toBe(true);
   expect(gate.inspect().kind).toBe("blocked");
   await gate.close();
-}, 5000);
+});
 
 it("a missing global store cannot admit a known worktree participant", async () => {
   const f = fixture();
@@ -516,7 +516,7 @@ it("a missing global store cannot admit a known worktree participant", async () 
   expect(gate.inspect().kind).toBe("blocked");
   expect(lock).not.toHaveBeenCalled();
   await gate.close();
-}, 5000);
+});
 
 it.each(["global", "roster"] as const)("%s read failure cannot hide an existing worktree membership", async failure => {
   const f = fixture();
@@ -531,7 +531,7 @@ it.each(["global", "roster"] as const)("%s read failure cannot hide an existing 
   expect(gate.inspect().kind).toBe("blocked");
   expect(lock).not.toHaveBeenCalled();
   await gate.close();
-}, 5000);
+});
 
 it("a missing machine identity is an error and is not recreated", async () => {
   const f = fixture();
@@ -540,7 +540,7 @@ it("a missing machine identity is an error and is not recreated", async () => {
   unlinkSync(file);
   await expect(f.ports.localMachine()).rejects.toThrow();
   expect(() => unlinkSync(file)).toThrow();
-}, 5000);
+});
 
 it("admission adopts both launcher-held locks before the spawn reply", async () => {
   const f = fixture();
@@ -581,7 +581,7 @@ it("admission adopts both launcher-held locks before the spawn reply", async () 
     await launcher.release();
     await leases.release(f.file, lease.token);
   }
-}, 5000);
+});
 
 it.each(["nonprivate", "symlink", "wrong-file", "wrong-lease"] as const)("admission refuses unsafe handoff file: %s", async mode => {
   const f = fixture(), lockRoot = join(f.globalRoot, "herdr");
@@ -604,7 +604,7 @@ it.each(["nonprivate", "symlink", "wrong-file", "wrong-lease"] as const)("admiss
     expect(await leases.get(f.file)).toMatchObject(parent);
     expect(existsSync(path)).toBe(true);
   } finally { await launcher.cancelHandoff("launch-1"); await leases.release(f.file, lease.token); }
-}, 5000);
+});
 
 it("a wrong nonce in the private file leaves the intended handoff intact", async () => {
   const f = fixture(), lockRoot = join(f.globalRoot, "herdr");
@@ -630,7 +630,7 @@ it("a wrong nonce in the private file leaves the intended handoff intact", async
   expect(await leases.get(f.file)).toMatchObject(f.identity);
   await release();
   await launcher.release();
-}, 5000);
+});
 
 it("a preclaimed ID lock is adopted by the exact process and boot identity", async () => {
   const f = fixture();
@@ -644,7 +644,7 @@ it("a preclaimed ID lock is adopted by the exact process and boot identity", asy
   const after = await claimIdLock(lockRoot, "session-1", other, async () => ({ kind: "absent" }), { bootId: async () => "boot-fixture" });
   await after.release();
   await launcher.release();
-}, 5000);
+});
 
 
 async function ownedIntent(kind: "box-participant" | "hub-return" | "hub-restoration", rollback = false) {
@@ -698,7 +698,7 @@ it.each(["hub-return", "hub-restoration", "box-participant"] as const)("admits t
   const f = await ownedIntent(kind);
   try { await f.start(); expect(f.admission.inspect()).toEqual({ kind: "ordinary", home: f.home, blockers: [] }); }
   finally { await f.admission.close(); }
-}, 5000);
+});
 
 it.each(["missing owner", "unknown kind", "different machine", "different epoch", "different move", "missing revocation", "forged revocation", "forged provenance", "on a box"])(
   "refuses a hub restoration intent with %s", async mismatch => {
@@ -722,7 +722,7 @@ it.each(["missing owner", "unknown kind", "different machine", "different epoch"
     f.save();
     try { await f.start(); expect(f.admission.inspect().kind).toBe("blocked"); expect(await inspectIdLock(join(f.globalRoot, "herdr"), "session-1")).toBeNull(); }
     finally { await f.admission.close(); }
-  }, 5000);
+  });
 
 it.each(["different hub", "different machine", "not enrolled"])("a box-owned intent still refuses %s", async mismatch => {
   const f = await ownedIntent("box-participant"), owner = f.row.owner as unknown as Record<string, unknown>;
@@ -732,14 +732,14 @@ it.each(["different hub", "different machine", "not enrolled"])("a box-owned int
   f.save();
   try { await f.start(); expect(f.admission.inspect().kind).toBe("blocked"); expect(await inspectIdLock(join(f.globalRoot, "herdr"), "session-1")).toBeNull(); }
   finally { await f.admission.close(); }
-}, 5000);
+});
 
 
 it("admits a normal hub rollback owner only through its original move provenance", async () => {
   const f = await ownedIntent("hub-return", true);
   try { await f.start(); expect(f.admission.inspect()).toEqual({ kind: "ordinary", home: f.home, blockers: [] }); }
   finally { await f.admission.close(); }
-}, 5000);
+});
 
 it.each(["different machine", "different epoch", "different move", "missing move commit", "missing move check", "forged restoration"])(
   "refuses a normal hub-return intent with %s", async mismatch => {
@@ -755,4 +755,4 @@ it.each(["different machine", "different epoch", "different move", "missing move
     f.save();
     try { await f.start(); expect(f.admission.inspect().kind).toBe("blocked"); expect(await inspectIdLock(join(f.globalRoot, "herdr"), "session-1")).toBeNull(); }
     finally { await f.admission.close(); }
-  }, 5000);
+  });

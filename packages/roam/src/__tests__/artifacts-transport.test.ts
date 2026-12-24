@@ -22,7 +22,7 @@ it("a plain Node child can load artifact operations", () => {
   });
   expect(child.status, child.stderr).toBe(0);
   expect(child.stderr).toBe("");
-}, 5000);
+});
 
 it.each(["push", "pull"] as const)("artifact %s reports a failed peer process rather than pending", async direction => {
   const fixture = await createClientFixture();
@@ -44,7 +44,7 @@ it.each(["push", "pull"] as const)("artifact %s reports a failed peer process ra
     expect(result).toMatchObject({ code: 1, reason: "Peer command failed (exit 1)" });
     expect(result.value).toBeNull();
   } finally { await fixture.close(); }
-}, 5000);
+});
 
 it("artifact push retains the real transport's authenticated peer handle", async () => {
   const fixture = await createClientFixture();
@@ -71,4 +71,4 @@ it("artifact push retains the real transport's authenticated peer handle", async
     expect(payload).toHaveLength(1);
     expect(payload[0].argv).toContain(peer.alias);
   } finally { await fixture.close(); }
-}, 5000);
+});

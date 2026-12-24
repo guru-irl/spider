@@ -109,7 +109,7 @@ it("snapshot preserves real index bytes and untracked bytes", async () => {
   expect(git(f, "show", "-s", "--format=%an <%ae> %aI%n%cn <%ce> %cI", indexRef)).toBe(
     "Spider roaming snapshot <roam@example.invalid> 2000-01-01T00:00:00Z\nSpider roaming snapshot <roam@example.invalid> 2000-01-01T00:00:00Z",
   );
-}, 5000);
+});
 
 it("excludes private Herdr launch records from roaming workspace snapshots", async () => {
   const f = fixture(true);
@@ -161,7 +161,7 @@ it("captures staged-only binary deletion rename and mode changes", async () => {
     expect(blob(f, tree, "new-name.dat")).toEqual(Buffer.from([6, 0, 7]));
     expect(git(f, "ls-tree", tree, "script.sh")).toMatch(/^100755 /);
   }
-}, 5000);
+});
 
 it("captures same-stat working edits from a racy copied index", async () => {
   const f = fixture(true);
@@ -178,7 +178,7 @@ it("captures same-stat working edits from a racy copied index", async () => {
   expect(blob(f, snapshot.indexTree, "binary.dat")).toEqual(Buffer.from([1, 0, 2, 3]));
   expect(blob(f, snapshot.workingTree, "binary.dat")).toEqual(Buffer.from([9, 0, 8, 7]));
   expect(readFileSync(gitPath(f, "index"))).toEqual(indexBefore);
-}, 5000);
+});
 
 it("captures edits hidden by assume-unchanged without changing source flags", async () => {
   const f = fixture(true);
@@ -189,7 +189,7 @@ it("captures edits hidden by assume-unchanged without changing source flags", as
   expect(blob(f, snapshot.workingTree, "binary.dat")).toEqual(Buffer.from([9, 8, 7]));
   expect(readFileSync(gitPath(f, "index"))).toEqual(sourceIndexBytesBefore);
   expect(git(f, "ls-files", "-v", "binary.dat")).toMatch(/^h /);
-}, 5000);
+});
 
 it("disables fsmonitor and untracked-cache shortcuts for source capture", async () => {
   const f = fixture(true), marker = join(f.base, "hook-ran"), hook = join(f.base, "fsmonitor-hook");
@@ -205,7 +205,7 @@ it("disables fsmonitor and untracked-cache shortcuts for source capture", async 
   expect(blob(f, snapshot.workingTree, "new.txt").toString()).toBe("new content\n");
   expect(calls.length).toBeGreaterThan(0);
   expect(calls.every(argv => argv.slice(0, 4).join(" ") === "-c core.fsmonitor=false -c core.untrackedCache=false")).toBe(true);
-}, 5000);
+});
 
 it("snapshots materialized LFS content only after verifying its source object", async () => {
   const f = fixture(true);
@@ -224,7 +224,7 @@ it("snapshots materialized LFS content only after verifying its source object", 
   expect(blob(f, snapshot.workingTree, "asset.lfs").toString()).toBe(pointer);
   expect(readFileSync(join(f.root, "asset.lfs"))).toEqual(content);
   expect(readFileSync(gitPath(f, "index"))).toEqual(indexBefore);
-}, 5000);
+});
 
 it("verifies linked-worktree LFS objects in the common repository", async () => {
   const f = fixture(true), linked = join(f.base, "linked-lfs");
@@ -239,7 +239,7 @@ it("verifies linked-worktree LFS objects in the common repository", async () => 
   const snapshot = await snapshotWorkspace({ ...input(f), root: linked, cwd: linked }, f.ports);
   expect(runGit(linked, ["show", `${snapshot.workingTree}:asset.lfs`]).toString()).toBe(lfsPointer(content));
   expect(readFileSync(join(linked, "asset.lfs"))).toEqual(content);
-}, 5000);
+});
 
 it("records detached HEAD in a linked worktree without changing either index", async () => {
   const f = fixture(true);
@@ -256,7 +256,7 @@ it("records detached HEAD in a linked worktree without changing either index", a
   expect(snapshot.relativeCwd).toBe("");
   expect(readFileSync(linkedIndex)).toEqual(linkedIndexBytesBefore);
   expect(readFileSync(gitPath(f, "index"))).toEqual(sourceIndexBytesBefore);
-}, 5000);
+});
 
 function withPublishedSnapshot(name: string, verify: (f: Fixture, first: Awaited<ReturnType<typeof snapshotWorkspace>>, before: string[]) => Promise<void>): void {
   describe(name, () => {
@@ -264,8 +264,8 @@ function withPublishedSnapshot(name: string, verify: (f: Fixture, first: Awaited
     beforeAll(async () => {
       f = fixture(true); first = await snapshotWorkspace(input(f), f.ports);
       before = first.refs.map(ref => git(f, "rev-parse", ref));
-    }, 5000);
-    it("keeps the existing refs intact", async () => verify(f, first, before), 5000);
+    });
+    it("keeps the existing refs intact", async () => verify(f, first, before));
   });
 }
 withPublishedSnapshot("retries identical snapshots without replacing immutable refs", async (f, first, before) => {
@@ -327,7 +327,7 @@ const configCases: readonly { category: string; cases: readonly [string, string]
 describe.each(configCases)("worktree config $category", ({ cases }) => {
   it("refuses unsupported keys without consulting the environment", () => {
     for (const [key, value] of cases) expect(isAllowedWorktreeConfig(key, value), key).toBe(false);
-  }, 5000);
+  });
 });
 
 it.each([
@@ -357,7 +357,7 @@ it("captures only supported worktree keys with values of the right type", async 
   writeFileSync(portable, snapshot.worktreeConfig ?? "");
   expect(git(f, "config", "--file", portable, "--list")).toBe("core.filemode=true");
   expect(readFileSync(config, "utf8")).toBe(original);
-}, 5000);
+});
 
 it("copies safe worktree config and reports dropped key names without values", async () => {
   const f = fixture(true);
@@ -382,7 +382,7 @@ it("copies safe worktree config and reports dropped key names without values", a
   expect(snapshot.worktreeConfig).toBe("[core]\n\tfilemode = true\n");
   expect(readFileSync(config, "utf8")).toBe(original);
   expect(readFileSync(gitPath(f, "index"))).toEqual(sourceIndexBytesBefore);
-}, 5000);
+});
 
 it("exports only allowed entries, omitting empty sections and comments", async () => {
   const f = fixture(true), config = gitPath(f, "config.worktree");
@@ -392,7 +392,7 @@ it("exports only allowed entries, omitting empty sections and comments", async (
   expect(snapshot.droppedConfigKeys).toEqual([]);
   expect(snapshot.worktreeConfig).toBe("[core]\n\tfilemode = true\n");
   expect(readFileSync(config, "utf8")).toBe(original);
-}, 5000);
+});
 
 it("preserves supported multivars in order while dropping out-of-type values", async () => {
   const f = fixture(true), config = gitPath(f, "config.worktree");
@@ -404,14 +404,14 @@ it("preserves supported multivars in order while dropping out-of-type values", a
   writeFileSync(portable, snapshot.worktreeConfig ?? "");
   expect(git(f, "config", "--file", portable, "--type=bool", "--get-all", "index.sparse")).toBe("false\ntrue");
   expect(readFileSync(config, "utf8")).toBe(original);
-}, 5000);
+});
 
 it("records effective sparse settings from repository config", async () => {
   const f = fixture(true);
   git(f, "config", "core.sparseCheckout", "yes"); git(f, "config", "core.sparseCheckoutCone", "no");
   const snapshot = await snapshotWorkspace(input(f), f.ports);
   expect(snapshot.sparse).toEqual({ enabled: true, cone: false });
-}, 5000);
+});
 
 it("records effective sparse settings from worktree config over repository config", async () => {
   const f = fixture(true);
@@ -420,7 +420,7 @@ it("records effective sparse settings from worktree config over repository confi
   git(f, "config", "--worktree", "core.sparseCheckout", "false"); git(f, "config", "--worktree", "core.sparseCheckoutCone", "false");
   const snapshot = await snapshotWorkspace(input(f), f.ports);
   expect(snapshot.sparse).toEqual({ enabled: false, cone: false });
-}, 5000);
+});
 
 it("records effective sparse settings from global config", async () => {
   const f = fixture(true), config = join(f.base, "global-config"), original = f.ports.run;
@@ -430,7 +430,7 @@ it("records effective sparse settings from global config", async () => {
   }) };
   const snapshot = await snapshotWorkspace(input(f), ports);
   expect(snapshot.sparse).toEqual({ enabled: true, cone: false });
-}, 5000);
+});
 
 it("refuses invalid sparse Git booleans without publishing refs", async () => {
   const f = fixture(true), index = gitPath(f, "index"), before = readFileSync(index);
@@ -439,7 +439,7 @@ it("refuses invalid sparse Git booleans without publishing refs", async () => {
   expect(readFileSync(index)).toEqual(before);
   git(f, "config", "--unset", "core.sparseCheckoutCone");
   expect(git(f, "for-each-ref", "--format=%(refname)", "refs/spider-roam/")).toBe("");
-}, 5000);
+});
 
 it("retains sparse checkout patterns and omitted sparse files", async () => {
   const f = fixture(true);
@@ -456,7 +456,7 @@ it("retains sparse checkout patterns and omitted sparse files", async () => {
   expect(snapshot.worktreeConfig).toContain("sparsecheckout = true");
   expect(blob(f, snapshot.workingTree, "outside/hidden").toString()).toBe("hidden\n");
   expect(readFileSync(gitPath(f, "index"))).toEqual(before);
-}, 5000);
+});
 
 it("captures an edited materialized path outside the sparse cone", async () => {
   const f = fixture(true);
@@ -474,7 +474,7 @@ it("captures an edited materialized path outside the sparse cone", async () => {
   expect(git(f, "diff-tree", "--no-commit-id", "--name-only", "-r", snapshot.indexTree, snapshot.workingTree)).not.toContain("outside/absent");
   expect(existsSync(join(f.root, "outside", "absent"))).toBe(false);
   expect(readFileSync(gitPath(f, "index"))).toEqual(before);
-}, 5000);
+});
 
 it("captures an edited file marked skip-worktree without changing the source index", async () => {
   const f = fixture(true);
@@ -488,7 +488,7 @@ it("captures an edited file marked skip-worktree without changing the source ind
   expect(blob(f, snapshot.workingTree, "binary.dat")).toEqual(Buffer.from([8, 8, 0]));
   expect(readFileSync(gitPath(f, "index"))).toEqual(indexBefore);
   expect(git(f, "ls-files", "-v", "binary.dat")).toMatch(/^S /);
-}, 5000);
+});
 
 it("captures an ignored but tracked materialized sparse file", async () => {
   const f = fixture(true);
@@ -499,7 +499,7 @@ it("captures an ignored but tracked materialized sparse file", async () => {
   const snapshot = await snapshotWorkspace(input(f), f.ports);
   expect(blob(f, snapshot.workingTree, "binary.dat")).toEqual(Buffer.from([8, 1, 8]));
   expect(readFileSync(gitPath(f, "index"))).toEqual(before);
-}, 5000);
+});
 
 it("captures a materialized sparse file replaced by a directory without ignored contents", async () => {
   const f = fixture(true), path = join(f.root, "binary.dat");
@@ -513,7 +513,7 @@ it("captures a materialized sparse file replaced by a directory without ignored 
   expect(treeFiles(f, snapshot.workingTree)).not.toContain("binary.dat/ignored.log");
   expect(treeFiles(f, snapshot.workingTree)).not.toContain("binary.dat/.spider/private");
   expect(readFileSync(gitPath(f, "index"))).toEqual(before);
-}, 5000);
+});
 
 it("excludes ignored and local files from a sparse directory appearing during capture", async () => {
   const f = fixture(true), path = join(f.root, "binary.dat"), original = f.ports.run;
@@ -535,7 +535,7 @@ it("excludes ignored and local files from a sparse directory appearing during ca
   expect(treeFiles(f, snapshot.workingTree)).not.toContain("binary.dat/ignored.log");
   expect(treeFiles(f, snapshot.workingTree)).not.toContain("binary.dat/.spider/private");
   expect(readFileSync(gitPath(f, "index"))).toEqual(before);
-}, 5000);
+});
 
 it("captures executable-bit changes in a materialized sparse file", async () => {
   const f = fixture(true), file = join(f.root, "script.sh");
@@ -545,7 +545,7 @@ it("captures executable-bit changes in a materialized sparse file", async () => 
   const snapshot = await snapshotWorkspace(input(f), f.ports);
   expect(git(f, "ls-tree", snapshot.workingTree, "script.sh")).toMatch(/^100755 /);
   expect(readFileSync(gitPath(f, "index"))).toEqual(before);
-}, 5000);
+});
 
 it("retains staged executable mode for sparse overlay when filemode is disabled", async () => {
   const f = fixture(true), file = join(f.root, "script.sh");
@@ -557,7 +557,7 @@ it("retains staged executable mode for sparse overlay when filemode is disabled"
   expect(git(f, "ls-tree", snapshot.workingTree, "script.sh")).toMatch(/^100755 /);
   expect(blob(f, snapshot.workingTree, "script.sh").toString()).toContain("changed");
   expect(readFileSync(gitPath(f, "index"))).toEqual(before);
-}, 5000);
+});
 
 it("retains symlink representation for sparse overlay when symlinks are disabled", async () => {
   const f = fixture(true), file = join(f.root, "portable-link");
@@ -569,7 +569,7 @@ it("retains symlink representation for sparse overlay when symlinks are disabled
   expect(git(f, "ls-tree", snapshot.workingTree, "portable-link")).toMatch(/^120000 /);
   expect(blob(f, snapshot.workingTree, "portable-link").toString()).toBe("missing-target");
   expect(readFileSync(gitPath(f, "index"))).toEqual(before);
-}, 5000);
+});
 
 it("refuses changed custom-filtered files whose blobs differ and names every path", async () => {
   const f = fixture(true);
@@ -580,7 +580,7 @@ it("refuses changed custom-filtered files whose blobs differ and names every pat
   await expect(snapshotWorkspace(input(f), f.ports)).rejects.toThrow(/a\.coded[\s\S]*b\.coded[\s\S]*commit or stash/i);
   expect(readFileSync(gitPath(f, "index"))).toEqual(before);
   expect(git(f, "for-each-ref", "--format=%(refname)", "refs/spider-roam/")).toBe("");
-}, 5000);
+});
 
 it("names all transformed files even when their smudge command fails", async () => {
   const f = fixture(true);
@@ -590,7 +590,7 @@ it("names all transformed files even when their smudge command fails", async () 
   writeFileSync(join(f.root, "a.coded"), "FIRST\n"); writeFileSync(join(f.root, "b.coded"), "SECOND\n");
   await expect(snapshotWorkspace(input(f), f.ports)).rejects.toThrow(/a\.coded[\s\S]*b\.coded[\s\S]*commit or stash/i);
   expect(git(f, "for-each-ref", "--format=%(refname)", "refs/spider-roam/")).toBe("");
-}, 5000);
+});
 
 it("permits changed custom-filtered files when stored and working bytes match", async () => {
   const f = fixture(true);
@@ -599,14 +599,14 @@ it("permits changed custom-filtered files when stored and working bytes match", 
   writeFileSync(join(f.root, "a.coded"), "value\n");
   const snapshot = await snapshotWorkspace(input(f), f.ports);
   expect(blob(f, snapshot.workingTree, "a.coded").toString()).toBe("value\n");
-}, 5000);
+});
 
 it("records the effective source Git normalization settings", async () => {
   const f = fixture(true);
   git(f, "config", "core.autocrlf", "input"); git(f, "config", "core.eol", "lf");
   const snapshot = await snapshotWorkspace(input(f), f.ports);
   expect(snapshot.normalization).toEqual({ autocrlf: "input", eol: "lf" });
-}, 5000);
+});
 
 it("refuses changed normalized files without a tracked EOL pin and names the paths", async () => {
   const f = fixture(true);
@@ -616,14 +616,14 @@ it("refuses changed normalized files without a tracked EOL pin and names the pat
   await expect(snapshotWorkspace(input(f), f.ports)).rejects.toThrow(/a\.text[\s\S]*b\.text[\s\S]*commit.*first/i);
   expect(readFileSync(gitPath(f, "index"))).toEqual(before);
   expect(git(f, "for-each-ref", "--format=%(refname)", "refs/spider-roam/")).toBe("");
-}, 5000);
+});
 
 it("does not treat an untracked attributes file as a portable EOL pin", async () => {
   const f = fixture(true);
   writeFileSync(join(f.root, ".gitattributes"), "*.text text eol=crlf\n");
   writeFileSync(join(f.root, "line.text"), "line\r\n");
   await expect(snapshotWorkspace(input(f), f.ports)).rejects.toThrow(/line\.text[\s\S]*commit.*first/i);
-}, 5000);
+});
 
 it("ignores an untracked nested EOL rule when another attributes file is tracked", async () => {
   const f = fixture(true);
@@ -632,7 +632,7 @@ it("ignores an untracked nested EOL rule when another attributes file is tracked
   writeFileSync(join(f.root, "nested", ".gitattributes"), "*.text text eol=crlf\n");
   writeFileSync(join(f.root, "nested", "line.text"), "line\r\n");
   await expect(snapshotWorkspace(input(f), f.ports)).rejects.toThrow(/nested\/line\.text[\s\S]*commit.*first/i);
-}, 5000);
+});
 
 it("does not treat ignored attributes as a portable EOL pin", async () => {
   const f = fixture(true);
@@ -640,14 +640,14 @@ it("does not treat ignored attributes as a portable EOL pin", async () => {
   writeFileSync(join(f.root, ".gitattributes"), "*.text text eol=crlf\n");
   writeFileSync(join(f.root, "line.text"), "line\r\n");
   await expect(snapshotWorkspace(input(f), f.ports)).rejects.toThrow(/line\.text[\s\S]*commit.*first/i);
-}, 5000);
+});
 
 it("does not treat local info attributes as a portable EOL pin", async () => {
   const f = fixture(true);
   writeFileSync(gitPath(f, "info/attributes"), "*.text text eol=crlf\n");
   writeFileSync(join(f.root, "line.text"), "line\r\n");
   await expect(snapshotWorkspace(input(f), f.ports)).rejects.toThrow(/line\.text[\s\S]*commit.*first/i);
-}, 5000);
+});
 
 it("refuses an EOL pin overridden by local info attributes", async () => {
   const f = fixture(true);
@@ -655,7 +655,7 @@ it("refuses an EOL pin overridden by local info attributes", async () => {
   writeFileSync(gitPath(f, "info/attributes"), "*.text eol=crlf\n");
   writeFileSync(join(f.root, "line.text"), "line\r\n");
   await expect(snapshotWorkspace(input(f), f.ports)).rejects.toThrow(/line\.text[\s\S]*commit.*first/i);
-}, 5000);
+});
 
 it("permits changed files whose line-ending conversion preserves bytes", async () => {
   const f = fixture(true);
@@ -664,7 +664,7 @@ it("permits changed files whose line-ending conversion preserves bytes", async (
   const snapshot = await snapshotWorkspace(input(f), f.ports);
   expect(blob(f, snapshot.workingTree, "lines.text").toString()).toBe("one\ntwo\n");
   expect(readFileSync(join(f.root, "lines.text"), "utf8")).toBe("one\r\ntwo\r\n");
-}, 5000);
+});
 
 it("preserves safe and dangling relative symlinks", async () => {
   const f = fixture(true);
@@ -674,7 +674,7 @@ it("preserves safe and dangling relative symlinks", async () => {
   expect(blob(f, snapshot.workingTree, "safe-link").toString()).toBe("binary.dat");
   expect(blob(f, snapshot.workingTree, "dangling-link").toString()).toBe("missing-target");
   expect(git(f, "ls-tree", snapshot.workingTree, "safe-link")).toMatch(/^120000 /);
-}, 5000);
+});
 
 it("refuses an index change by another writer before publishing refs", async () => {
   const f = fixture(true);
@@ -689,7 +689,7 @@ it("refuses an index change by another writer before publishing refs", async () 
   await expect(snapshotWorkspace(input(f), ports)).rejects.toThrow(/index.*chang/i);
   expect(git(f, "for-each-ref", "--format=%(refname)", "refs/spider-roam/")).toBe("");
   expect(runGit(f.root, ["show", ":binary.dat"])).toEqual(Buffer.from([8, 1, 0]));
-}, 5000);
+});
 
 it("refuses concurrent source normalization changes before publishing refs", async () => {
   const f = fixture(true), original = f.ports.run;
@@ -700,7 +700,7 @@ it("refuses concurrent source normalization changes before publishing refs", asy
   } };
   await expect(snapshotWorkspace(input(f), ports)).rejects.toThrow(/normalization.*changed/i);
   expect(git(f, "for-each-ref", "--format=%(refname)", "refs/spider-roam/")).toBe("");
-}, 5000);
+});
 
 it("refuses concurrent sparse configuration changes before publishing refs", async () => {
   const f = fixture(true), original = f.ports.run;
@@ -711,7 +711,7 @@ it("refuses concurrent sparse configuration changes before publishing refs", asy
   } };
   await expect(snapshotWorkspace(input(f), ports)).rejects.toThrow(/sparse.*changed/i);
   expect(git(f, "for-each-ref", "--format=%(refname)", "refs/spider-roam/")).toBe("");
-}, 5000);
+});
 
 it("refuses concurrent sparse pattern changes before publishing refs", async () => {
   const f = fixture(true), original = f.ports.run;
@@ -724,7 +724,7 @@ it("refuses concurrent sparse pattern changes before publishing refs", async () 
   } };
   await expect(snapshotWorkspace(input(f), ports)).rejects.toThrow(/sparse.*changed/i);
   expect(git(f, "for-each-ref", "--format=%(refname)", "refs/spider-roam/")).toBe("");
-}, 5000);
+});
 
 it("refuses a concurrent symbolic HEAD change before publishing refs", async () => {
   const f = fixture(true);
@@ -740,7 +740,7 @@ it("refuses a concurrent symbolic HEAD change before publishing refs", async () 
   await expect(snapshotWorkspace(input(f), ports)).rejects.toThrow(/HEAD.*chang/i);
   expect(git(f, "symbolic-ref", "HEAD")).toBe("refs/heads/other");
   expect(git(f, "for-each-ref", "--format=%(refname)", "refs/spider-roam/")).toBe("");
-}, 5000);
+});
 
 it("snapshots a split index without changing its bytes", async () => {
   const f = fixture(true);
@@ -749,7 +749,7 @@ it("snapshots a split index without changing its bytes", async () => {
   const snapshot = await snapshotWorkspace(input(f), f.ports);
   expect(snapshot.indexTree).toBe(privateIndexTree(f));
   expect(readFileSync(gitPath(f, "index"))).toEqual(indexBefore);
-}, 5000);
+});
 
 it("uses the checkout index rather than an inherited alternate index", async () => {
   const f = fixture(true);
@@ -763,7 +763,7 @@ it("uses the checkout index rather than an inherited alternate index", async () 
   const snapshot = await snapshotWorkspace(input(f), ports);
   expect(snapshot.indexTree).toBe(expected);
   expect(blob(f, snapshot.indexTree, "binary.dat")).toEqual(Buffer.from([3, 0, 3]));
-}, 5000);
+});
 
 it("accepts a worktree root ending in whitespace", async () => {
   const f = fixture(true), linked = join(f.base, "linked ");
@@ -771,7 +771,7 @@ it("accepts a worktree root ending in whitespace", async () => {
   const snapshot = await snapshotWorkspace({ ...input(f), root: linked, cwd: linked }, f.ports);
   expect(snapshot.root).toBe(linked);
   expect(snapshot.head).toBe(text(linked, "rev-parse", "HEAD"));
-}, 5000);
+});
 
 it("does not expose raw Git errors that may contain private content", async () => {
   const f = fixture(true), original = f.ports.run;
@@ -785,7 +785,7 @@ it("does not expose raw Git errors that may contain private content", async () =
     expect((error as Error).message).not.toContain("private command output");
   }
   expect(git(f, "for-each-ref", "--format=%(refname)", "refs/spider-roam/")).toBe("");
-}, 5000);
+});
 
 it("ignores an excluded special file rather than trying to snapshot it", async () => {
   const f = fixture(true);
@@ -794,7 +794,7 @@ it("ignores an excluded special file rather than trying to snapshot it", async (
   if (result.status !== 0) throw new Error("could not create fixture fifo");
   const snapshot = await snapshotWorkspace(input(f), f.ports);
   expect(treeFiles(f, snapshot.workingTree)).not.toContain("ignored.pipe");
-}, 5000);
+});
 
 it("records a SHA-256 repository without changing its index", async () => {
   const f = fixture(true), root = join(f.base, "sha256");
@@ -807,7 +807,7 @@ it("records a SHA-256 repository without changing its index", async () => {
   expect(snapshot.head).toMatch(/^[a-f0-9]{64}$/);
   expect(snapshot.indexTree).toMatch(/^[a-f0-9]{64}$/);
   expect(readFileSync(index)).toEqual(before);
-}, 5000);
+});
 
 it("excludes local state even when its path is a symlink", async () => {
   const f = fixture(true);
@@ -815,14 +815,14 @@ it("excludes local state even when its path is a symlink", async () => {
   const snapshot = await snapshotWorkspace(input(f), f.ports);
   expect(treeFiles(f, snapshot.workingTree)).not.toContain(".spider");
   expect(treeFiles(f, snapshot.workingTree)).not.toContain(".pi-subagents");
-}, 5000);
+});
 
 it("excludes its private scratch directory when scratch is inside the checkout", async () => {
   const f = fixture(true), scratch = join(f.root, "scratch[1]");
   const snapshot = await snapshotWorkspace(input(f), { ...f.ports, scratch });
   expect(treeFiles(f, snapshot.workingTree).some(path => path.startsWith("scratch[1]/workspace-"))).toBe(false);
   expect(git(f, "status", "--porcelain")).not.toContain("workspace-");
-}, 5000);
+});
 
 it("rejects unsafe move IDs and a cwd outside the checkout", async () => {
   const f = fixture(true);
@@ -830,7 +830,7 @@ it("rejects unsafe move IDs and a cwd outside the checkout", async () => {
   await expect(snapshotWorkspace({ ...input(f), stage: "pre\ncreate refs/injected" as never }, f.ports)).rejects.toThrow(/stage/i);
   await expect(snapshotWorkspace({ ...input(f), cwd: f.base }, f.ports)).rejects.toThrow(/cwd|outside/i);
   expect(git(f, "for-each-ref", "--format=%(refname)", "refs/spider-roam/")).toBe("");
-}, 5000);
+});
 
 type Refusal = { name: string; reason: RegExp; arrange: (f: Fixture) => readonly Blocker[] | void };
 const refusals: readonly Refusal[] = [
@@ -999,7 +999,7 @@ describe.each(refusals)("$name", ({ arrange, reason }) => {
     expect(runGit(f.root, ["ls-files", "--stage", "-z"])).toEqual(sourceEntriesBefore);
     expect(readFileSync(join(f.root, "binary.dat"))).toEqual(sourceFileBefore);
     expect(git(f, "for-each-ref", "--format=%(refname)", "refs/spider-roam/")).toBe("");
-  }, 5000);
+  });
 });
 
 it("move ref cleanup backs off from a concurrent user git transaction and leaves live files untouched", async () => {
@@ -1026,7 +1026,7 @@ it("move ref cleanup backs off from a concurrent user git transaction and leaves
   } finally { user.stdin.end("abort\n"); await exited; }
   expect((await cleanupMoveRefs(f.root, "move-1", f.ports, () => true)).leftovers).toEqual([]);
   expect(git(f, "rev-parse", "refs/heads/user-work")).toBe(oid);
-}, 5000);
+});
 
 it("move ref cleanup uses the recorded oid and never deletes a replaced ref", async () => {
   const { cleanupMoveRefs } = await import("../workspace");
@@ -1043,7 +1043,7 @@ it("move ref cleanup uses the recorded oid and never deletes a replaced ref", as
   };
   expect((await cleanupMoveRefs(f.root, "move-1", f.ports, () => true)).leftovers).toEqual([{ ref, reason: "move-ref-cleanup-changed", retryable: true }]);
   expect(git(f, "rev-parse", ref)).toBe(replacement);
-}, 5000);
+});
 
 it.each([true, false])("move cleanup never adopts a replaced or unowned ref as its own (creation proof %s)", async proved => {
   const { cleanupMoveRefs } = await import("../workspace"), { openJournal } = await import("../journal");
@@ -1055,7 +1055,7 @@ it.each([true, false])("move cleanup never adopts a replaced or unowned ref as i
   git(f, "update-ref", ref, replacement);
   expect((await cleanupMoveRefs(f.root, "move-1", f.ports, () => true)).leftovers).toEqual([{ ref, reason: proved ? "move-ref-cleanup-changed" : "move-ref-cleanup-unproved", retryable: true }]);
   expect(git(f, "rev-parse", ref)).toBe(replacement);
-}, 5000);
+});
 
 it("snapshot creation records its exact ref object ids before cleanup", async () => {
   const { openJournal } = await import("../journal"), f = fixture(true), request = input(f);
@@ -1063,4 +1063,4 @@ it("snapshot creation records its exact ref object ids before cleanup", async ()
   f.ports.journal.begin({ id: request.moveId, kind: "move", machineId: "00000000-0000-4000-8000-000000000001", expectedEpoch: 1, args: {} });
   const snapshot = await snapshotWorkspace(request, f.ports);
   expect(f.ports.journal.read(request.moveId).filter(row => row.action === "workspace-snapshot-refs")).toEqual([{ action: "workspace-snapshot-refs", result: { root: f.root, refs: snapshot.refs.map(ref => ({ ref, oid: git(f, "rev-parse", ref) })) } }]);
-}, 5000);
+});

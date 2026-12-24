@@ -115,7 +115,7 @@ it("missing prerequisites refuse without full-history fallback", async () => {
   await expect(bundleWorkspace(snapshot, [], ports)).rejects.toThrow(/prerequisite|fetch|setup/i);
   const fullHistoryFallbackCalls = calls.filter(args => args[0] === "git" && args[1] === "bundle" && args[2] === "create").length;
   expect(fullHistoryFallbackCalls).toBe(0);
-}, 5000);
+});
 
 it.each(["foreign ref", "wrong working tree", "wrong parent"] as const)("refuses a snapshot with a %s", async mutation => {
   const { snapshot, shared, ports, calls } = fixture();
@@ -125,7 +125,7 @@ it.each(["foreign ref", "wrong working tree", "wrong parent"] as const)("refuses
   const { bundleWorkspace } = await import("../git-bundle");
   await expect(bundleWorkspace(changed, [shared], ports)).rejects.toThrow(/workspace-snapshot-invalid/i);
   expect(calls.some(args => args[0] === "git" && args[1] === "bundle" && args[2] === "create")).toBe(false);
-}, 5000);
+});
 
 it("verified shared prerequisites preserve the unpushed commit and both snapshot trees", async () => {
   const { snapshot, shared, destination, ports } = fixture();
@@ -153,7 +153,7 @@ it("verified shared prerequisites preserve the unpushed commit and both snapshot
   mkdirSync(empty);
   git(empty, "init", "-q", "--initial-branch=main");
   expect(() => git(empty, "bundle", "verify", artifact)).toThrow();
-}, 5000);
+});
 
 function reconstruct(snapshot: WorkspaceSnapshot, ports: GitPorts, file: string): void {
   if (snapshot.bundle.kind !== "ready") throw new Error("bundle is not ready");
@@ -180,7 +180,7 @@ it("final delta advertises an unchanged index whose object is in the pre-stage",
   git(destination, "fetch", "-q", finalFile, ...final.refs.map(ref => `${ref}:${ref}`));
   expect(git(destination, "rev-parse", `${final.refs[0]}^{tree}`)).toBe(final.indexTree);
   expect(git(destination, "rev-parse", `${final.refs[1]}^{tree}`)).toBe(final.workingTree);
-}, 5000);
+});
 
 it("unchanged final snapshots use a prerequisite-only bundle, not full history", async () => {
   const { snapshot, shared, destination, ports, calls } = fixture();
@@ -206,7 +206,7 @@ it("unchanged final snapshots use a prerequisite-only bundle, not full history",
   const fullHistoryFallbackCalls = calls.filter(args => args[0] === "git" && args[1] === "bundle" && args[2] === "create" &&
     !args.some(arg => arg.startsWith("^"))).length;
   expect(fullHistoryFallbackCalls).toBe(0);
-}, 5000);
+});
 
 it("pre-stage plus final delta must fit the combined workspace limit", async () => {
   const { snapshot, shared, ports } = fixture();
@@ -219,4 +219,4 @@ it("pre-stage plus final delta must fit the combined workspace limit", async () 
   const completed = ports.journal.read(snapshot.moveId).filter(row => row.action === "workspace-bundle");
   expect(completed).toHaveLength(1);
   expect(completed[0].result.artifactId).toBe(pre.bundle.artifactId);
-}, 5000);
+});

@@ -17,17 +17,17 @@ it("selects every packaged intercom story serially and never counts missing resu
   const missing = buildMatrix("headless", ids, []);
   expect(missing.filter((row: { id: string }) => ids.includes(row.id)).map((row: { result: string }) => row.result)).toEqual(["failed", "failed"]);
   expect(complete(missing, ids)).toBe(false);
-}, 5000);
+});
 
 it("exposes only the current packaged supervisor entrance", async () => {
   const entry = pathToFileURL(resolve("dist/roam/supervisor.mjs")).href;
   const packaged = await import(/* @vite-ignore */ entry);
   expect(packaged.startProductionSupervisor).toBeUndefined();
   expect(packaged.main).toBeTypeOf("function");
-}, 5000);
+});
 
 it("exposes the packaged hub lifecycle for a fixture-owned clock", async () => {
   const entry = pathToFileURL(resolve("dist/roam/cli-main.mjs")).href;
   const packaged = await import(/* @vite-ignore */ entry);
   expect(packaged.startProductionHub).toBeTypeOf("function");
-}, 5000);
+});

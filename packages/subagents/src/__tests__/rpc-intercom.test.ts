@@ -26,7 +26,7 @@ it.each(['user', 'project', 'both'])('ignores %s legacy package declarations for
   expect(spec.argv).toContain('--no-extensions');
   expect(spec.env.PI_INTERCOM_STABLE_ID).toBe('spider-run-unique');
   expect(reads.mock.calls.filter(([file]) => String(file).endsWith('settings.json'))).toEqual([]);
-}, 5000);
+});
 it('does not read or create settings when dispatching with a replaced Runner', async () => {
   const f = fixture(), unusedAgentDir = join(f.root, 'unused-agent-dir'); vi.stubEnv('PI_CODING_AGENT_DIR', unusedAgentDir);
   const db = openDbAt(join(f.root, 'runs.db'), 'worktree');
@@ -35,7 +35,7 @@ it('does not read or create settings when dispatching with a replaced Runner', a
     await handler({ agent: 'worker', task: 'work' }, { db, sessionId: 'owner', cwd: f.root, runDbPath: join(f.root, 'runs.db') });
     expect(existsSync(unusedAgentDir)).toBe(false);
   } finally { subagents.teardownAll(); db.close(); }
-}, 5000);
+});
 it('loads bundled intercom and overrides inherited stable identity', () => {
   const f = fixture(); vi.stubEnv('PI_INTERCOM_STABLE_ID', 'parent-stable'); vi.stubEnv('PI_INTERCOM_SESSION_ID', 'parent-broker-id');
   const spec = buildChildSpawnSpec({ runId: 'run-unique', sessionId: 'parent', agent: 'worker', task: 'trivial', context: 'fresh', parentSessionId: 'parent', childIndex: 0,
@@ -44,4 +44,4 @@ it('loads bundled intercom and overrides inherited stable identity', () => {
   expect(spec.env.PI_INTERCOM_STABLE_ID).toBe('spider-run-unique');
   expect(spec.env.PI_SUBAGENT_ORCHESTRATOR_SESSION_ID).toBe('parent-broker-id');
   expect(spec.env.PI_SUBAGENT_SUPERVISOR_CHANNEL_DIR).toBe('');
-}, 5000);
+});

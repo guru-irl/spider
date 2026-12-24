@@ -24,12 +24,12 @@ beforeAll(async () => {
     await build({ configFile: false, logLevel: "silent", build: { ssr: join(source, `packages/intercom/src/broker/${entry}.ts`), outDir: root, emptyOutDir: false, minify: false, rolldownOptions: { external: id => builtinModules.includes(id) || id.startsWith("node:"), output: { format: format === "esm" ? "es" : "cjs", entryFileNames: outfile, codeSplitting: false } } } });
   }
   OldClient = createRequire(import.meta.url)(join(root, "old-client.cjs")).IntercomClient;
-}, 5000);
+});
 afterAll(async () => {
   for (const client of clients) await client.disconnect();
   for (const broker of brokers) await stopTestBroker(broker);
   if (root) rmSync(root, { recursive: true, force: true });
-}, 5000);
+});
 
 it("discards queued evidence receipts before reconnecting to an older broker", async () => {
   const agent = mkdtempSync(join(root, "swap-"));
@@ -72,7 +72,7 @@ it("discards queued evidence receipts before reconnecting to an older broker", a
     if (prior === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = prior;
   }
-}, 5000);
+});
 
 it("preserves a queued waiter receipt when an older broker needs an acknowledgement", async () => {
   const agent = mkdtempSync(join(root, "legacy-"));
@@ -109,7 +109,7 @@ it("preserves a queued waiter receipt when an older broker needs an acknowledgem
     if (prior === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = prior;
   }
-}, 5000);
+});
 
 for (const version of ["old", "new"] as const) {
   for (const status of ["matched_waiter", "not_injected", "unknown", "injected"] as const) {
@@ -137,6 +137,6 @@ for (const version of ["old", "new"] as const) {
         await sender.disconnect(); await receiver.disconnect(); await stopTestBroker(broker);
         brokers.splice(brokers.indexOf(broker), 1);
       } finally { process.env.PI_CODING_AGENT_DIR = prior; }
-    }, 5000);
+    });
   }
 }

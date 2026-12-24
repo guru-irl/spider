@@ -38,7 +38,7 @@ it("creates one private key per pair using an argv-only fake generator and conve
   expect(first).toEqual({ publicKey: `${pub.type} ${pub.base64}`, privateMode: 0o600, privateOwned: true }); expect(second).toEqual(first);
   expect(calls).toHaveLength(1); expect(calls[0]).toContain("ed25519"); expect(calls[0]).toContain("-f");
   expect(lstatSync(mod.pairPaths(f.pair).privateKey).mode & 0o777).toBe(0o600);
-}, 5000);
+});
 
 it("pins the observed host key and the via process uses strict, isolated SSH argv", async () => {
   const f = fixture(), mod = await api(); expect(mod.writePairRoute).toBeTypeOf("function");
@@ -59,7 +59,7 @@ it("pins the observed host key and the via process uses strict, isolated SSH arg
   expect(Buffer.from(argv.at(-1)!.split(":").at(-1)!, "base64").toString("utf8")).toBe("fixture remote command");
   expect(() => mod.writePairRoute({ ...f.pair, hostKey: key(9) }, { node: process.execPath, ssh, localPort: 23222 })).toThrow("host-key-changed");
   expect(readFileSync(route.knownHosts, "utf8")).toContain(f.pair.hostKey.base64);
-}, 5000);
+});
 
 it("authorizes and removes only the exact restricted pair key while preserving other keys", async () => {
   const f = fixture(), mod = await api(); expect(mod.authorizePairKey).toBeTypeOf("function");
@@ -72,7 +72,7 @@ it("authorizes and removes only the exact restricted pair key while preserving o
   expect(readFileSync(file, "utf8")).toBe(`${unrelated}${line}\n`);
   await mod.removePairKey(f.home, f.pair, pub); await mod.removePairKey(f.home, f.pair, pub);
   expect(readFileSync(file, "utf8")).toBe(unrelated); expect(lstatSync(file).mode & 0o777).toBe(0o600);
-}, 5000);
+});
 
 it.each(["directory absent", "file absent", "unrelated key"] as const)("proves an unrecorded pair key absent with %s", async state => {
   const f = fixture(), mod = await api(), directory = join(f.home, ".ssh"), file = join(directory, "authorized_keys");
@@ -125,7 +125,7 @@ it("refuses symlinked or unsafe key destinations without modifying their targets
   rmSync(join(dir, "authorized_keys")); writeFileSync(join(dir, "authorized_keys"), "untouched\n", { mode: 0o644 });
   await expect(mod.authorizePairKey(f.home, f.pair, `${key(4).type} ${key(4).base64}`)).rejects.toThrow();
   expect(readFileSync(join(dir, "authorized_keys"), "utf8")).toBe("untouched\n");
-}, 5000);
+});
 
 it("binds a pair key's forced command to its own pair and epoch and refuses a revoked registration", async () => {
   const f = fixture(), mod = await api(); f.pair.target.node = process.execPath;
@@ -144,7 +144,7 @@ it("binds a pair key's forced command to its own pair and epoch and refuses a re
   expect(() => execFileSync(process.execPath, [gate], { env: env(f.pair.pairId, "other-epoch"), timeout: 2000 })).toThrow();
   await registry.beginRevocation(f.pair.pairId, "00000000-0000-4000-8000-000000000009");
   expect(() => execFileSync(process.execPath, [gate], { env: env(), timeout: 2000 })).toThrow();
-}, 5000);
+});
 
 it("requires exact fresh consent before a pending inherited fence permits command access", async () => {
   const f = fixture(), mod = await api(); f.pair.target.node = process.execPath;
@@ -166,7 +166,7 @@ it("requires exact fresh consent before a pending inherited fence permits comman
   await registry.approveCommands("pair-1", approval);
   expect(execute()).toBe("command-ok");
   expect(await registry.fences([fresh])).toEqual({ "pair-1": fenceId });
-}, 5000);
+});
 
 it.each([{}, { fenceId: "", commandApprovalFenceId: "" }, { fenceId: 7, commandApprovalFenceId: 7 }])(
   "refuses malformed pending fence approval %j", async fields => {
@@ -182,7 +182,7 @@ it.each([{}, { fenceId: "", commandApprovalFenceId: "" }, { fenceId: 7, commandA
     const result = spawnSync(process.execPath, [gate], { env: { ...process.env, SSH_ORIGINAL_COMMAND: mod.encodePairCommand(f.pair, "printf forbidden") }, timeout: 2000, encoding: "utf8" });
     expect(result.status).toBe(126);
     expect(result.stdout).toBe("");
-  }, 5000);
+  });
 
 it("cleans abandoned command upgrades on authorization without changing installed access", async () => {
   const f = fixture(), mod = await api(); f.pair.target.node = process.execPath;
@@ -199,7 +199,7 @@ it("cleans abandoned command upgrades on authorization without changing installe
   expect(readFileSync(unrelated, "utf8")).toBe("keep");
   expect(readFileSync(gate)).toEqual(commandBefore);
   expect(readFileSync(keys)).toEqual(keysBefore);
-}, 5000);
+});
 
 it("refuses an unrecognized command artifact without replacing it or changing authorized keys", async () => {
   const f = fixture(), mod = await api(); f.pair.target.node = process.execPath;
@@ -211,4 +211,4 @@ it("refuses an unrecognized command artifact without replacing it or changing au
   await expect(mod.authorizePairKey(f.home, f.pair, pub)).rejects.toThrow();
   expect(readFileSync(gate, "utf8")).toBe("process.exitCode = 126;\n");
   expect(readFileSync(file)).toEqual(before);
-}, 5000);
+});

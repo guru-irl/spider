@@ -77,7 +77,7 @@ it("enrolls pair-owned units and revokes a live connection before removing only 
   expect(stopB).toBeGreaterThan(-1); expect(stopA).toBeGreaterThan(stopB); expect(removed).toBeGreaterThan(stopA);
   expect(await createIntercomRegistry(f.source.globalRoot).get("pair-1")).toMatchObject({ state: "revoked", cleanupReason: null });
   expect(await createIntercomRegistry(f.target.globalRoot).get("pair-1")).toMatchObject({ state: "revoked", cleanupReason: null });
-}, 5000);
+});
 
 it("converges a connector readiness race through the private setup helper in one enrollment", async () => {
   const f = await scenario(), source = f.locals.get(f.source.machineId)!, run = source.run;
@@ -94,7 +94,7 @@ it("converges a connector readiness race through the private setup helper in one
   expect(f.machines()[0]).toMatchObject({ name: "spider-pair-pair-1", id: "core-b", via: true, session: "default" });
   expect(f.journal.read(f.request.operation.id).filter(row => row.action === "intercom-peer-consent")).toHaveLength(1);
   expect(await createIntercomRegistry(f.source.globalRoot).get("pair-1")).toMatchObject({ state: "active" });
-}, 5000);
+});
 
 it("rechecks an existing route after a lost add-machine result", async () => {
   const f = await scenario(), source = f.locals.get(f.source.machineId)!, run = source.run;
@@ -111,7 +111,7 @@ it("rechecks an existing route after a lost add-machine result", async () => {
   expect(attempts).toBe(1);
   expect(f.machines()).toHaveLength(1);
   expect(f.machines()[0]).toMatchObject({ name: "spider-pair-pair-1", id: "core-b" });
-}, 5000);
+});
 
 it("enrolls without a separate SSH listener port in either recipe", async () => {
   const f = await scenario();
@@ -119,7 +119,7 @@ it("enrolls without a separate SSH listener port in either recipe", async () => 
   expect(f.calls).toContain(`${f.source.machineId}:check`);
   expect(f.calls).toContain(`${B}:check`);
   expect(f.calls).toContain(`${B}:-T 5 -t ed25519,ecdsa,rsa -p 22 127.0.0.1`);
-}, 5000);
+});
 
 it("refuses enrollment when the listener key is not a system host key", async () => {
   const f = await scenario();
@@ -131,7 +131,7 @@ it("refuses enrollment when the listener key is not a system host key", async ()
     value: { pairs: [], pending: [{ pairId: "pair-1", reason: "intercom-ssh-host-unverified" }] } });
   expect(f.calls.some(call => call.includes("start spider-pair-pair-1-host.service"))).toBe(false);
   expect(f.machines()).toEqual([]);
-}, 5000);
+});
 
 it("a host straggler preserves the key and route until a later retry proves closure", async () => {
   const f = await scenario(); expect((await provisionIntercomEnrollment(f.request, f.enrollment)).code).toBe(0); f.connect(); f.straggler(true);
@@ -139,26 +139,26 @@ it("a host straggler preserves the key and route until a later retry proves clos
   expect(readFileSync(join(f.locals.get(B)!.home, ".ssh", "authorized_keys"), "utf8")).toContain("spider-intercom:pair-1"); expect(f.machines()).toHaveLength(1);
   f.straggler(false);
   expect(await revokeIntercomPair("pair-1", f.revokePorts)).toMatchObject({ code: 0, value: { cleanupReason: null } }); expect(f.machines()).toEqual([]);
-}, 5000);
+});
 
 it.each(["live", "finished"])("only live terminals block route removal when the retained row is %s", async state => {
   const f = await scenario(); expect((await provisionIntercomEnrollment(f.request, f.enrollment)).code).toBe(0); f.terminals([{ address: "spider-pair-pair-1/t1", state }]);
   expect(await revokeIntercomPair("pair-1", f.revokePorts)).toMatchObject({ code: 0, value: { cleanupReason: state === "live" ? "intercom-revocation-shared-jobs" : null } });
   expect(f.calls.some(call => call.includes("machine rm"))).toBe(state === "finished"); expect(f.machines()).toHaveLength(state === "live" ? 1 : 0);
   f.terminals([]); expect(await revokeIntercomPair("pair-1", f.revokePorts)).toMatchObject({ code: 0, value: { cleanupReason: null } });
-}, 5000);
+});
 
 it("a terminal listing error leaves route cleanup pending", async () => {
   const f = await scenario(); expect((await provisionIntercomEnrollment(f.request, f.enrollment)).code).toBe(0); f.listingError(true);
   expect(await revokeIntercomPair("pair-1", f.revokePorts)).toMatchObject({ code: 0, value: { cleanupReason: "intercom-revocation-cleanup-pending" } });
   expect(f.calls.some(call => call.includes("machine rm"))).toBe(false); expect(f.machines()).toHaveLength(1);
-}, 5000);
+});
 
 it("never removes a reserved route whose recorded configuration changed", async () => {
   const f = await scenario(); expect((await provisionIntercomEnrollment(f.request, f.enrollment)).code).toBe(0); f.mismatch();
   expect(await revokeIntercomPair("pair-1", f.revokePorts)).toMatchObject({ code: 0, value: { cleanupReason: "intercom-revocation-cleanup-pending" } });
   expect(f.calls.some(call => call.includes("machine rm"))).toBe(false); expect(f.machines()).toHaveLength(1);
-}, 5000);
+});
 
 it("a changed target core stays unconfirmed without touching the recorded host or key", async () => {
   const f = await scenario(); expect((await provisionIntercomEnrollment(f.request, f.enrollment)).code).toBe(0); f.connect();
@@ -166,10 +166,10 @@ it("a changed target core stays unconfirmed without touching the recorded host o
   expect(await revokeIntercomPair("pair-1", f.revokePorts)).toMatchObject({ code: 3, reason: "intercom-revocation-unconfirmed" });
   expect(f.connected()).toBe(true); expect(f.calls.some(call => call.includes("stop spider-pair-pair-1-host.service"))).toBe(false);
   expect(readFileSync(join(f.locals.get(B)!.home, ".ssh", "authorized_keys"), "utf8")).toContain("spider-intercom:pair-1");
-}, 5000);
+});
 
 it("unreachable B leaves revocation unconfirmed without removing access", async () => {
   const f = await scenario(); expect((await provisionIntercomEnrollment(f.request, f.enrollment)).code).toBe(0); f.offline(true);
   expect(await revokeIntercomPair("pair-1", f.revokePorts)).toMatchObject({ code: 3, reason: "intercom-revocation-unconfirmed" });
   expect(f.calls.some(call => call.includes(" stop ") || call.includes("machine rm"))).toBe(false); expect(f.machines()).toHaveLength(1);
-}, 5000);
+});

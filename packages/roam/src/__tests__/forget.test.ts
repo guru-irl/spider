@@ -35,7 +35,7 @@ it("forget requires typed destroyed-machine confirmation", async () => {
   expect(forget.destroyedMachineWarning(BOX)).toContain("two copies");
   expect(forget.destroyedMachineWarning(BOX)).toContain("last mirror");
   expect(forget.destroyedMachineWarning(BOX)).toContain("workspace edits");
-}, 5000);
+});
 
 it("revocation survives hub restart and refuses sync forever", async () => {
   const f = await fixture(); expect((await run(f)).code).toBe(0);
@@ -49,7 +49,7 @@ it("revocation survives hub restart and refuses sync forever", async () => {
     expect((await run(f)).value).toEqual([sessionHome(f.global.db, "session-a")]);
     expect(f.events.filter(x => x === "restore")).toHaveLength(1);
   } finally { restarted.close(); }
-}, 5000);
+});
 
 it("reconnecting revoked supervisor stops before sync", async () => {
   const f = await fixture(); await run(f);
@@ -59,7 +59,7 @@ it("reconnecting revoked supervisor stops before sync", async () => {
     sync: async () => { actionsAfterRevokedReply.push("sync"); },
   });
   expect(actionsAfterRevokedReply).toEqual(["stop-sessions"]);
-}, 5000);
+});
 
 it("restore uses last mirrored prefix at higher epoch", async () => {
   const f = await fixture(), oldHome = f.oldHome!, lastMirrorDigest = f.mirror.historySha256;
@@ -73,7 +73,7 @@ it("restore uses last mirrored prefix at higher epoch", async () => {
   expect(f.bytes()).not.toContain("unsent");
   expect(f.bytes()).toContain("spider-roam-segment");
   expect(f.events).toEqual(["mirror", "replicate-home", "restore", "present"]);
-}, 5000);
+});
 
 it("missing mirror or invalid workspace prevents hosting", async () => {
   const missing = await fixture(); missing.ports.recovery.mirror = async () => null;
@@ -84,20 +84,20 @@ it("missing mirror or invalid workspace prevents hosting", async () => {
   invalid.ports.recovery.restore = async (home, _mirror, operation) => ({ code: 1, reason: "workspace-invalid", operationId: operation.id, home, epoch: home.epoch, value: null, repairCommand: null });
   expect((await run(invalid)).reason).toBe("workspace-invalid");
   expect(invalid.targets).toEqual([]);
-}, 5000);
+});
 
 it("revocation persistence failure precedes home changes", async () => {
   const f = await fixture(); f.revocationDb.pragma("query_only = ON");
   expect((await run(f)).reason).toBe("revocation-persistence-failed");
   expect(sessionHome(f.global.db, "session-a")).toEqual(f.oldHome);
   expect(f.events).toEqual([]);
-}, 5000);
+});
 
 it("durable revocation precedes mirror validation and restore", async () => {
   const f = await fixture(), mirror = f.ports.recovery.mirror;
   f.ports.recovery.mirror = async (id, epoch) => { expect(revocation.isRevoked(f.revocationDb, BOX)).toBe(true); return mirror(id, epoch); };
   expect((await run(f)).code).toBe(0);
-}, 5000);
+});
 
 it("invalid mirror bytes refuse restoration", async () => {
   const f = await fixture(); chmodSync(f.mirror.file, 0o600); appendFileSync(f.mirror.file, "broken\n");
@@ -105,7 +105,7 @@ it("invalid mirror bytes refuse restoration", async () => {
   expect((await run(f)).reason).toBe("recovery-mirror-invalid");
   expect(sessionHome(f.global.db, "session-a")).toEqual(f.oldHome);
   expect(f.targets).toEqual([]);
-}, 5000);
+});
 
 it("forget reconciles interrupted moves against new homes", async () => {
   const f = await fixture();
@@ -118,7 +118,7 @@ it("forget reconciles interrupted moves against new homes", async () => {
   expect(result.reason).toBe("destroyed-machine-recovered");
   expect(result.home).toEqual(sessionHome(f.global.db, "session-a"));
   expect(f.events.filter(x => x === "restore")).toHaveLength(1);
-}, 5000);
+});
 
 it("restored home retains Mac slot and visible intent", async () => {
   const f = await fixture(), slot = { space: "usual-space", tab: "usual-tab" };
@@ -127,7 +127,7 @@ it("restored home retains Mac slot and visible intent", async () => {
   expect((await run(f)).code).toBe(0);
   expect(presentation).toEqual({ slot, visibility: "visible", mode: "native" });
   expect(f.targets[0]).toMatchObject({ machineId: HUB, alias: null, sessionId: "session-a", homeEpoch: 2, coreId: "fixture-core", terminalId: "fixture-terminal" });
-}, 5000);
+});
 
 it("parked revoked home remains parked", async () => {
   const f = await fixture(); const parked = { slot: { space: "usual-space", tab: "usual-tab" }, visibility: "parked" };
@@ -135,7 +135,7 @@ it("parked revoked home remains parked", async () => {
   expect((await run(f)).code).toBe(0);
   expect(f.targets).toHaveLength(1);
   expect(parked.visibility).toBe("parked");
-}, 5000);
+});
 
 it("reused alias cannot capture a presentation or close its restored target", async () => {
   const f = await fixture(); await run(f);
@@ -146,7 +146,7 @@ it("reused alias cannot capture a presentation or close its restored target", as
   expect(f.targets[0].machineId).toBe(HUB);
   expect(f.targets[0].alias).toBeNull();
   expect(f.targets[0].homeEpoch).toBe(2);
-}, 5000);
+});
 
 it("accepted supervisor reconnect performs sync", async () => {
   const actions: string[] = [];
@@ -154,7 +154,7 @@ it("accepted supervisor reconnect performs sync", async () => {
     machineId: BOX, stopSessions: async () => { actions.push("stop-sessions"); }, sync: async () => { actions.push("sync"); },
   })).toBe(true);
   expect(actions).toEqual(["sync"]);
-}, 5000);
+});
 
 it("revoked supervisor retries failed retirement without syncing", async () => {
   const actions: string[] = [];
@@ -162,14 +162,14 @@ it("revoked supervisor retries failed retirement without syncing", async () => {
     machineId: BOX, stopSessions: async () => { actions.push("stop-sessions"); throw new Error("retirement pending"); }, sync: async () => { actions.push("sync"); },
   })).rejects.toThrow("retirement pending");
   expect(actions).toEqual(["stop-sessions"]);
-}, 5000);
+});
 
 it("malformed restored readiness never invokes presentation", async () => {
   const f = await fixture(), restore = f.ports.recovery.restore;
   f.ports.recovery.restore = async (...args) => { const result = await restore(...args); return { ...result, value: { ...result.value!, epoch: 1 } }; };
   expect((await run(f)).reason).toBe("recovery-readiness-invalid");
   expect(f.targets).toEqual([]);
-}, 5000);
+});
 
 it("interrupted restore resumes at next recovery start without another home CAS", async () => {
   const f = await fixture(), restore = f.ports.recovery.restore;
@@ -180,7 +180,7 @@ it("interrupted restore resumes at next recovery start without another home CAS"
   expect((await forget.recoverForgottenMachines([BOX], f.ports))[0].code).toBe(0);
   expect(sessionHome(f.global.db, "session-a")).toEqual(home);
   expect(f.targets).toHaveLength(1);
-}, 5000);
+});
 
 it.each(["nextMachine", "previousMachine", "epoch", "moveId", "history"])("restored session rejects incorrect %s evidence before presentation", async field => {
   const f = await fixture(), restore = f.ports.recovery.restore;
@@ -194,7 +194,7 @@ it.each(["nextMachine", "previousMachine", "epoch", "moveId", "history"])("resto
   };
   expect((await run(f)).reason).toBe("recovery-readiness-invalid");
   expect(f.targets).toEqual([]);
-}, 5000);
+});
 
 it("pending presentation retries without another restore or home increment", async () => {
   const f = await fixture();
@@ -206,13 +206,13 @@ it("pending presentation retries without another restore or home increment", asy
   expect(sessionHome(f.global.db, "session-a")).toEqual(home);
   expect(f.events.filter(x => x === "restore")).toHaveLength(1);
   expect(f.targets[0]).toEqual(f.targets[1]);
-}, 5000);
+});
 
 it("revocation cannot be stored in a portable descriptor database", async () => {
   const f = await fixture();
   expect(() => revocation.revokeMachine(f.global.db, BOX)).toThrow("private hub journal");
   expect(f.global.db.prepare("SELECT name FROM sqlite_master WHERE name='roam_machine_revocations'").all()).toEqual([]);
-}, 5000);
+});
 
 it("later moves from a restored home are not superseded by old forget receipts", async () => {
   const f = await fixture(); await run(f);
@@ -221,7 +221,7 @@ it("later moves from a restored home are not superseded by old forget receipts",
   const result = await recovery.recoverMove("later-move", f.ports);
   expect(result.code).not.toBe(0);
   expect(result.reason).not.toBe("destroyed-machine-recovered");
-}, 5000);
+});
 
 it("completed recovery receipts survive pruning without leaving pending operations", async () => {
   const f = await fixture(); expect((await run(f)).code).toBe(0);
@@ -234,7 +234,7 @@ it("completed recovery receipts survive pruning without leaving pending operatio
   expect(next.value).toEqual([home]);
   expect(f.events.filter(x => x === "restore")).toHaveLength(1);
   expect(revocation.syncHandshake(f.revocationDb, BOX).reason).toBe("machine-revoked");
-}, 5000);
+});
 
 it("malformed reconnect replies grant neither sync nor hosting", async () => {
   const actions: string[] = [];
@@ -242,13 +242,13 @@ it("malformed reconnect replies grant neither sync nor hosting", async () => {
     machineId: BOX, stopSessions: async () => { actions.push("stop-sessions"); }, sync: async () => { actions.push("sync"); },
   })).rejects.toThrow("Invalid sync handshake");
   expect(actions).toEqual([]);
-}, 5000);
+});
 
 it("unreadable revocation evidence returns an outcome rather than escaping", async () => {
   const f = await fixture(); f.ports.config.peers = [];
   f.revocationDb.close();
   await expect(run(f)).resolves.toMatchObject({ code: 3, reason: "revocation-evidence-unavailable" });
-}, 5000);
+});
 
 it("reused aliases cannot admit a reconnect reply for a different enrolled UUID", async () => {
   const actions: string[] = [];
@@ -256,7 +256,7 @@ it("reused aliases cannot admit a reconnect reply for a different enrolled UUID"
     machineId: BOX, stopSessions: async () => { actions.push("stop-sessions"); }, sync: async () => { actions.push("sync"); },
   })).rejects.toThrow("Invalid sync handshake");
   expect(actions).toEqual([]);
-}, 5000);
+});
 
 it("restored readiness accepts Pi metadata appended after its recovery marker", async () => {
   const f = await fixture(), restore = f.ports.recovery.restore;
@@ -270,7 +270,7 @@ it("restored readiness accepts Pi metadata appended after its recovery marker", 
   const lines = f.bytes().trimEnd().split("\n"), markerIndex = lines.findIndex(line => JSON.parse(line).customType === "spider-roam-segment");
   const digest = createHash("sha256").update(lines.slice(1, markerIndex).join("\n") + "\n").digest("hex");
   expect(digest).toBe(f.mirror.historySha256);
-}, 5000);
+});
 
 it("a completed presentation replay is a no-op without a second presentation or journal error", async () => {
   const f = await fixture();
@@ -288,7 +288,7 @@ it("a completed presentation replay is a no-op without a second presentation or 
   expect(f.journal.read(home.moveId!)).toEqual(receipt);
   expect(await run(f)).toMatchObject({ code: 0, results: [{ presentation: "complete" }] });
   expect(f.targets).toHaveLength(2); expect(errors).toBe(0);
-}, 5000);
+});
 
 it("pending presentation revalidates cached readiness before another target call", async () => {
   const f = await fixture();
@@ -304,7 +304,7 @@ it("pending presentation revalidates cached readiness before another target call
   await run(f);
   expect(readLocal(f.global.db, "recovery-diagnostic", home.moveId!)).toEqual({ reason: "recovery-readiness-invalid" });
   expect(read(home.moveId!)).toEqual(rows);
-}, 5000);
+});
 
 async function twoHomes() {
   const f = await fixture(), cwd = f.source.cwd, file = join(f.root, "source-b.jsonl");
@@ -327,7 +327,7 @@ it("app absence never prevents restoring a later home", async () => {
     expect.objectContaining({ machineId: HUB, epoch: 2 }), expect.objectContaining({ machineId: HUB, epoch: 2 }),
   ]);
   expect(f.targets).toHaveLength(2);
-}, 5000);
+});
 it.each(["mirror", "restore"])("a permanent %s refusal is per home and later homes still restore", async kind => {
   const f = await twoHomes(), mirror = f.ports.recovery.mirror, restore = f.ports.recovery.restore;
   if (kind === "mirror") f.ports.recovery.mirror = (id, epoch) => id === "session-a" ? Promise.resolve(null) : mirror(id, epoch);
@@ -339,7 +339,7 @@ it.each(["mirror", "restore"])("a permanent %s refusal is per home and later hom
     { sessionId: "session-a", code: 1, reason: kind === "mirror" ? "recovery-mirror-missing" : "workspace-invalid" },
     { sessionId: "session-b", code: 0, presentation: "complete" },
   ] });
-}, 5000);
+});
 it("retry skips finished homes after a normal later move", async () => {
   const f = await twoHomes(), mirror = f.ports.recovery.mirror;
   f.ports.recovery.mirror = async (id, epoch) => { if (id === "session-b") throw new Error("offline"); return mirror(id, epoch); };
@@ -351,7 +351,7 @@ it("retry skips finished homes after a normal later move", async () => {
   expect((await run(f)).code).toBe(0);
   expect(sessionHome(f.global.db, "session-a")).toEqual(later);
   expect(sessionHome(f.global.db, "session-b")).toMatchObject({ machineId: HUB, epoch: 2 });
-}, 5000);
+});
 it.each(["recover", "cancel"])("%s reconciles a forgotten move with a null requested epoch", async method => {
   const f = await fixture();
   const operation = { id: "null-epoch-move", kind: "move", machineId: HUB, expectedEpoch: null, args: { sessionId: "session-a", destinationMachine: OTHER } };
@@ -361,14 +361,14 @@ it.each(["recover", "cancel"])("%s reconciles a forgotten move with a null reque
   await run(f);
   const outcome = await (method === "recover" ? recovery.recoverMove : recovery.cancelMove)(operation.id, f.ports);
   expect(outcome).toMatchObject({ code: 0, reason: "destroyed-machine-recovered", home: { machineId: HUB, epoch: 2 } });
-}, 5000);
+});
 
 it("confirmed forget repairs homes while roaming is off without acquiring move power", async () => {
   const f = await fixture(); f.ports.config.enabled = false;
   f.ports.power = async () => { throw new Error("must not acquire move power"); };
   expect(await run(f)).toMatchObject({ code: 0, reason: "destroyed-machine-recovered" });
   expect(f.ports.config.enabled).toBe(false);
-}, 5000);
+});
 
 it("a null-epoch move created by the private hub handler reconciles after forget", async () => {
   const f = await fixture();
@@ -383,4 +383,4 @@ it("a null-epoch move created by the private hub handler reconciles after forget
   expect((f.journal.read(operationId).find(row => row.action === "move-request")?.result.operation as unknown as Operation).expectedEpoch).toBeNull();
   expect((await run(f)).code).toBe(0);
   expect(await control({ op: "recover", operationId })).toMatchObject({ code: 0, reason: "destroyed-machine-recovered", home: { machineId: HUB, epoch: 2 } });
-}, 5000);
+});

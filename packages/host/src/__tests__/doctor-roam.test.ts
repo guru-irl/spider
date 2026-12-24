@@ -65,7 +65,7 @@ it.each(["global", "repo", "worktree"] as const)("doctor reports trigger drift i
   expect(report.ok).toBe(false);
   expect(report.lines.join("\n")).toMatch(new RegExp(`roaming \\(${scope}\\).*trigger`, "i"));
   expect(report.lines.join("\n")).toContain("roam_unexpected");
-}, 5000);
+});
 
 it.each(["roam_unexpected", "foreign_guard"])("doctor reports a raising unexpected trigger %s without changing it", name => {
   const info = project();
@@ -85,7 +85,7 @@ it.each(["roam_unexpected", "foreign_guard"])("doctor reports a raising unexpect
   const report = controlDoctor(root);
   expect(report.ok).toBe(false);
   expect(report.lines.join("\n")).toContain(name);
-}, 5000);
+});
 
 it("doctor reports new trigger drift after capture is already disabled", () => {
   const info = project();
@@ -109,7 +109,7 @@ it("doctor reports new trigger drift after capture is already disabled", () => {
   expect(report.ok).toBe(false);
   expect(report.lines.join("\n")).toContain("roam_first");
   expect(report.lines.join("\n")).toContain("roam_second");
-}, 5000);
+});
 
 it("doctor fails if roaming capture is enabled despite a missing store key", () => {
   const info = project();
@@ -119,7 +119,7 @@ it("doctor fails if roaming capture is enabled despite a missing store key", () 
   const report = controlDoctor(root);
   expect(report.ok).toBe(false);
   expect(report.lines).toContain("- roaming (worktree): Corrupt roaming metadata");
-}, 5000);
+});
 
 it("doctor fails for a configured roaming store with the same duplicate diagnosis", () => {
   const info = project();
@@ -133,4 +133,4 @@ it("doctor fails for a configured roaming store with the same duplicate diagnosi
   expect(report.lines.filter(line => line.includes("roaming (worktree)"))).toEqual([
     "- roaming (worktree): Duplicate todo sequence for row IDs 17,29",
   ]);
-}, 5000);
+});

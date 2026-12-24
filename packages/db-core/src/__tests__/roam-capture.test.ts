@@ -250,7 +250,7 @@ describe("roaming SQL capture", () => {
       expect(tables.map(table => fixture.db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all())).toEqual(rowsBefore);
       expect(changes(fixture)).toEqual(logBefore);
     } finally { fixture.close(); }
-  }, 5000);
+  });
 
   it("normalizes identities without capture and importing bypasses capture and fences", () => {
     const fixture = createReplica("worktree", MACHINE);
@@ -273,7 +273,7 @@ describe("roaming SQL capture", () => {
       expect(fixture.db.prepare("SELECT text FROM todos").get()).toEqual({ text: "imported" });
       expect(changes(fixture)).toEqual([]);
     } finally { fixture.close(); }
-  }, 5000);
+  });
 
   it("rolls back imported rows, source rows, clocks, and log changes together", () => {
     const fixture = createReplica("worktree", MACHINE);
@@ -304,7 +304,7 @@ describe("roaming SQL capture", () => {
       expect(changes(fixture)).toEqual(logBefore);
       expect(fixture.db.prepare("SELECT * FROM roam_versions ORDER BY entity, row_key").all()).toEqual(versionsBefore);
     } finally { fixture.close(); }
-  }, 5000);
+  });
 
   it("does not capture PID-only or unchanged projected updates", () => {
     const fixture = createReplica("worktree", MACHINE);
@@ -320,7 +320,7 @@ describe("roaming SQL capture", () => {
       fixture.db.exec("UPDATE runs SET status = 'running' WHERE id = 'run-a'");
       expect(changes(fixture)).toHaveLength(2);
     } finally { fixture.close(); }
-  }, 5000);
+  });
 
   it("rejects changes to portable identities and creation origins", () => {
     const stores = {
@@ -347,7 +347,7 @@ describe("roaming SQL capture", () => {
       for (const [scope, sql] of attempts) expect(() => stores[scope].db.exec(sql), sql).toThrow(/roaming .* cannot change/);
       expect(Object.values(stores).map(fixture => changes(fixture))).toEqual(before);
     } finally { for (const fixture of Object.values(stores)) fixture.close(); }
-  }, 5000);
+  });
 
   it("rejects invalid metadata clocks on insert and update", () => {
     const fixture = createReplica("worktree", MACHINE);
@@ -360,7 +360,7 @@ describe("roaming SQL capture", () => {
       expect(() => fixture.db.exec("INSERT INTO roam_meta(id, machine_id, stream_id, hlc_ms) VALUES (1, 'machine', 'stream', -1)")).toThrow(/clock/i);
       expect(fixture.db.prepare("SELECT * FROM roam_meta").all()).toEqual([]);
     } finally { fixture.close(); }
-  }, 5000);
+  });
 
   it("capture clock overflow aborts without partial writes", () => {
     const fixture = createReplica("worktree", MACHINE);
@@ -375,7 +375,7 @@ describe("roaming SQL capture", () => {
       expect(changes(fixture)).toEqual(logBefore);
       expect(fixture.db.prepare("SELECT * FROM roam_versions").all()).toEqual([]);
     } finally { fixture.close(); }
-  }, 5000);
+  });
 
   for (const mode of MODES) it.each([mode])("explicit identities capture once ($writer recursive=$recursive)", ({ writer, recursive }) => {
     const fixture = createReplica("worktree", MACHINE);
@@ -425,7 +425,7 @@ describe("roaming SQL capture", () => {
       if (fill === "uuid") expect(persisted.value).toMatch(/^[a-f0-9]{32}$/);
       else expect(persisted.value).toBe(MACHINE);
     } finally { fixture.close(); }
-  }, 5000);
+  });
 
   for (const mode of MODES) it.each([mode])("empty legacy identities normalize without capture ($writer recursive=$recursive)", ({ writer, recursive }) => {
     const fixture = createReplica("worktree", MACHINE);
@@ -495,7 +495,7 @@ describe("roaming SQL capture", () => {
       ] : []);
       if (member) expect(log.every(row => row.writer_session === SESSION && row.writer_epoch === 7)).toBe(true);
     } finally { fixture.close(); }
-  }, 5000);
+  });
 
   it("baseline SQL writers cannot mutate a frozen member", () => {
     const fixture = createMigratedWorktree();
@@ -535,7 +535,7 @@ describe("roaming SQL capture", () => {
       expect(db.prepare("SELECT rowid FROM todos_fts WHERE todos_fts MATCH 'visible'").all()).toEqual([{ rowid: id }]);
       expect(db.prepare("SELECT text FROM todos").get()).toEqual({ text: "visible" });
     } finally { fixture.close(); }
-  }, 5000);
+  });
 
   it("racing v13 todo sequence allocations reject the duplicate insert", () => {
     const fixture = createMigratedWorktree();
@@ -551,7 +551,7 @@ describe("roaming SQL capture", () => {
       expect(fixture.db.prepare("SELECT seq, text FROM todos").all()).toEqual([{ seq: 1, text: "first" }]);
       expect(changes(fixture, "todos")).toHaveLength(1);
     } finally { other.close(); fixture.close(); }
-  }, 5000);
+  });
 
   it("advances a durable clock when wall time goes backwards", () => {
     const fixture = createReplica("worktree", MACHINE);
@@ -567,7 +567,7 @@ describe("roaming SQL capture", () => {
       fixture.db.exec("UPDATE todos SET text = 'changed' WHERE seq = 1");
       expect(changes(fixture).at(-1)?.hlc_count).toBe(0);
     } finally { fixture.close(); }
-  }, 5000);
+  });
 
   it.each(SCOPES.flatMap(scope => ["missing", "modified", "unexpected"].map(mode => ({ scope, mode }))))
   ("trigger drift disables $scope capture without refusing open ($mode)", ({ scope, mode }) => {
@@ -593,7 +593,7 @@ describe("roaming SQL capture", () => {
         : `INSERT INTO ${table}(uuid, category, content, created_at) VALUES ('ordinary', 'insight', 'usable', 1)`)).not.toThrow();
       expect(changes(fixture)).toEqual([]);
     } finally { reopened?.close(); fixture.close(); }
-  }, 5000);
+  });
 
   it.each(SCOPES.flatMap(scope => [false, true].map(uppercase => ({ scope, uppercase }))))
   ("a legacy $scope store preserves and reports a colliding foreign trigger (uppercase=$uppercase)", ({ scope, uppercase }) => {
@@ -612,7 +612,7 @@ describe("roaming SQL capture", () => {
       expect(db.pragma("user_version")).toBe(13);
       expect(db.prepare("SELECT sql FROM sqlite_master WHERE name = ?").get(name)).toEqual(triggerBefore);
     } finally { reopened?.close(); db.close(); rmSync(root, { recursive: true, force: true }); }
-  }, 5000);
+  });
 
   it("a raising unexpected trigger is preserved and reported", () => {
     const fixture = currentReplica("worktree", MACHINE);
@@ -631,7 +631,7 @@ describe("roaming SQL capture", () => {
       expect(() => fixture.db.exec("INSERT INTO run_events(session_id, ts, type, tool) VALUES ('other', 1, 'blocked', 1)")).toThrow("unexpected trigger blocked write");
       expect(fixture.db.prepare("SELECT type FROM run_events WHERE session_id = 'other'").get()).toBeUndefined();
     } finally { reopened?.close(); fixture.close(); }
-  }, 5000);
+  });
 
   it.each(SCOPES.flatMap(scope => [false, true].map(raises => ({ scope, raises }))))
   ("$scope preserves and reports an unprefixed foreign trigger (raises=$raises)", ({ scope, raises }) => {
@@ -657,7 +657,7 @@ describe("roaming SQL capture", () => {
       else expect(write).not.toThrow();
       expect(changes(fixture)).toEqual([]);
     } finally { reopened?.close(); fixture.close(); }
-  }, 5000);
+  });
 
   it.each(SCOPES.flatMap(scope => [
     { scope, behavior: "abort", name: "roam_unexpected", timing: "BEFORE", body: "SELECT RAISE(ABORT, 'drift blocked update');" },
@@ -677,7 +677,7 @@ describe("roaming SQL capture", () => {
       expect(fixture.db.prepare("SELECT capture_enabled, problem FROM roam_meta").get()).toEqual({ capture_enabled: 1, problem: null });
       expect(fixture.db.prepare("SELECT sql FROM sqlite_master WHERE name = ?").get(name)).toEqual(triggerBefore);
     } finally { reopened?.close(); fixture.close(); }
-  }, 5000);
+  });
 
   it("reopening a current store preserves triggers and data", () => {
     const fixture = currentReplica("worktree", MACHINE);
@@ -694,7 +694,7 @@ describe("roaming SQL capture", () => {
       expect(fixture.db.prepare("SELECT total_changes() AS count").get()).toEqual(total);
       expect(changes(fixture)).toEqual(log);
     } finally { fixture.close(); }
-  }, 5000);
+  });
 
   it("frozen uuid change is refused by either guard", () => {
     const cases = [
@@ -725,14 +725,14 @@ describe("roaming SQL capture", () => {
         expect(() => fixture.db.exec(`UPDATE ${table} SET ${field} = 'blocked' WHERE uuid = 'old'`)).toThrow(/^session is frozen$/);
       } finally { fixture.close(); }
     }
-  }, 5000);
+  });
 
   it("generated SQL digest is pinned to schema fourteen", () => {
     for (const scope of SCOPES) expect(GENERATED_CAPTURE_SQL[scope]).toBe(captureSql(scope, 14));
     const digest = createHash("sha256");
     for (const scope of SCOPES) digest.update(scope).update("\0").update(GENERATED_CAPTURE_SQL[scope]).update("\0");
     expect(digest.digest("hex")).toBe("299e4b9c699c141c17aed46fbdee8bf4d1649ee8d8582b0bf813178b9fb57a12");
-  }, 5000);
+  });
 
   it("fails loudly when either SQLite writer is older than 3.42", () => {
     const fixture = currentReplica("global", MACHINE);

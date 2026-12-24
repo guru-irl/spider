@@ -27,20 +27,20 @@ it("bridge socket acceptance never deletes the durable inbox payload", async () 
   expect(f.delivered).toHaveLength(1); expect(f.delivered[0][2]).toMatchObject({ id: "mail", content: { attachments: [{ content: "synthetic attachment" }] } });
   expect(f.store.retained("inbound", "mail")).toMatchObject({ state: "unknown", payloadRetained: true, latestAttempt: 1 });
   await f.delivery.ready(to, "ready-1"); expect(f.delivered).toHaveLength(1);
-}, 5000);
+});
 it("proved non-injection clears its blocker and retries only on new readiness", async () => {
   const f = fixture(); await f.delivery.ready(to, "ready-1");
   await f.delivery.reconcile([{ owner: endpoint, receipt: { messageId: "mail", status: "not_injected", timestamp: 2, evidence: { kind: "absence", sessionId: to.sessionId, activationEpoch: endpoint.activationEpoch, excludedGeneration: endpoint.activationEpoch, complete: true } } }]);
   expect(f.store.inspectBlockers(to).unknownOutcomes).toEqual([]);
   await f.delivery.ready(to, "ready-1"); expect(f.delivered).toHaveLength(1);
   await f.delivery.ready(to, "ready-2"); expect(f.delivered).toHaveLength(2); expect(f.delivered.map(args => args[2].id)).toEqual(["mail", "mail"]);
-}, 5000);
+});
 it("only observed own-entry reconciliation releases the payload", async () => {
   const f = fixture(); await f.delivery.ready(to, "ready");
   await f.delivery.reconcile([{ owner: endpoint, receipt: { messageId: "mail", status: "injected", timestamp: 2, evidence: { kind: "entry", entryId: "physical", sessionId: to.sessionId, activationEpoch: endpoint.activationEpoch } } }]);
   expect(f.store.retained("inbound", "mail")).toMatchObject({ state: "injected", payloadRetained: false });
   expect(f.failures).toEqual([]);
-}, 5000);
+});
 
 it("an entry receipt for a late reply tells its replier the asker no longer waits", async () => {
   const f = fixture(), destination = { address: from, machineId: A, homeEpoch: null, activationEpoch: "sender-generation" };
@@ -48,7 +48,7 @@ it("an entry receipt for a late reply tells its replier the asker no longer wait
   if (accepted.kind === "refused") throw new Error("fixture acceptance refused");
   f.delivery.onReceipt({ attempt: 1, originMachineId: f.store.retained('outbound', 'late-reply')!.originMachineId!, sequence: accepted.identity.sequence, from: destination, to, digest: accepted.identity.digest, receipt: { messageId: "late-reply", status: "injected", timestamp: 2, evidence: { kind: "entry", entryId: "late-entry", sessionId: from.sessionId, activationEpoch: destination.activationEpoch } } });
   expect(f.receipts[0]?.[2]).toMatchObject({ messageId: "late-reply", detail: "asker-no-longer-waiting" });
-}, 5000);
+});
 
 it("at-least-once failure and expiry callbacks have one effect per message", () => {
   const f = fixture(), event = { id: "outgoing", from: to, to: from };
@@ -57,4 +57,4 @@ it("at-least-once failure and expiry callbacks have one effect per message", () 
   f.delivery.onAskFailed({ ...event, reason: "link-down" }); f.delivery.onAskFailed({ ...event, reason: "link-down" });
   f.delivery.onExpiry(event); f.delivery.onExpiry(event);
   expect(f.receipts.map(args => args[2].status)).toEqual(["unknown", "expired"]);
-}, 5000);
+});

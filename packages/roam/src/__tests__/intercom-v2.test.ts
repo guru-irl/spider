@@ -32,7 +32,7 @@ it("requires origin in each encoded federation message frame", async () => {
   const frame = source.pending({ kind: "outbound", peer: B, edgeEpoch: "edge", hopBudgetMs: 100 })[0], { originMachineId: _origin, ...missing } = frame;
   expect(frame.originMachineId).toBe(A);
   expect(() => encodeFrame(missing as never)).toThrow(/origin/i);
-}, 5000);
+});
 
 it("refuses an older or different federation version with a named mismatch", async () => {
   const { bridge, inbox } = await fixture();
@@ -41,7 +41,7 @@ it("refuses an older or different federation version with a named mismatch", asy
     expect(() => decodeExchange(Buffer.from(JSON.stringify(request(version).exchange)))).toThrow(/peer-version-mismatch/);
   }
   expect(inbox.edgeState(A, "edge").inbound.push).toBe(0);
-}, 5000);
+});
 
 it("keeps messages queued across a version mismatch and sends them after a matching handshake", async () => {
   const root = mkdtempSync(join(resolve(".spider/scratch"), "v2-handshake-")); roots.push(root);
@@ -77,7 +77,7 @@ it("keeps messages queued across a version mismatch and sends them after a match
   expect(calls.at(-1).frames).toMatchObject([{ originMachineId: A, identity: { id: "queued" } }]);
   expect(bridge.diagnostics()).toEqual([]);
   expect(store.retained("outbound", "queued")?.linkAcknowledged).toBe(true);
-}, 5000);
+});
 
 it("records and rejects one origin-less frame while later pair messages advance", async () => {
   const { source, inbox, bridge } = await fixture();
@@ -108,4 +108,4 @@ it("records and rejects one origin-less frame while later pair messages advance"
   expect(events).toMatchObject([{ receipt: { messageId: "bad", detail: "missing-origin" } }]);
   source.acceptOutbound({ from, endpoint, nextHop: B, message: { id: "later", timestamp: 1, content: { text: "synthetic" } } });
   expect(source.pending({ kind: "outbound", peer: B, edgeEpoch: "edge", hopBudgetMs: 100 }).map(frame => frame.identity.id)).toContain("later");
-}, 5000);
+});

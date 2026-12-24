@@ -27,11 +27,11 @@ beforeAll(async () => {
     broker.stdout!.on("data", chunk => { if (String(chunk).includes("Intercom broker started")) { clearTimeout(timer); done(); } });
   });
   bridge = new IntercomFederationClient(); await bridge.connect(registration, adapter);
-}, 5000);
+});
 afterAll(async () => {
   try { for (const client of clients) await client.disconnect(); await bridge?.close(); }
   finally { if (broker) await stopTestBroker(broker); if (fixtureHome) rmSync(fixtureHome, { recursive: true, force: true }); }
-}, 5000);
+});
 async function session(id: string) {
   const client = new IntercomClient(); clients.push(client);
   await client.connect({ address: { sessionId: id, scopeId: null }, cwd: "/workspace", model: "fixture", pid: process.pid, name: id, startedAt: 1, lastActivity: 1, activationEpoch: `${id}-activation` }, id);
@@ -62,7 +62,7 @@ it("a restored owner forwards physical evidence without a transient broker route
       expect(result).toEqual({ from: { sessionId: "restored-recipient", scopeId: null }, receipt });
     } finally { clearTimeout(resumeTimer); resume(); }
   } finally { receiptEvents.off("receipt", handler); }
-}, 5000);
+});
 
 it("retains restored evidence that arrives before the bridge reconnects", async () => {
   const receiver = await session("prebridge-recipient"), id = "prebridge-evidence";
@@ -94,7 +94,7 @@ it("retains restored evidence that arrives before the bridge reconnects", async 
     vi.useRealTimers();
     receiptEvents.off("receipt", handler);
   }
-}, 5000);
+});
 
 it("replays evidence when bridges disconnect before handling it", async () => {
   const receiver = await session("unread-recipient"), id = "unread-evidence";
@@ -139,4 +139,4 @@ it("replays evidence when bridges disconnect before handling it", async () => {
   bridge = new IntercomFederationClient(); await bridge.connect(registration, adapter);
   await vi.waitFor(() => expect(receipts.some(value => value.receipt.messageId === id)).toBe(true));
   expect(receipts.find(value => value.receipt.messageId === id)).toEqual({ from: { sessionId: "unread-recipient", scopeId: null }, receipt });
-}, 5000);
+});

@@ -19,7 +19,7 @@ it("one privileged bridge registers", () => {
   const other = createFederation({ agentDir: "/fixture/agent", locals: () => [], now: () => 100 });
   expect(() => other.registerBridge({ ...f.registration, agentDir: "/wrong/agent" }, f.bridge)).toThrow(/agent-directory/);
   expect(() => other.registerBridge({ ...f.registration, feature: "legacy" }, f.bridge)).toThrow(/feature/);
-}, 5000);
+});
 
 it("old bridge teardown cannot detach its replacement or erase route evidence", () => {
   const federation = createFederation({ agentDir: "/fixture/agent", locals: () => [], now: () => 100 });
@@ -29,7 +29,7 @@ it("old bridge teardown cannot detach its replacement or erase route evidence", 
   expect(federation.roster(null)).toEqual([expect.objectContaining({ id: "recipient", stale: true, reachability: "unknown" })]);
   const replacement = federation.registerBridge(f.registration, f.bridge); release();
   expect(federation.connected()).toBe(true); replacement();
-}, 5000);
+});
 
 it("remote identities cannot shadow local sessions", () => {
   const f = fixture();
@@ -41,7 +41,7 @@ it("remote identities cannot shadow local sessions", () => {
   expect(() => f.federation.publishPresence([{ ...remote, pid: 123 } as unknown as RemoteSessionInfo])).toThrow(/local-handle/);
   expect(() => f.federation.publishPresence([{ ...remote, terminalId: "untrusted" } as unknown as RemoteSessionInfo])).toThrow(/presence|handle/);
   expect(f.federation.roster(null)).toEqual([remote]);
-}, 5000);
+});
 
 it("retains the verified route when its address repeats or its home epoch regresses", () => {
   const f = fixture();
@@ -53,7 +53,7 @@ it("retains the verified route when its address repeats or its home epoch regres
   expect(f.federation.roster(null)).toEqual([remote, valid]);
   f.federation.publishPresence([remote, duplicate, valid]);
   expect(f.federation.roster(null)).toEqual([remote, valid]);
-}, 5000);
+});
 
 it("all send producers route through federation", async () => {
   const f = fixture(); f.federation.publishPresence([remote]);
@@ -63,13 +63,13 @@ it("all send producers route through federation", async () => {
   }
   expect(f.dispatch.mock.calls.map(([frame]) => frame.from)).toEqual([address, address, address]);
   expect(f.dispatch.mock.calls[0]![0].message.content.attachments).toHaveLength(1);
-}, 5000);
+});
 
 it("broker blocker inspection never reads durable bridge state", () => {
   const f = fixture();
   Object.assign(f.bridge, { inspectBlockers: () => { throw new Error("external state must be queried separately"); } });
   expect(f.federation.inspectBlockers(address)).toEqual({ asks: [], pendingDispatch: [], unknownOutcomes: [], unobservedReceipts: [] });
-}, 5000);
+});
 
 it("remote mail never enters broker memory queues", async () => {
   const f = fixture(); f.federation.publishPresence([remote]);
@@ -79,7 +79,7 @@ it("remote mail never enters broker memory queues", async () => {
   expect(f.federation.inspectBlockers(address).unobservedReceipts).toEqual(["mail"]);
   f.federation.receipt(remote.address, { messageId: "mail", status: "injected", timestamp: 3, evidence: { kind: "entry", entryId: "entry", sessionId: "recipient", activationEpoch: "activation-2" } });
   expect(f.federation.inspectBlockers(address).unobservedReceipts).toEqual([]);
-}, 5000);
+});
 
 it("ambiguous names send nothing", () => {
   const f = fixture(); f.federation.publishPresence([remote, { ...remote, id: "other", address: { ...remote.address, sessionId: "other" } }]);
@@ -88,7 +88,7 @@ it("ambiguous names send nothing", () => {
   expect(f.dispatch).not.toHaveBeenCalled();
   expect(f.federation.resolve("recipient", null, [])).toEqual(remote);
   expect(f.federation.roster("other-scope")).toEqual([]);
-}, 5000);
+});
 
 it("one outbound ask and mutual waiting are fenced in both directions", async () => {
   const f = fixture(); f.federation.publishPresence([remote]);
@@ -102,7 +102,7 @@ it("one outbound ask and mutual waiting are fenced in both directions", async ()
   expect(f.federation.inspectBlockers(address).asks[0]?.to).toEqual(remote.address);
   f.federation.control(address, remote.address, { action: "cancel", messageId: "ask", timestamp: 3 });
   expect(f.federation.inspectBlockers(address).asks).toEqual([]);
-}, 5000);
+});
 
 it("unblocks a new ask at the prior ask's deadline without erasing its delivery evidence", async () => {
   let now = 100;
@@ -115,7 +115,7 @@ it("unblocks a new ask at the prior ask's deadline without erasing its delivery 
   now++;
   await expect(f.federation.dispatch(address, remote, { ...ask, id: "next" })).resolves.toMatchObject({ delivery: "queued" });
   expect(f.federation.inspectBlockers(address)).toMatchObject({ asks: [{ id: "next" }], unobservedReceipts: ["first", "next"] });
-}, 5000);
+});
 
 it("unblocks another ask after an unknown dispatch without hiding the unknown outcome", async () => {
   const f = fixture();
@@ -125,7 +125,7 @@ it("unblocks another ask after an unknown dispatch without hiding the unknown ou
   await expect(f.federation.dispatch(address, remote, ask)).resolves.toMatchObject({ delivery: "unknown" });
   await expect(f.federation.dispatch(address, remote, { ...ask, id: "next" })).resolves.toMatchObject({ delivery: "queued" });
   expect(f.federation.inspectBlockers(address)).toMatchObject({ asks: [{ id: "next" }], unknownOutcomes: ["first"] });
-}, 5000);
+});
 
 it("visible expiry clears a consumed question's remaining ask edge", async () => {
   const f = fixture(); f.federation.publishPresence([remote]);
@@ -134,7 +134,7 @@ it("visible expiry clears a consumed question's remaining ask edge", async () =>
   expect(f.federation.inspectBlockers(address)).toMatchObject({ unobservedReceipts: [], asks: [{ id: "consumed-question" }] });
   f.federation.receipt(remote.address, { messageId: "consumed-question", status: "expired", timestamp: 3 });
   expect(f.federation.inspectBlockers(address).asks).toEqual([]);
-}, 5000);
+});
 
 it("incoming receipts and controls settle without reflecting to the bridge", () => {
   const f = fixture();
@@ -144,14 +144,14 @@ it("incoming receipts and controls settle without reflecting to the bridge", () 
   f.federation.observeReceipt(address, { messageId: "ask", status: "injected", timestamp: 3, evidence: { kind: "entry", entryId: "physical", sessionId: "sender", activationEpoch: "activation-1" } });
   expect(f.federation.inspectBlockers(address).unobservedReceipts).toEqual([]);
   expect(f.bridge.receipt).not.toHaveBeenCalled(); expect(f.bridge.control).not.toHaveBeenCalled();
-}, 5000);
+});
 
 it("stale generations cannot receive and scoped names stay isolated", async () => {
   const f = fixture(); f.federation.publishPresence([remote]);
   await expect(f.federation.dispatch(address, { ...remote, activationEpoch: "old" }, { id: "mail", timestamp: 1, content: { text: "synthetic" } })).rejects.toThrow(/endpoint/);
   await expect(f.federation.dispatch({ ...address, scopeId: "different" }, remote, { id: "mail", timestamp: 1, content: { text: "synthetic" } })).rejects.toThrow(/scope/);
   expect(f.dispatch).not.toHaveBeenCalled();
-}, 5000);
+});
 
 it("blocker inspection does not mutate federation expiry state", async () => {
   let now = 100;
@@ -166,7 +166,7 @@ it("blocker inspection does not mutate federation expiry state", async () => {
   expect(federation.inspectBlockers(address).unobservedReceipts).toEqual([]);
   now = 100;
   expect(federation.inspectBlockers(address).unobservedReceipts).toEqual(["preserved"]);
-}, 5000);
+});
 
 it("unobserved federation metadata is bounded and expires without receipts", async () => {
   let now = 1000;
@@ -181,4 +181,4 @@ it("unobserved federation metadata is bounded and expires without receipts", asy
   expect(federation.inspectBlockers(target.address).unobservedReceipts).toContain("m-4199");
   now += 60 * 60 * 1000 + 1;
   expect(federation.inspectBlockers(target.address).unobservedReceipts).toEqual([]);
-}, 5000);
+});

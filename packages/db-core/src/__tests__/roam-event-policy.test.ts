@@ -19,7 +19,7 @@ describe("portable run-event history", () => {
     expect(JSON.stringify(encoded)).not.toContain("/private/secret-dir");
     expect(JSON.stringify(encoded)).not.toContain("secret-endpoint");
     expect(JSON.stringify(encoded)).not.toContain("secret-token");
-  }, 5000);
+  });
 
   it("chain steps never remain executable", () => {
     const encoded = policy.encode("run_events", event("chain_steps", {
@@ -31,19 +31,19 @@ describe("portable run-event history", () => {
     expect(JSON.stringify(encoded)).not.toContain("remaining");
     expect(JSON.stringify(encoded)).not.toContain("private-step-name");
     expect(JSON.stringify(encoded)).not.toContain("stopOnFailure");
-  }, 5000);
+  });
 
   it.each(["completion_delivered", "spider_usage_reported"])("exports %s as inert history", type => {
     const body = event(type, { marker: true });
     expect(EVENT_POLICIES[type]).toBe("inert");
     expect(policy.encode("run_events", body, A)).toEqual(body);
-  }, 5000);
+  });
 
   it("exports the payload-free RPC resume marker as inert history", () => {
     const body = { ...event("rpc_wait_resumed", null), payload: null };
     expect(EVENT_POLICIES.rpc_wait_resumed).toBe("inert");
     expect(policy.encode("run_events", body, A)).toEqual(body);
-  }, 5000);
+  });
 
   it("keeps unknown event types inert while redacting unknown versions of sensitive types", () => {
     const unknown = event("unknown", { version: 1, value: "keep" });
@@ -56,7 +56,7 @@ describe("portable run-event history", () => {
     }
     expect(EVENT_POLICIES.child_supervisor).toBe("supervisor");
     expect(EVENT_POLICIES.chain_steps).toBe("chain");
-  }, 5000);
+  });
 
   it.each(["child_supervisor", "child_transcript", "chain_steps"])("redacts malformed and versionless %s payloads", type => {
     for (const input of [
@@ -72,7 +72,7 @@ describe("portable run-event history", () => {
       expect(JSON.stringify(encoded)).not.toContain("private-token");
       expect(JSON.stringify(encoded)).not.toContain("private-step");
     }
-  }, 5000);
+  });
 
   it.each(["child_supervisor", "child_transcript", "chain_steps"])("does not export extra event fields for %s", type => {
     const body = { ...event(type, { version: 8, token: "payload-token" }), tool: "tool-token", summary: "/private/summary", unexpected: "extra-token" };
@@ -80,7 +80,7 @@ describe("portable run-event history", () => {
     expect(encoded.tool).toBeNull(); expect(encoded.summary).toBeNull();
     expect(encoded).not.toHaveProperty("unexpected");
     for (const secret of ["payload-token", "tool-token", "/private/summary", "extra-token"]) expect(JSON.stringify(encoded)).not.toContain(secret);
-  }, 5000);
+  });
 
   it("does not export fields outside a resolved history-reference allowlist", () => {
     const extra = createExportPolicy((_path, origin) => ({ machineId: origin, reference: "safe-ref", token: "private-token", directory: "/private/path" }));
@@ -88,7 +88,7 @@ describe("portable run-event history", () => {
     expect(payload(encoded)).toEqual({ version: 1, history: { machineId: A, reference: "safe-ref" } });
     expect(JSON.stringify(encoded)).not.toContain("private-token");
     expect(JSON.stringify(encoded)).not.toContain("/private/path");
-  }, 5000);
+  });
 
   it("writes no sensitive future event fields to the exported wire batch", async () => {
     const root = replica("worktree", A);
@@ -102,7 +102,7 @@ describe("portable run-event history", () => {
     expect(JSON.parse(record.body.payload)).toEqual({ version: 7, history: null });
     const again = await exportBatch(root.db, { after: 0, targetBytes: 4096, batchId: "future-wire" }, policy);
     expect(readFileSync(again.file, "utf8")).toBe(bytes);
-  }, 5000);
+  });
 
   it("wire content is cached once", async () => {
     const root = replica("worktree", A);
@@ -117,5 +117,5 @@ describe("portable run-event history", () => {
     expect(calls).toBe(1);
     expect(firstBytes).not.toContain("/private/child");
     expect(firstBytes).toContain("history-1");
-  }, 5000);
+  });
 });

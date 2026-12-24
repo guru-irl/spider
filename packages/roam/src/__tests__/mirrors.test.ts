@@ -113,7 +113,7 @@ it("mirrors append complete verified lines per epoch", async () => {
   expect(actions.some(action => action.action === "mirror-append-complete" && action.result.machineId === machineB)).toBe(true);
   expect(actions.some(action => action.action === "done")).toBe(false);
   f.journal.record(f.operationId, "still-pending", {});
-}, 5000);
+});
 
 it("changed or truncated source and partial tails leave the mirror untouched", async () => {
   const f = fixture();
@@ -136,7 +136,7 @@ it("changed or truncated source and partial tails leave the mirror untouched", a
   appendFileSync(f.file, '{"type":"message"');
   await expect(appendMirror({ sessionId, epoch: 2, source, root: f.mirrorRoot, operationId: f.operationId }, f.journal)).rejects.toThrow();
   expect(readFileSync(mirror.file)).toEqual(before);
-}, 5000);
+});
 
 it("a previously acknowledged mirror cannot be truncated", async () => {
   const f = fixture();
@@ -149,7 +149,7 @@ it("a previously acknowledged mirror cannot be truncated", async () => {
   const before = readFileSync(mirror.file);
   await expect(appendMirror({ sessionId, epoch: 2, source, root: f.mirrorRoot, operationId: f.operationId }, f.journal)).rejects.toThrow();
   expect(readFileSync(mirror.file)).toEqual(before);
-}, 5000);
+});
 
 it("keeps the mirror read-only while appending verified bytes", async () => {
   const f = fixture();
@@ -162,7 +162,7 @@ it("keeps the mirror read-only while appending verified bytes", async () => {
   expect(fault.modes.length).toBeGreaterThan(0);
   if (process.platform !== "win32") expect(fault.modes.every(mode => mode === 0)).toBe(true);
   expect(readFileSync(mirror.file)).toEqual(readFileSync(f.file));
-}, 5000);
+});
 
 it("restores read-only mode on an unchanged mirror", async () => {
   const f = fixture();
@@ -172,7 +172,7 @@ it("restores read-only mode on an unchanged mirror", async () => {
   await appendMirror({ sessionId, epoch: 2, source, root: f.mirrorRoot, operationId: f.operationId }, f.journal);
   if (process.platform !== "win32") expect(lstatSync(mirror.file).mode & 0o222).toBe(0);
   expect(readFileSync(mirror.file)).toEqual(readFileSync(f.file));
-}, 5000);
+});
 
 it("retries a mirror with a long valid session ID", async () => {
   const f = fixture();
@@ -184,7 +184,7 @@ it("retries a mirror with a long valid session ID", async () => {
   const second = await appendMirror(input, f.journal);
   expect(second.file).toBe(first.file);
   expect(readFileSync(second.file)).toEqual(readFileSync(f.file));
-}, 5000);
+});
 
 it("a different operation machine cannot extend the same epoch", async () => {
   const f = fixture();
@@ -195,7 +195,7 @@ it("a different operation machine cannot extend the same epoch", async () => {
   await expect(appendMirror({ sessionId, epoch: 2, source, root: f.mirrorRoot, operationId: "other-sync" }, f.journal))
     .rejects.toMatchObject({ code: "mirror-machine-changed" });
   expect(readFileSync(mirror.file)).toEqual(before);
-}, 5000);
+});
 
 it("disk-full append preserves the prior mirror and the same operation can retry", async () => {
   const f = fixture();
@@ -211,7 +211,7 @@ it("disk-full append preserves the prior mirror and the same operation can retry
   if (process.platform !== "win32") expect(lstatSync(mirror.file).mode & 0o222).toBe(0);
   await appendMirror({ sessionId, epoch: 2, source, root: f.mirrorRoot, operationId: f.operationId }, f.journal);
   expect(readFileSync(mirror.file)).toEqual(readFileSync(f.file));
-}, 5000);
+});
 
 it("reconciles an unacknowledged partial tail after interruption", async () => {
   const f = fixture();
@@ -229,7 +229,7 @@ it("reconciles an unacknowledged partial tail after interruption", async () => {
   await expect(inspectSession(mirror.file, sessionId)).rejects.toThrow();
   await appendMirror({ sessionId, epoch: 2, source, root: f.mirrorRoot, operationId: f.operationId }, f.journal);
   expect(readFileSync(mirror.file)).toEqual(readFileSync(f.file));
-}, 5000);
+});
 
 it("an append open failure leaves the existing mirror read-only and retryable", async () => {
   const f = fixture();
@@ -245,7 +245,7 @@ it("an append open failure leaves the existing mirror read-only and retryable", 
   if (process.platform !== "win32") expect(lstatSync(mirror.file).mode & 0o222).toBe(0);
   await appendMirror({ sessionId, epoch: 2, source, root: f.mirrorRoot, operationId: f.operationId }, f.journal);
   expect(readFileSync(mirror.file)).toEqual(readFileSync(f.file));
-}, 5000);
+});
 
 it("a symlink at the mirror cannot replace or mutate its target", async () => {
   const f = fixture();
@@ -257,7 +257,7 @@ it("a symlink at the mirror cannot replace or mutate its target", async () => {
   await expect(appendMirror({ sessionId, epoch: 2, source, root: f.mirrorRoot, operationId: f.operationId }, f.journal)).rejects.toThrow();
   expect(lstatSync(mirror.file).isSymbolicLink()).toBe(true);
   expect(readFileSync(f.file)).toEqual(before);
-}, 5000);
+});
 
 it("offline recovery truncates an interrupted tail to the committed prefix", async () => {
   const f = fixture();
@@ -278,7 +278,7 @@ it("offline recovery truncates an interrupted tail to the committed prefix", asy
   expect(recovered.sha256).toBe(mirror.sha256);
   expect(recovered.leaf).toBe("epoch-2");
   if (process.platform !== "win32") expect(lstatSync(recovered.file).mode & 0o222).toBe(0);
-}, 5000);
+});
 
 it("recovery retries after interruption before and after truncation and permits a new extension", async () => {
   const f = fixture();
@@ -307,7 +307,7 @@ it("recovery retries after interruption before and after truncation and permits 
   source = await inspectSession(f.file, sessionId);
   await appendMirror({ sessionId, epoch: 2, source, root: f.mirrorRoot, operationId: f.operationId }, f.journal);
   expect(readFileSync(mirror.file)).toEqual(readFileSync(f.file));
-}, 5000);
+});
 
 it("offline recovery of a clean mirror is a no-op and repeated recovery is stable", async () => {
   const f = fixture(), source = await inspectSession(f.file, sessionId);
@@ -323,7 +323,7 @@ it("offline recovery of a clean mirror is a no-op and repeated recovery is stabl
   expect(after.mtimeMs).toBe(before.mtimeMs);
   expect(first).toEqual(second);
   expect(first.sha256).toBe(mirror.sha256);
-}, 5000);
+});
 
 it("offline recovery preserves the last acknowledged live leaf, including a leaf-only sync", async () => {
   const f = fixture();
@@ -337,7 +337,7 @@ it("offline recovery preserves the last acknowledged live leaf, including a leaf
   const recovered = await recoverMirror({ sessionId, epoch: 2, machineId: machineB, root: f.mirrorRoot });
   expect(recovered.leaf).toBe("root");
   expect(readFileSync(recovered.file, "utf8")).toBe(f.first);
-}, 5000);
+});
 
 it("mirror operations honor configured session limits before writing", async () => {
   const f = fixture(), source = await inspectSession(f.file, sessionId);
@@ -351,7 +351,7 @@ it("mirror operations honor configured session limits before writing", async () 
   await expect(recoverMirror({ sessionId, epoch: 2, machineId: machineB, root: f.mirrorRoot, limits }))
     .rejects.toThrow(/oversized|size/i);
   expect(readFileSync(mirror.file)).toEqual(before);
-}, 5000);
+});
 
 it("offline recovery refuses a corrupted committed prefix without changing the file", async () => {
   const f = fixture(), source = await inspectSession(f.file, sessionId);
@@ -365,7 +365,7 @@ it("offline recovery refuses a corrupted committed prefix without changing the f
   await expect(recoverMirror({ sessionId, epoch: 2, machineId: machineB, root: f.mirrorRoot }))
     .rejects.toMatchObject({ code: "mirror-checkpoint-mismatch" });
   expect(readFileSync(mirror.file)).toEqual(before);
-}, 5000);
+});
 
 it("offline recovery refuses a missing or shortened committed mirror", async () => {
   const f = fixture(), source = await inspectSession(f.file, sessionId);
@@ -379,7 +379,7 @@ it("offline recovery refuses a missing or shortened committed mirror", async () 
   await expect(recoverMirror({ sessionId, epoch: 2, machineId: machineB, root: f.mirrorRoot }))
     .rejects.toMatchObject({ code: "mirror-checkpoint-mismatch" });
   expect(existsSync(mirror.file)).toBe(false);
-}, 5000);
+});
 
 it("offline recovery refuses a missing checkpoint and a symlink without changing evidence", async () => {
   const f = fixture(), source = await inspectSession(f.file, sessionId);
@@ -396,7 +396,7 @@ it("offline recovery refuses a missing checkpoint and a symlink without changing
     .rejects.toMatchObject({ code: "mirror-unsafe-path" });
   expect(readFileSync(f.file)).toEqual(before);
   expect(lstatSync(mirror.file).isSymbolicLink()).toBe(true);
-}, 5000);
+});
 
 it("offline recovery cannot promote an uncommitted initial snapshot", async () => {
   const f = fixture();
@@ -410,7 +410,7 @@ it("offline recovery cannot promote an uncommitted initial snapshot", async () =
   await expect(recoverMirror({ sessionId, epoch: 2, machineId: machineB, root: f.mirrorRoot }))
     .rejects.toMatchObject({ code: "mirror-no-committed-prefix" });
   expect(readFileSync(file, "utf8")).toBe(f.first);
-}, 5000);
+});
 
 it("offline recovery waits for the epoch lock before changing the mirror", async () => {
   const f = fixture(), source = await inspectSession(f.file, sessionId);
@@ -431,7 +431,7 @@ it("offline recovery waits for the epoch lock before changing the mirror", async
   } finally { release(); await held; }
   await recovery;
   expect(readFileSync(mirror.file, "utf8")).toBe(f.first);
-}, 5000);
+});
 
 it("offline recovery refuses a checkpoint for a different home machine", async () => {
   const f = fixture(), source = await inspectSession(f.file, sessionId);
@@ -440,7 +440,7 @@ it("offline recovery refuses a checkpoint for a different home machine", async (
   await expect(recoverMirror({ sessionId, epoch: 2, machineId: machineA, root: f.mirrorRoot }))
     .rejects.toMatchObject({ code: "mirror-machine-changed" });
   expect(readFileSync(mirror.file)).toEqual(before);
-}, 5000);
+});
 
 it("an operation completed while waiting for the epoch lock cannot append", async () => {
   const f = fixture();
@@ -464,7 +464,7 @@ it("an operation completed while waiting for the epoch lock cannot append", asyn
   } finally { release(); await held; }
   await expect(pending).rejects.toMatchObject({ code: "mirror-operation-complete" });
   expect(readFileSync(mirror.file)).toEqual(before);
-}, 5000);
+});
 
 it("a legacy journal without lookup refuses before a mirror write", async () => {
   const f = fixture();
@@ -473,7 +473,7 @@ it("a legacy journal without lookup refuses before a mirror write", async () => 
   await expect(appendMirror({ sessionId, epoch: 2, source, root: f.mirrorRoot, operationId: f.operationId }, legacy))
     .rejects.toMatchObject({ code: "mirror-journal-unavailable" });
   expect(existsSync(f.mirrorRoot)).toBe(false);
-}, 5000);
+});
 
 it("unknown or completed journal operations refuse before a mirror write", async () => {
   const f = fixture();
@@ -485,4 +485,4 @@ it("unknown or completed journal operations refuse before a mirror write", async
   await expect(appendMirror({ sessionId, epoch: 2, source, root: f.mirrorRoot, operationId: f.operationId }, f.journal))
     .rejects.toMatchObject({ code: "mirror-operation-complete" });
   expect(existsSync(f.mirrorRoot)).toBe(false);
-}, 5000);
+});

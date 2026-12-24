@@ -90,7 +90,7 @@ it("pending cancellation retries after the lease release succeeded but its reply
   expect(await f.control.cancelPendingHandoff(f.request)).toBe("released");
   expect(await inspectIdLock(f.root, "session-a")).toBeNull();
   expect(await f.control.cancelPendingHandoff(f.request)).toBe("already-released");
-}, 5000);
+});
 it.each(["lease-released", "handoff-removed", "lock-cancelled"])("pending cancellation resumes after a crash before recording %s", async checkpoint => {
   const f = await fixture(), record = f.journal.record;
   let first = true;
@@ -99,7 +99,7 @@ it.each(["lease-released", "handoff-removed", "lock-cancelled"])("pending cancel
   expect(await f.control.cancelPendingHandoff(f.request)).toBe("released");
   expect(await inspectIdLock(f.root, "session-a")).toBeNull();
   expect(await f.inventory.leases.get(f.file)).toBeNull();
-}, 5000);
+});
 it("a restarted supervisor resumes a begun cancellation through normal stale-owner lock APIs", async () => {
   const f = await fixture(), release = f.inventory.leases.release.bind(f.inventory.leases);
   f.inventory.leases.release = async (...args) => { await release(...args); throw new Error("crash"); };
@@ -110,7 +110,7 @@ it("a restarted supervisor resumes a begun cancellation through normal stale-own
     identity: { pid: 43, startIdentity: "restarted" }, bootId: async () => "boot-a", launchDigest: () => "fixture-digest" });
   expect(await restarted.cancelPendingHandoff(f.request)).toBe("released");
   expect(await inspectIdLock(f.root, "session-a")).toBeNull();
-}, 5000);
+});
 it("a different pending launch cannot be cancelled even with another durable valid receipt", async () => {
   const f = await fixture();
   const pending = await import("@spider/herdr/sessions/launch-handoff").then(module => module.readLaunchHandoff(f.root, module.launchHandoffPath(f.root, "launch-a"), "session-a", f.file));
@@ -121,7 +121,7 @@ it("a different pending launch cannot be cancelled even with another durable val
   expect(await f.control.cancelPendingHandoff({ ...f.request, launchId: "launch-b", absenceReceipt: receipt })).toBe("refused");
   expect((await f.authority.get("session-a"))?.desired).toBe("running");
   expect((await inspectIdLock(f.root, "session-a"))?.pendingOperationId).toBe("launch-a");
-}, 5000);
+});
 
 
 it.each(["never-started", "exited-without-adoption"] as const)("%s cancels its pending handoff with its own recorded reason", async kind => {

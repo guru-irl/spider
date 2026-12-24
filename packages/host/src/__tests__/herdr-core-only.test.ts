@@ -132,7 +132,7 @@ test('full mode still activates and constructs an app client', async () => {
   await f.emit('session_start', { reason: 'startup' });
   expect(f.mount.enabled(), JSON.stringify({ errors: f.errors.map(String), notices: f.notices })).toBe(true);
   expect(app.mock.calls.length).toBeGreaterThan(0);
-}, 5000);
+});
 
 test('malformed full-mode app configuration never falls back to core-only', async () => {
   const app = vi.spyOn(appModule, 'createAppClient');
@@ -145,7 +145,7 @@ test('malformed full-mode app configuration never falls back to core-only', asyn
   expect(app.mock.calls.length).toBe(0);
   expect(f.notices).toEqual([]);
   expect(loggedWarnings(f.ctx.sessionManager.getSessionId(), 'herdr')).toHaveLength(1);
-}, 5000);
+});
 
 test('an existing mode 0755 Herdr state directory mounts without a pane error', async () => {
   const f = await fixture(), directory = join(f.globalRoot, 'herdr');
@@ -154,7 +154,7 @@ test('an existing mode 0755 Herdr state directory mounts without a pane error', 
   expect(f.mount.enabled()).toBe(true);
   expect(f.errors).toEqual([]);
   expect(f.notices).toEqual([]);
-}, 5000);
+});
 
 test('core-only never constructs AppClient', async () => {
   const app = vi.spyOn(appModule, 'createAppClient');
@@ -164,7 +164,7 @@ test('core-only never constructs AppClient', async () => {
   expect(app.mock.calls.length).toBe(0);
   expect(f.errors).toEqual([]);
   expect(f.notices).toEqual([]);
-}, 5000);
+});
 
 test('core-only does not invoke a missing app executable', async () => {
   const app = vi.spyOn(appModule, 'createAppClient');
@@ -175,7 +175,7 @@ test('core-only does not invoke a missing app executable', async () => {
   expect(app.mock.calls.length).toBe(0);
   expect(f.notices).toEqual([]);
   expect(f.errors).toEqual([]);
-}, 5000);
+});
 
 test('children jobs ownership and status still work', async () => {
   const f = await fixture();
@@ -192,7 +192,7 @@ test('children jobs ownership and status still work', async () => {
   expect(await createProcessPresence(join(f.globalRoot, 'herdr')).list()).toMatchObject([{ sessionId: 'owner-session', kind: 'top-level', hcAddress: 't1' }]);
   expect((await createTerminalRegistry(join(f.globalRoot, 'herdr')).get(owner!.terminal))?.owner.sessionId).toBe('owner-session');
   expect(f.errors).toEqual([]);
-}, 5000);
+});
 
 test('app actions explain Mac placement', async () => {
   const f = await fixture();
@@ -216,7 +216,7 @@ test('app actions explain Mac placement', async () => {
   for (const reply of replies) expect(reply).toMatchObject({ ok: false, code: 'refused', message: 'This view is available on the Mac.' });
   expect(f.notices).toEqual([]);
   expect(f.errors).toEqual([]);
-}, 5000);
+});
 
 test('core-only session reload retains ownership and job monitoring without an app', async () => {
   const app = vi.spyOn(appModule, 'createAppClient');
@@ -233,7 +233,7 @@ test('core-only session reload retains ownership and job monitoring without an a
   expect(app.mock.calls.length).toBe(0);
   expect(f.notices).toEqual([]);
   expect(f.errors).toEqual([]);
-}, 5000);
+});
 
 test('a configured core-only background job remains monitored after reload', async () => {
   const app = vi.spyOn(appModule, 'createAppClient');
@@ -258,7 +258,7 @@ test('a configured core-only background job remains monitored after reload', asy
   expect(app.mock.calls.length).toBe(0);
   expect(f.notices).toEqual([]);
   expect(f.errors).toEqual([]);
-}, 5000);
+});
 
 test('unconfigured remote destination never executes locally', async () => {
   const f = await fixture();
@@ -271,7 +271,7 @@ test('unconfigured remote destination never executes locally', async () => {
     source: { kind: 'code', language: 'shell', code: `printf wrong > '${sentinel}'` } })).rejects.toMatchObject({ code: 'machine-unconfigured' });
   expect(existsSync(sentinel)).toBe(false);
   expect(f.runCalls).toEqual([]);
-}, 5000);
+});
 
 test('core-only resume remains available while app doctor reports Mac placement', async () => {
   const app = vi.spyOn(appModule, 'createAppClient');
@@ -307,7 +307,7 @@ test('full-mode core commands respect request overrides and refusals', async () 
   stderr = '';
   expect(await runHerdrCli(['resume-offer', '--config', f.configFile], { ...supplied, request: async () => { throw new HerdrError('view-on-mac', 'Request refused'); } })).toBe(1);
   expect(stderr).toBe('view-on-mac: Request refused\n');
-}, 5000);
+});
 
 test('core-only child keeps its execution and presence without an app', async () => {
   const app = vi.spyOn(appModule, 'createAppClient');
@@ -325,4 +325,4 @@ test('core-only child keeps its execution and presence without an app', async ()
   expect(app.mock.calls.length).toBe(0);
   expect(f.errors).toEqual([]);
   expect(f.notices).toEqual([]);
-}, 5000);
+});

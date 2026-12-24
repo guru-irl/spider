@@ -24,7 +24,7 @@ it("records freeze progress in the journal read by admission and supervision", (
   reopened.advanceFreeze("session-1", "move-1", 2, "frozen");
   expect(unfinishedFreeze(f.root, "session-1")).toBe(true);
   expect(reopened.readFreeze("session-1", "move-1")?.state).toBe("frozen");
-}, 5000);
+});
 
 it("keeps cancellation durable and rejects a delayed freeze for the cancelled move", () => {
   const f = fixture();
@@ -40,7 +40,7 @@ it("keeps cancellation durable and rejects a delayed freeze for the cancelled mo
   expect(() => reopened.beginFreeze("session-1", "move-1", 2)).toThrow(/cancel|abort/i);
   expect(() => reopened.advanceFreeze("session-1", "move-1", 2, "frozen")).toThrow();
   expect(reopened.beginFreeze("session-1", "move-2", 2).state).toBe("freezing");
-}, 5000);
+});
 
 it("refuses overlapping moves, stale epochs, and invalid progress transitions", () => {
   const f = fixture();
@@ -54,4 +54,4 @@ it("refuses overlapping moves, stale epochs, and invalid progress transitions", 
   durable.advanceFreeze("session-1", "move-1", 3, "aborted");
   expect(() => durable.beginFreeze("session-1", "move-2", 2)).toThrow();
   expect(durable.readFreeze("session-1", "move-1")?.state).toBe("aborted");
-}, 5000);
+});

@@ -87,7 +87,7 @@ it("reports real cached status and leaves stores, sidecars, journal and config u
     expect(err).toEqual([]);
     expect(snapshot(root)).toEqual(before);
   } finally { project.close(); global.close(); }
-}, 5000);
+});
 
 it("shows cached conversation coverage and the blocked sequence range without opening a repo", async () => {
   const root = fixture(); configure(root);
@@ -183,7 +183,7 @@ it("includes verified unmapped replicas in doctor and status without touching th
     expect(JSON.parse(out.join("")).stores).toContainEqual(expect.objectContaining({ key: replicaKey }));
     expect(snapshot(root)).toEqual(before);
   } finally { repo.close(); global.close(); }
-}, 5000);
+});
 
 it("includes mapped worktrees through the original catalog path", async () => {
   const root = fixture(), checkout = join(root, "checkout"), directory = join(checkout, ".spider");
@@ -206,7 +206,7 @@ it("includes mapped worktrees through the original catalog path", async () => {
     expect(JSON.parse(out.join("")).stores).toContainEqual(expect.objectContaining({ key }));
     expect(snapshot(root)).toEqual(before);
   } finally { project.close(); global.close(); }
-}, 5000);
+});
 
 it("doctor inspects a redirected mapped store and reports a cached peer failure", async () => {
   const root = fixture(); configure(root);
@@ -228,7 +228,7 @@ it("doctor inspects a redirected mapped store and reports a cached peer failure"
     expect(err).toEqual([]);
     expect(snapshot(root)).toEqual(before);
   } finally { project.close(); global.close(); }
-}, 5000);
+});
 
 it("does not hide an unverifiable replica from status or doctor", async () => {
   const root = fixture(), directory = join(root, "roam", "stores"), replicaKey = "repo:fixture-repo";
@@ -251,7 +251,7 @@ it("does not hide an unverifiable replica from status or doctor", async () => {
     expect(out.join("")).toMatch(/cannot inspect.*store.*WAL index is missing.*opening or closing/i);
     expect(err).toEqual([]); expect(snapshot(root)).toEqual(before);
   } finally { repo.close(); global.close(); }
-}, 5000);
+});
 
 it("does not report a complete inventory when a mapped store is unavailable", async () => {
   const root = fixture(), global = openDb(join(root, "spider.db"));
@@ -271,7 +271,7 @@ it("does not report a complete inventory when a mapped store is unavailable", as
     expect(out.join("")).toMatch(/cannot inspect.*store/i);
     expect(err).toEqual([]); expect(snapshot(root)).toEqual(before);
   } finally { global.close(); }
-}, 5000);
+});
 
 it("status reports a missing mapped store as an ungathered warning", async () => {
   const root = fixture(), global = openDb(join(root, "spider.db")); configure(root);
@@ -285,7 +285,7 @@ it("status reports a missing mapped store as an ungathered warning", async () =>
     ] });
     expect(snapshot(root)).toEqual(before); expect(err).toEqual([]);
   } finally { global.close(); }
-}, 5000);
+});
 
 it("status and doctor show the cached broken peer without contacting it", async () => {
   const root = fixture(); configure(root); const global = openDb(join(root, "spider.db"));
@@ -304,7 +304,7 @@ it("status and doctor show the cached broken peer without contacting it", async 
     expect(out.join("")).toContain("spawn_failed");
     expect(err).toEqual([]);
   } finally { global.close(); }
-}, 5000);
+});
 
 it("does not present malformed cached observations as a healthy connection", async () => {
   const root = fixture(); configure(root); const global = openDb(join(root, "spider.db"));
@@ -319,7 +319,7 @@ it("does not present malformed cached observations as a healthy connection", asy
       diagnostics: [expect.objectContaining({ reason: expect.stringMatching(/observation.*invalid/i) })] });
     expect(err).toEqual([]); expect(snapshot(root)).toEqual(before);
   } finally { global.close(); }
-}, 5000);
+});
 
 it.each((['known', 'unreadable'] as const).flatMap(evidence =>
   (['doctor-json', 'doctor-text', 'status-json', 'status-text', 'enable-json'] as const).map(command => ({ evidence, command }))))
@@ -370,7 +370,7 @@ it.each((['known', 'unreadable'] as const).flatMap(evidence =>
     expect(err).toEqual([]);
     expect(snapshot(root)).toEqual(before);
   } finally { global.close(); }
-}, 5000);
+});
 
 it("reports incomplete operations as unknown when the journal cannot be read", async () => {
   const root = fixture(); configure(root); const global = openDb(join(root, "spider.db"));
@@ -382,7 +382,7 @@ it("reports incomplete operations as unknown when the journal cannot be read", a
     expect(JSON.parse(out.join(""))).toMatchObject({ complete: false, incompleteOperations: null });
     expect(err).toEqual([]); expect(snapshot(root)).toEqual(before);
   } finally { global.close(); }
-}, 5000);
+});
 
 it("doctor shows an actual failed proxy launch and clears it after a successful retry", async () => {
   const path = process.env.PATH, root = fixture(), directory = join(root, "roam", "placement");
@@ -425,7 +425,7 @@ it("doctor shows an actual failed proxy launch and clears it after a successful 
   output.length = 0;
   expect(await main(["roam", "doctor"], { out: text => output.push(text), err: text => output.push(text) })).toBe(1);
   expect(output.join("")).not.toMatch(/session-a.*proxy/i);
-}, 5000);
+});
 
 it("doctor reports failed and uncertain proxy placement without changing its state", async () => {
   const root = fixture(), directory = join(root, "roam", "placement");
@@ -445,7 +445,7 @@ it("doctor reports failed and uncertain proxy placement without changing its sta
   expect(out.join("")).toMatch(/unknown-session.*proxy.*uncertain/i);
   expect(err).toEqual([]);
   expect(snapshot(root)).toEqual(before);
-}, 5000);
+});
 
 it("shows disabled, unavailable cached state without creating files", async () => {
   const root = fixture(), out: string[] = [], err: string[] = [];
@@ -456,7 +456,7 @@ it("shows disabled, unavailable cached state without creating files", async () =
   expect(err).toEqual([]);
   expect(existsSync(join(root, "roam"))).toBe(false);
   expect(existsSync(join(root, "spider.db"))).toBe(false);
-}, 5000);
+});
 
 it("unconfigured status still reports cached state with unreadable old evidence", async () => {
   const root = fixture(), directory = join(root, "roam"), journal = join(directory, "journal.db");
@@ -469,7 +469,7 @@ it("unconfigured status still reports cached state with unreadable old evidence"
   expect(status).not.toHaveProperty("reason");
   expect(err).toEqual([]);
   expect(readFileSync(journal, "utf8")).toBe("invalid journal");
-}, 5000);
+});
 
 it("shows launch causes and terminal status in doctor and cached status", async () => {
   const root = fixture(); configure(root, false);

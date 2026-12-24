@@ -43,7 +43,7 @@ it("rejected consent transfers zero auth bytes and does not read the source", as
   await expect(copy!({ ...f.input, sourceRoot: join(f.root, "missing") }, f.ports)).rejects.toMatchObject({ code: "consent-required" });
   expect(f.events).toEqual([]);
   expect(existsSync(f.file)).toBe(false);
-}, 5000);
+});
 
 it("requires consent for the exact target and every provider", async () => {
   expect(copy).toBeTypeOf("function");
@@ -52,7 +52,7 @@ it("requires consent for the exact target and every provider", async () => {
   f.approve(bootstrapPeer, ["other"]);
   await expect(copy!(f.input, f.ports)).rejects.toMatchObject({ code: "consent-required" });
   expect(f.events).toEqual([]);
-}, 5000);
+});
 
 it("copies only approved providers with private mode and removes staging", async () => {
   expect(copy).toBeTypeOf("function"); expect(install).toBeTypeOf("function");
@@ -67,14 +67,14 @@ it("copies only approved providers with private mode and removes staging", async
   expect(existsSync(f.file)).toBe(false);
   expect(f.events).toEqual(["stage", "install", "remove"]);
   expect(readFileSync(join(f.destinationRoot, "auth.json.spider-roam.bak"), "utf8")).toContain("local-secret");
-}, 5000);
+});
 
 it("refuses changed selected auth size before staging", async () => {
   const f = fixture(); f.approve();
   writeFileSync(join(f.sourceRoot, "auth.json"), JSON.stringify({ "github-copilot": { type: "oauth", access: "changed-fixture" } }), { mode: 0o600 });
   await expect(copy!({ ...f.input, expectedBytes: 1 }, f.ports)).rejects.toMatchObject({ code: "auth-preview-changed" });
   expect(f.events).toEqual([]); expect(existsSync(f.file)).toBe(false);
-}, 5000);
+});
 
 it("cleans secret staging when installation fails", async () => {
   expect(copy).toBeTypeOf("function");
@@ -86,7 +86,7 @@ it("cleans secret staging when installation fails", async () => {
   expect(String(error)).not.toContain("fixture-secret");
   expect(existsSync(f.file)).toBe(false);
   expect(f.events).toEqual(["stage", "remove"]);
-}, 5000);
+});
 
 it("reports changed auth arguments after cleaning a partial stage", async () => {
   expect(copy).toBeTypeOf("function");
@@ -97,7 +97,7 @@ it("reports changed auth arguments after cleaning a partial stage", async () => 
   const error = await copy!(f.input, f.ports).catch(value => value);
   expect(error).toMatchObject({ code: "operation-arguments-changed" });
   expect(String(error)).not.toContain("fixture-secret"); expect(f.events).toEqual(["remove"]);
-}, 5000);
+});
 
 it("refuses unsafe auth modes and symlinks before staging", async () => {
   expect(copy).toBeTypeOf("function");
@@ -107,7 +107,7 @@ it("refuses unsafe auth modes and symlinks before staging", async () => {
   rmSync(file); const target = join(f.root, "outside"); writeFileSync(target, "{}", { mode: 0o600 }); symlinkSync(target, file);
   await expect(copy!(f.input, f.ports)).rejects.toMatchObject({ code: "unsafe-auth" });
   expect(f.events).toEqual([]);
-}, 5000);
+});
 
 it("never executes a credential command stored in an auth file", async () => {
   expect(copy).toBeTypeOf("function");
@@ -116,7 +116,7 @@ it("never executes a credential command stored in an auth file", async () => {
   await expect(copy!(f.input, f.ports)).rejects.toMatchObject({ code: "unsupported-credential-command" });
   expect(existsSync(sentinel)).toBe(false);
   expect(f.events).toEqual([]);
-}, 5000);
+});
 
 it("refuses a staging artifact containing an unapproved provider", () => {
   expect(install).toBeTypeOf("function");
@@ -124,4 +124,4 @@ it("refuses a staging artifact containing an unapproved provider", () => {
   writeFileSync(f.file, JSON.stringify({ "github-copilot": {}, other: { key: "other-secret" } }), { mode: 0o600 });
   expect(() => install!({ destinationRoot: f.destinationRoot, stagingRoot: f.stagingRoot, stagedFile: f.file, providers: ["github-copilot"] })).toThrow();
   expect(existsSync(join(f.destinationRoot, "auth.json"))).toBe(false);
-}, 5000);
+});

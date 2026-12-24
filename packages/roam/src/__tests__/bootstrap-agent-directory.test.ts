@@ -46,7 +46,7 @@ registerHooks({ resolve(specifier, context, next) {
   const reply = JSON.parse(child.stdout);
   if (settings) expect(reply).toMatchObject({ version: 1, kind: "settings-preview", value: { digests: [null] } });
   else expect(reply).toEqual({ version: 1, kind: "provision", error: "invalid-request" });
-}, 5000);
+});
 
 it("probes selected box settings through a fixed read-only program", () => {
   expect(settingsSource).toBeTypeOf("string");
@@ -65,7 +65,7 @@ it("probes selected box settings through a fixed read-only program", () => {
   expect(entries.filter((entry, index) => entry.sha256 !== reply.value.digests[index]).map(entry => entry.path.join("."))).toEqual(["theme"]);
   expect(child.stdout).not.toContain("old-value"); expect(child.stdout).not.toContain("new-value"); expect(child.stdout).not.toContain("same-value");
   expect(readFileSync(target, "utf8")).toBe(existing); expect(existsSync(`${target}.spider-roam.bak`)).toBe(false);
-}, 5000);
+});
 
 it("refuses requests to hash unlisted box settings", () => {
   const f = fixture(), agentDir = join(f.home, ".pi", "agent"); mkdirSync(agentDir, { recursive: true, mode: 0o700 });
@@ -76,7 +76,7 @@ it("refuses requests to hash unlisted box settings", () => {
   });
   expect(child.status).toBe(0); expect(JSON.parse(child.stdout)).toEqual({ version: 1, kind: "settings-preview", error: "invalid-settings-preview" });
   expect(child.stdout).not.toContain("never"); expect(readFileSync(target, "utf8")).toBe(original);
-}, 5000);
+});
 
 it("reports invalid box settings without changing them during the read-only preview", () => {
   expect(settingsSource).toBeTypeOf("string");
@@ -89,7 +89,7 @@ it("reports invalid box settings without changing them during the read-only prev
   });
   expect(child.status).toBe(0); expect(JSON.parse(child.stdout)).toEqual({ version: 1, kind: "settings-preview", error: "invalid-destination-settings" });
   expect(readFileSync(target, "utf8")).toBe("[broken"); expect(existsSync(`${target}.spider-roam.bak`)).toBe(false);
-}, 5000);
+});
 
 it("accepts only overrides that resolve to the default pi agent directory", () => {
   expect(source).toBeTypeOf("string");
@@ -99,7 +99,7 @@ it("accepts only overrides that resolve to the default pi agent directory", () =
   expect(f.run(".pi/agent").reply).toEqual(expected);
   expect(f.run(pathToFileURL(join(f.home, ".pi", "agent")).href).reply).toEqual(expected);
   expect(f.run(undefined, "PI_CODING_AGENT_DIR=~/.pi/agent\n").reply).toEqual(expected);
-}, 5000);
+});
 
 it("detects a custom target or user-manager environment without revealing values", () => {
   expect(source).toBeTypeOf("string");
@@ -110,13 +110,13 @@ it("detects a custom target or user-manager environment without revealing values
   expect(manager.reply.value).toBe("custom"); expect(manager.output).not.toContain("fixture-secret");
   expect(f.run(".pi/agent", "", false, f.home, f.root).reply.value).toBe("custom");
   expect(f.run(undefined, "", false, join(f.home, "other")).reply.value).toBe("custom");
-}, 5000);
+});
 
 it("fails closed if the user-manager environment cannot be read", () => {
   expect(source).toBeTypeOf("string");
   const f = fixture();
   expect(f.run(undefined, "", true).reply.value).toBe("unknown");
-}, 5000);
+});
 
 
 it("requires the configured directory to exist and match the launching process", () => {
@@ -131,7 +131,7 @@ it("requires the configured directory to exist and match the launching process",
   expect(f.run(agent, `PI_CODING_AGENT_DIR=${agent}\nPI_CODING_AGENT_DIR=${agent}\n`, false, f.home, f.home, agent).reply.value).toBe("unknown");
   expect(f.run(join(f.home, "wrong"), `PI_CODING_AGENT_DIR=${agent}\n`, false, f.home, f.home, agent).reply.value).toBe("custom");
   expect(f.run(agent, `PI_CODING_AGENT_DIR=${agent}\n`, true, f.home, f.home, agent).reply.value).toBe("unknown");
-}, 5000);
+});
 
 it.each([['unset', undefined], ['empty', '']] as const)("accepts a private configured agent directory with %s exec override", (_label, override) => {
   const f = fixture(), agent = join(f.home, "custom-agent"); mkdirSync(agent, { mode: 0o700 });
@@ -159,7 +159,7 @@ it("accepts a repairable configured agent directory without changing it", () => 
   expect(f.run(join(f.home, "wrong"), "", false, f.home, f.home, agent).reply.value).toBe("custom");
   chmodSync(agent, 0o755);
   expect(f.run(agent, `PI_CODING_AGENT_DIR=${agent}\n`, false, f.home, f.home, agent).reply.value).toBe("default");
-}, 5000);
+});
 
 it.each(["\u009b", "\u061c", "\u202e"])("does not report a display-spoofing configured agent path %j", control => {
   const f = fixture(), agent = join(f.home, `${control}agent`); mkdirSync(agent, { mode: 0o700 }); chmodSync(agent, 0o775);
@@ -174,7 +174,7 @@ it.each([true, false])("refuses a symlinked configured agent directory with exec
   expect(f.run(hasOverride ? agent : undefined, "", false, f.home, f.home, agent).reply).toEqual({ version: 1, kind: "agent-directory", error: "unsafe-destination",
     details: { path: agent, mode: lstatSync(agent).mode & 0o7777, uid: process.getuid!(), problem: "symlink" } });
   expect(lstatSync(target).mode & 0o777).toBe(0o775);
-}, 5000);
+});
 
 it.each([0o720, 0o702])("refuses a writable parent with mode %i and no exec override", mode => {
   const f = fixture(), parent = join(f.home, "private"), agent = join(parent, "custom-agent");
@@ -214,4 +214,4 @@ for(const key of ['openSync','readFileSync']){const original=fs[key];fs[key]=fun
     chmodSync(auth, mode);
     expect(run()).toMatchObject({ value: { piSignedIn: false, privateModes: false } }); expect(existsSync(audit)).toBe(false);
   }
-}, 5000);
+});

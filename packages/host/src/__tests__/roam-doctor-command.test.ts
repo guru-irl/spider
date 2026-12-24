@@ -88,7 +88,7 @@ it.each(["resume", "reload"])("normal doctor waits for disabled roaming admissio
   expect(f.dispatches).toEqual([{ action: "control", command: "doctor" }]);
   expect(f.sent).toEqual([expect.objectContaining({ customType: "spider.command", content: "normal doctor report", display: true })]);
   expect(f.notices).toEqual([]);
-}, 5000);
+});
 
 it("doctor requested while loading still protects a blocked participant", async () => {
   root();
@@ -105,7 +105,7 @@ it("doctor requested while loading still protects a blocked participant", async 
   expect(f.dispatches).toEqual([]);
   expect(f.sent).toEqual([]);
   expect(f.notices.join("\n")).toMatch(/roam.*disabled/i);
-}, 5000);
+});
 
 it("read-only doctor runs inside a blocked pi session without transcript writes", async () => {
   root();
@@ -121,7 +121,7 @@ it("read-only doctor runs inside a blocked pi session without transcript writes"
   expect(f.notices.join("\n")).toMatch(/roam.*disabled/i);
   expect(f.dispatches).toEqual([]);
   expect(f.sent).toEqual([]);
-}, 5000);
+});
 
 it("uses pi command wording for doctor diagnostics while the shell CLI keeps shell wording", async () => {
   const directory = root(), machineId = "00000000-0000-4000-8000-000000000001";
@@ -142,7 +142,7 @@ it("uses pi command wording for doctor diagnostics while the shell CLI keeps she
   await f.commands.get("doctor")!("", f.ctx);
   expect(f.notices.join("\n")).toContain("Cannot inspect the usage worker. Run /spider roam doctor.");
   expect(f.sent).toEqual([]);
-}, 5000);
+});
 
 it("shows the blocked-session doctor through RPC and no-UI output", async () => {
   root();
@@ -159,7 +159,7 @@ it("shows the blocked-session doctor through RPC and no-UI output", async () => 
     expect(f.notices).toEqual([]);
     expect(f.sent).toEqual([]);
   } finally { stderr.mockRestore(); }
-}, 5000);
+});
 
 it("an admitted pi session reports unavailable remote doctor and invalid options", async () => {
   root();
@@ -174,7 +174,7 @@ it("an admitted pi session reports unavailable remote doctor and invalid options
   expect(f.notices.join("\n")).toMatch(/invalid arguments/i);
   expect(f.dispatches).toEqual([]);
   expect(f.sent).toEqual([]);
-}, 5000);
+});
 
 it("the doctor exception cannot run other blocked commands", async () => {
   root();
@@ -189,7 +189,7 @@ it("the doctor exception cannot run other blocked commands", async () => {
   expect(f.sent).toEqual([]);
   expect(f.notices).toEqual(Array(4).fill(f.gate.inspect().blockers[0].detail));
   expect(f.notices.join(" ")).not.toMatch(/roam.*disabled/i);
-}, 5000);
+});
 
 it("every admission guard message names a command available in the build", async () => {
   root();
@@ -229,4 +229,4 @@ it("every admission guard message names a command available in the build", async
     await f.commands.get(name)!(args.join(" "), f.ctx);
     expect(f.notices.join("\n")).toMatch(/roam.*disabled/i);
   }
-}, 5000);
+});

@@ -357,7 +357,7 @@ it("treats an empty move checkpoint list as not ready", async () => {
   await expect(service(f).syncMoveCuts(f.peers[0], "push", [])).rejects.toMatchObject({ code: 3 });
   expect(f.calls).toEqual([]);
   expect(readLocal(f.global.db, "sync-peer", BOX)).toBeUndefined();
-}, 5000);
+});
 
 it("ends a move exchange when its shared transfer budget expires", async () => {
   const { f, cuts } = cutFixture("pull");
@@ -705,7 +705,7 @@ it("startup pulls before pushing merged changes", async () => {
   const before = f.stores.openStore(f.remotes.get(BOX)!.worktree.storeKey).db.prepare("SELECT count(*) AS n FROM roam_changes").get();
   await sync.sync();
   expect(f.stores.openStore(f.remotes.get(BOX)!.worktree.storeKey).db.prepare("SELECT count(*) AS n FROM roam_changes").get()).toEqual(before);
-}, 5000);
+});
 it("publishes a peer observation only after that peer's sync has committed", async () => {
   const f = fixture(); f.seed();
   const observations: Array<{ machine: string; homes: unknown; codes: number[] }> = [];
@@ -715,7 +715,7 @@ it("publishes a peer observation only after that peer's sync has committed", asy
   expect(observations).toHaveLength(1);
   expect(observations[0]).toMatchObject({ machine: BOX, homes: [{ machine_id: BOX }] });
   expect(observations[0].codes.every(code => code === 0)).toBe(true);
-}, 5000);
+});
 
 it("flushes a newly committed home after an in-flight sync has already sent the previous epoch", async () => {
   const f = fixture();
@@ -995,7 +995,7 @@ it("caches observed peer cursors and last sync without inventing connectivity af
   expect((await sync.sync(BOX)).some(row => row.code === 3)).toBe(true);
   const failed = readLocal<Cached>(f.global.db, "sync-peer", BOX)?.observation;
   expect(failed).toMatchObject({ connected: null, lastSyncAt: f.clock.now(), cursors: [] });
-}, 5000);
+});
 
 it.each([
   ["spawn_failed", "Peer command failed (spawn_failed)"],
@@ -1009,7 +1009,7 @@ it.each([
   f.hook(null);
   expect((await sync.sync(BOX)).every(row => row.code === 0)).toBe(true);
   expect(peerState.loadPeerState(f.global.db, BOX, f.config.limits.targetBatchBytes).observation).toMatchObject({ failure: null });
-}, 5000);
+});
 
 it.each(["push", "pull"] as const)("sync retains a broken peer diagnosis during artifact %s", async direction => {
   const f = fixture();
@@ -1027,7 +1027,7 @@ it.each(["push", "pull"] as const)("sync retains a broken peer diagnosis during 
   const reason = "Peer command failed (spawn_failed)";
   expect(await service(f).sync(BOX)).toContainEqual(expect.objectContaining({ code: 1, reason }));
   expect(peerState.loadPeerState(f.global.db, BOX, f.config.limits.targetBatchBytes).observation).toMatchObject({ failure: reason });
-}, 5000);
+});
 
 it("stopping waits for active peer work before stores may be closed", async () => {
   const f = fixture();
@@ -1045,7 +1045,7 @@ it("stopping waits for active peer work before stores may be closed", async () =
   release(); await Promise.all([idle, inFlight]);
   expect(drained).toBe(true);
   expect(f.timers.filter(timer => !timer.cancelled)).toEqual([]);
-}, 5000);
+});
 
 it("one unavailable peer does not stall another", async () => {
   const f = fixture([BOX, BOX2]); f.seed(BOX2); f.unavailable.add(BOX);
@@ -1053,7 +1053,7 @@ it("one unavailable peer does not stall another", async () => {
   expect(result.some(row => row.code === 3)).toBe(true);
   expect(f.stores.openStore(f.remotes.get(BOX2)!.worktree.storeKey).db.prepare("SELECT id FROM sessions").all()).toEqual([{ id: "session-a" }]);
   expect(f.global.db.prepare("SELECT * FROM session_homes").all()).toEqual([]);
-}, 5000);
+});
 it("one transfer per peer and at most two peers", async () => {
   const f = fixture([BOX, BOX2, BOX3]); const sync = service(f);
   const active = new Map<string, number>(); let maxConcurrentByPeer = 0, maxConcurrentPeers = 0;
@@ -1064,7 +1064,7 @@ it("one transfer per peer and at most two peers", async () => {
     if (active.size === 2) entered(); await pause; active.delete(peer.machineId); });
   const first = sync.sync(BOX); const repeated = sync.sync(BOX); const others = sync.sync(); await both; release(); await Promise.all([first, repeated, others]);
   expect(maxConcurrentByPeer).toBe(1); expect(maxConcurrentPeers).toBe(2);
-}, 5000);
+});
 it.each(["machineId", "protocol", "schema", "stream"])("handshake mismatch mutates nothing (%s)", async field => {
   const f = fixture(); f.seed(); f.replyHook((_peer, op, bytes) => { if (op.kind !== (field === "stream" ? "inventory" : "stores")) return bytes;
     const reply = JSON.parse(bytes.toString()); reply.value[field] = field === "machineId" ? HUB : field === "stream" ? "invalid-stream" : field === "schema" ? 14 : 99; return Buffer.from(JSON.stringify(reply)); });
@@ -1073,13 +1073,13 @@ it.each(["machineId", "protocol", "schema", "stream"])("handshake mismatch mutat
   expect(f.global.db.prepare("SELECT * FROM session_homes").all()).toEqual([]);
   expect(f.stores.list(BOX)).toEqual(["global"]);
   expect(f.calls.some(call => call.operation.kind === "export" || call.operation.kind === "import")).toBe(false);
-}, 5000);
+});
 it("disconnected retries remain independent and capped", async () => {
   const f = fixture(); f.unavailable.add(BOX); const sync = service(f); sync.start();
   const retryDelays: number[] = [];
   for (let i = 0; i < 4; i++) { const timer = f.timers.find(t => !t.cancelled)!; timer.cancelled = true; timer.fn(); await sync.sync(BOX); retryDelays.push(f.timers.filter(t => !t.cancelled).at(-1)!.ms); }
   sync.stop(); expect(retryDelays).toEqual([30_000, 60_000, 120_000, 120_000]);
-}, 5000);
+});
 it.each([1, 3] as const)("code-%s transport outages back off under a short sync cadence and reset after success", async code => {
   const f = fixture(); f.config.syncMs = 1000; let now = 0;
   f.clock.now = () => now;
@@ -1106,7 +1106,7 @@ it.each([1, 3] as const)("code-%s transport outages back off under a short sync 
   expect(await sync.sync(BOX)).toMatchObject([{ code: 3 }]);
   expect(f.timers.find(row => !row.cancelled)!.ms).toBe(30_000);
   sync.stop();
-}, 5000);
+});
 
 it("an identity mismatch cannot reset an outage backoff", async () => {
   const f = fixture(); f.config.syncMs = 1000; f.unavailable.add(BOX);
@@ -1124,7 +1124,7 @@ it("an identity mismatch cannot reset an outage backoff", async () => {
   expect((await sync.sync(BOX)).every(row => row.code === 0)).toBe(true);
   expect(f.timers.find(row => !row.cancelled)!.ms).toBe(1000);
   sync.stop();
-}, 5000);
+});
 
 it.each(["ungathered", "refused", "pending-store"])("an answered round with %s stores resets outage backoff", async kind => {
   const f = fixture(); f.config.syncMs = 120_000; let now = 0;
@@ -1148,7 +1148,7 @@ it.each(["ungathered", "refused", "pending-store"])("an answered round with %s s
   expect(f.timers.find(row => !row.cancelled)!.ms).toBe(120_000);
   expect(peerState.loadPeerState(f.global.db, BOX, f.config.limits.targetBatchBytes)).toMatchObject({ failures: 0, observation: { connected: true } });
   sync.stop();
-}, 5000);
+});
 
 it.each(["identity", "content"])("an answered %s failure retains its refusal and normal cadence", async failure => {
   const f = fixture(); f.config.syncMs = 1000;
@@ -1167,14 +1167,14 @@ it.each(["identity", "content"])("an answered %s failure retains its refusal and
   expect(f.global.db.prepare("SELECT * FROM session_homes").all()).toEqual([]);
   expect(f.calls.some(call => call.operation.kind === "export" || call.operation.kind === "import")).toBe(false);
   sync.stop();
-}, 5000);
+});
 
 it("adaptive bytes include lexical apply duration", () => {
   const first = sizedBytes(4 * 1024 * 1024, 500, 250, 4 * 1024 * 1024);
   const unavailable = sizedBytes(first, null, 250, 4 * 1024 * 1024);
   const next = sizedBytes(unavailable, 1000, 250, 4 * 1024 * 1024);
   expect(first).toBe(2 * 1024 * 1024); expect(unavailable).toBe(first); expect(next).toBe(1024 * 1024);
-}, 5000);
+});
 it("a core restart after a lost import reply retries the same operation across restart", async () => {
   const f = fixture(); f.seed(); let lost = false;
   f.replyHook((_peer, op, bytes) => { if (op.kind === "import" && !lost) { lost = true; throw Object.assign(new Error("core changed"), { code: "core-changed", retryable: true }); } return bytes; });
@@ -1185,7 +1185,7 @@ it("a core restart after a lost import reply retries the same operation across r
   expect(imports[0].operation.id).toBe(imports[1].operation.id);
   expect(imports[0].operation.args).toEqual(imports[1].operation.args);
   expect(f.remotes.get(BOX)!.global.db.prepare("SELECT count(*) AS n FROM roam_receipts").get()).toEqual({ n: 1 });
-}, 5000);
+});
 it("a quarantined store blocks only its session homes, not healthy sessions on other peers", async () => {
   const f = fixture([BOX, BOX2]); f.seed(BOX, "session-a", "quarantined"); f.seed(BOX2, "session-b", "healthy"); f.seed(BOX2, "session-a", "unknown copy");
   f.remotes.get(BOX)!.worktree.db.prepare("UPDATE roam_meta SET roamable=0,problem='quarantined'").run();
@@ -1195,7 +1195,7 @@ it("a quarantined store blocks only its session homes, not healthy sessions on o
     { session_id: "session-b", machine_id: BOX2, epoch: 1 },
   ]);
   expect(f.remotes.get(BOX2)!.global.db.prepare("SELECT session_id FROM session_homes").all()).toEqual([{ session_id: "session-b" }]);
-}, 5000);
+});
 it("an unsafe unrelated box registration is skipped and reported without blocking discovery", async () => {
   const f = fixture(); f.seed(); const remote = f.remotes.get(BOX)!;
   const link = join(remote.global.root, "linked.db"); symlinkSync(remote.worktree.db.raw.name, link);
@@ -1207,7 +1207,7 @@ it("an unsafe unrelated box registration is skipped and reported without blockin
   expect(f.stores.openStore(remote.worktree.storeKey).db.prepare("SELECT id FROM sessions").all()).toEqual([{ id: "session-a" }]);
   expect(f.calls.some(call => call.operation.kind === "export")).toBe(true);
   expect(problems).toContainEqual({ entry: link, reason: "Unsafe or unreadable store skipped" });
-}, 5000);
+});
 it("a quarantined store does not block a healthy store or trim a singleton row", async () => {
   const f = fixture([BOX, BOX2]); f.seed(BOX); f.seed(BOX2, "session-b", "x".repeat(16_384));
   f.config.limits.targetBatchBytes = 1024;
@@ -1215,7 +1215,7 @@ it("a quarantined store does not block a healthy store or trim a singleton row",
   const result = await service(f).sync();
   expect(result.some(row => row.code === 1)).toBe(true);
   expect(f.stores.openStore(f.remotes.get(BOX2)!.worktree.storeKey).db.prepare("SELECT length(task) AS n FROM runs").get()).toEqual({ n: 16_384 });
-}, 5000);
+});
 it.each(["sha256", "stream", "through", "applyMs"])("invalid peer receipt %s cannot authorize cleanup", async field => {
   const f = fixture(); f.seed();
   f.replyHook((_peer, op, bytes) => { if (op.kind !== "import") return bytes; const reply = JSON.parse(bytes.toString());
@@ -1227,7 +1227,7 @@ it.each(["sha256", "stream", "through", "applyMs"])("invalid peer receipt %s can
   expect(existsSync(pending.batch!.file)).toBe(true);
   const pool = staging.openOutgoingStaging(f.root, f.config.limits, false);
   expect(pool.inspect(pending.id).current).not.toBeNull(); pool.close();
-}, 5000);
+});
 it("a lost local apply result reconciles the durable receipt after staging cleanup", async () => {
   const f = fixture(); f.seed(); const record = f.journal.record.bind(f.journal); let lost = false;
   vi.spyOn(f.journal, "record").mockImplementation((id, action, result) => {
@@ -1240,7 +1240,7 @@ it("a lost local apply result reconciles the durable receipt after staging clean
   expect(result.every(row => row.code === 0)).toBe(true);
   const target = f.stores.openStore(f.remotes.get(BOX)!.worktree.storeKey).db;
   expect(target.prepare("SELECT count(*) AS n FROM roam_receipts").get()).toEqual({ n: 1 });
-}, 5000);
+});
 it("restart after source deletion reconciles the committed import", async () => {
   const f = fixture(); f.seed();
   const key = f.remotes.get(BOX)!.worktree.storeKey, snapshots: peerState.PeerState[] = [];
@@ -1262,7 +1262,7 @@ it("restart after source deletion reconciles the committed import", async () => 
   const result = await service(f).sync();
   expect(result.every(row => row.code === 0)).toBe(true);
   expect(f.calls.filter(call => call.operation.kind === "import")).toHaveLength(importsBefore);
-}, 5000);
+});
 it.each(["pending", "split", "accept"] as const)("a pull resumes without lost or repeated changes when mapping publishes at %s", async point => {
   const f = fixture(); f.seed();
   const remote = f.remotes.get(BOX)!, key = remote.worktree.storeKey;
@@ -1312,7 +1312,7 @@ it.each(["pending", "split", "accept"] as const)("a pull resumes without lost or
   ]);
   expect(db.prepare("SELECT count(*) AS n,count(DISTINCT change_id) AS unique_count FROM roam_changes").get()).toEqual({ n: 4, unique_count: 4 });
   expect(peerState.loadPeerState(f.global.db, BOX, 4096).pending).toEqual({});
-}, 5000);
+});
 it("a pending push resumes from a replaced peer store's cursor without duplicate changes", async () => {
   const f = fixture(); f.seed(); await service(f).sync();
   const remote = f.remotes.get(BOX)!, key = remote.worktree.storeKey;
@@ -1344,7 +1344,7 @@ it("a pending push resumes from a replaced peer store's cursor without duplicate
   ]);
   expect(remote.stores.openStore(key).db.prepare("SELECT count(*) AS n FROM roam_receipts WHERE peer_machine=?").get(HUB)).toEqual({ n: 1 });
   expect(peerState.loadPeerState(f.global.db, BOX, 4096).pending).toEqual({});
-}, 5000);
+});
 it("mapping during an uncertain push finishes the old import before resending the mapped stream", async () => {
   const f = fixture(); f.seed(); let lost = false;
   f.replyHook((_peer, op, bytes) => { if (op.kind === "import" && typeof op.args.storeKey === "string" && op.args.storeKey.startsWith("worktree:") && !lost) {
@@ -1357,7 +1357,7 @@ it("mapping during an uncertain push finishes the old import before resending th
   const imports = f.calls.filter(call => call.operation.kind === "import" && call.operation.args.storeKey === f.remotes.get(BOX)!.worktree.storeKey);
   expect(imports[0].operation.id).toBe(imports[1].operation.id);
   expect(f.remotes.get(BOX)!.worktree.db.prepare("SELECT id AS uuid FROM runs").all()).toEqual([{ uuid: "task-session-a" }]);
-}, 5000);
+});
 it("a crash after receipt leaves a sweepable source without losing retry evidence", async () => {
   const f = fixture(); f.seed(); const remove = storeApi.removeOutgoing; let interrupted = false;
   vi.spyOn(storeApi, "removeOutgoing").mockImplementation((root, id, config, verified) => {
@@ -1374,12 +1374,12 @@ it("a crash after receipt leaves a sweepable source without losing retry evidenc
   expect(existsSync(pending.batch!.file)).toBe(false);
   expect((await service(f).sync()).every(row => row.code === 0)).toBe(true);
   expect(f.calls.filter(call => call.operation.kind === "import")).toHaveLength(importsBefore + 1);
-}, 5000);
+});
 it("observed origins are gathered before any initial assignment", async () => {
   const f = fixture([BOX, BOX2]); f.seed(BOX); f.seed(BOX2);
   await service(f).sync();
   expect(f.global.db.prepare("SELECT machine_id,epoch,move_id FROM session_homes").all()).toEqual([{ machine_id: "", epoch: 1, move_id: null }]);
-}, 5000);
+});
 it("conflicting copies of one store retain both observed unassigned origins", async () => {
   const f = fixture([BOX, BOX2]);
   const first = f.remotes.get(BOX)!.worktree, second = f.remotes.get(BOX2)!.worktree;
@@ -1387,7 +1387,7 @@ it("conflicting copies of one store retain both observed unassigned origins", as
   f.seed(BOX); f.seed(BOX2);
   await service(f).sync();
   expect(f.global.db.prepare("SELECT machine_id,epoch FROM session_homes").all()).toEqual([{ machine_id: "", epoch: 1 }]);
-}, 5000);
+});
 it("receipted transfers release artifact journal references on both machines", async () => {
   const f = network();
   const readers: NonNullable<ReturnType<typeof openDbReadOnly>>[] = [];
@@ -1429,7 +1429,7 @@ it("receipted transfers release artifact journal references on both machines", a
   const imported = f.calls.find(call => call.operation.kind === "import")!;
   expect((f.journal as ArtifactJournal).hasArtifactReference(imported.operation.args.artifactId as string)).toBe(false);
   expect((f.remotes.get(BOX)!.ports.journal as ArtifactJournal).hasArtifactReference(imported.operation.args.artifactId as string)).toBe(false);
-}, 5000);
+});
 it("read-only remote calls never accumulate journal operations after failures", async () => {
   const f = fixture(); f.seed(); const sync = service(f);
   await sync.sync(); f.unavailable.add(BOX); await sync.sync(); f.unavailable.delete(BOX); await sync.sync();
@@ -1438,13 +1438,13 @@ it("read-only remote calls never accumulate journal operations after failures", 
     try { expect(db.prepare("SELECT kind FROM roam_operations WHERE kind IN ('stores','inventory','cursor','receipt','split')").all()).toEqual([]); }
     finally { db.close(); }
   }
-}, 5000);
+});
 it("count-zero batches produce no import or receipt", async () => {
   const f = fixture(); const result = await service(f).sync();
   expect(result.every(row => row.code === 0)).toBe(true);
   expect(f.calls.filter(call => call.operation.kind === "import")).toEqual([]);
   expect(f.global.db.prepare("SELECT * FROM roam_receipts").all()).toEqual([]);
-}, 5000);
+});
 
 it("revoked peers receive retire-only without any accepted sync cursor", async () => {
   const f = fixture();
@@ -1461,7 +1461,7 @@ it("revoked peers receive retire-only without any accepted sync cursor", async (
     expect(await sync.barriers(BOX, [])).toBe(false);
     expect(f.global.db.prepare("SELECT * FROM roam_cursors").all()).toEqual([]);
   } finally { db.close(); }
-}, 5000);
+});
 
 it("every peer sync mirrors only verified complete appended lines", async () => {
   const f = fixture();
@@ -1482,7 +1482,7 @@ it("every peer sync mirrors only verified complete appended lines", async () => 
   appendFileSync(sourceFile, '{"type":');
   expect((await sync.sync(BOX)).some(row => row.code !== 0)).toBe(true);
   expect((await recoverMirror({ sessionId: home.sessionId, epoch: 1, machineId: BOX, root })).size).toBe(Buffer.byteLength(header + message("first", null) + message("next", "first")));
-}, 5000);
+});
 
 it("interrupted mirror append retains its caller-owned pending operation across sync retries", async () => {
   const f = fixture(), sourceFile = join(f.global.root, "pending-source.jsonl"), root = join(f.global.root, "mirrors");
@@ -1500,7 +1500,7 @@ it("interrupted mirror append retains its caller-owned pending operation across 
   expect(ids).toHaveLength(2);
   expect(ids[1]).toBe(ids[0]);
   expect(f.journal.lookupOperation?.(ids[0])?.state).toBe("done");
-}, 5000);
+});
 
 it("revocation during peer resolution blocks the next sync call", async () => {
   const f = fixture(), db = openDb(join(f.global.root, "roam", "journal.db"));
@@ -1511,7 +1511,7 @@ it("revocation during peer resolution blocks the next sync call", async () => {
     expect((await sync.sync(BOX))[0].reason).toBe("machine-revoked");
     expect(f.calls).toEqual([]);
   } finally { db.close(); }
-}, 5000);
+});
 
 it("production recovery mirrors peer session bytes through the artifact port on sync", async () => {
   const f = fixture(); f.seed();
@@ -1537,7 +1537,7 @@ it("production recovery mirrors peer session bytes through the artifact port on 
   writeFileSync(file, bytes.replace("mirrored", "rewritten"));
   expect(await sync.sync(BOX)).toContainEqual(expect.objectContaining({ code: 1, reason: "mirror-source-rewritten:full-copy" }));
   expect(readFileSync(updated.file)).toEqual(committed);
-}, 5000);
+});
 
 it.each([
   ["export-timeout", true], ["export-reset", true], ["export-dns", true], ["export-refused", false],
@@ -1599,7 +1599,7 @@ it.each([
     for (let i = 0; i < 10; i++) await Promise.resolve();
     expect(recoveries).toEqual(outage ? [] : [BOX]);
   } finally { await hub.stop(); await native.stop(); rmSync(hubRoot, { recursive: true, force: true }); }
-}, 5000);
+});
 
 it("production retire-only delivery reaches the surviving supervisor before any peer sync", async () => {
   // Unix socket paths have a strict length limit; use a shorter fixture root than db-core's nested scratch directory.
@@ -1622,7 +1622,7 @@ it("production retire-only delivery reaches the surviving supervisor before any 
     expect(events).toEqual(["stop-sessions"]);
     expect(f.calls.map(row => row.operation.kind)).toEqual(["supervisor-retire"]);
   } finally { await lifecycle.stop(); }
-}, 5000);
+});
 
 it.each(["missing", "corrupt"])("%s mapped scopes defer first homes and writes without stopping other stores", async mode => {
   const f = fixture([BOX, BOX2]); f.seed(BOX, "hidden-session"); f.seed(BOX2, "healthy-session");
@@ -1644,7 +1644,7 @@ it.each(["missing", "corrupt"])("%s mapped scopes defer first homes and writes w
   expect(peerState.loadPeerState(f.global.db, BOX2, 4096).observation?.lastSyncAt).toBeNull();
   expect(f.calls.filter(call => call.operation.args.storeKey === key)).toEqual([]);
   expect(existing.prepare("SELECT name FROM sessions WHERE id='hidden-session'").get()).toEqual({ name: "portable" });
-}, 5000);
+});
 it("a foreign-machine mapped store stays ungathered and withholds its first home", async () => {
   const f = fixture([BOX, BOX2]), foreign = createReplica("worktree", HUB);
   try {
@@ -1665,7 +1665,7 @@ it("a foreign-machine mapped store stays ungathered and withholds its first home
     expect(f.calls.filter(call => call.operation.args.storeKey === key)).toEqual([]);
     expect(foreign.db.prepare("SELECT machine_id,store_key FROM roam_meta WHERE id=1").get()).toEqual({ machine_id: HUB, store_key: null });
   } finally { foreign.close(); }
-}, 5000);
+});
 
 it("one corrupt registered store leaves global and healthy project sync usable", async () => {
   const f = fixture(); f.seed(); const remote = f.remotes.get(BOX)!;
@@ -1676,7 +1676,7 @@ it("one corrupt registered store leaves global and healthy project sync usable",
   expect(f.stores.openStore(remote.worktree.storeKey).db.prepare("SELECT name FROM sessions WHERE id='session-a'").get()).toEqual({ name: "portable" });
   expect(f.calls.filter(call => call.operation.kind === "inventory").map(call => call.operation.args.storeKey)).toContain("global");
   expect(f.global.db.prepare("SELECT content FROM global_memory WHERE uuid='global-readable'").get()).toEqual({ content: "global portable" });
-}, 5000);
+});
 
 it("a later peer sync reuses discovery while another peer is transferring", async () => {
   const f = fixture([BOX, BOX2]), sync = service(f);
@@ -1694,7 +1694,7 @@ it("a later peer sync reuses discovery while another peer is transferring", asyn
   const second = sync.sync(BOX2); await secondEntered;
   release(); await Promise.all([first, second]);
   expect(overlapped).toBe(false);
-}, 5000);
+});
 
 it("reconciles a newly published peer without duplicating timers or resetting backoff", async () => {
   const f = fixture(), [peer] = f.peers, sync = service(f);

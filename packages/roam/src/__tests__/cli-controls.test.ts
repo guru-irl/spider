@@ -117,7 +117,7 @@ it.each(["missing", "invalid"] as const)("remote doctor reports %s local configu
   expect(f.err.join("")).not.toContain("peer-");
   expect(await f.invoke(["roam", "doctor", "box-1.invalid", "--json"])).toBe(1);
   expect(JSON.parse(f.out.join(""))).toMatchObject({ reason: "roaming-config-unavailable", repairCommand: "spider roam doctor" });
-}, 5000);
+});
 
 it("remote doctor reports an unenrolled machine without inventing a peer failure", async () => {
   const f = await fixture(HUB, undefined, false);
@@ -127,7 +127,7 @@ it("remote doctor reports an unenrolled machine without inventing a peer failure
   expect(f.err.join("")).not.toContain("peer-");
   expect(await f.invoke(["roam", "doctor", "other.invalid", "--json"])).toBe(2);
   expect(JSON.parse(f.out.join(""))).toMatchObject({ reason: "machine-not-enrolled" });
-}, 5000);
+});
 
 it("doctor warns with missing store paths and prune removes only missing registrations once", async () => {
   const f = await fixture(HUB, undefined, false), db = openDb(join(f.root, "spider.db"));
@@ -161,7 +161,7 @@ it("doctor warns with missing store paths and prune removes only missing registr
   expect(await f.invoke(["roam", "stores", "prune", "--json"])).toBe(0);
   expect(localEntries(db, "store-prune")).toEqual(audit);
   db.close();
-}, 5000);
+});
 
 it.each(["missing", "corrupt", "transport", "process", "timeout", "invalid-doctor", "missing-hc", "spawn-error", "spawn_failed", "core-unavailable"] as const)("remote doctor distinguishes a %s store peer from an unreachable box", async mode => {
   const f = await fixture(HUB, undefined, false), file = join(f.root, "roam/config.json");
@@ -216,7 +216,7 @@ it.each(["missing", "corrupt", "transport", "process", "timeout", "invalid-docto
     if (mode === "invalid-doctor") expect(doctor).toContain("preflight-failed:box-1.invalid:peer-response-invalid");
   }
   db.close();
-}, 5000);
+});
 
 it.each([["--help"], ["roam", "--help"]])("help keeps current controls and omits retired controls: %j", async (...args) => {
   const f = await fixture(HUB, undefined, false);
@@ -229,7 +229,7 @@ it.each([["--help"], ["roam", "--help"]])("help keeps current controls and omits
   expect(help).toMatch(/two copies can run/i);
   expect(help).toMatch(/records revocation.*does not change homes or restore files/i);
   expect(help).toMatch(/disabled.*not.*(hosting|enable)/i);
-}, 5000);
+});
 
 it.each([
   ["recover", "move-a"], ["cancel", "move-a"], ["claim", "session-a", "mac"],
@@ -260,7 +260,7 @@ it.each([
   }
   expect.soft(connections).toBe(0);
   expect(snapshot()).toEqual(before);
-}, 5000);
+});
 
 async function sessionActionFixture() {
   const f = await fixture(), db = openDb(join(f.root, "spider.db"));
@@ -280,7 +280,7 @@ it.each(["stop", "start"] as const)("%s sends a v0 operation pinned to the curre
     expect(await f.invoke(["roam", action, "s-1"])).toBe(0);
     expect(requests).toEqual([expect.objectContaining({ sessionId: "s-1", machineId: BOX, homeEpoch: 3, ...(action === "stop" ? { mode: "graceful" } : {}) })]);
   } finally { f.db.close(); }
-}, 5000);
+});
 
 it("disabled hub refuses Stop and Start and rejects Resume", async () => {
   const f = await fixture(), file = join(f.root, "roam/config.json"), config = JSON.parse(readFileSync(file, "utf8"));
@@ -288,7 +288,7 @@ it("disabled hub refuses Stop and Start and rejects Resume", async () => {
   expect(await f.invoke(["roam", "stop", "session-a"])).toBe(1);
   expect(await f.invoke(["roam", "start", "session-a"])).toBe(1);
   expect(await f.invoke(["roam", "resume", "session-a"])).toBe(2);
-}, 5000);
+});
 
 it("stop JSON returns the v0 refusal and its actual home and epoch", async () => {
   const f = await sessionActionFixture(), unexpected = async () => { throw new Error("unexpected"); };
@@ -298,7 +298,7 @@ it("stop JSON returns the v0 refusal and its actual home and epoch", async () =>
     expect(await f.invoke(["roam", "stop", "s-1", "--json"])).toBe(1);
     expect(JSON.parse(f.out.join(""))).toMatchObject({ code: 1, reason: "home-mismatch", machineId: BOX, homeEpoch: 5 });
   } finally { f.db.close(); }
-}, 5000);
+});
 
 it.each(["0", false, null])("rejects malformed v0 outcome %s as unknown after submission", async outcome => {
   const f = await sessionActionFixture(), file = join(f.root, "roam", "relocate.sock");
@@ -311,7 +311,7 @@ it.each(["0", false, null])("rejects malformed v0 outcome %s as unknown after su
     expect(await f.invoke(["roam", "stop", "s-1"])).toBe(3);
     expect(f.err.join("")).toMatch(/unknown.*status/i);
   } finally { await new Promise<void>(done => server.close(() => done())); f.db.close(); }
-}, 5000);
+});
 
 it("prints and serializes the exact validated blockers and explanation from a real move refusal", async () => {
   const refusal = { code: 1, reason: "move-preflight-blocked", operationId: "move-a", home: null, epoch: null, repairCommand: null, value: null,
@@ -324,7 +324,7 @@ it("prints and serializes the exact validated blockers and explanation from a re
   expect(controlText(formatted)).toContain("Unsettled work blocks this move.");
   expect(controlText(formatted)).toContain("outbound-ask:a8f3");
   expect(controlText(formatted)).toContain("receipt:abc");
-}, 5000);
+});
 
 it("retains safe worktree adjustments and redacted key names without leaking arbitrary warning text", async () => {
   const reply: HubControlReply = { code: 0, reason: "moved", operationId: "move-a", home: null, epoch: null, repairCommand: null,
@@ -337,7 +337,7 @@ it("retains safe worktree adjustments and redacted key names without leaking arb
   expect(result.code).toBe(0);
   expect((result.value as { warnings: unknown }).warnings).toEqual(["tool-auth-unverified", "user.name", "http.<redacted>.extraheader", "sparse-cone-defaulted-to-false"]);
   expect(JSON.stringify(result)).not.toContain("SECRET SENTINEL"); expect(JSON.stringify(result)).not.toContain("raw:conversation-body");
-}, 5000);
+});
 
 it("private hosting observation invokes the producer with the explicit root", async () => {
   const f = await fixture();
@@ -345,7 +345,7 @@ it("private hosting observation invokes the producer with the explicit root", as
   expect(await f.invoke(["roam", "observe", "hosting"])).toBe(0);
   expect(producer).toHaveBeenCalledWith(f.root);
   expect(JSON.parse(f.out.join(""))).toMatchObject({ version: 1, machineId: HUB, kind: "hosting", value: { suspensions: [{ sessionId: "s-1", epoch: 2 }] } });
-}, 5000);
+});
 
 it.each([1, 2])("keeps early launch warnings compatible with an older hosting observer: count %s", async count => {
   const f = await fixture(HUB, undefined, false);
@@ -360,7 +360,7 @@ it.each([1, 2])("keeps early launch warnings compatible with an older hosting ob
   expect(value.readiness).toEqual([readiness]);
   expect(value.warnings).toEqual([persistent]);
   expect(value.earlyWarnings).toEqual([early]);
-}, 5000);
+});
 
 it("a current hub reads early warnings without accepting private or malformed peer fields", async () => {
   const f = await fixture(HUB, undefined, false), config = localRuntime.readLocalIdentity(f.root), peer = config.peers[0];
@@ -390,7 +390,7 @@ it("a current hub reads early warnings without accepting private or malformed pe
     value = { readiness: [readiness], suspensions: [], warnings: [persistent], earlyWarnings: invalid };
     await expect(remoteObservations.remoteHosting(transport, peer, config)).rejects.toThrow();
   }
-}, 5000);
+});
 
 it.each([
   ["agent", ["roam", "agent", "{}"]],
@@ -405,7 +405,7 @@ it.each([
   expect(await f.invoke(argv)).toBe(1);
   expect(f.out).toEqual([]);
   expect(f.err.join("")).toContain("Local roaming agent is unavailable");
-}, 5000);
+});
 
 it("sync JSON retains the real per-peer typed outcomes and receipts", async () => {
   const receipt = { batchId: "batch-a", stream: "stream-a", through: 7, sha256: "a".repeat(64), applyMs: 42 };
@@ -416,7 +416,7 @@ it("sync JSON retains the real per-peer typed outcomes and receipts", async () =
   const f = await syncFixture(1, rows);
   expect(await f.invoke(["roam", "sync", "--json"])).toBe(1);
   expect(JSON.parse(f.out.join(""))).toMatchObject({ reason: "Synchronization needs attention", value: { outcomes: rows } });
-}, 5000);
+});
 
 it("the private legacy forget reply retains its recovered homes and presentation status", async () => {
   const home = { sessionId: "s-1", machineId: HUB, epoch: 4, moveId: null, updatedAt: 123 };
@@ -425,7 +425,7 @@ it("the private legacy forget reply retains its recovered homes and presentation
   const reply = await requestHubControl(join(f.root, "roam", "hub.sock"), { op: "forget", machine: BOX, confirmation: `destroyed ${BOX}` });
   expect(safeControlOutcome({ ...reply, operationId: reply.operationId ?? "", home: reply.home ?? null, epoch: reply.epoch ?? null,
     repairCommand: reply.repairCommand ?? null })).toMatchObject({ code: 0, reason: "destroyed-machine-recovered", operationId: "forget-a", value: { presentation: "pending", homes: [home] } });
-}, 5000);
+});
 
 it("sync prints the bounded agent cause without exposing an unrecognized code", async () => {
   const f = await syncFixture(1, [
@@ -440,7 +440,7 @@ it("sync prints the bounded agent cause without exposing an unrecognized code", 
   const rows = JSON.parse(f.out.join("")).value.outcomes;
   expect(rows[0].causeCode).toBe("ENOENT");
   expect(rows[1]).not.toHaveProperty("causeCode");
-}, 5000);
+});
 
 it("sync shows the failed operation kind and answered refusal without untrusted identifiers", async () => {
   const f = await syncFixture(1, [
@@ -459,13 +459,13 @@ it("sync shows the failed operation kind and answered refusal without untrusted 
   expect(rows[1]).toMatchObject({ operationId: "op-b", operationKind: "mirror-export", reason: "roaming-disabled" });
   expect(rows[2]).not.toHaveProperty("operationKind");
   expect(JSON.stringify(rows)).not.toContain("private-secret");
-}, 5000);
+});
 
 it("sync prints a named peer process failure from the hub outcome", async () => {
   const f = await syncFixture(1, [{ code: 1, reason: "Peer command failed (spawn_failed)" }]);
   expect(await f.invoke(["roam", "sync", "--", "-box-1.invalid"])).toBe(1);
   expect(f.err.join("")).toContain("spawn_failed");
-}, 5000);
+});
 
 it("remote doctor reports a failed peer process rather than a generic unavailable message", async () => {
   const f = await fixture(), hc = await createClientFixture();
@@ -480,7 +480,7 @@ it("remote doctor reports a failed peer process rather than a generic unavailabl
     expect(await f.invoke(["roam", "doctor", "--", alias])).toBe(1);
     expect(f.err.join("")).toContain("Peer command failed (exit 1)");
   } finally { await hc.close(); }
-}, 5000);
+});
 
 it("production hub composes intercom independently from replication peers", async () => {
   const f = await fixture(), agentDir = join(f.root, "agent"); mkdirSync(agentDir, { mode: 0o700 });
@@ -526,7 +526,7 @@ it("production hub composes intercom independently from replication peers", asyn
     expect(order).toEqual(["bridge-start"]);
   } finally { await service.stop(); }
   expect(order).toEqual(["bridge-start", "bridge-stop", "core-close"]);
-}, 5000);
+});
 
 it("the Mac hub refuses core-only mode before starting placement", async () => {
   const f = await fixture(), close = vi.fn(), app = vi.spyOn(appModule, "createAppClient");
@@ -538,7 +538,7 @@ it("the Mac hub refuses core-only mode before starting placement", async () => {
   expect(app.mock.calls.length).toBe(0);
   expect(hc.mock.calls.length).toBe(0);
   expect(close).toHaveBeenCalledOnce();
-}, 5000);
+});
 
 it.each(["--", "--machine"])("sync accepts a leading-dash alias with %s and prints success", async flag => {
   const f = await syncFixture();
@@ -546,7 +546,7 @@ it.each(["--", "--machine"])("sync accepts a leading-dash alias with %s and prin
   expect(f.sync).toHaveBeenCalledExactlyOnceWith({ machineId: BOX });
   expect(f.out).toEqual(["Synchronization complete\n"]);
   expect(f.err).toEqual([]);
-}, 5000);
+});
 
 it.each([
   ["disabled Mac", "roaming-disabled"], ["box caller", "mac-hub-required"],
@@ -560,7 +560,7 @@ it.each([
   expect(await f.invoke(["roam", "sync", "--json"])).toBe(1);
   expect(JSON.parse(f.out.join(""))).toMatchObject({ code: 1, reason });
   expect(f.sync).not.toHaveBeenCalled();
-}, 5000);
+});
 
 it("unknown or ambiguous machines and malformed options cannot dispatch a sync", async () => {
   const f = await syncFixture();
@@ -577,7 +577,7 @@ it("unknown or ambiguous machines and malformed options cannot dispatch a sync",
   expect(await f.invoke(["roam", "sync", "--bogus"])).toBe(2);
   expect(await f.invoke(["roam", "sync", "--", "-box-1.invalid", "extra"])).toBe(2);
   expect(f.sync).not.toHaveBeenCalled();
-}, 5000);
+});
 
 it("sync refuses when only the old hub socket exists without connecting or starting a service", async () => {
   const f = await fixture(HUB, undefined, false);
@@ -598,7 +598,7 @@ it("sync refuses when only the old hub socket exists without connecting or start
   expect(contacted).not.toHaveBeenCalled();
   expect(startV0).not.toHaveBeenCalled(); expect(startOld).not.toHaveBeenCalled();
   expect(existsSync(join(f.root, "roam", "relocate.sock"))).toBe(false);
-}, 5000);
+});
 
 it("disabled local doctor prints status without the upgrade verdict or move bindings", async () => {
   const f = await fixture(HUB, undefined, false), file = join(f.root, "roam/config.json");
@@ -610,7 +610,7 @@ it("disabled local doctor prints status without the upgrade verdict or move bind
   expect(f.out.join("")).toBe("Roaming is disabled.\n");
   expect(f.err).toEqual([]);
   expect(doctor).not.toHaveBeenCalled();
-}, 5000);
+});
 
 it("doctor reports an unconfigured root even with unreadable old evidence", async () => {
   const f = await fixture(HUB, undefined, false);
@@ -623,7 +623,7 @@ it("doctor reports an unconfigured root even with unreadable old evidence", asyn
   expect(await f.invoke(["roam", "doctor", "--json"])).toBe(0);
   expect(JSON.parse(f.out.join(""))).toMatchObject({ reason: "roaming-disabled", value: { enabled: false, diagnostics: [] } });
   expect(readFileSync(journal, "utf8")).toBe("invalid journal");
-}, 5000);
+});
 
 it("disabled local doctor adds only real peer flag mismatches", async () => {
   const f = await fixture(HUB, undefined, false), file = join(f.root, "roam/config.json");
@@ -635,7 +635,7 @@ it("disabled local doctor adds only real peer flag mismatches", async () => {
   expect(await f.invoke(["roam", "doctor"])).toBe(0);
   expect(f.out.join("").trim().split("\n")).toEqual(["Roaming is disabled.", `peer-enabled-mismatch:${BOX}`]);
   expect(f.out.join("")).not.toContain("adapter-unbound");
-}, 5000);
+});
 
 it.each([false, true])("remote doctor omits the retired verdict from an older peer; peer enabled=%s", async enabled => {
   const f = await fixture(HUB, undefined, false);
@@ -654,7 +654,7 @@ it.each([false, true])("remote doctor omits the retired verdict from an older pe
   expect(report).toMatchObject({ reason: enabled ? "doctor-complete" : "roaming-disabled", value: { enabled, diagnostics: [
     unit, ...(enabled ? [] : [{ severity: "warning", reason: `peer-enabled-mismatch:${BOX}`, repairCommand: "spider roam enable" }]),
   ] } });
-}, 5000);
+});
 
 it("enabled doctor summarizes an absent move-binding inventory once", async () => {
   const f = await fixture(HUB, undefined, false), file = join(f.root, "roam/config.json");
@@ -667,7 +667,7 @@ it("enabled doctor summarizes an absent move-binding inventory once", async () =
   expect(code, `stdout: ${f.out.join("")} stderr: ${f.err.join("")}`).toBe(0);
   expect(f.out.join("")).toContain("move-binding-inventory-unavailable");
   expect(f.out.join("")).not.toContain("adapter-unbound:");
-}, 5000);
+});
 
 it.each([
   ["healthy direct routes", null],
@@ -691,7 +691,7 @@ it.each([
   expect(report).toMatchObject({ reason: block ? "doctor-blocked" : "doctor-complete", value: { enabled: true } });
   expect(report.value.diagnostics).not.toContainEqual(expect.objectContaining({ reason: expect.stringMatching(/^legacy-upgrade-/) }));
   if (block) expect(report.value.diagnostics).toContainEqual(expect.objectContaining({ severity: "block", reason: expect.stringMatching(block) }));
-}, 5000);
+});
 
 it("doctor JSON returns its real report rows instead of scraping selected stdout lines", async () => {
   const f = await fixture(HUB, undefined, false), file = join(f.root, "roam/config.json");
@@ -703,7 +703,7 @@ it("doctor JSON returns its real report rows instead of scraping selected stdout
   expect(await f.invoke(["roam", "doctor", "--json"])).toBe(1);
   expect(JSON.parse(f.out.join(""))).toMatchObject({ code: 1, value: { enabled: true, diagnostics: [diagnostic,
     { reason: "move-binding-inventory-unavailable", severity: "warning", repairCommand: "spider roam doctor" }] } });
-}, 5000);
+});
 
 it.each([["roam", "forget", "box-1.invalid"], ["roam", "forget", "box-1.invalid", "--confirm", "destroyed wrong"]])
 ("forget warns before rejecting missing or wrong confirmation: %j", async (...args) => {
@@ -714,7 +714,7 @@ it.each([["roam", "forget", "box-1.invalid"], ["roam", "forget", "box-1.invalid"
   expect(f.err.join("")).toMatch(/records revocation.*does not change homes or restore files/i);
   expect(f.err.join("")).not.toMatch(/last copied transcript/i);
   expect(f.calls).toEqual([]);
-}, 5000);
+});
 
 it("forgets a box selected by alias when the confirmation names its UUID", async () => {
   const f = await fixture(), file = join(f.root, "roam/config.json"), config = JSON.parse(readFileSync(file, "utf8"));
@@ -724,7 +724,7 @@ it("forgets a box selected by alias when the confirmation names its UUID", async
   expect(f.calls).toEqual([]);
   const journal = openDb(join(f.root, "roam", "journal.db"), { fileMustExist: true });
   try { expect(isRevoked(journal, BOX)).toBe(true); } finally { journal.close(); }
-}, 5000);
+});
 
 it("disabled forget invokes only the confirmed typed port and returns its real pending presentation", async () => {
   const f = await fixture(HUB, undefined, false), file = join(f.root, "roam/config.json"), config = JSON.parse(readFileSync(file, "utf8"));
@@ -738,7 +738,7 @@ it("disabled forget invokes only the confirmed typed port and returns its real p
     { out: text => f.out.push(text), err: text => f.err.push(text) }, { runDisabledForget })).toBe(0);
   expect(calls).toEqual([{ machine: BOX, confirmed: true }]);
   expect(JSON.parse(f.out.join(""))).toEqual(actual);
-}, 5000);
+});
 
 it("disabled forget prints the exact pending launch command instead of hiding it behind doctor", async () => {
   const f = await fixture(HUB, undefined, false), file = join(f.root, "roam/config.json"), config = JSON.parse(readFileSync(file, "utf8"));
@@ -749,7 +749,7 @@ it("disabled forget prints the exact pending launch command instead of hiding it
   expect(await main(["roam", "forget", BOX, "--confirm", `destroyed ${BOX}`], { out: text => f.out.push(text), err: text => f.err.push(text) }, { runDisabledForget: async () => actual })).toBe(3);
   expect(f.err.join("")).toContain(repairCommand);
   expect(f.calls).toEqual([]);
-}, 5000);
+});
 
 it.each(["hub-running", "not-disabled"] as const)("disabled forget returns the port's %s refusal unchanged", async reason => {
   const f = await fixture(HUB, undefined, false), file = join(f.root, "roam/config.json"), config = JSON.parse(readFileSync(file, "utf8"));
@@ -758,7 +758,7 @@ it.each(["hub-running", "not-disabled"] as const)("disabled forget returns the p
   expect(await main(["roam", "forget", "box-1.invalid", "--confirm", `destroyed ${BOX}`, "--json"],
     { out: text => f.out.push(text), err: text => f.err.push(text) }, { runDisabledForget })).toBe(1);
   expect(JSON.parse(f.out.join(""))).toEqual(actual);
-}, 5000);
+});
 
 it("doctor reports enabled flag drift and preserves both configurations", async () => {
   const f = await fixture(), config = localRuntime.readLocalIdentity(f.root), before = readFileSync(join(f.root, "roam/config.json"), "utf8");
@@ -767,7 +767,7 @@ it("doctor reports enabled flag drift and preserves both configurations", async 
   vi.mocked(remoteObservations.remoteDoctor).mockResolvedValue({ enabled: true, diagnostics: [], consumers: [] });
   expect(await peerEnabledDiagnostics({ ...config, enabled: false }, {} as never)).toEqual([{ reason: `peer-enabled-mismatch:${BOX}`, severity: "warning", repairCommand: "spider roam disable" }]);
   expect(readFileSync(join(f.root, "roam/config.json"), "utf8")).toBe(before);
-}, 5000);
+});
 
 
 it("remote doctor retains non-stopping hosting warnings when scheduling is disabled", async () => {
@@ -805,7 +805,7 @@ it("sync enables capture when an absent store returns", async () => {
     try { expect(captured.prepare("SELECT capture_enabled FROM roam_meta").get()).toEqual({ capture_enabled: 1 }); } finally { captured.close(); }
     expect(net.stores.openStore("repo:returning").db.prepare("SELECT content FROM memory WHERE uuid='returning-memory'").get()).toEqual({ content: "portable" });
   } finally { net.close(); }
-}, 5000);
+});
 
 it("disabled doctor reports an ungathered corrupt store as a warning with its path", async () => {
   const f = await fixture(HUB, undefined, false), file = join(f.root, "roam/config.json"), config = JSON.parse(readFileSync(file, "utf8"));
@@ -817,7 +817,7 @@ it("disabled doctor reports an ungathered corrupt store as a warning with its pa
   expect(await f.invoke(["roam", "doctor", "--json"])).toBe(0);
   expect(JSON.parse(f.out.join("")).value.diagnostics).toContainEqual(expect.objectContaining({ severity: "warning", reason: expect.stringContaining(store) }));
   expect(JSON.parse(f.out.join("")).value.diagnostics.filter((row: { severity: string }) => row.severity === "block")).toEqual([]);
-}, 5000);
+});
 it("disabled doctor names a foreign-machine mapped worktree without machine IDs", async () => {
   const f = await fixture(HUB, undefined, false), configFile = join(f.root, "roam/config.json"), config = JSON.parse(readFileSync(configFile, "utf8"));
   config.enabled = false; config.peers = []; writeFileSync(configFile, JSON.stringify(config), { mode: 0o600 });
@@ -833,7 +833,7 @@ it("disabled doctor names a foreign-machine mapped worktree without machine IDs"
   expect(rows).toEqual(expect.arrayContaining([expect.objectContaining({ severity: "warning", reason: expect.stringContaining(file),
     repairCommand: expect.stringContaining("belongs to another machine identity") })]));
   expect(JSON.stringify(rows)).not.toContain(HUB); expect(JSON.stringify(rows)).not.toContain(BOX);
-}, 5000);
+});
 
 it("prune reports a bounded failed path and check instead of discarding it", async () => {
   const f = await fixture(HUB, undefined, false), db = openDb(join(f.root, "spider.db"));
@@ -849,4 +849,4 @@ it("prune reports a bounded failed path and check instead of discarding it", asy
     expect(await f.invoke(["roam", "stores", "prune", "--confirm", "--json"])).toBe(1);
     expect(JSON.parse(f.out.join("")).value).toEqual({ failure: { check: "eacces", path: file } });
   } finally { chmodSync(path, 0o700); }
-}, 5000);
+});

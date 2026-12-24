@@ -37,7 +37,7 @@ it.each([
   expect(JSON.stringify(report)).not.toContain(pending.nonce);
   expect(JSON.stringify(report)).not.toContain("a".repeat(64));
   expect(await snapshot()).toEqual(before);
-}, 5000);
+});
 
 it("names the legacy guide for a crash-suspended session", async () => {
   const parent = resolve(".spider/scratch/roam-handoff-doctor");
@@ -49,7 +49,7 @@ it("names the legacy guide for a crash-suspended session", async () => {
   const report = await runLocalDoctor({ root });
   expect(report.diagnostics).toEqual(expect.arrayContaining([expect.objectContaining({ severity: "warning", reason: expect.stringMatching(/session-1.*crashes.*roaming-upgrade\.md#settle-old-work-only-after-approval/i),
     repairCommand: "spider roam doctor" })]));
-}, 5000);
+});
 
 it("names the legacy guide when a released adopted owner is proved absent", async () => {
   const parent = resolve(".spider/scratch/roam-handoff-doctor");
@@ -67,7 +67,7 @@ it("names the legacy guide when a released adopted owner is proved absent", asyn
   const report = await runLocalDoctor({ root, launchRecovery: { bootId: async () => "boot-1", probe: async () => ({ kind: "absent" }) } });
   expect(report.diagnostics).toEqual(expect.arrayContaining([expect.objectContaining({ severity: "warning", reason: expect.stringMatching(/session-1.*launch-1.*exited.*roaming-upgrade\.md#settle-old-work-only-after-approval/i),
     repairCommand: "spider roam doctor" })]));
-}, 5000);
+});
 
 it("reports a reserved launch with no handoff without changing its state", async () => {
   const parent = resolve(".spider/scratch/roam-handoff-doctor");
@@ -83,4 +83,4 @@ it("reports a reserved launch with no handoff without changing its state", async
   expect(report.diagnostics.map(item => item.reason).join("\n")).toMatch(/reserved-operation.*pending/i);
   expect(await readFile(file, "utf8")).toBe(before);
   expect((await lstat(file)).mode).toBe(mode);
-}, 5000);
+});

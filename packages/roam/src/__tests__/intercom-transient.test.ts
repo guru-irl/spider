@@ -35,11 +35,11 @@ it.each(["helper-unauthorized", "unsupported-broker", "invalid-reply", "invalid-
   for (let i = 0; i < 60; i++) await Promise.resolve();
   expect(calls).toBe(2);
   expect(store.edgeState(B, "edge")).toMatchObject({ status: "live", reason: null });
-}, 5000);
+});
 it("keeps proved revocation and identity failures terminal but retries missing peer enrollment", () => {
   for (const reason of ["peer-revoked", "machine-mismatch"]) expect(new ExchangeError(reason).retryable).toBe(false);
   for (const reason of ["endpoint-exited", "helper-unauthorized", "invalid-reply", "machine-not-enrolled"]) expect(new ExchangeError(reason).retryable).toBe(true);
-}, 5000);
+});
 
 async function enrollmentFixture() {
   const root = mkdtempSync(join(resolve(".spider/scratch"), "enrollment-retry-"));
@@ -89,7 +89,7 @@ it("backs off missing peer enrollment across restart without continuous attempts
   await f.retry(30000); expect(f.calls).toBe(8);
   f.healthy(); await f.retry(30000);
   expect(f.store.edgeState(B, "edge")).toMatchObject({ status: "live", reason: null });
-}, 5000);
+});
 
 it("clears enrollment backoff on fresh local approval but not on replay", async () => {
   const f = await enrollmentFixture();
@@ -102,4 +102,4 @@ it("clears enrollment backoff on fresh local approval but not on replay", async 
   expect(f.calls).toBe(before + 1);
   expect(f.store.edgeState(B, "edge")).toMatchObject({ status: "live", reason: null, failures: 0 });
   expect(f.timers.filter(timer => !timer.cancelled && [1000, 2000, 4000, 8000, 15000, 30000].includes(timer.ms))).toEqual([]);
-}, 5000);
+});

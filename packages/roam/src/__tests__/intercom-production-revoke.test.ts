@@ -39,7 +39,7 @@ it("fences locally but does not remove a key or route without B's host closure p
   expect(await f.registry.get("pair-1")).toMatchObject({ state: "revoked", fenceId: TOKEN, cleanupReason: "intercom-revocation-unconfirmed" });
   const { runLocalDoctor } = await import("../local-diagnostics"), report = await runLocalDoctor({ root: f.root });
   expect(report.diagnostics).toContainEqual(expect.objectContaining({ severity: "block", reason: expect.stringMatching(/intercom-revocation-unconfirmed.*A may still reach box B/) }));
-}, 5000);
+});
 
 it("the operator CLI reports unconfirmed revocation without claiming the path closed", async () => {
   const f = await fixture();
@@ -53,11 +53,11 @@ it("the operator CLI reports unconfirmed revocation without claiming the path cl
   expect(await main(["--global-root", f.root, "roam", "intercom", "revoke", "pair-1"], { out: text => { out += text; }, err: text => { err += text; } },
     { intercomOptions: { revokePorts: f.ports } })).toBe(3);
   expect(err).toContain("intercom-revocation-unconfirmed");
-}, 5000);
+});
 
 it("records unconfirmed revocation when B is unreachable", async () => {
   const f = await fixture(true);
   expect(await revokeIntercomPair("pair-1", f.ports)).toMatchObject({ code: 3, reason: "intercom-revocation-unconfirmed" });
   expect(f.calls[0]).toBe("fence-local"); expect(f.calls.some(call => call.includes("remove-authorized"))).toBe(false);
   expect(await f.registry.get("pair-1")).toMatchObject({ state: "revoked", fenceId: TOKEN, cleanupReason: "intercom-revocation-unconfirmed" });
-}, 5000);
+});

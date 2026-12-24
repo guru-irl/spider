@@ -152,7 +152,7 @@ test.each(['source', 'command'] as const)('a retry uses a fresh directory and th
     expect(directories[0]).not.toBe(directories[1]);
     await expect(access(directories[0])).rejects.toMatchObject({ code: 'ENOENT' });
   } finally { await jobs.shutdown('reload'); }
-}, 5000);
+});
 
 test('a lost release acknowledgement leaves the real payload running and recovers its receipt', async () => {
   const f = await fixture(), listeners = new Set<(event: HcEvent) => void>(), active = new Map<TerminalAddress, TerminalSummary>();
@@ -193,7 +193,7 @@ test('a lost release acknowledgement leaves the real payload running and recover
     expect(await readFile(join(result.backgroundJob!.dir, 'stdout.log'), 'utf8')).toBe('completed\n');
     expect(launches).toBe(1); expect(kills).toBe(0);
   } finally { await jobs.shutdown('reload'); }
-}, 5000);
+});
 
 test('slow request uploads do not spend the runtime release budget', async () => {
   const f = await fixture(), terminals = new Map<TerminalAddress, TerminalSummary>();
@@ -225,7 +225,7 @@ test('slow request uploads do not spend the runtime release budget', async () =>
     const journal = await createJobStore(join(f.root, 'slow-upload-journal'), f.owner.sessionId).read();
     expect(journal.jobs[0].releaseDeadlineAt).toBe(73000);
   } finally { await jobs.shutdown('reload'); clock.mockRestore(); }
-}, 5000);
+});
 
 test.each([11000, -60000])('production writer and installed runtime release with destination clock skew %i ms', async skew => {
   const f = await fixture(); f.skew(skew);

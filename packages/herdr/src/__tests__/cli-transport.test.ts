@@ -131,7 +131,7 @@ it('reports the local process start and observed exit in order', async () => {
   child.emit('close', 0, null);
   expect(await result).toEqual({ address: 'terminal-1' });
   expect(observations).toEqual(['started:4321', 'exited:4321']);
-}, 5000);
+});
 
 it.each([
   { argv: ['send', '--json', '--force', 'remote.invalid/t42', 'synthetic-send-text'], context: { command: 'send', address: 'remote.invalid/t42' } },

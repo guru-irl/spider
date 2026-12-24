@@ -64,7 +64,7 @@ it.each(["restored-machine", "restored-epoch", "hub-home", "rollback-receipt", "
   expect(readSessionState(f.worktree.db, "session-a")).toMatchObject({ state: "frozen", epoch: 2 });
   expect(f.input.journal.read(f.operation.id)).toEqual([]);
   expect(JSON.stringify(result)).not.toContain("CONVERSATION-SENTINEL");
-}, 5000);
+});
 it("live readmit advances membership before admission and reopens the exact fence once", async () => {
   const f = await fixture();
   const original = f.input.readmit;
@@ -75,7 +75,7 @@ it("live readmit advances membership before admission and reopens the exact fenc
   expect(repeat).toEqual(first);
   expect(f.effects).toEqual(["readmit", "reopen", "resume"]);
   expect(f.input.journal.readFreeze("session-a", "move-a")?.state).toBe("complete");
-}, 5000);
+});
 
 it("live socket readmission does not conflict with its move operation journal", async () => {
   const f = await fixture();
@@ -83,4 +83,4 @@ it("live socket readmission does not conflict with its move operation journal", 
   const result = await requestSessionControl(f.runtimeRoot, f.operation);
   expect(result.code).toBe(0);
   expect(f.effects).toEqual(["readmit", "reopen", "resume"]);
-}, 5000);
+});

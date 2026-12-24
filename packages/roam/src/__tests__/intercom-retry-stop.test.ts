@@ -31,4 +31,4 @@ it("stop joins a retry that acquires its lease after cancellation", async () => 
     expect(stopped).toBe(false); release(retryLease); await stopping;
     expect(retryLease.close).toHaveBeenCalledTimes(1);
   } finally { release(retryLease); await service.stop(); }
-}, 5000);
+});

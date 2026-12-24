@@ -96,7 +96,7 @@ test('an aborted core-identity query does not invoke hc', async () => {
   const abort = new AbortController(); abort.abort();
   try { await expect(observeCoreIdentity(h.hcBinary, h.localEnv, { signal: abort.signal })).rejects.toMatchObject({ code: 'cli-aborted' }); }
   finally { await client.dispose(); await h.close(); }
-}, 5000);
+});
 
 for (const mode of ['fake', 'hc'] as const) test.skipIf(mode === 'hc' && !process.env.SPIDER_HERDR_HC_BINARY)(`qualified core IDs route pane effects without aliases (${mode})`, async () => {
   if (mode === 'hc') vi.stubEnv('SPIDER_HERDR_E2E', '1');

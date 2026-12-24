@@ -52,7 +52,7 @@ it.each([
   expect(safeCauseCode("intercom-pair-unit-missing")).toBe("intercom-pair-unit-missing");
   expect(safeCauseCode("intercom-pair-unit-missing: private detail")).toBeUndefined();
   expect(row.state).toBe(state);
-}, 5000);
+});
 
 it("reports connector, host-key, legacy extension, broker feature and link issues without repair", async () => {
   const root = mkdtempSync(join(paths.scratch("worktree", process.cwd()), "icdoctor-")); roots.push(root);
@@ -82,7 +82,7 @@ it("reports connector, host-key, legacy extension, broker feature and link issue
   await runLocalDoctor({ root, intercomDoctor: inspector }); expect(explicit).toBe(0);
   const report = await runLocalDoctor({ root, inspectIntercomDoctor: true, intercomDoctor: inspector });
   expect(explicit).toBe(1); expect(report.diagnostics.some(item => item.reason.includes("host-key-changed"))).toBe(true);
-}, 5000);
+});
 
 it("checks a connector without a separate SSH listener port", async () => {
   const root = mkdtempSync(join(paths.scratch("worktree", process.cwd()), "icport-")); roots.push(root);
@@ -94,7 +94,7 @@ it("checks a connector without a separate SSH listener port", async () => {
     async features() { return []; } });
   expect(diagnostics.some(item => item.reason.startsWith("intercom-ssh-port-missing"))).toBe(false);
   expect(diagnostics.some(item => item.reason.startsWith("intercom-connector-check-invalid"))).toBe(false);
-}, 5000);
+});
 
 it("uses the approved target port for host-key doctor checks", async () => {
   const root = mkdtempSync(join(paths.scratch("worktree", process.cwd()), "icport-pair-")); roots.push(root);
@@ -122,7 +122,7 @@ it("uses the approved target port for host-key doctor checks", async () => {
   expect(missing.some(item => item.reason.startsWith("intercom-ssh-port-missing"))).toBe(false);
   expect(missing.some(item => item.reason.startsWith("intercom-ssh-host-unavailable"))).toBe(false);
   expect(calls).toContainEqual(["/usr/bin/ssh-keyscan", "-T", "5", "-t", "ed25519", "-p", "22", "127.0.0.1"]);
-}, 5000);
+});
 
 it("checks a pinned RSA key without selecting a newly available preferred key", async () => {
   const root = mkdtempSync(join(paths.scratch("worktree", process.cwd()), "icdoctor-rsa-")); roots.push(root);
@@ -143,7 +143,7 @@ it("checks a pinned RSA key without selecting a newly available preferred key", 
   expect(calls).toEqual([["/usr/bin/ssh-keyscan", "-T", "5", "-t", "rsa", "-p", "22", "127.0.0.1"]]);
   expect(diagnostics.some(item => item.reason.startsWith("host-key-changed"))).toBe(false);
   expect(diagnostics.some(item => item.reason.startsWith("intercom-ssh-host-unavailable"))).toBe(false);
-}, 5000);
+});
 
 it("shares one single-type scan across pairs and reports ports it did not check", async () => {
   const root = mkdtempSync(join(paths.scratch("worktree", process.cwd()), "icdoctor-shared-")); roots.push(root);
@@ -184,7 +184,7 @@ it("reports failed positive intercom evidence during box preflight even while ro
   const report = await runLocalDoctor(input);
   expect(calls).toBe(1);
   expect(report.diagnostics).toContainEqual(expect.objectContaining({ severity: "block", reason: expect.stringContaining("intercom-legacy-drained: legacy-pending-asks") }));
-}, 5000);
+});
 
 function offlineBox() {
   const root = mkdtempSync(join(paths.scratch("worktree", process.cwd()), "icv0-")); roots.push(root);

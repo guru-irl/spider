@@ -72,7 +72,7 @@ it("replica session search matches metadata and notes text stays on origin", asy
     const transcript = await runSearch({ query: "secrettranscript", session: "remote-text", kinds: ["session"] }, f.ctx);
     expect(transcript.details).toEqual([]);
   } finally { f.remote.close(); }
-}, 5000);
+});
 
 it("session search returns only that session's rows", async () => {
   const f = setup();
@@ -86,7 +86,7 @@ it("session search returns only that session's rows", async () => {
     expect(text).not.toContain("other");
     expect(text).not.toContain("local");
   } finally { f.remote.close(); }
-}, 5000);
+});
 
 it("keeps the newest run and event when the run history exceeds the limit", async ({ onTestFinished }) => {
   const store = createReplica("worktree", machine);
@@ -106,7 +106,7 @@ it("keeps the newest run and event when the run history exceeds the limit", asyn
   expect(callerRuns.details.map(hit => hit.snippet)).toEqual(expected);
   const mixed = await runSearch({ ...args, kinds: ["run", "memory"] }, { ...ctx, callerRuns });
   expect(mixed.details.map(hit => hit.snippet)).toEqual(expected);
-}, 5000);
+});
 
 it("session search excludes memory and content", async () => {
   const f = setup();
@@ -115,7 +115,7 @@ it("session search excludes memory and content", async () => {
     expect(result.details).toEqual([]);
     expect(result.text).not.toMatch(/error|not found/i);
   } finally { f.remote.close(); }
-}, 5000);
+});
 
 it("searches an uncataloged local session without crossing its boundary", async () => {
   const f = setup();
@@ -134,7 +134,7 @@ it("searches an uncataloged local session without crossing its boundary", async 
     expect(text).not.toContain("unrelated");
     expect(text).not.toContain("selected");
   } finally { f.remote.close(); }
-}, 5000);
+});
 
 it("does not discover sessions or repository hits from the retired index", async () => {
   const f = setup();
@@ -150,7 +150,7 @@ it("does not discover sessions or repository hits from the retired index", async
     expect(JSON.stringify(await runSearch({ query: "needle" }, ctx))).not.toContain("needle orphan");
     expect((await runSearch({ query: "needle", kinds: ["todo"] }, ctx)).text).toMatch(/ledger/i);
   } finally { legacy.close(); f.remote.close(); }
-}, 5000);
+});
 
 it("reports a cataloged but unavailable replica without mislabeling it as unknown", async () => {
   const f = setup();
@@ -162,7 +162,7 @@ it("reports a cataloged but unavailable replica without mislabeling it as unknow
     expect(result.text).toMatch(/unavailable/i);
     expect(result.text).not.toMatch(/not found/i);
   } finally { f.remote.close(); }
-}, 5000);
+});
 
 it("searches real schema-13 local history without migration or a roaming catalog", async () => {
   const f = setup();
@@ -182,7 +182,7 @@ it("searches real schema-13 local history without migration or a roaming catalog
     expect(text).toContain("needle run"); expect(text).toContain("needle history");
     expect(legacy.pragma("user_version")).toBe(13); expect(global.pragma("user_version")).toBe(13);
   } finally { legacy.close(); global.close(); f.remote.close(); }
-}, 5000);
+});
 
 it("ranks only the caller's runs alongside ordinary worktree and repo hits", async () => {
   const f = setup();
@@ -235,7 +235,7 @@ it("unknown session search does not fall back", async () => {
     expect(result.details).toEqual([]);
     expect(result.text).toMatch(/session not found/i);
   } finally { f.remote.close(); }
-}, 5000);
+});
 
 it("does not include global memory in ordinary search", async () => {
   const f = setup();
@@ -245,7 +245,7 @@ it("does not include global memory in ordinary search", async () => {
     expect(JSON.stringify(result.details)).toContain("needle memory");
     expect(JSON.stringify(result.details)).not.toContain("needle global sentinel");
   } finally { f.remote.close(); }
-}, 5000);
+});
 
 it("default search retains current worktree scope", async () => {
   const f = setup();
@@ -253,4 +253,4 @@ it("default search retains current worktree scope", async () => {
     const result = await runSearch({ query: "needle", kinds: ["session"] }, f.ctx);
     expect(result.details.map(row => row.id)).toEqual(["local"]);
   } finally { f.remote.close(); }
-}, 5000);
+});

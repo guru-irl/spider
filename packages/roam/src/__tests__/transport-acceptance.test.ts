@@ -154,4 +154,4 @@ it("A8 chunk transport composes with durable apply", async () => {
   } finally { restarted.close(); }
   expect(calls.filter(args => args[0] === "exec").every(args => args.includes(`--on=${alias}`))).toBe(true);
   expect(calls.some(args => args.includes("--stdin") && args.includes("receive"))).toBe(true);
-}, 5000);
+});

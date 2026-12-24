@@ -61,7 +61,7 @@ it('observes appended notices in order and ignores other generations without res
   f.notice('job-b'); f.notice('job-a');
   await f.appended(observe, ['job-a', 'job-b', 'job-a'], 2);
   await f.idle(observe, ['job-a', 'job-b', 'job-a']);
-}, 5_000);
+});
 
 it('drops notices from an abandoned branch and restores them on tree navigation', async () => {
   const f = await fixture();
@@ -77,7 +77,7 @@ it('drops notices from an abandoned branch and restores them on tree navigation'
   f.manager.branch(first);
   expect(await observe()).toEqual(['job-a']);
   await f.idle(observe, ['job-a']);
-}, 5_000);
+});
 
 it('does not carry observations into a new session or a reloaded owner generation', async () => {
   const f = await fixture(); f.notice('old');
@@ -89,4 +89,4 @@ it('does not carry observations into a new session or a reloaded owner generatio
   observe = await f.activate();
   expect(await observe()).toEqual(['next-owner']);
   await f.idle(observe, ['next-owner']);
-}, 5_000);
+});

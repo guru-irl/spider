@@ -37,7 +37,7 @@ it("exact argv carries stdin and configured global root without message text", a
       "--global-root", peer.globalRoot, "roam", "intercom", "exchange"]);
     expect(JSON.stringify(call?.argv)).not.toContain(body.toString());
   } finally { await fixture.close(); }
-}, 5000);
+});
 
 it("timeout rounds down after reserves and the liveness probe", async () => {
   const fixture = await createClientFixture();
@@ -56,7 +56,7 @@ it("timeout rounds down after reserves and the liveness probe", async () => {
     child.stdout.write("ok"); child.emit("close", 0, null);
     expect(await pending).toEqual(Buffer.from("ok"));
   } finally { vi.useRealTimers(); await fixture.close(); }
-}, 5000);
+});
 
 it("refuses remote spawn when the post-bracket reserve leaves less than a second", async () => {
   const fixture = await createClientFixture();
@@ -71,7 +71,7 @@ it("refuses remote spawn when the post-bracket reserve leaves less than a second
     expect(await pending).toMatchObject({ code: "cli-timeout" });
     expect(spawn).not.toHaveBeenCalled();
   } finally { vi.useRealTimers(); await fixture.close(); }
-}, 5000);
+});
 
 
 it("adapts the poll hold to the actual timeout at spawn", async () => {
@@ -94,7 +94,7 @@ it("adapts the poll hold to the actual timeout at spawn", async () => {
     expect(vi.mocked(spawn).mock.calls[0]?.[1]).toEqual(["exec", "--on", peer.alias, "--timeout", "7", "--stdin", "--", "/fixture/node"]);
     expect(input).toBe("hold:2000");
   } finally { vi.useRealTimers(); await fixture.close(); }
-}, 5000);
+});
 
 it("abort stops both the exchange and its identity observation", async () => {
   const fixture = await createClientFixture();
@@ -122,7 +122,7 @@ it("abort stops both the exchange and its identity observation", async () => {
     expect(await pending).toMatchObject({ code: "cli-aborted" });
     expect(aborted).toBe(true);
   } finally { await fixture.close(); }
-}, 5000);
+});
 
 it("connected-line evidence comes from the existing machine-list bracket", async () => {
   const fixture = await createClientFixture();
@@ -139,7 +139,7 @@ it("connected-line evidence comes from the existing machine-list bracket", async
     expect(calls.filter(call => call.argv[0] === "machine")).toHaveLength(2);
     expect(evidence).toEqual([true]);
   } finally { await fixture.close(); }
-}, 5000);
+});
 
 
 it("bounds and cancels peer resolution inside the original probe deadline", async () => {
@@ -158,7 +158,7 @@ it("bounds and cancels peer resolution inside the original probe deadline", asyn
     expect(await pending).toMatchObject({ code: "cli-timeout" });
     expect(abortedWithinDeadline).toBe(true);
   } finally { vi.useRealTimers(); await fixture.close(); }
-}, 5000);
+});
 
 
 it("runs a 384 KiB transfer beside poll and push without monopolizing their shared route", async () => {
@@ -194,4 +194,4 @@ it("runs a 384 KiB transfer beside poll and push without monopolizing their shar
     expect(performance.now() - begin).toBeLessThan(3000);
     for (const child of children) { let gone = false; try { process.kill(child.pid!, 0); } catch (error) { gone = (error as NodeJS.ErrnoException).code === "ESRCH"; } expect(gone).toBe(true); }
   } finally { aborters.forEach(aborter => aborter.abort()); await Promise.allSettled(work); await fixture.close(); }
-}, 5000);
+});

@@ -37,7 +37,7 @@ it('never borrows a refused physical position from another peer or enrollment ep
   expect(store.inspectBlockers(from).unknownOutcomes).toEqual(['fresh-hop']);
   store.openHop(B, 'fresh');
   expect(store.inspectHop({ peer: B, edgeEpoch: 'fresh', sequence: 1, identity: next.identity, origin: B })).toEqual({ kind: 'duplicate' });
-}, 5000);
+});
 
 it('requires a fresh authenticated physical stream before storing a first frame', () => {
   const root = mkdtempSync(join(dirname(scratchDbPath('roam-intercom')), 'hop-start-')); roots.push(root);
@@ -48,7 +48,7 @@ it('requires a fresh authenticated physical stream before storing a first frame'
   expect(store.retained('inbound', 'first')).toBeNull();
   store.openHop(B, 'fresh');
   expect(store.acceptInbound({ peer: B, frame, hop: { edgeEpoch: 'fresh', sequence: 1 } })).toMatchObject({ kind: 'accepted', identity: { sequence: 10 } });
-}, 5000);
+});
 
 it('deduplicates retired hop acknowledgements without changing newer pending mail', () => {
   const root = mkdtempSync(join(dirname(scratchDbPath('roam-intercom')), 'hop-retired-')); roots.push(root);
@@ -69,7 +69,7 @@ it('deduplicates retired hop acknowledgements without changing newer pending mai
   expect(() => store.acknowledge({ peer: C, edgeEpoch: 'old', hopSequence: 1, identity: frame.identity, kind: 'message' })).toThrow('hop-ack-mismatch');
   expect(() => store.acknowledge({ peer: B, edgeEpoch: 'old', hopSequence: 1, identity: newer.identity, kind: 'message' })).toThrow('hop-ack-mismatch');
   expect(store.retained('outbound', 'newer')).toMatchObject({ state: 'queued', linkAcknowledged: false, payloadRetained: true });
-}, 5000);
+});
 
 it('keeps resumption proofs scoped by peer and epoch without replacing earlier hop history', () => {
   const root = mkdtempSync(join(dirname(scratchDbPath('roam-intercom')), 'hop-resume-')); roots.push(root);
@@ -86,7 +86,7 @@ it('keeps resumption proofs scoped by peer and epoch without replacing earlier h
     exclusion: { owner: next, excludedGeneration: next.activationEpoch, kind: 'generation-fenced' } }, 'new-edge');
   expect(store.outboundResumptions(C, 'new-edge')).toMatchObject([{ endpoint: newest }]);
   expect(store.outboundResumptions(B, 'old-edge')).toMatchObject([{ endpoint: next }]);
-}, 5000);
+});
 
 it("keeps inbound sequence streams separate for each origin", () => {
   const dir = mkdtempSync(join(dirname(scratchDbPath("roam-intercom")), "spoof-")); roots.push(dir);
@@ -97,7 +97,7 @@ it("keeps inbound sequence streams separate for each origin", () => {
   const real = makeMessageFrame({ from: cSession, endpoint: local, sequence: 1, message: { id: "real", timestamp: 1, content: { text: "real" } }, originMachineId: C });
   let err: unknown = null; try { hub.acceptInbound({ peer: C, frame: real }); } catch (e) { err = e; }
   expect(err).toBeNull();
-}, 5000);
+});
 
 it("isolates local cursors from remote-origin streams", () => {
   const dir = mkdtempSync(join(dirname(scratchDbPath("roam-intercom")), "spoof-")); roots.push(dir);
@@ -108,7 +108,7 @@ it("isolates local cursors from remote-origin streams", () => {
   expect(hub.pending({ kind: "inbound", address: recipient }).map(i => [i.id, i.from.sessionId])).toEqual([["forged2", "hub-s1"]]);
   let err: unknown = null; try { hub.acceptLocal({ from: s1, endpoint: local, message: { id: "legit", timestamp: 2, content: { text: "y" } } }); } catch (e) { err = e; }
   expect(err).toBeNull();
-}, 5000);
+});
 
 it("accepts a sender that messages locally then moves to another origin", () => {
   const dir = mkdtempSync(join(dirname(scratchDbPath("roam-intercom")), "spoof-")); roots.push(dir);
@@ -118,7 +118,7 @@ it("accepts a sender that messages locally then moves to another origin", () => 
   const after = makeMessageFrame({ from: s1, endpoint: local, sequence: 1, message: { id: "after-move", timestamp: 3, content: { text: "z" } }, originMachineId: B });
   let err: unknown = null; try { hub.acceptInbound({ peer: B, frame: after }); } catch (e) { err = e; }
   expect(err).toBeNull();
-}, 5000);
+});
 it("accepts a sender that messages remotely then returns to the hub", () => {
   const dir = mkdtempSync(join(dirname(scratchDbPath("roam-intercom")), "return-")); roots.push(dir);
   const hub = openIntercomStore({ file: join(dir, "q.db"), machineId: H, clock }); opened.push(hub);
@@ -126,7 +126,7 @@ it("accepts a sender that messages remotely then returns to the hub", () => {
   const frame = makeMessageFrame({ from, endpoint: local, sequence: 1, message: { id: "remote-first", timestamp: 1, content: { text: "x" } }, originMachineId: B });
   hub.acceptInbound({ peer: B, frame });
   expect(hub.acceptLocal({ from, endpoint: local, message: { id: "local-second", timestamp: 2, content: { text: "y" } } })).toMatchObject({ kind: "accepted", identity: { sequence: 1 } });
-}, 5000);
+});
 
 
 it("never borrows acknowledged refusal slots from a different origin", () => {
@@ -142,7 +142,7 @@ it("never borrows acknowledged refusal slots from a different origin", () => {
     message: { id: "gap", timestamp: 1, content: { text: "synthetic" } } });
   expect(() => store.acceptInbound({ peer: C, frame })).toThrow("Intercom inbound sequence gap");
   expect(store.pending({ kind: "inbound", address: recipient })).toEqual([]);
-}, 5000);
+});
 
 it("never borrows acknowledged refusal slots from a different recipient", () => {
   const root = mkdtempSync(join(dirname(scratchDbPath("roam-intercom")), "refused-recipient-")); roots.push(root);
@@ -156,4 +156,4 @@ it("never borrows acknowledged refusal slots from a different recipient", () => 
     message: { id: "gap", timestamp: 1, content: { text: "synthetic" } } });
   expect(() => store.acceptInbound({ peer: B, frame })).toThrow("Intercom inbound sequence gap");
   expect(store.pending({ kind: "inbound", address: endpoint.address })).toEqual([]);
-}, 5000);
+});

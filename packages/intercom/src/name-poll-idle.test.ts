@@ -65,7 +65,7 @@ it("updates and clears the peer-visible name without scanning an unchanged sessi
   expect(state.presences.at(-1)).toMatchObject({ runtimeFallbackAlias: true });
   expect(state.presences.at(-1)?.name).toMatch(/^subagent-chat-/);
   await f.idle();
-}, 5_000);
+});
 
 it("publishes a name changed while disconnected after the broker reconnects", async () => {
   const f = await fixture(); state.offline = true; await f.start();
@@ -76,7 +76,7 @@ it("publishes a name changed while disconnected after the broker reconnects", as
   expect(state.registrations.at(-1)?.name).toBe("Delayed name");
   expect(state.presences.at(-1)).toMatchObject({ name: "Delayed name", contextPct: 25 });
   await f.idle();
-}, 5_000);
+});
 
 it("continues publishing names when the count property is not callable", async () => {
   const f = await fixture();
@@ -86,7 +86,7 @@ it("continues publishing names when the count property is not callable", async (
   f.manager.appendSessionInfo("Second");
   await vi.advanceTimersByTimeAsync(1_000);
   expect(state.presences.at(-1)).toMatchObject({ name: "Second", runtimeFallbackAlias: false });
-}, 5_000);
+});
 
 it("resets the name cache for a new session and preserves old-host polling", async () => {
   const f = await fixture(); f.manager.appendSessionInfo("First"); await f.start();
@@ -99,7 +99,7 @@ it("resets the name cache for a new session and preserves old-host polling", asy
   f.manager.appendSessionInfo("Third");
   await vi.advanceTimersByTimeAsync(1_000);
   expect(state.presences.at(-1)).toMatchObject({ name: "Third", runtimeFallbackAlias: false });
-}, 5_000);
+});
 
 it("shows the running tool to peers without computing the context again", async () => {
   const f = await fixture(); await f.start();

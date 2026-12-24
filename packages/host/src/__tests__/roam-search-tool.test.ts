@@ -94,7 +94,7 @@ it("session search finds the caller's unroamed history without registration writ
     expect(global.db.prepare("SELECT * FROM projects").all()).toEqual(before);
     expect(db.prepare("SELECT count(*) FROM run_events WHERE type='spider_usage_reported'").pluck().get()).toBe(0);
   } finally { db.close(); }
-}, 5000);
+});
 
 it("finds exact caller run and event hits on the linked store", async () => {
   vi.stubEnv("PI_SUBAGENT_CHILD", "1");
@@ -131,7 +131,7 @@ it("finds exact caller run and event hits on the linked store", async () => {
     expect(global.db.prepare("SELECT * FROM projects").all()).toEqual(before);
     expect(existsSync(join(local, ".spider"))).toBe(false);
   } finally { source.close(); }
-}, 5000);
+});
 
 it("keeps cwd-scoped hits but never substitutes local history for a missing linked store", async ({ onTestFinished }) => {
   vi.stubEnv("PI_SUBAGENT_CHILD", "1");
@@ -165,7 +165,7 @@ it("keeps cwd-scoped hits but never substitutes local history for a missing link
   const missing = await tools.get("spider").execute("test", search, undefined, undefined, ctx);
   expect(missing.details).toMatchObject([{ kind: "session", snippet: "orchid local session" }]);
   expect(missing.content[0].text).toMatch(/history unavailable/i);
-}, 5000);
+});
 
 it("keeps memory hits when reading the caller's run catalog throws", async ({ onTestFinished }) => {
   vi.stubEnv("PI_SUBAGENT_CHILD", "1");
@@ -186,7 +186,7 @@ it("keeps memory hits when reading the caller's run catalog throws", async ({ on
   expect(mixed.details).toMatchObject([{ kind: "memory", snippet: "orchid memory" }]);
   expect(mixed.content[0].text.split("\n").at(-1)).toMatch(/^run history unavailable: .+/i);
   expect(mixed.content[0].text).not.toContain("malformed");
-}, 5000);
+});
 
 it("prefers the linked relocate placement to the first catalog store for caller run search", async ({ onTestFinished }) => {
   vi.stubEnv("PI_SUBAGENT_CHILD", "1");
@@ -220,7 +220,7 @@ it("prefers the linked relocate placement to the first catalog store for caller 
   const result = await tools.get("spider").execute("test", { action: "search", query: "orchid", kinds: ["run"] }, undefined, undefined, ctx);
   expect(result.details).toMatchObject([{ kind: "run", snippet: "orchid placement run" }]);
   expect(result.content[0].text).not.toMatch(/only the first worktree store was searched/i);
-}, 5000);
+});
 
 function ledgerTools(registered = false, reserveFirst = false, missingBeforeFirst = 0) {
   const fixture = createReplica("global", machine);

@@ -28,4 +28,4 @@ it("opens and reserves an operation after a transient SQLite startup lock", () =
     expect(journal.begin({ id: "operation-1", machineId: "00000000-0000-4000-8000-000000000001" as MachineId, expectedEpoch: null, kind: "sync", args: {} }))
       .toEqual({ kind: "new", result: null });
   } finally { rmSync(root, { recursive: true, force: true }); }
-}, 5000);
+});

@@ -36,34 +36,34 @@ it("fresh reserves once and refuses a second fresh call by name", async () => {
   expect((await f.state()).supervision).toEqual(invoking.supervision);
   expect((await f.launch({ intent, mode: "fresh" })).reason).toBe("launch-reservation-exists");
   expect(f.calls).toEqual([{ mode: "initial", operationId: "op-1" }]);
-}, 5000);
+});
 
 it("a crash after reservation but before invocation starts the reserved operation once", async () => {
   const f = fixture(reserved);
   expect((await f.launch({ intent, mode: "reconcile", reservation: { operationId: "op-1" } })).reason).toBe("launch-pending");
   expect(f.calls).toEqual([{ mode: "initial", operationId: "op-1" }]);
   expect((await f.state()).supervision).toEqual(invoking.supervision);
-}, 5000);
+});
 
 it("a lost reply reconciles the same operation without clearing its reservation", async () => {
   const f = fixture(invoking);
   expect((await f.launch({ intent, mode: "reconcile", reservation: { operationId: "op-1" } })).reason).toBe("launch-pending");
   expect(f.calls).toEqual([{ mode: "reconcile", operationId: "op-1" }]);
   expect((await f.state()).supervision).toEqual(invoking.supervision);
-}, 5000);
+});
 
 it("reconciles an adopted operation without creating a fresh reservation", async () => {
   const f = fixture(invoking); f.setAnswer(outcome("ready", ready));
   expect((await f.launch({ intent, mode: "reconcile", reservation: { operationId: "op-1" } })).value).toEqual(ready);
   expect(f.calls).toEqual([{ mode: "reconcile", operationId: "op-1" }]);
-}, 5000);
+});
 
 it("keeps an uninvoked reservation if authority changes before launch", async () => {
   const f = fixture(); f.setAuthorized(false);
   expect((await f.launch({ intent, mode: "fresh" })).reason).toBe("launch-pending");
   expect(f.calls).toEqual([]);
   expect((await f.state()).supervision).toEqual(reserved.supervision);
-}, 5000);
+});
 
 it("recovers a reserved operation's readiness without authorizing another spawn", async () => {
   const f = fixture(reserved);
@@ -76,11 +76,11 @@ it("recovers a reserved operation's readiness without authorizing another spawn"
     } });
   expect(await launch({ intent, mode: "reconcile", reservation: { operationId: "op-1" } })).toEqual(outcome("ready", ready));
   expect((await f.state()).supervision).toEqual(reserved.supervision);
-}, 5000);
+});
 
 it("rejects reconciliation for a different operation", async () => {
   const f = fixture(invoking);
   expect((await f.launch({ intent, mode: "reconcile", reservation: { operationId: "other" } })).reason).toBe("launch-reservation-mismatch");
   expect(f.calls).toEqual([]);
   expect((await f.state()).supervision).toEqual(invoking.supervision);
-}, 5000);
+});

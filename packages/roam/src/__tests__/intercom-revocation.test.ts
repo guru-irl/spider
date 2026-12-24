@@ -79,7 +79,7 @@ it("fences one pair immediately, closes both exchange directions, and leaves ano
   expect(f.receipts).toEqual([expect.objectContaining({ receipt: expect.objectContaining({ messageId: "queued", detail: "peer-revoked" }) })]);
   expect(f.store.retained("outbound", "queued")).toMatchObject({ failureReason: "peer-revoked" });
   expect((await f.bridge.exchange(request(wire(C, 1, "edge-2")))).exchange.senderMachine).toBe(A);
-}, 5000);
+});
 
 it("fails a queued ask by name and reports a repeated revoke without new effects", async () => {
   const f = fixture(); await f.bridge.start();
@@ -91,7 +91,7 @@ it("fails a queued ask by name and reports a repeated revoke without new effects
   expect(second).toEqual(first);
   expect(f.receipts).toEqual([expect.objectContaining({ receipt: expect.objectContaining({ messageId: "question", status: "cancelled", detail: "peer-revoked" }) })]);
   expect(f.store.openAsks(B)).toEqual([]);
-}, 5000);
+});
 
 it("accepts a pinned fence generation from the other endpoint without replacing an existing fence", async () => {
   const f = fixture(); await f.bridge.start();
@@ -100,7 +100,7 @@ it("accepts a pinned fence generation from the other endpoint without replacing 
   expect(await revoke(B, "edge-1", token)).toMatchObject({ fenceId: token });
   expect(f.store.pairFence(B)?.fenceId).toBe(token);
   expect(await revoke(B, "edge-1", "00000000-0000-4000-8000-000000000005")).toMatchObject({ fenceId: token });
-}, 5000);
+});
 
 it("a durable pair fence survives restart and cannot be bypassed by a config epoch edit", async () => {
   const f = fixture(); await f.bridge.start();
@@ -112,7 +112,7 @@ it("a durable pair fence survives restart and cannot be bypassed by a config epo
     store: reopened, clock, transport: {} as any, localPresence: () => [], authoritativeHome: () => null });
   resources.push(bridge); await bridge.start();
   await expect(bridge.exchange(request(wire(B, 1, "edited-epoch")))).rejects.toMatchObject({ code: "peer-revoked" });
-}, 5000);
+});
 
 it("fences an edited or missing config route before it can be reintroduced", async () => {
   for (const edited of [false, true]) {
@@ -124,7 +124,7 @@ it("fences an edited or missing config route before it can be reintroduced", asy
     expect(f.store.pairFence(B)).toMatchObject({ peer: B, edgeEpoch: "edge-1" });
     if (edited) await expect(bridge.exchange(request(wire(B, 1, "edited-epoch")))).rejects.toMatchObject({ code: "peer-revoked" });
   }
-}, 5000);
+});
 
 it("only an approval of the current fence and a new edge epoch clears it", async () => {
   const f = fixture(); await f.bridge.start(); await f.bridge.revokePair(B, "edge-1");
@@ -140,7 +140,7 @@ it("only an approval of the current fence and a new edge epoch clears it", async
   f.store.fencePair(B, "edge-2");
   expect(() => approve!(B, approval)).toThrow("fresh-peer-consent-required");
   expect(f.store.pairFence(B)).not.toBeNull();
-}, 5000);
+});
 
 it("fresh consent installs a new live epoch and a later revoke fences it again", async () => {
   const f = fixture(); await f.bridge.start(); const first = await f.bridge.revokePair(B, "edge-1");
@@ -155,7 +155,7 @@ it("fresh consent installs a new live epoch and a later revoke fences it again",
   const second = await f.bridge.revokePair(B, "edge-2");
   expect(second.fenceId).not.toBe(first.fenceId);
   await expect(f.bridge.exchange(request(wire(B, 2, "edge-2")))).rejects.toMatchObject({ code: "peer-revoked" });
-}, 5000);
+});
 
 it("concurrent retries install exactly one new edge after the old transport closes", async () => {
   const f = fixture({ holdAbort: true }); await f.bridge.start(); await f.outboundStarted;
@@ -168,7 +168,7 @@ it("concurrent retries install exactly one new edge after the old transport clos
     expect(f.transportCalls()).toBe(2);
     expect(f.store.edgeState(B, "edge-2").status).toBe("unknown");
   } finally { f.releaseAll(); }
-}, 5000);
+});
 
 it("does not report edge closure while the aborted transport is still running", async () => {
   const f = fixture({ holdAbort: true }); await f.bridge.start(); await f.outboundStarted;
@@ -183,7 +183,7 @@ it("does not report edge closure while the aborted transport is still running", 
     });
   } finally { f.releaseAbort(); }
   expect(await closing).toMatchObject({ exchanges: "closed", inFlight: 0 });
-}, 5000);
+});
 
 it("replays a named local failure receipt after the broker callback fails and the bridge restarts", async () => {
   const f = fixture({ rejectNotices: true }); await f.bridge.start();
@@ -200,7 +200,7 @@ it("replays a named local failure receipt after the broker callback fails and th
   for (let i = 0; i < 10; i++) await Promise.resolve();
   expect(delivered).toEqual([expect.objectContaining({ to: sender, receipt: expect.objectContaining({ messageId: "retry", detail: "peer-revoked" }) })]);
   expect(reopened.pendingRevocationNotices()).toEqual([]);
-}, 5000);
+});
 
 it("retains an unconfirmed revocation notice across a bridge crash and retries until confirmed", async () => {
   const f = fixture({ holdConfirm: true }); await f.bridge.start();
@@ -220,7 +220,7 @@ it("retains an unconfirmed revocation notice across a bridge crash and retries u
   expect(reopened.pendingRevocationNotices()).toHaveLength(1);
   confirm(true); for (let i = 0; i < 10; i++) await Promise.resolve();
   expect(reopened.pendingRevocationNotices()).toEqual([]);
-}, 5000);
+});
 
 it("returns relay failures to the upstream origin and refuses new work routed through a fenced edge", async () => {
   const f = fixture({ senderMachine: C }); await f.bridge.start();
@@ -238,4 +238,4 @@ it("returns relay failures to the upstream origin and refuses new work routed th
   const refusal = await f.bridge.exchange(request(next));
   expect(refusal.exchange.refusals).toEqual([expect.objectContaining({ identity: expect.objectContaining({ id: "relay-2" }), reason: "peer-revoked" })]);
   expect(f.store.retained("outbound", "relay-2")).toBeNull();
-}, 5000);
+});

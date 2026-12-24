@@ -341,7 +341,7 @@ it("delivered local mail removes its private route file", () => {
     store.markDelivered(id);
     expect(readdirSync(root)).toHaveLength(before.length - 1);
   } finally { db.close(); }
-}, 5000);
+});
 it("mail queued before route files existed still drains locally", async () => {
   const db = freshGlobal();
   try {
@@ -351,4 +351,4 @@ it("mail queued before route files existed still drains locally", async () => {
     expect(messages).toHaveLength(1);
     expect(new MessageStore(db).pending("legacy-local")).toEqual([]);
   } finally { db.close(); }
-}, 5000);
+});

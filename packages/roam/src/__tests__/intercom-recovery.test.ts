@@ -27,7 +27,7 @@ it("never-dispatched mail for an exited activation reaches the next activation",
   expect(state).toMatchObject({ state: "unknown", endpoint: next });
   await d.stop(); source.close(); inbox.close();
   expect(ids).toEqual(["m1"]);
-}, 5000);
+});
 it("pre-adoption mail with an excluded old activation rebinds to the adopted epoch", () => {
   const root = mkdtempSync(join(resolve(".spider/scratch"), "zz-stranded2-")); roots.push(root);
   const clock = { now: () => 1000 };
@@ -43,7 +43,7 @@ it("pre-adoption mail with an excluded old activation rebinds to the adopted epo
   let err = ""; try { inbox.rebindInboundAfterAbsence("m2", next); } catch (e) { err = (e as Error).message; }
   source.close(); inbox.close();
   expect(err).toBe("");
-}, 5000);
+});
 it("a 1 ms clock step back keeps ordinary queued mail", () => {
   const root = mkdtempSync(join(resolve(".spider/scratch"), "zz-rollback-")); roots.push(root);
   let t = 100_000; const clock = { now: () => t };
@@ -53,7 +53,7 @@ it("a 1 ms clock step back keeps ordinary queued mail", () => {
   t -= 1; const expired = source.expire();
   source.close();
   expect(expired).toEqual([]);
-}, 5000);
+});
 it("a revoked origin does not pin the topology drain forever", () => {
   const root = mkdtempSync(join(resolve(".spider/scratch"), "zz-drain-")); roots.push(root);
   const H = "00000000-0000-4000-8000-0000000000aa", P = "00000000-0000-4000-8000-0000000000bb", C = "00000000-0000-4000-8000-0000000000cc";
@@ -69,7 +69,7 @@ it("a revoked origin does not pin the topology drain forever", () => {
   const state = hub.advanceTopologyTransition().state;
   p.close(); hub.close();
   expect(state).toBe("switching");
-}, 5000);
+});
 // A socket handoff without physical-entry evidence must never be replayed.
 it("does not redeliver to a new activation after the old one received the payload", async () => {
   const root = mkdtempSync(join(resolve(".spider/scratch"), "recovery-once-")); roots.push(root);
@@ -87,7 +87,7 @@ it("does not redeliver to a new activation after the old one received the payloa
   expect(ids).toEqual(["once"]);
   expect(() => inbox.rebindInboundAfterAbsence("once", endpoint)).toThrow(/absence proof/);
   await d.stop(); source.close(); inbox.close();
-}, 5000);
+});
 
 
 it("returns the new activation's physical consumption evidence to the original source for never-dispatched mail", async () => {
@@ -114,7 +114,7 @@ it("returns the new activation's physical consumption evidence to the original s
     expect(source.retained("outbound", "receipt-after-restart")).toMatchObject({ state: "injected", payloadRetained: false, endpoint: next });
     expect(inbox.pending({ kind: "receipts", peer: A })).toEqual([]);
   } finally { await delivery.stop(); await bridge.stop(); source.close(); inbox.close(); }
-}, 5000);
+});
 
 it("acknowledges an old absence receipt after the receiver resumes and proves delivery", async () => {
   const fixture = createReplica("global", A), root = fixture.root;
@@ -154,7 +154,7 @@ it("acknowledges an old absence receipt after the receiver resumes and proves de
     inbox.acknowledgeReceipt({ peer: A, frame: oldReceipt });
     expect(inbox.pending({ kind: "receipts", peer: A })).toEqual([]);
   } finally { await bridge.stop(); source.close(); inbox.close(); fixture.close(); }
-}, 5000);
+});
 
 it("settles resumed delivery after the old message was retransmitted", async () => {
   const fixture = createReplica("global", A), root = fixture.root;
@@ -207,7 +207,7 @@ it("settles resumed delivery after the old message was retransmitted", async () 
     for (const receipt of settled.exchange.receiptAcknowledgements ?? []) inbox.acknowledgeReceipt({ peer: A, frame: receipt });
     expect(inbox.pending({ kind: "receipts", peer: A })).toEqual([]);
   } finally { await bridge.stop(); source.close(); inbox.close(); fixture.close(); }
-}, 5000);
+});
 
 it("acknowledges a lost-link-ack replay of the original endpoint after a safe local activation rebind", async () => {
   const root = mkdtempSync(join(resolve(".spider/scratch"), "recovery-replay-")); roots.push(root);
@@ -227,7 +227,7 @@ it("acknowledges a lost-link-ack replay of the original endpoint after a safe lo
     expect(reply.exchange.acknowledgements).toEqual([{ identity: original.identity, kind: "message" , hopSequence: original.identity.sequence }]);
     expect(inbox.retained("inbound", "lost-ack")).toMatchObject({ endpoint: next, state: "queued", latestAttempt: 0 });
   } finally { await receiver.stop(); source.close(); inbox.close(); }
-}, 5000);
+});
 
 it("preserves ordinary mail but expires only undelivered asks on a backward clock step", () => {
   const root = mkdtempSync(join(resolve(".spider/scratch"), "recovery-clock-")); roots.push(root);
@@ -244,4 +244,4 @@ it("preserves ordinary mail but expires only undelivered asks on a backward cloc
     time += 1000; store.expire();
     expect(store.retained("outbound", "new-ask")).toMatchObject({ state: "expired", payloadRetained: false });
   } finally { store.close(); }
-}, 5000);
+});

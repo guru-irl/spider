@@ -33,7 +33,7 @@ it("round-trips explicit receipt acknowledgements without changing their attempt
   const input = { ...batch(), receiptAcknowledgements: [receipt()] };
   expect(() => encodeExchange(withHopExchange(input))).not.toThrow();
   expect(decodeExchange(encodeExchange(withHopExchange(input)))).toEqual(input);
-}, 5000);
+});
 
 
 const peer = { machineId: B, alias: "box-1.invalid", node: "/fixture/node", pi: "/fixture/pi", cli: "/fixture/cli", core: "/fixture/hc", globalRoot: "/fixture/global" };
@@ -61,7 +61,7 @@ it("45-second poll and 20-second push include brackets and adapt the hold at spa
     [45_000, 30_000, 5000, 512 * 1024], [20_000, 10_000, 5000, 512 * 1024],
   ]);
   expect(calls.map(call => [call.input.holdMs, call.input.deadlineMs])).toEqual([[2000, 7000], [0, 7000]]);
-}, 5000);
+});
 
 it("rejects malformed, stale, and identity-mismatched exchange outcomes without trusting them", async () => {
   const exchange = await exchangeApi();
@@ -75,7 +75,7 @@ it("rejects malformed, stale, and identity-mismatched exchange outcomes without 
   response = Buffer.from(JSON.stringify({ version: 1, kind: "intercom-exchange", ok: true, value: { version: 1,
     exchange: { ...batch(B, A), generation: { ...batch().generation, generation: 0 } } } }));
   await expect(exchange(peer, input, ports)).rejects.toMatchObject({ code: "invalid-reply" });
-}, 5000);
+});
 
 it("preserves a named hc failure but never exposes its stderr or falls back locally", async () => {
   const exchange = await exchangeApi();
@@ -87,7 +87,7 @@ it("preserves a named hc failure but never exposes its stderr or falls back loca
   expect(JSON.stringify(result)).not.toContain("synthetic-secret-body");
   expect(String(result)).not.toContain("synthetic-secret-body");
   expect(calls).toBe(1);
-}, 5000);
+});
 
 
 it("retains the authenticated previous and next hops for receipt reconciliation", () => {
@@ -97,7 +97,7 @@ it("retains the authenticated previous and next hops for receipt reconciliation"
   inbox.acceptInbound({ peer: A, frame });
   expect(source.retained("outbound", "route")).toMatchObject({ peer: B });
   expect(inbox.retained("inbound", "route")).toMatchObject({ peer: A });
-}, 5000);
+});
 
 it("reserves receipt batch space without marking omitted receipts sent", () => {
   const { source, inbox } = twoStores();
@@ -115,7 +115,7 @@ it("reserves receipt batch space without marking omitted receipts sent", () => {
   expect(() => inbox.acknowledgeReceipt({ peer: A, frame: received[1] })).toThrow(/handoff|sent/i);
   inbox.acknowledgeReceipt({ peer: A, frame: received[0] });
   expect(inbox.pending({ kind: "receipts", peer: A }).map(item => item.receipt.messageId)).toEqual(["two"]);
-}, 5000);
+});
 
 
 it("persists independent edge generations and outages in the private store across restart", () => {
@@ -130,7 +130,7 @@ it("persists independent edge generations and outages in the private store acros
   const reopened = openIntercomStore({ file: join(root, "source", "queue.db"), machineId: A, clock: { now: () => 1_000_000 } }); stores.push(reopened);
   expect((reopened as unknown as typeof api).edgeState!(B, "edge-1")).toMatchObject({ outbound: { poll: 2, push: 1 }, inbound: { poll: 4, push: 3 }, status: "down", outageSince: 100, reason: "needs_login" });
   expect((reopened as unknown as typeof api).edgeState!(B, "edge-2")).toMatchObject({ outbound: { poll: 0, push: 0 }, status: "unknown" });
-}, 5000);
+});
 
 
 it("does not silently reset durable edge generations if a migrated table is lost", () => {
@@ -140,7 +140,7 @@ it("does not silently reset durable edge generations if a migrated table is lost
   const file = join(root, "source", "queue.db"), corrupt = openDb(file);
   try { corrupt.exec("DROP TABLE intercom_edge_state"); } finally { corrupt.close(); }
   expect(() => { const reopened = openIntercomStore({ file, machineId: A, clock: { now: () => 1_000_000 } }); reopened.close(); }).toThrow(/schema|missing|invalid/i);
-}, 5000);
+});
 
 
 it("rejects an adversarial late reply after its own persisted generation is superseded", async () => {
@@ -153,7 +153,7 @@ it("rejects an adversarial late reply after its own persisted generation is supe
   current = 2;
   release(Buffer.from(JSON.stringify({ version: 1, kind: "intercom-exchange", ok: true, value: { version: 1, exchange: batch(B, A) } })));
   await expect(pending).rejects.toMatchObject({ code: "stale-generation" });
-}, 5000);
+});
 
 it("rejects malformed first-home attestations in helper replies as invalid-presence", async () => {
   const exchange = await exchangeApi(), presence = { remote: true, id: to.sessionId, address: to, machineId: B, machineAlias: "box-1.invalid", homeEpoch: 1,
@@ -164,4 +164,4 @@ it("rejects malformed first-home attestations in helper replies as invalid-prese
   const ports = { transport, store: { edgeState: () => ({ outbound: { poll: 1, push: 1 } }) }, machineId: A,
     enrollment: { peer, edgeEpoch: "edge-1" }, clock: { now: () => 1000, later: () => () => {} } };
   await expect(exchange(peer, { exchange: batch(), holdMs: 0 }, ports)).rejects.toMatchObject({ code: "invalid-presence" });
-}, 5000);
+});

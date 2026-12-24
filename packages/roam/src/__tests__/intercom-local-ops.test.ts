@@ -44,7 +44,7 @@ it("the private CLI refuses credential setup until pair-scoped connector support
   expect(code).toBe(0); expect(err).toBe("");
   expect(JSON.parse(out)).toMatchObject({ version: 1, kind: "intercom-setup", ok: false, reason: "connector-not-pair-scoped" });
   expect(f.calls).toHaveLength(0);
-}, 5000);
+});
 
 it("reports only the bounded cause code in setup JSON and diagnostics", async () => {
   const f = fixture(), directory = join(f.sourceRoot, "roam"); mkdirSync(directory, { mode: 0o700 });
@@ -64,7 +64,7 @@ it("reports only the bounded cause code in setup JSON and diagnostics", async ()
     expect(out).not.toContain(secret); expect(diagnostics).not.toContain(secret);
   }
   expect(f.calls).toEqual([]);
-}, 5000);
+});
 
 it.each([
   ["EACCES", "EACCES"], ["ERR_STREAM_DESTROYED", "ERR_STREAM_DESTROYED"], ["SQLITE_BUSY", "SQLITE_BUSY"],
@@ -84,7 +84,7 @@ it.each([
   expect(JSON.parse(out)).toMatchObject({ ok: false, cause: { code: expected } });
   expect(JSON.parse(diagnostics)).toMatchObject({ cause: { code: expected } });
   expect(f.calls).toEqual([]);
-}, 5000);
+});
 
 it("reads a machine-bound authoritative fence without running setup", async () => {
   const f = fixture(), directory = join(f.sourceRoot, "roam"); mkdirSync(directory, { mode: 0o700 });
@@ -96,14 +96,14 @@ it("reads a machine-bound authoritative fence without running setup", async () =
   expect(await main(["--global-root", f.sourceRoot, "roam", "intercom", "observe-fence"], { out: text => { out += text; }, err: () => {} }, options as any)).toBe(0);
   expect(JSON.parse(out)).toMatchObject({ version: 1, kind: "intercom-fence", ok: true, value: { machineId: A, peer: B, fence: null } });
   expect(calls).toBe(1); expect(f.calls).toHaveLength(0);
-}, 5000);
+});
 
 it("does not run setup effects without an exact separately approved graph", async () => {
   const f = fixture(), mod = await api(); expect(mod.runLocalPairOperation).toBeTypeOf("function");
   const bad = { ...f.proof, graphDigest: "a".repeat(64) };
   await expect(mod.runLocalPairOperation({ action: "ensure-key", pair: f.pair, approval: bad }, f.ports)).rejects.toThrow("peer-consent-required");
   expect(f.calls).toEqual([]); expect(existsSync(join(f.sourceRoot, "roam"))).toBe(false);
-}, 5000);
+});
 
 it("checks local UUIDs and creates the source key and strictly pinned route using fixture paths", async () => {
   const f = fixture(), mod = await api(); expect(mod.runLocalPairOperation).toBeTypeOf("function");
@@ -114,7 +114,7 @@ it("checks local UUIDs and creates the source key and strictly pinned route usin
   const route = await mod.runLocalPairOperation({ action: "write-route", pair: f.pair, approval: f.proof }, f.ports) as { knownHosts: string; via: string };
   expect(readFileSync(route.knownHosts, "utf8")).toContain(f.pair.hostKeyAlias); expect(existsSync(route.via)).toBe(true);
   expect(f.calls).toHaveLength(1);
-}, 5000);
+});
 
 it("records the bound pair privately on both approved endpoints", async () => {
   const f = fixture(), mod = await api(); expect(mod.runLocalPairOperation).toBeTypeOf("function");
@@ -124,7 +124,7 @@ it("records the bound pair privately on both approved endpoints", async () => {
   const { createIntercomRegistry } = await import("../intercom-registry");
   expect(await createIntercomRegistry(f.sourceRoot).get("pair-1")).toMatchObject({ pair: f.pair, state: "pending" });
   expect(await createIntercomRegistry(f.targetRoot).get("pair-1")).toMatchObject({ pair: f.pair, state: "pending" });
-}, 5000);
+});
 
 it("publishes only the approved pair route while preserving other local configuration", async () => {
   const f = fixture(), directory = join(f.sourceRoot, "roam"); mkdirSync(directory, { mode: 0o700 });
@@ -138,7 +138,7 @@ it("publishes only the approved pair route while preserving other local configur
   expect(saved.peers).toEqual([]); expect(saved.intercom.connector).toEqual(f.ports.recipe);
   expect(saved.intercom.routes).toEqual([{ kind: "direct", peer: f.pair.target, edgeEpoch: "edge-1" }]);
   expect(await mod.runLocalPairOperation({ action: "publish-config", pair: f.pair, approval: f.proof }, f.ports)).toEqual({ published: true });
-}, 5000);
+});
 
 it("forwards the approved epoch and fence generation to the local live helper", async () => {
   const f = fixture(), mod = await api(), seen: unknown[] = [];
@@ -147,7 +147,7 @@ it("forwards the approved epoch and fence generation to the local live helper", 
   expect(await mod.runLocalPairOperation({ action: "enroll-live", pair: f.pair, approval: f.proof, expectedFenceId: null }, ports)).toMatchObject({ applied: true });
   expect(seen).toEqual([{ version: 1, action: "enroll-pair", machineId: A, peer: B, pairId: "pair-1", edgeEpoch: "edge-1",
     operationId: f.proof.operationId, graphDigest: f.proof.graphDigest, expectedFenceId: null }]);
-}, 5000);
+});
 
 it("does not activate a pair until the live helper observes federation", async () => {
   const f = fixture(), mod = await api(); let state = "unknown";
@@ -161,7 +161,7 @@ it("does not activate a pair until the live helper observes federation", async (
   expect(await mod.runLocalPairOperation({ action: "verify-federation", pair: f.pair, approval: f.proof }, ports)).toMatchObject({ federation: true });
   expect(await mod.runLocalPairOperation({ action: "activate-pair", pair: f.pair, approval: f.proof }, ports)).toEqual({ active: true });
   expect(await registry.get("pair-1")).toMatchObject({ state: "active" });
-}, 5000);
+});
 
 it("removes a pair key only after the local authoritative fence exists", async () => {
   const f = fixture(), mod = await api(), token = "00000000-0000-4000-8000-000000000009";
@@ -198,7 +198,7 @@ it("removes a pair key only after the local authoritative fence exists", async (
   expect(readFileSync(join(f.home, ".ssh", "authorized_keys"), "utf8")).toContain("spider-intercom:pair-1");
   expect(await mod.runLocalPairCleanup({ action: "remove-authorized", pairId: "pair-1", fenceId: token, publicKey: key.publicKey }, targetCleanup)).toEqual({ removed: true });
   expect(readFileSync(join(f.home, ".ssh", "authorized_keys"), "utf8")).not.toContain("spider-intercom:pair-1");
-}, 5000);
+});
 
 it("checks the connector but refuses unscoped host and connect commands", async () => {
   const f = fixture(), mod = await api(); expect(mod.runLocalPairOperation).toBeTypeOf("function");
@@ -210,7 +210,7 @@ it("checks the connector but refuses unscoped host and connect commands", async 
   expect(await mod.runLocalPairOperation({ action: "connect-connector", pair: f.plan, approval: f.proof }, source)).toEqual({ status: "connector-not-pair-scoped" });
   await expect(mod.runLocalPairOperation({ action: "host-connector", pair: f.plan, approval: f.proof }, source)).rejects.toThrow("machine-mismatch");
   expect(f.calls).toEqual([["/fixture/connector", "check"]]);
-}, 5000);
+});
 
 it("adds only the pair-owned hc alias with argv and refuses an alias bound to another core", async () => {
   const f = fixture(), mod = await api(); expect(mod.runLocalPairOperation).toBeTypeOf("function");
@@ -237,7 +237,7 @@ it("adds only the pair-owned hc alias with argv and refuses an alias bound to an
   machines = [{ name: "spider-pair-pair-1", id: "wrong-core", via: true, target: files.via, session: "default", temporary: false }];
   await expect(mod.runLocalPairOperation(operation, source)).rejects.toThrow("intercom-alias-conflict");
   expect(f.calls.filter(argv => argv[2] === "add")).toHaveLength(1);
-}, 5000);
+});
 
 it("preserves a native unreachable code when pair route addition fails", async () => {
   const f = fixture(), mod = await api(); await registerFixture(f);
@@ -252,7 +252,7 @@ it("preserves a native unreachable code when pair route addition fails", async (
   await expect(mod.runLocalPairOperation({ action: "add-machine", pair: f.pair, approval: f.proof, targetCoreId: "core-target" }, source))
     .rejects.toMatchObject({ message: "intercom-route-unavailable", code: "unreachable" });
   expect(attempts).toBe(1);
-}, 5000);
+});
 
 it("scans the port in the approved pair rather than the machine recipe", async () => {
   const f = fixture(), mod = await api();
@@ -264,7 +264,7 @@ it("scans the port in the approved pair rather than the machine recipe", async (
     } };
   expect(await mod.runLocalPairOperation({ action: "inspect-ssh", pair: f.plan, approval: f.proof }, target)).toMatchObject({ hostKeys: [f.pair.hostKey] });
   expect(f.calls[0]).toContain("22");
-}, 5000);
+});
 
 it("reads the served SSH host key and account on the exact approved target", async () => {
   const f = fixture(), mod = await api(); expect(mod.runLocalPairOperation).toBeTypeOf("function");
@@ -275,7 +275,7 @@ it("reads the served SSH host key and account on the exact approved target", asy
     targetMachineId: B, sshUser: "fixture", hostKeys: [f.pair.hostKey],
   });
   expect(f.calls).toEqual([expected]);
-}, 5000);
+});
 
 it("rejects an invalid approved SSH port without scanning", async () => {
   const f = fixture(), mod = await api();
@@ -284,7 +284,7 @@ it("rejects an invalid approved SSH port without scanning", async () => {
   const target = { ...f.ports, machineId: B, root: f.targetRoot, sshUser: "fixture", keyscan: "/fixture/ssh-keyscan" };
   await expect(mod.runLocalPairOperation({ action: "inspect-ssh", pair, approval }, target)).rejects.toThrow("intercom-ssh-host-unavailable");
   expect(f.calls).toEqual([]);
-}, 5000);
+});
 
 it("authorizes the target key only on the exact approved target", async () => {
   const f = fixture(), mod = await api(); expect(mod.runLocalPairOperation).toBeTypeOf("function");
@@ -296,4 +296,4 @@ it("authorizes the target key only on the exact approved target", async () => {
   expect(line).toMatch(/^from="127\.0\.0\.1",restrict,command="/);
   expect(line).toContain(`${pub} spider-intercom:pair-1\n`);
   expect(f.calls).toEqual([]);
-}, 5000);
+});

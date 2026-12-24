@@ -226,7 +226,7 @@ it("hub reads box-created session without a checkout", () => {
     catalogReplica(global.db, key, source);
     expect(global.db.prepare("SELECT total_changes() AS n").get()).toEqual(after);
   } finally { source.close(); }
-}, 5000);
+});
 
 it("cataloguing skips and reports a malformed location without losing other sessions", async () => {
   const { readLocal } = await import("../roam/local-state");
@@ -241,4 +241,4 @@ it("cataloguing skips and reports a malformed location without losing other sess
   recordLocation(global.db, { sessionId: "bad-session", stores: [key], home: null });
   catalogReplica(global.db, key, replica.db);
   expect(readLocal(global.db, "catalog-diagnostic", "bad-session")).toBeUndefined();
-}, 5000);
+});

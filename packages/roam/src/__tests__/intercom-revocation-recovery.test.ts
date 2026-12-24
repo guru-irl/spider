@@ -20,7 +20,7 @@ it.skip("automatically completes an unconfirmed revocation when B returns", asyn
   expect(await reconcileIntercomRevocations({ root: f.source.globalRoot, machineId: A, store: f.queues.get(A)!, ports: () => f.revokePorts })).toMatchObject([{ code: 0, value: { cleanupReason: null } }]);
   expect(await createIntercomRegistry(f.source.globalRoot).get("pair-1")).toMatchObject({ state: "revoked", cleanupReason: null });
   expect(f.machines()).toEqual([]);
-}, 5000);
+});
 
 it("reconciles a crash after the queue fence but before the pair registry changed", async () => {
   const f = await scenario(); expect((await provisionIntercomEnrollment(f.request, f.enrollment)).code).toBe(0);
@@ -32,7 +32,7 @@ it("reconciles a crash after the queue fence but before the pair registry change
   const results = await reconcileIntercomRevocations({ root: f.source.globalRoot, machineId: A, store: f.queues.get(A)!, ports: () => f.revokePorts });
   expect(results).toMatchObject([{ code: 0, value: { cleanupReason: null } }]);
   expect(await createIntercomRegistry(f.source.globalRoot).get("pair-1")).toMatchObject({ state: "revoked", fenceId: fence.fenceId, cleanupReason: null });
-}, 5000);
+});
 
 it("B enforces a persisted fence and removes its key even while A is unreachable", async () => {
   const f = await scenario(); expect((await provisionIntercomEnrollment(f.request, f.enrollment)).code).toBe(0); f.connect();
@@ -48,7 +48,7 @@ it("B enforces a persisted fence and removes its key even while A is unreachable
   expect(f.connected()).toBe(false); expect(f.calls.some(call => call.includes("stop spider-pair-pair-1-host.service"))).toBe(true);
   const { pairKeyAbsent } = await import("../intercom-pair-files"), record = await createIntercomRegistry(f.target.globalRoot).get("pair-1");
   expect(pairKeyAbsent(f.locals.get(B)!.home, record!.pair as never, f.publicKey)).toBe(true);
-}, 5000);
+});
 
 it("the hub revokes through independent management routes after the pair host drops its connection", async () => {
   const f = await scenario(); expect((await provisionIntercomEnrollment(f.request, f.enrollment)).code).toBe(0); f.connect();
@@ -56,7 +56,7 @@ it("the hub revokes through independent management routes after the pair host dr
     localCore: async () => "core-hub", fenceLocal: async () => { throw new Error("the hub is not a pair endpoint"); }, cleanupLocal: async () => { throw new Error("no local pair resources on hub"); }, notify: async () => {} });
   expect(await revokeIntercomPair("pair-1", ports)).toMatchObject({ code: 0, value: { cleanupReason: null } });
   expect(f.connected()).toBe(false); expect(f.machines()).toEqual([]);
-}, 5000);
+});
 
 it("the hub reconciles B's durable fence when its own pair record is still active", async () => {
   const f = await scenario(); expect((await provisionIntercomEnrollment(f.request, f.enrollment)).code).toBe(0); f.queues.get(B)!.fencePair(A, "edge-1");
@@ -66,7 +66,7 @@ it("the hub reconciles B's durable fence when its own pair record is still activ
   expect(await reconcileIntercomRevocations({ root: f.root, machineId: "00000000-0000-4000-8000-000000000001", store: { pairFence: () => null }, ports: () => ports,
     remoteFence: async () => f.queues.get(B)!.pairFence(A) })).toMatchObject([{ code: 0, value: { cleanupReason: null } }]);
   expect(await createIntercomRegistry(f.root).get("pair-1")).toMatchObject({ state: "revoked", cleanupReason: null });
-}, 5000);
+});
 
 it("a failed recovery never clears a fence or reports confirmed access closure", async () => {
   const f = await scenario(); expect((await provisionIntercomEnrollment(f.request, f.enrollment)).code).toBe(0); f.queues.get(A)!.fencePair(B, "edge-1"); f.offline(true);
@@ -74,4 +74,4 @@ it("a failed recovery never clears a fence or reports confirmed access closure",
   expect(await reconcileIntercomRevocations({ root: f.source.globalRoot, machineId: A, store: f.queues.get(A)!, ports: () => f.revokePorts })).toMatchObject([{ code: 3, reason: "intercom-revocation-unconfirmed" }]);
   expect(f.queues.get(A)!.pairFence(B)).not.toBeNull();
   expect(await createIntercomRegistry(f.source.globalRoot).get("pair-1")).toMatchObject({ state: "revoked", cleanupReason: "intercom-revocation-unconfirmed" });
-}, 5000);
+});

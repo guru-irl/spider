@@ -174,10 +174,10 @@ describe("local broker deliveries", () => {
         if (String(chunk).includes("Intercom broker started")) { clearTimeout(timer); resolve(); }
       });
     });
-  }, 5000);
+  });
 
   afterEach(async () => { for (const client of clients.splice(0)) await client.disconnect(); });
-  afterAll(async () => { if (broker) await stopTestBroker(broker); }, 5000);
+  afterAll(async () => { if (broker) await stopTestBroker(broker); });
 
   it("does not retarget an exact local send after the recipient reconnects", async () => {
     const sender = await register("stable-a", "a", "alice", "scope-1", 1);

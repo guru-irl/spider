@@ -135,7 +135,7 @@ it("rewrite changes only header and appends non-context marker", async () => {
   expect(appended.id).not.toBe("selected");
   expect(appended.data).toEqual({ ...segment, parentRef: { machineId: machineA, reference: "/origin/parent.jsonl" } });
   expect(staged.leaf).toBe(appended.id);
-}, 5000);
+});
 
 it("maps a known destination parent without rewriting historical paths", async () => {
   const f = fixture("/origin/parent.jsonl");
@@ -147,7 +147,7 @@ it("maps a known destination parent without rewriting historical paths", async (
   expect(JSON.parse(lines(staged.file)[0]).parentSession).toBe(destinationParent);
   expect(marker(staged.file).data.parentRef).toBeNull();
   expect(lines(staged.file).slice(1, -1).join("\n") + "\n").toBe(f.history);
-}, 5000);
+});
 
 it.each(["first", "middle", "last", "missing"] as const)("header rewrite preserves unknown metadata with parent %s", async position => {
   const f = fixture();
@@ -166,7 +166,7 @@ it.each(["first", "middle", "last", "missing"] as const)("header rewrite preserv
   expect(lines(staged.file).slice(1, -1).join("\n") + "\n").toBe(f.history);
   expect(marker(staged.file).data.parentRef).toEqual(mappedParent === null && position !== "missing"
     ? { machineId: machineA, reference: parentSession } : null);
-}, 5000);
+});
 
 it("header rewrite preserves opaque fields larger than a staging chunk", async () => {
   const f = fixture();
@@ -177,7 +177,7 @@ it("header rewrite preserves opaque fields larger than a staging chunk", async (
   const staged = await stageSession({ source, destinationCwd: f.mappedCwd, destinationParent: null, segment }, join(f.root, "staging"));
   expect(JSON.parse(lines(staged.file)[0])).toEqual({ ...header, cwd: f.mappedCwd });
   expect(lines(staged.file).slice(1, -1).join("\n") + "\n").toBe(f.history);
-}, 5000);
+});
 
 it("rewrites escaped header keys without changing other header bytes", async () => {
   const f = fixture("/origin/parent.jsonl");
@@ -190,7 +190,7 @@ it("rewrites escaped header keys without changing other header bytes", async () 
     .replace(JSON.stringify("/origin/parent.jsonl"), JSON.stringify(mappedParent));
   expect(readFileSync(staged.file, "utf8").startsWith(expectedHeader + f.history)).toBe(true);
   expect(marker(staged.file).data.parentRef).toBeNull();
-}, 5000);
+});
 
 it("validates ignored JSON payload syntax across chunks", async () => {
   const f = fixture();
@@ -209,7 +209,7 @@ it("validates ignored JSON payload syntax across chunks", async () => {
     writeFileSync(f.file, line(f.header) + raw + "\n");
     await expect(inspectSession(f.file, sessionId)).rejects.toThrow();
   }
-}, 5000);
+});
 
 it("unknown entries and compaction bytes remain unchanged", async () => {
   const f = fixture();
@@ -221,7 +221,7 @@ it("unknown entries and compaction bytes remain unchanged", async () => {
   const staged = await stageSession({ source, destinationCwd: f.mappedCwd, destinationParent: null, segment }, join(f.root, "staging"));
   expect(lines(staged.file).slice(1, -1).join("\n") + "\n").toBe(history);
   expect(staged.historySha256).toBe(digest(history));
-}, 5000);
+});
 
 it("empty missing partial or invalid graph refuses", async () => {
   const f = fixture();
@@ -249,7 +249,7 @@ it("empty missing partial or invalid graph refuses", async () => {
     await expect(inspectSession(path, sessionId), name).rejects.toThrow();
   }
   await expect(inspectSession(f.file, sessionId, "missing-leaf")).rejects.toThrow();
-}, 5000);
+});
 
 it.each(["header", "entry"] as const)("streams large opaque %s data without buffering the transcript", kind => {
   const f = fixture(), payloadSize = 32 * 1024 * 1024;
@@ -296,14 +296,14 @@ console.log(JSON.stringify({ before, maxRss: process.resourceUsage().maxRSS, lea
   const measured = JSON.parse(child.stdout) as { before: number; maxRss: number; leaf: string };
   expect(measured.leaf).toBe("root");
   expect(measured.maxRss * 1024 - measured.before).toBeLessThan(payloadSize * 2);
-}, 5000);
+});
 
 it("rejects session IDs Pi cannot safely reopen", async () => {
   const f = fixture();
   const id = "../bad/session";
   writeFileSync(f.file, line({ ...f.header, id }) + line(entry("root", null)));
   await expect(inspectSession(f.file, id)).rejects.toThrow();
-}, 5000);
+});
 
 it("accepts retain-none compaction and selects the last physical entry when dormant", async () => {
   const f = fixture();
@@ -312,7 +312,7 @@ it("accepts retain-none compaction and selects the last physical entry when dorm
   expect(inspected.leaf).toBe("compact");
   expect(inspected.sha256).toBe(digest(readFileSync(f.file)));
   expect(inspected.cwd).toBe(f.cwd);
-}, 5000);
+});
 
 it("rejects a compaction boundary on a different branch", async () => {
   const f = fixture();
@@ -320,7 +320,7 @@ it("rejects a compaction boundary on a different branch", async () => {
     line({ type: "compaction", id: "sibling", parentId: "later", timestamp: stamp, firstKeptEntryId: "later", summary: "x", tokensBefore: 1 }) +
     line({ type: "compaction", id: "other", parentId: "later", timestamp: stamp, firstKeptEntryId: "sibling", summary: "x", tokensBefore: 1 }));
   await expect(inspectSession(f.file, sessionId)).rejects.toThrow(/invalid compaction boundary/i);
-}, 5000);
+});
 
 it("source prefix or metadata append invalidates frozen manifest", async () => {
   const f = fixture();
@@ -334,7 +334,7 @@ it("source prefix or metadata append invalidates frozen manifest", async () => {
   changed[at + 1] = "R".charCodeAt(0);
   writeFileSync(f.file, changed);
   await expect(verifyFrozenSession(frozen)).rejects.toThrow();
-}, 5000);
+});
 
 it("pre-staged source chunks are reused and changed prefixes refuse", async () => {
   const f = fixture();
@@ -360,7 +360,7 @@ it("pre-staged source chunks are reused and changed prefixes refuse", async () =
   const changed = await inspectSession(f.file, sessionId);
   await expect(stageSession({ source: changed, destinationCwd: f.mappedCwd, destinationParent: null, segment }, staging)).rejects.toThrow(/prefix|changed|conflict/i);
   expect(readFileSync(final.file)).toEqual(priorOutput);
-}, 5000);
+});
 
 it("prepared sessions count against outgoing quota and share artifact cleanup", async () => {
   const f = fixture(), source = await inspectSession(f.file, sessionId, "selected"), root = join(f.root, "staging");
@@ -379,7 +379,7 @@ it("prepared sessions count against outgoing quota and share artifact cleanup", 
   expect(existsSync(staged.file)).toBe(false);
   expect((await stageArtifact(other, "agent", limits, { root, artifactId: "other" })).byteLength)
     .toBe(limits.stagingBytes - source.size - 1);
-}, 5000);
+});
 
 it("session preparation honors configured chunk and session limits", async () => {
   const f = fixture(), source = await inspectSession(f.file, sessionId), root = join(f.root, "staging");
@@ -395,7 +395,7 @@ it("session preparation honors configured chunk and session limits", async () =>
   expect(staged.size).toBeGreaterThan(source.size);
   await expect(stageSession({ ...input, limits: { ...limits, sessionBytes: source.size } }, join(f.root, "small-staging")))
     .rejects.toThrow(/size limit/i);
-}, 5000);
+});
 
 it("inspection, freeze verification, and installation honor configured session limits", async () => {
   const f = fixture(), source = await inspectSession(f.file, sessionId);
@@ -409,7 +409,7 @@ it("inspection, freeze verification, and installation honor configured session l
   expect(existsSync(target)).toBe(false);
   await installSession(staged, target, { ...ports, limits: { ...DEFAULT_LIMITS, sessionBytes: staged.size } });
   expect(readFileSync(target)).toEqual(readFileSync(staged.file));
-}, 5000);
+});
 
 it("retrying a prepared session never writes a second unreserved copy", async () => {
   const f = fixture(), source = await inspectSession(f.file, sessionId), root = join(f.root, "staging");
@@ -426,7 +426,7 @@ it("retrying a prepared session never writes a second unreserved copy", async ()
   const retried = await stageSession({ ...input, limits: { ...DEFAULT_LIMITS, stagingBytes: quota } }, root);
   expect(retried.sha256).toBe(staged.sha256);
   expect(peak).toBeLessThanOrEqual(quota);
-}, 5000);
+});
 
 it("prestage and freeze can select different leaves without changing source bytes", async () => {
   const f = fixture(), root = join(f.root, "staging");
@@ -440,7 +440,7 @@ it("prestage and freeze can select different leaves without changing source byte
   expect(marker(first.file).parentId).toBe("selected");
   expect(readFileSync(first.file)).toEqual(original);
   expect(final.file).not.toBe(first.file);
-}, 5000);
+});
 
 it("a partial marker write can be retried under the same reservation", async () => {
   const f = fixture(), source = await inspectSession(f.file, sessionId), root = join(f.root, "staging");
@@ -453,7 +453,7 @@ it("a partial marker write can be retried under the same reservation", async () 
   const staged = await stageSession(input, root);
   expect(marker(staged.file).data.moveId).toBe(segment.moveId);
   expect(existsSync(partial)).toBe(false);
-}, 5000);
+});
 
 it.skipIf(process.platform === "win32")("restaging repairs exposed prepared file and marker permissions", async () => {
   const f = fixture(), source = await inspectSession(f.file, sessionId), root = join(f.root, "staging");
@@ -464,7 +464,7 @@ it.skipIf(process.platform === "win32")("restaging repairs exposed prepared file
   expect(retried.sha256).toBe(staged.sha256);
   expect(lstatSync(retried.file).mode & 0o777).toBe(0o600);
   expect(lstatSync(identity).mode & 0o777).toBe(0o600);
-}, 5000);
+});
 
 it.skipIf(process.platform === "win32")("creates a readable prepared file under a restrictive umask in an existing artifact", async () => {
   const f = fixture(), source = await inspectSession(f.file, sessionId), root = join(f.root, "staging");
@@ -476,7 +476,7 @@ it.skipIf(process.platform === "win32")("creates a readable prepared file under 
     expect(lstatSync(staged.file).mode & 0o777).toBe(0o600);
     expect(readFileSync(staged.file).length).toBe(staged.size);
   } finally { process.umask(previous); }
-}, 5000);
+});
 
 it.skipIf(process.platform === "win32")("restages a private readable session under a restrictive umask", async () => {
   const f = fixture();
@@ -491,7 +491,7 @@ it.skipIf(process.platform === "win32")("restages a private readable session und
     expect(readFileSync(again.file)).toEqual(readFileSync(first.file));
     expect(lstatSync(again.file).mode & 0o777).toBe(0o600);
   } finally { process.umask(previous); }
-}, 5000);
+});
 
 it("journal exposes the stored machine and operation state", () => {
   const f = fixture();
@@ -500,7 +500,7 @@ it("journal exposes the stored machine and operation state", () => {
   expect(log.lookupOperation("missing")).toBeNull();
   log.record(segment.moveId, "done", { complete: true });
   expect(openJournal(join(f.root, "journal.db")).lookupOperation(segment.moveId)).toEqual({ machineId: machineA, state: "done" });
-}, 5000);
+});
 
 it("prior same-ID file requires dormancy prefix and backup", async () => {
   const f = fixture();
@@ -526,7 +526,7 @@ it("prior same-ID file requires dormancy prefix and backup", async () => {
   const backup = readdirSync(destination).map(name => join(destination, name)).find(path => path !== target && lstatSync(path).isFile() && readFileSync(path, "utf8") === prior);
   expect(backup).toBeDefined();
   if (process.platform !== "win32") expect(lstatSync(backup!).mode & 0o777).toBe(0o600);
-}, 5000);
+});
 
 it("destination locks cover ownership backup and rename while a claimant waits", async () => {
   const f = fixture();
@@ -557,7 +557,7 @@ it("destination locks cover ownership backup and rename while a claimant waits",
   expect(locks.events.find(event => event.name === "claim-waiting")?.held).toBe(true);
   expect(locks.events.findIndex(event => event.name === "claim-acquired")).toBeGreaterThan(locks.events.findIndex(event => event.name === "released"));
   expect(readFileSync(target)).toEqual(readFileSync(staged.file));
-}, 5000);
+});
 
 it("a failed install releases both destination locks", async () => {
   const f = fixture();
@@ -574,7 +574,7 @@ it("a failed install releases both destination locks", async () => {
   await locks.claim();
   expect(locks.events.at(-1)?.name).toBe("claim-acquired");
   expect(existsSync(target)).toBe(false);
-}, 5000);
+});
 
 it.each(["header", "history", "marker"] as const)("install rejects tampered %s without replacing the target", async kind => {
   const f = fixture();
@@ -592,7 +592,7 @@ it.each(["header", "history", "marker"] as const)("install rejects tampered %s w
   const forged = { ...staged, size: Buffer.byteLength(bytes), sha256: digest(bytes) };
   await expect(installSession(forged, target, { journal: journal(f.root), withBothLocks, ownership: async () => ({ kind: "absent" }) })).rejects.toThrow();
   expect(readFileSync(target, "utf8")).toBe(prior);
-}, 5000);
+});
 
 it("install rejects a forged history digest even when no destination exists", async () => {
   const f = fixture();
@@ -605,7 +605,7 @@ it("install rejects a forged history digest even when no destination exists", as
   const forged = { ...staged, size: Buffer.byteLength(changed), sha256: digest(changed) };
   await expect(installSession(forged, target, { journal: journal(f.root), withBothLocks, ownership: async () => ({ kind: "absent" }) })).rejects.toThrow();
   expect(existsSync(target)).toBe(false);
-}, 5000);
+});
 
 type ArrivalInput = Parameters<typeof finalizeArrivalNote>[0];
 const finishArrival = finalizeArrivalNote;
@@ -660,7 +660,7 @@ it("finalizes exactly one arrival entry after a lost reply", async () => {
     role: "custom", customType: "spider-roam-arrival", content: f.input.text,
   }));
   expect(countArrival({ ...f.input, leaf: f.staged.leaf })).toBe(after.length - before.length);
-}, 5000);
+});
 
 it.skipIf(process.platform === "win32")("makes an identical installed session private without replacing it", async () => {
   const f = await arrivalFixture(), before = readFileSync(f.target);
@@ -672,7 +672,7 @@ it.skipIf(process.platform === "win32")("makes an identical installed session pr
   expect(after.ino).toBe(ino);
   expect(readFileSync(f.target)).toEqual(before);
   await checkArrival(f.input, f.ports);
-}, 5000);
+});
 
 it("preflights the installed body without publishing an arrival note", async () => {
   const f = await arrivalFixture(), before = readFileSync(f.target);
@@ -682,7 +682,7 @@ it("preflights the installed body without publishing an arrival note", async () 
   const limits = { ...DEFAULT_LIMITS, sessionBytes: f.staged.size };
   await expect(checkArrival(f.input, { ...f.ports, limits })).rejects.toMatchObject(noteRefusal("size-limit"));
   expect(readFileSync(f.target)).toEqual(before);
-}, 5000);
+});
 
 it("preflight refuses an installed legacy segment even when preservation is asserted", async () => {
   const f = fixture(), source = await inspectSession(f.file, sessionId);
@@ -697,7 +697,7 @@ it("preflight refuses an installed legacy segment even when preservation is asse
   expect(error).toMatchObject(noteRefusal("body-not-preserved"));
   expect(error).toBeInstanceOf(SessionNoteError);
   expect(readFileSync(file)).toEqual(before);
-}, 5000);
+});
 
 it("arrival requires preserveBody before taking the session locks", async () => {
   const f = await arrivalFixture(), before = readFileSync(f.target);
@@ -706,7 +706,7 @@ it("arrival requires preserveBody before taking the session locks", async () => 
   }
   expect(f.locks.events).toEqual([]);
   expect(readFileSync(f.target)).toEqual(before);
-}, 5000);
+});
 
 it.each(["within", "past"] as const)("accepts an exact arrival prefix after Pi appends %s the move limit", async position => {
   const f = await arrivalFixture();
@@ -724,7 +724,7 @@ it.each(["within", "past"] as const)("accepts an exact arrival prefix after Pi a
   const reopened = SessionManager.open(f.target);
   expect(reopened.getLeafId()).toBe(latest);
   expect(reopened.getEntries().filter(entry => entry.type === "custom_message" && entry.customType === "spider-roam-arrival")).toHaveLength(1);
-}, 5000);
+});
 
 it("rejects divergent installed bytes before finalizing an arrival", async () => {
   const f = await arrivalFixture();
@@ -736,7 +736,7 @@ it("rejects divergent installed bytes before finalizing an arrival", async () =>
     await expect(operation(f.input, f.ports)).rejects.toMatchObject(noteRefusal("transcript-conflict"));
   }
   expect(readFileSync(f.target, "utf8")).toBe(divergent);
-}, 5000);
+});
 
 it("rejects an unrelated entry with the same arrival identity", async () => {
   const f = await arrivalFixture(), before = readFileSync(f.target);
@@ -755,7 +755,7 @@ it("rejects an unrelated entry with the same arrival identity", async () => {
   const conflicting = { ...f.input, manifest: { ...prior, artifactId: f.input.moveId } };
   await expect(finishArrival(conflicting, f.ports)).rejects.toMatchObject(noteRefusal("transcript-conflict"));
   expect(readFileSync(f.target)).toEqual(changed);
-}, 5000);
+});
 
 it("budgets the serialized arrival bytes at the exact session limit", async () => {
   const f = await arrivalFixture(), before = readFileSync(f.target);
@@ -770,7 +770,7 @@ it("budgets the serialized arrival bytes at the exact session limit", async () =
   const after = readFileSync(f.target);
   expect(after.length - before.length).toBe(noteBytes);
   expect(after.subarray(0, before.length)).toEqual(before);
-}, 5000);
+});
 
 it("counts arrival bytes for the actual selected leaf", async () => {
   const counts: number[] = [];
@@ -813,7 +813,7 @@ it("rejects changed arrival bytes and changed saved values on retry", async () =
   writeFileSync(f.target, tampered);
   await expect(finishArrival(f.input, f.ports)).rejects.toThrow();
   expect(readFileSync(f.target, "utf8")).toBe(tampered);
-}, 5000);
+});
 
 it("keeps installed bytes when arrival publication is interrupted", async () => {
   const f = await arrivalFixture(), before = readFileSync(f.target);
@@ -833,7 +833,7 @@ it("keeps installed bytes when arrival publication is interrupted", async () => 
   const notes = lines(f.target).slice(1).map(text => JSON.parse(text))
     .filter(item => item.type === "custom_message" && item.customType === "spider-roam-arrival");
   expect(notes).toHaveLength(1);
-}, 5000);
+});
 
 it.each(["before", "after"] as const)("cleans a leftover arrival copy %s the note is published", async point => {
   const f = await arrivalFixture();
@@ -851,7 +851,7 @@ it.each(["before", "after"] as const)("cleans a leftover arrival copy %s the not
   const after = readFileSync(f.target);
   expect(after.subarray(0, before.length)).toEqual(before);
   expect(lines(f.target).map(row => JSON.parse(row)).filter(row => row.customType === "spider-roam-arrival")).toHaveLength(1);
-}, 5000);
+});
 
 it("refuses an unsafe leftover arrival temporary path", async () => {
   const f = await arrivalFixture(), before = readFileSync(f.target);
@@ -864,14 +864,14 @@ it("refuses an unsafe leftover arrival temporary path", async () => {
   expect(readFileSync(f.target)).toEqual(before);
   expect(readFileSync(unrelated, "utf8")).toBe("leave this alone");
   expect(lstatSync(temporary).isSymbolicLink()).toBe(true);
-}, 5000);
+});
 
 it("does not recreate a missing arrival directory", async () => {
   const f = await arrivalFixture(), directory = dirname(f.target);
   rmSync(directory, { recursive: true });
   await expect(finishArrival(f.input, f.ports)).rejects.toMatchObject(noteRefusal("unsafe-destination"));
   expect(existsSync(directory)).toBe(false);
-}, 5000);
+});
 
 it("recovers an arrival interrupted after the atomic rename", async () => {
   const f = await arrivalFixture();
@@ -894,7 +894,7 @@ it("recovers an arrival interrupted after the atomic rename", async () => {
     .filter(item => item.type === "custom_message" && item.customType === "spider-roam-arrival");
   expect(notes).toHaveLength(1);
   expect(f.locks.events.filter(event => event.name === "released")).toHaveLength(2);
-}, 5000);
+});
 
 it.skipIf(process.platform === "win32")("refuses an arrival in an exposed session directory", async () => {
   const f = await arrivalFixture(), before = readFileSync(f.target), directory = dirname(f.target);
@@ -902,7 +902,7 @@ it.skipIf(process.platform === "win32")("refuses an arrival in an exposed sessio
   await expect(finishArrival(f.input, f.ports)).rejects.toMatchObject(noteRefusal("unsafe-destination"));
   expect(readFileSync(f.target)).toEqual(before);
   expect(lstatSync(directory).mode & 0o777).toBe(0o777);
-}, 5000);
+});
 
 it("refuses an arrival when its target changes before publication", async () => {
   const f = await arrivalFixture(), before = readFileSync(f.target, "utf8");
@@ -916,7 +916,7 @@ it("refuses an arrival when its target changes before publication", async () => 
   await expect(finishArrival(f.input, ports)).rejects.toMatchObject(noteRefusal("transcript-conflict"));
   expect(checks).toBe(2);
   expect(readFileSync(f.target, "utf8")).toBe(divergent);
-}, 5000);
+});
 
 it("refuses an arrival with an unsafe target or inconsistent identity", async () => {
   const f = await arrivalFixture(), before = readFileSync(f.target);
@@ -941,7 +941,7 @@ it("refuses an arrival with an unsafe target or inconsistent identity", async ()
   await expect(finishArrival(f.input, f.ports)).rejects.toMatchObject(noteRefusal("unsafe-destination"));
   expect(readFileSync(unrelated, "utf8")).toBe("leave this alone");
   expect(lstatSync(f.target).isSymbolicLink()).toBe(true);
-}, 5000);
+});
 
 it("arrival preflight reports a retryable lock refusal", async () => {
   const f = await arrivalFixture(), before = readFileSync(f.target);
@@ -949,7 +949,7 @@ it("arrival preflight reports a retryable lock refusal", async () => {
     .rejects.toMatchObject(noteRefusal("lock-unavailable", true));
   expect(readFileSync(f.target)).toEqual(before);
   await checkArrival(f.input, f.ports);
-}, 5000);
+});
 
 it("atomic install refuses symlink or disk-full", async () => {
   const f = fixture();
@@ -976,4 +976,4 @@ it("atomic install refuses symlink or disk-full", async () => {
   fault.diskFull = false;
   expect(readFileSync(target)).toEqual(before);
   expect(existsSync(staged.file)).toBe(true);
-}, 5000);
+});

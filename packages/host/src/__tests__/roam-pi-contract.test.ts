@@ -67,7 +67,7 @@ it("nonowner input stops before any provider request and does not append a messa
   expect(providerRequests).toBe(0);
   expect(f.context.sessionManager.getLeafId()).toBe(leaf);
   expect(f.context.hasPendingMessages()).toBe(false);
-}, 5000);
+});
 
 it("an admitted session stops queued input after its gate freezes", async () => {
   const f = await setup("local");
@@ -79,7 +79,7 @@ it("an admitted session stops queued input after its gate freezes", async () => 
   expect(f.provider.state.callCount).toBe(1);
   expect(f.context.sessionManager.getLeafId()).toBe(leaf);
   expect(f.context.hasPendingMessages()).toBe(false);
-}, 5000);
+});
 
 it("nonowner slash commands and notices cannot start ordinary work", async () => {
   const f = await setup("foreign");
@@ -90,7 +90,7 @@ it("nonowner slash commands and notices cannot start ordinary work", async () =>
   expect(f.effects()).toBe(0);
   expect(f.provider.state.callCount).toBe(0);
   expect(f.context.sessionManager.getLeafId()).toBe(leaf);
-}, 5000);
+});
 
 it("the SDK runner blocks tools and user shell before their operations", async () => {
   const f = await setup("foreign");
@@ -102,7 +102,7 @@ it("the SDK runner blocks tools and user shell before their operations", async (
   expect(shell).toMatchObject({ result: { exitCode: 1, cancelled: false } });
   expect(exec).not.toHaveBeenCalled();
   expect(f.provider.state.callCount).toBe(0);
-}, 5000);
+});
 
 it("a custom message that bypasses input is aborted before the provider request", async () => {
   const f = await setup("foreign");
@@ -110,4 +110,4 @@ it("a custom message that bypasses input is aborted before the provider request"
   await f.session.waitForIdle();
   expect(f.provider.state.callCount).toBe(0);
   expect(f.context.hasPendingMessages()).toBe(false);
-}, 5000);
+});

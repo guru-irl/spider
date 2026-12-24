@@ -22,8 +22,8 @@ beforeAll(async () => {
     broker.once("exit", code => { clearTimeout(timer); reject(new Error(`fixture broker exit ${code}`)); });
     broker.stdout!.on("data", chunk => { if (String(chunk).includes("Intercom broker started")) { clearTimeout(timer); resolve(); } });
   });
-}, 5000);
-afterAll(async () => { if (broker) await stopTestBroker(broker); if (home) rmSync(home, { recursive: true, force: true }); }, 5000);
+});
+afterAll(async () => { if (broker) await stopTestBroker(broker); if (home) rmSync(home, { recursive: true, force: true }); });
 
 it.each(["helper-success", "helper-error", "dispatch-success", "dispatch-error"])("does not leak a rejected completion when %s finishes during disconnect", async kind => {
   let enter!: () => void, settle!: (value: unknown) => void, reject!: (error: Error) => void;
@@ -70,7 +70,7 @@ it.each(["helper-success", "helper-error", "dispatch-success", "dispatch-error"]
     process.off("unhandledRejection", onUnhandled);
     helper?.destroy(); await session?.disconnect(); await bridge.close();
   }
-}, 5000);
+});
 
 it("does not send an old dispatch result through a reconnected broker", async () => {
   const root = mkdtempSync(join(testTmpDir(), "reconnect-")), agent = join(root, "agent");
@@ -107,4 +107,4 @@ it("does not send an old dispatch result through a reconnected broker", async ()
   } finally {
     await bridge.close(); await new Promise<void>(resolve => server.close(() => resolve())); rmSync(root, { recursive: true, force: true });
   }
-}, 5000);
+});

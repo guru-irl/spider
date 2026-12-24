@@ -183,7 +183,7 @@ it.each([
     clearTimeout(timer);
     resolve([vector]);
   }
-}, 5000);
+});
 
 it("returns word hits when inference output is invalid or fails", async () => {
   ctx = makeContentDb();

@@ -17,14 +17,14 @@ it("canonical digest binds authored content and logical addresses, not transient
   expect(api.messageDigest({ from, to: { ...to, sessionId: "different" }, message })).not.toBe(digest);
   expect(api.messageDigest({ from, to, message: { ...message, replyTo: "ask-2" } })).not.toBe(digest);
   expect(api.messageDigest({ from, to, message: { ...message, content: { text: "Hello", attachments: [{ type: "snippet", name: "notes", content: "y" }] } } })).not.toBe(digest);
-}, 5000);
+});
 
 it("preserves a message frame and rejects a forged digest or endpoint", async () => {
   const frame = api.makeMessageFrame({ from, endpoint, originMachineId: "00000000-0000-4000-8000-000000000001", sequence: 1, message });
   expect(api.decodeFrame(api.encodeFrame(frame))).toEqual(frame);
   expect(() => api.encodeFrame({ ...frame, identity: { ...frame.identity, digest: "0".repeat(64) } })).toThrow();
   expect(() => api.encodeFrame({ ...frame, endpoint: { ...endpoint, address: { ...to, scopeId: "other" } } })).toThrow();
-}, 5000);
+});
 
 it("caps an encoded message including attachments at 256 KiB", async () => {
   const create = (size: number) => api.makeMessageFrame({ from, endpoint, originMachineId: "00000000-0000-4000-8000-000000000001", sequence: 1, message: {
@@ -33,7 +33,7 @@ it("caps an encoded message including attachments at 256 KiB", async () => {
   const overhead = api.encodeFrame(create(0)).byteLength;
   expect(api.encodeFrame(create(256 * 1024 - overhead)).byteLength).toBe(256 * 1024);
   expect(() => api.encodeFrame(create(256 * 1024 - overhead + 1))).toThrow(/size|limit|large/i);
-}, 5000);
+});
 
 it("caps complete encoded exchanges at 512 KiB and separates poll and push generations", async () => {
   const make = (id: string, sequence: number) => api.makeMessageFrame({ from, endpoint, originMachineId: "00000000-0000-4000-8000-000000000001", sequence,
@@ -45,7 +45,7 @@ it("caps complete encoded exchanges at 512 KiB and separates poll and push gener
   const push = { ...batch, generation: { ...batch.generation, channel: "push" as const } };
   expect(api.decodeExchange(api.encodeExchange(withHopExchange(push))).generation).toEqual({ edgeEpoch: "edge-1", channel: "push", generation: 1 });
   expect(() => api.encodeExchange(withHopExchange({ ...batch, frames: [...batch.frames, make("c", 3)] }))).toThrow(/size|limit|large/i);
-}, 5000);
+});
 
 it("round-trips an owner-bound pair cursor and rejects a forged exclusion", () => {
   const target: SessionEndpoint = { ...endpoint, machineId: "00000000-0000-4000-8000-000000000003", homeEpoch: 3, activationEpoch: "activation-3" };
@@ -58,7 +58,7 @@ it("round-trips an owner-bound pair cursor and rejects a forged exclusion", () =
   expect(api.decodeExchange(api.encodeExchange(withHopExchange(batch))).resumptions).toEqual([resume]);
   const forged = { ...resume, proof: { ...resume.proof, exclusion: { ...resume.proof.exclusion, excludedGeneration: "wrong" } } };
   expect(() => api.encodeExchange(withHopExchange({ ...batch, resumptions: [forged] }))).toThrow();
-}, 5000);
+});
 
 it("rejects unknown fields in receipt and control metadata", () => {
   const frame = api.makeMessageFrame({ from, endpoint, originMachineId: "00000000-0000-4000-8000-000000000001", sequence: 1, message });
@@ -71,7 +71,7 @@ it("rejects unknown fields in receipt and control metadata", () => {
   expect(() => api.encodeExchange(withHopExchange({ ...batch, receipts: [badReceipt] } as unknown as IntercomExchange))).toThrow();
   expect(() => api.encodeExchange(withHopExchange({ ...batch, receipts: [badEvidence] } as unknown as IntercomExchange))).toThrow();
   expect(() => api.encodeExchange(withHopExchange({ ...batch, controls: [badControl] } as unknown as IntercomExchange))).toThrow();
-}, 5000);
+});
 
 it("round-trips receipt attempt fences and rejects invalid generations", () => {
   const frame = api.makeMessageFrame({ from, endpoint, originMachineId: "00000000-0000-4000-8000-000000000001", sequence: 1, message });
@@ -87,7 +87,7 @@ it("round-trips receipt attempt fences and rejects invalid generations", () => {
   for (const attempt of [-1, 0.5, Number.MAX_SAFE_INTEGER + 1]) {
     expect(() => api.encodeExchange(withHopExchange({ ...batch, receipts: [{ ...observed, attempt }] }))).toThrow();
   }
-}, 5000);
+});
 
 it("rejects terminal receipt claims that lack the corresponding evidence", () => {
   const frame = api.makeMessageFrame({ from, endpoint, originMachineId: "00000000-0000-4000-8000-000000000001", sequence: 1, message });
@@ -97,7 +97,7 @@ it("rejects terminal receipt claims that lack the corresponding evidence", () =>
     expect(() => api.encodeExchange(withHopExchange({ ...batch, receipts: [{ from: endpoint, to: from, digest: frame.identity.digest, attempt: 1, originMachineId: frame.originMachineId, sequence: frame.identity.sequence,
       receipt: { messageId: message.id, status, timestamp: 1 } }] }))).toThrow();
   }
-}, 5000);
+});
 
 it("validates relative payload lifetime without changing authored identity", () => {
   const frame = api.makeMessageFrame({ from, endpoint, originMachineId: "00000000-0000-4000-8000-000000000001", sequence: 1, message });
@@ -106,7 +106,7 @@ it("validates relative payload lifetime without changing authored identity", () 
   for (const invalid of [0, -1, 0.5, 24 * 60 * 60 * 1000 + 1, Number.MAX_SAFE_INTEGER + 1]) {
     expect(() => api.encodeFrame({ ...frame, remainingPayloadMs: invalid })).toThrow();
   }
-}, 5000);
+});
 
 it("rejects malformed, truncated and inconsistent wire frames before acceptance", async () => {
   const frame = api.makeMessageFrame({ from, endpoint, originMachineId: "00000000-0000-4000-8000-000000000001", sequence: 1, message });
@@ -115,4 +115,4 @@ it("rejects malformed, truncated and inconsistent wire frames before acceptance"
   expect(() => api.decodeFrame(Buffer.from(JSON.stringify({ ...frame, identity: { ...frame.identity, sequence: 0 } })))).toThrow();
   expect(() => api.decodeFrame(Buffer.from(JSON.stringify({ ...frame, message: { ...message, id: "other" } })))).toThrow();
   expect(() => api.decodeFrame(Buffer.from(JSON.stringify({ ...frame, message: { ...message, content: { text: "tampered" } } })))).toThrow();
-}, 5000);
+});

@@ -155,7 +155,7 @@ describe("roaming batch export and validation", () => {
       expect(lstatSync(dirname(artifact.file)).mode & 0o777).toBe(0o700);
       expect(createHash("sha256").update(bytesBefore).digest("hex")).toBe(artifact.sha256);
     } finally { writer?.close(); fixture.close(); }
-  }, 5000);
+  });
 
   it("rejects unsafe export arguments without changing the store", async () => {
     const fixture = createReplica("worktree", MACHINE);
@@ -169,7 +169,7 @@ describe("roaming batch export and validation", () => {
       ]) await expect(exportBatch(fixture.db, invalid, identityPolicy)).rejects.toThrow();
       expect(destinationDigest(fixture.db)).toBe(before);
     } finally { fixture.close(); }
-  }, 5000);
+  });
 
   it("refuses export inside a caller-owned transaction", async () => {
     const fixture = createReplica("worktree", MACHINE);
@@ -183,7 +183,7 @@ describe("roaming batch export and validation", () => {
       await expect(attempt).rejects.toThrow(/transaction/i);
       expect(fixture.db.raw.inTransaction).toBe(false);
     } finally { fixture.close(); }
-  }, 5000);
+  });
 
   it("locator wire content is cached once", async () => {
     const fixture = createReplica("worktree", MACHINE);
@@ -207,7 +207,7 @@ describe("roaming batch export and validation", () => {
       expect(db.prepare("SELECT wire_json FROM roam_changes WHERE entity = 'sessions'").get()).toEqual({ wire_json: null });
       expect(db.prepare("SELECT json_extract(wire_json, '$.type') AS type FROM roam_changes WHERE entity = 'run_events'").get()).toEqual({ type: "portable value" });
     } finally { fixture.close(); }
-  }, 5000);
+  });
 
   it("caches an origin-qualified reference inside an event payload", async () => {
     const fixture = createReplica("worktree", MACHINE);
@@ -234,7 +234,7 @@ describe("roaming batch export and validation", () => {
       expect(fixture.db.prepare("SELECT json_extract(payload, '$.directory') AS directory FROM run_events WHERE uuid = 'event-1'").get())
         .toEqual({ directory: "local-dir" });
     } finally { fixture.close(); }
-  }, 5000);
+  });
 
   it("uses creation and execution origins for row locators", async () => {
     const fixture = createReplica("worktree", MACHINE);
@@ -251,7 +251,7 @@ describe("roaming batch export and validation", () => {
       await exportBatch(fixture.db, { after: 0, targetBytes: 4096, batchId: "row-origins" }, policy);
       expect(observed).toEqual([{ entity: "sessions", origin: OTHER }, { entity: "runs", origin: OTHER }]);
     } finally { fixture.close(); }
-  }, 5000);
+  });
 
   it("uses the run origin for event locators and the envelope origin without a run", async () => {
     const fixture = createReplica("worktree", MACHINE);
@@ -269,7 +269,7 @@ describe("roaming batch export and validation", () => {
       await exportBatch(fixture.db, { after: 0, targetBytes: 4096, batchId: "origins" }, policy);
       expect(observed).toEqual([{ key: "linked", origin: OTHER }, { key: "unlinked", origin: MACHINE }, { key: "missing", origin: MACHINE }]);
     } finally { fixture.close(); }
-  }, 5000);
+  });
 
   it("refuses an invalid run origin when exporting a later event", async () => {
     const fixture = createReplica("worktree", MACHINE);
@@ -280,7 +280,7 @@ describe("roaming batch export and validation", () => {
       await expect(exportBatch(fixture.db, { after: 2, targetBytes: 4096, batchId: "invalid-origin" }, identityPolicy)).rejects.toThrow(/origin/i);
       expect(fixture.db.prepare("SELECT wire_json FROM roam_changes WHERE row_key = 'linked'").get()).toEqual({ wire_json: null });
     } finally { fixture.close(); }
-  }, 5000);
+  });
 
   it.each(["a foreign machine", "an earlier local stream"])("forwards a portable body from %s without converting it again", async name => {
     const fixture = createReplica("worktree", MACHINE);
@@ -297,7 +297,7 @@ describe("roaming batch export and validation", () => {
       expect(conversions).toBe(0);
       expect(fixture.db.prepare("SELECT wire_json FROM roam_changes").get()).toEqual({ wire_json: null });
     } finally { fixture.close(); }
-  }, 5000);
+  });
 
   it("caches a converted candidate even when it belongs to the next batch", async () => {
     const fixture = createReplica("worktree", MACHINE);
@@ -319,7 +319,7 @@ describe("roaming batch export and validation", () => {
       expect(lines(next).records[0].body?.type).toBe("portable value");
       expect(conversions).toBe(1);
     } finally { fixture.close(); }
-  }, 5000);
+  });
 
   it("forwards cached wire content rather than the captured local body", async () => {
     const fixture = createReplica("worktree", MACHINE);
@@ -335,7 +335,7 @@ describe("roaming batch export and validation", () => {
       expect(lines(artifact).records[0].body).toEqual(portable);
       expect(fixture.db.prepare("SELECT json_extract(body_json, '$.type') AS type FROM roam_changes").get()).toEqual({ type: "local value" });
     } finally { fixture.close(); }
-  }, 5000);
+  });
 
   it("leaves identical reordered bodies uncached", async () => {
     const fixture = createReplica("worktree", MACHINE);
@@ -345,7 +345,7 @@ describe("roaming batch export and validation", () => {
       await exportBatch(fixture.db, { after: 0, targetBytes: 4096, batchId: "batch-1" }, policy);
       expect(fixture.db.prepare("SELECT wire_json FROM roam_changes").get()).toEqual({ wire_json: null });
     } finally { fixture.close(); }
-  }, 5000);
+  });
 
   it("zero count has no import or receipt", async () => {
     const source = createReplica("worktree", MACHINE);
@@ -361,7 +361,7 @@ describe("roaming batch export and validation", () => {
       expect(destination.db.prepare("SELECT count(*) AS n FROM roam_receipts").get()).toEqual({ n: 0 });
       expect(destination.db.prepare("SELECT count(*) AS n FROM roam_cursors").get()).toEqual({ n: 0 });
     } finally { source.close(); destination.close(); }
-  }, 5000);
+  });
 
   it("zero count preserves a nonzero after sequence", async () => {
     const fixture = createReplica("worktree", MACHINE);
@@ -373,7 +373,7 @@ describe("roaming batch export and validation", () => {
       expect(validated.header).toMatchObject({ after: 1, through: 1, count: 0 });
       expect(lines(validated).records).toEqual([]);
     } finally { fixture.close(); }
-  }, 5000);
+  });
 
   it("complete validation refuses malformed last record", async () => {
     const destination = createReplica("worktree", OTHER);
@@ -386,19 +386,19 @@ describe("roaming batch export and validation", () => {
       const destinationDigestAfter = destinationDigest(destination.db);
       expect(destinationDigestAfter).toBe(destinationDigestBefore);
     } finally { destination.close(); }
-  }, 5000);
+  });
 
   it.each(malformed)("rejects %s before branding the batch", async (_name, mutate) => {
     const wire = draft();
     mutate(wire);
     const artifact = writeArtifact(root(), wire.header as unknown as BatchHeader, wire.records);
     await expect(validateBatch(artifact, expected)).rejects.toThrow();
-  }, 5000);
+  });
 
   it("rejects a sender identity that is not a machine UUID", async () => {
     const header = { ...HEADER, senderMachine: "box-1.invalid" };
     await expect(validateBatch(writeArtifact(root(), header, RECORDS), { ...expected, senderMachine: "box-1.invalid" })).rejects.toThrow();
-  }, 5000);
+  });
 
   it("accepts only the initial unassigned home conflict marker", async () => {
     const header: BatchHeader = { ...HEADER, storeKey: "global", through: 1, count: 1 };
@@ -411,7 +411,7 @@ describe("roaming batch export and validation", () => {
     for (const body of [{ ...record.body!, epoch: 2 }, { ...record.body!, move_id: "move-1" }]) {
       await expect(validateBatch(writeArtifact(root(), header, [{ ...record, body }]), global)).rejects.toThrow();
     }
-  }, 5000);
+  });
 
   it("checks sender identity, store, digest, length, and manifest header", async () => {
     const artifact = writeArtifact(root(), HEADER, RECORDS);
@@ -421,7 +421,7 @@ describe("roaming batch export and validation", () => {
     await expect(validateBatch({ ...artifact, byteLength: artifact.byteLength - 1 }, expected)).rejects.toThrow();
     await expect(validateBatch({ ...artifact, sha256: "0".repeat(64) }, expected)).rejects.toThrow();
     await expect(validateBatch({ ...artifact, header: { ...HEADER, batchId: "other" } }, expected)).rejects.toThrow();
-  }, 5000);
+  });
 
   it("accepts maximum safe wire integers without rounding", async () => {
     const maximum = Number.MAX_SAFE_INTEGER;
@@ -433,20 +433,20 @@ describe("roaming batch export and validation", () => {
     const validated = await validateBatch(writeArtifact(root(), header, [record]), expected);
     expect(validated.header.through).toBe(maximum);
     expect(lines(validated).records[0]).toMatchObject({ seq: maximum, writerEpoch: maximum, clock: { count: maximum } });
-  }, 5000);
+  });
 
   it("accepts a remote clock exactly five minutes ahead", async () => {
     const records = structuredClone(RECORDS);
     records[1].clock.ms = 301000;
     const validated = await validateBatch(writeArtifact(root(), HEADER, records), expected);
     expect(lines(validated).records[1].clock.ms).toBe(301000);
-  }, 5000);
+  });
 
   it("rejects missing and extra records even when the header range is consistent", async () => {
     const one = { ...HEADER, through: 1, count: 1 };
     await expect(validateBatch(writeArtifact(root(), one, RECORDS), expected)).rejects.toThrow();
     await expect(validateBatch(writeArtifact(root(), HEADER, RECORDS.slice(0, 1)), expected)).rejects.toThrow();
-  }, 5000);
+  });
 
   it("rejects invalid UTF-8, incomplete NDJSON, and trailing blank records", async () => {
     const valid = Buffer.from([JSON.stringify(HEADER), ...RECORDS.map(record => JSON.stringify(record))].join("\n") + "\n");
@@ -455,7 +455,7 @@ describe("roaming batch export and validation", () => {
     for (const raw of [corrupt, valid.subarray(0, valid.length - 1), Buffer.concat([valid, Buffer.from("\n")])]) {
       await expect(validateBatch(writeArtifact(root(), HEADER, RECORDS, raw), expected)).rejects.toThrow();
     }
-  }, 5000);
+  });
 
   it("rejects fractional and unsafe JSON numbers that round to safe integers", async () => {
     const valid = [JSON.stringify(HEADER), ...RECORDS.map(record => JSON.stringify(record))].join("\n") + "\n";
@@ -467,14 +467,14 @@ describe("roaming batch export and validation", () => {
     for (const raw of inputs) {
       await expect(validateBatch(writeArtifact(root(), HEADER, RECORDS, Buffer.from(raw)), expected)).rejects.toThrow();
     }
-  }, 5000);
+  });
 
   it("accepts exact integer JSON numbers written with decimals or exponents", async () => {
     const valid = [JSON.stringify(HEADER), ...RECORDS.map(record => JSON.stringify(record))].join("\n") + "\n";
     const raw = valid.replace('"seq":2', '"seq":2e0').replace('"writerEpoch":1', '"writerEpoch":1.0');
     const artifact = writeArtifact(root(), HEADER, RECORDS, Buffer.from(raw));
     expect((await validateBatch(artifact, expected)).header.through).toBe(2);
-  }, 5000);
+  });
 
   it("rejects duplicate JSON keys even when the last value is valid", async () => {
     const valid = [JSON.stringify(HEADER), ...RECORDS.map(record => JSON.stringify(record))].join("\n") + "\n";
@@ -483,14 +483,14 @@ describe("roaming batch export and validation", () => {
     for (const raw of [duplicateHeader, duplicateBody]) {
       await expect(validateBatch(writeArtifact(root(), HEADER, RECORDS, Buffer.from(raw)), expected)).rejects.toThrow();
     }
-  }, 5000);
+  });
 
   it("accepts escaped quotes and brackets inside row text", async () => {
     const records = structuredClone(RECORDS);
     records[1].body!.type = 'quote " and slash \\ with {"uuid": "text"} and é🙂';
     const validated = await validateBatch(writeArtifact(root(), HEADER, records), expected);
     expect(lines(validated).records[1].body?.type).toBe(records[1].body!.type);
-  }, 5000);
+  });
 
   it("returns a private snapshot independent of the source file", async () => {
     const artifact = writeArtifact(root(), HEADER, RECORDS);
@@ -501,7 +501,7 @@ describe("roaming batch export and validation", () => {
     expect(lstatSync(validated.file).mode & 0o777).toBe(0o600);
     expect(lstatSync(dirname(validated.file)).mode & 0o777).toBe(0o700);
     expect(lines(validated).records).toEqual(RECORDS);
-  }, 5000);
+  });
 
   it("refuses symlink and nonprivate batch inputs", async () => {
     const artifact = writeArtifact(root(), HEADER, RECORDS);
@@ -513,7 +513,7 @@ describe("roaming batch export and validation", () => {
     await expect(validateBatch({ ...artifact, file: join(parentLink, "batch.ndjson") }, expected)).rejects.toThrow();
     chmodSync(artifact.file, 0o644);
     await expect(validateBatch(artifact, expected)).rejects.toThrow();
-  }, 5000);
+  });
 
   it("refuses a FIFO without waiting for a writer", async () => {
     const artifact = writeArtifact(root(), HEADER, RECORDS);
@@ -529,7 +529,7 @@ describe("roaming batch export and validation", () => {
       await expect(validateBatch({ ...artifact, file: fifo }, expected)).rejects.toThrow();
       expect(existsSync(marker)).toBe(false);
     } finally { writer.kill(); await closed; }
-  }, 5000);
+  });
 
   it("refuses a symlinked export directory without writing through it", async () => {
     const fixture = createReplica("worktree", MACHINE);
@@ -546,7 +546,7 @@ describe("roaming batch export and validation", () => {
       expect(events.filter(({ name }) => name !== "other")).toEqual([]);
       expect(readdirSync(target)).toEqual([]);
     } finally { watcher?.close(); fixture.close(); }
-  }, 5000);
+  });
 
   it("selects by actual UTF-8 bytes at and just below the target", async () => {
     const fixture = createReplica("worktree", MACHINE);
@@ -563,7 +563,7 @@ describe("roaming batch export and validation", () => {
       expect(below.header.count).toBe(1);
       expect(below.byteLength).toBeLessThanOrEqual(full.byteLength - 1);
     } finally { fixture.close(); }
-  }, 5000);
+  });
 
   it.each(["global", "repo", "worktree"] as const)("exports real %s store puts and deletes", async scope => {
     const fixture = createReplica(scope, MACHINE);
@@ -591,7 +591,7 @@ describe("roaming batch export and validation", () => {
         : ["global_memory:put", "global_memory:put", "global_memory:delete", "session_homes:put"]);
       expect(lines(validated).records.filter(record => record.op === "delete").every(record => record.body === null)).toBe(true);
     } finally { fixture.close(); }
-  }, 5000);
+  });
 
   it("does not impose a record-count limit on small changes", async () => {
     const fixture = createReplica("worktree", MACHINE);
@@ -607,7 +607,7 @@ describe("roaming batch export and validation", () => {
       expect(validated.header.through).toBe(1001);
       expect(lines(validated).records.at(-1)?.rowKey).toBe("note-1000");
     } finally { fixture.close(); }
-  }, 5000);
+  });
 
   it("exports a contiguous log across multiple byte-sized batches", async () => {
     const fixture = createReplica("worktree", MACHINE);
@@ -629,7 +629,7 @@ describe("roaming batch export and validation", () => {
       expect(observed).toEqual(["session-1", "note-1", "note-2", "note-3", "note-4", "note-5"]);
       expect(after).toBe(6);
     } finally { fixture.close(); }
-  }, 5000);
+  });
 
   it("rolls back pending wire caches when a later row is invalid", async () => {
     const fixture = createReplica("worktree", MACHINE);
@@ -642,7 +642,7 @@ describe("roaming batch export and validation", () => {
       expect(fixture.db.prepare("SELECT wire_json FROM roam_changes ORDER BY seq").all()).toEqual([{ wire_json: null }, { wire_json: null }]);
       expect(fixture.db.prepare("SELECT count(*) AS n FROM roam_changes").get()).toEqual({ n: 2 });
     } finally { fixture.close(); }
-  }, 5000);
+  });
 
   it("rejects gaps and an export cursor ahead of the log", async () => {
     const fixture = createReplica("worktree", MACHINE);
@@ -654,7 +654,7 @@ describe("roaming batch export and validation", () => {
       await expect(exportBatch(fixture.db, { after: 0, targetBytes: 4096, batchId: "gap" }, identityPolicy)).rejects.toThrow(/gap|sequence/i);
       await expect(exportBatch(fixture.db, { after: 4, targetBytes: 4096, batchId: "ahead" }, identityPolicy)).rejects.toThrow(/cursor|sequence|ahead/i);
     } finally { fixture.close(); }
-  }, 5000);
+  });
 });
 
 function insertSingleton(db: Db, delta: number): { bodyBytes: number; textLength: number } {
@@ -688,7 +688,7 @@ describe("roaming singleton wire limit", () => {
       const over = { ...artifact, byteLength: HARD + 1 };
       await expect(validateBatch(over, expectation(fixture.db, 1000))).rejects.toThrow(/limit|large|length|size/i);
     } finally { fixture.close(); }
-  }, 5000);
+  });
 
   it("rejects an actual artifact one byte over the hard limit", async () => {
     const header = { ...HEADER, through: 1, count: 1 };
@@ -700,7 +700,7 @@ describe("roaming singleton wire limit", () => {
     const artifact = writeArtifact(root(), header, [record]);
     expect(artifact.byteLength).toBe(HARD + 1);
     await expect(validateBatch(artifact, expected)).rejects.toThrow(/limit|large|length|size/i);
-  }, 5000);
+  });
 
   it("stops at an oversized row even after a valid prefix", async () => {
     const fixture = createReplica("worktree", MACHINE);
@@ -712,7 +712,7 @@ describe("roaming singleton wire limit", () => {
       expect(fixture.db.prepare("SELECT length(CAST(body_json AS BLOB)) AS bytes FROM roam_changes WHERE row_key = 'note-large'").get()).toEqual(before);
       expect(fixture.db.prepare("SELECT count(*) AS n FROM roam_changes").get()).toEqual({ n: 2 });
     } finally { fixture.close(); }
-  }, 5000);
+  });
 
   it("refuses an oversized wire batch for a real bulk-seeded row", async () => {
     const fixture = createReplica("worktree", MACHINE);
@@ -732,7 +732,7 @@ describe("roaming singleton wire limit", () => {
       expect(fixture.db.prepare("SELECT length(CAST(body_json AS BLOB)) AS bytes FROM roam_changes WHERE row_key = 'run-large'").get()).toEqual(before);
       expect(fixture.db.prepare("SELECT length(result) AS size FROM runs WHERE id = 'run-large'").get()).toEqual({ size: resultLength });
     } finally { fixture.close(); }
-  }, 5000);
+  });
 
   it("oversized singleton stops the store with its key and leaves the row untrimmed", async () => {
     const fixture = createReplica("worktree", MACHINE);
@@ -743,5 +743,5 @@ describe("roaming singleton wire limit", () => {
       const row = fixture.db.prepare("SELECT row_key, length(CAST(body_json AS BLOB)) AS bytes, length(json_extract(body_json, '$.type')) AS text_length, wire_json FROM roam_changes").get();
       expect(row).toEqual({ row_key: "note-large", bytes: bodyBytes, text_length: textLength, wire_json: null });
     } finally { fixture.close(); }
-  }, 5000);
+  });
 });

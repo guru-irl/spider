@@ -129,7 +129,7 @@ it("blocked startup calls no reaper usage trigger feed or organism", async () =>
   expect(session.reason).toBe("unchanged");
   expect(dbWritesAfterBlock).toBe(0);
   expect(trace.startupCalls).toEqual(["admission"]);
-}, 5000);
+});
 
 it("roaming doctor leaves pi's event loop responsive during inspection", async () => {
   const base = resolve(".spider/scratch/roam-startup-order");
@@ -156,7 +156,7 @@ it("roaming doctor leaves pi's event loop responsive during inspection", async (
   expect(finishedBeforeTick).toBe(false);
   expect(notices.join("\n")).toMatch(/roam.*disabled/i);
   expect(existsSync(join(globalRoot, "spider.db"))).toBe(false);
-}, 5000);
+});
 
 it.each(["resume", "reload"])("host shows the normal doctor after admission loads during %s", async reason => {
   const base = resolve(".spider/scratch/roam-startup-order");
@@ -205,7 +205,7 @@ it.each(["resume", "reload"])("host shows the normal doctor after admission load
     expect(sent[0].content).toContain("better-sqlite3");
     expect(notices).toEqual([]);
   } finally { finish(); global.close(); worktree.close(); }
-}, 5000);
+});
 
 it("a second host session cannot reopen or close another session's gate", async () => {
   const base = resolve(".spider/scratch/roam-startup-order");
@@ -251,7 +251,7 @@ it("a second host session cannot reopen or close another session's gate", async 
     await allowed.emit("session_shutdown", { reason: "quit" });
     global.close(); worktree.close();
   }
-}, 5000);
+});
 
 it("adopts a launcher handoff using the supplied boot identity", async () => {
   const replica = createReplica("global", "00000000-0000-4000-8000-000000000001");
@@ -296,7 +296,7 @@ it("adopts a launcher handoff using the supplied boot identity", async () => {
     await launcher.cancelHandoff("launch-1"); await launcher.release(); await leases.release(file, lease.token);
     replica.close();
   }
-}, 5000);
+});
 
 it("reload retains participant ownership until final shutdown", async () => {
   const replica = createReplica("global", "00000000-0000-4000-8000-000000000001");
@@ -340,7 +340,7 @@ it("reload retains participant ownership until final shutdown", async () => {
     await second.shutdown("quit");
     expect(released).toBe(1);
   } finally { replica.close(); }
-}, 5000);
+});
 
 it("nonparticipating sessions keep existing startup without ID lock", async () => {
   const base = resolve(".spider/scratch/roam-startup-order");
@@ -384,4 +384,4 @@ it("nonparticipating sessions keep existing startup without ID lock", async () =
   expect((worktree.prepare("SELECT reason FROM sessions WHERE id = ?").get("ordinary-session") as { reason: string }).reason).toBe("resume");
   for (const handler of hooks.get("session_shutdown") ?? []) await handler({ reason: "quit" }, ctx);
   worktree.close(); global.close();
-}, 5000);
+});

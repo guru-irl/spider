@@ -110,4 +110,4 @@ it.each([
       reason: `${label}: cannot report cached status for this store schema.` });
     expect(status.report.complete).toBe(false);
   }
-}, 5000);
+});

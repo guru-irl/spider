@@ -48,7 +48,7 @@ it("loads the upgrade guard in Node's strip-only TypeScript runtime", () => {
   `;
   const child = spawnSync(process.execPath, ["--input-type=module", "-e", script, process.cwd()], { encoding: "utf8" });
   expect(child.status, child.stderr).toBe(0);
-}, 5000);
+});
 
 it.each(["machine_id", "stream_id"])("reports invalid %s before an upgrade hold", column => {
   const scratch = join(process.cwd(), ".spider", "scratch"); mkdirSync(scratch, { recursive: true });

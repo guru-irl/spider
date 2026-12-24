@@ -191,7 +191,7 @@ it('reads the stable macOS boot UUID and the Linux boot-id file', async () => {
   expect(first).toBe(uuid); expect(second).toBe(first);
   expect(sysctl.mock.calls).toEqual([['kern.bootsessionuuid'], ['kern.bootsessionuuid']]);
   expect(await localBootId({ platform: 'linux', readLinuxBootId: async () => ' linux-boot-id\n' })).toBe('linux-boot-id');
-}, 5000);
+});
 
 it.skipIf(process.platform !== 'darwin')('real macOS boot identity is independent of TZ', async () => {
   vi.stubEnv('TZ', 'Pacific/Honolulu');
@@ -200,7 +200,7 @@ it.skipIf(process.platform !== 'darwin')('real macOS boot identity is independen
   const second = await localBootId();
   expect(first).toMatch(/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i);
   expect(second).toBe(first);
-}, 5000);
+});
 
 it('does not steal a live lock when upgrading an old macOS boottime record', async () => {
   const legacy = { bootId: async () => '{ sec = 1690000000, usec = 0 } Tue Jul 22 00:00:00 2025' };
@@ -212,7 +212,7 @@ it('does not steal a live lock when upgrading an old macOS boottime record', asy
   const reopened = await claimIdLock(root, 'session-1', firstIdentity, probe, stable);
   expect(JSON.parse(await readFile(saved.file, 'utf8')).bootId).toBe(await stable.bootId());
   await reopened.release(); await first.release();
-}, 5000);
+});
 
 it('same ID different file still has one owner', async () => {
   const files = [join(root, 'one.jsonl'), join(root, 'two.jsonl')];
@@ -225,7 +225,7 @@ it('same ID different file still has one owner', async () => {
   const second = await claimIdLock(root, 'session-1', nextIdentity, probe);
   expect((await record()).identity).toEqual(nextIdentity);
   await second.release();
-}, 5000);
+});
 
 it('stale ID lock from a killed process is reclaimed', async () => {
   const stale = await claimIdLock(root, 'session-1', firstIdentity, probe);
@@ -239,7 +239,7 @@ it('stale ID lock from a killed process is reclaimed', async () => {
   expect((await record()).identity).toEqual(nextIdentity);
   await expect(stale.transfer(firstIdentity)).rejects.toThrow();
   await current.release();
-}, 5000);
+});
 
 it('unknown ownership refuses', async () => {
   const first = await claimIdLock(root, 'session-1', firstIdentity, probe);
@@ -255,7 +255,7 @@ it('unknown ownership refuses', async () => {
     expect(unknownOwnerWrites).toBe(0);
   }
   await first.release();
-}, 5000);
+});
 
 it('reclaims a lock when its PID belongs to a different process', async () => {
   const old = await claimIdLock(root, 'session-1', firstIdentity, probe);
@@ -265,7 +265,7 @@ it('reclaims a lock when its PID belongs to a different process', async () => {
   await old.release();
   expect((await record()).identity).toEqual(nextIdentity);
   await current.release();
-}, 5000);
+});
 
 it('serializes concurrent claims while checking a stale owner', async () => {
   await claimIdLock(root, 'session-1', firstIdentity, probe);
@@ -293,7 +293,7 @@ it('serializes concurrent claims while checking a stale owner', async () => {
   expect(results[1].status).toBe('rejected');
   expect((await record()).identity).toEqual(nextIdentity);
   if (results[0].status === 'fulfilled') await results[0].value.release();
-}, 5000);
+});
 
 it('serializes competing claims from separate processes', async () => {
   const entry = join(root, 'claim-worker.ts');
@@ -330,7 +330,7 @@ it('serializes competing claims from separate processes', async () => {
       child.send?.('stop');
     })));
   }
-}, 5000);
+});
 
 it('rejects malformed or unsafe records without replacing them', async () => {
   await claimIdLock(root, 'session-1', firstIdentity, probe);
@@ -360,7 +360,7 @@ it('rejects malformed or unsafe records without replacing them', async () => {
   await symlink(target, file);
   await expect(claimIdLock(root, 'session-1', nextIdentity, probe)).rejects.toThrow();
   expect(await readFile(target, 'utf8')).toBe('unchanged');
-}, 5000);
+});
 
 it('creates private session records keyed by session ID', async () => {
   const first = await claimIdLock(root, 'session-1', firstIdentity, probe);
@@ -375,7 +375,7 @@ it('creates private session records keyed by session ID', async () => {
   await first.release();
   await expect(claimIdLock(root, 'session-2', firstIdentity, probe)).rejects.toThrow(/owner/i);
   await other.release();
-}, 5000);
+});
 
 it('rejects invalid IDs and identities without creating an ownership record', async () => {
   await expect(claimIdLock(root, '', firstIdentity, probe)).rejects.toThrow();
@@ -386,7 +386,7 @@ it('rejects invalid IDs and identities without creating an ownership record', as
   await expect(owner.transfer({ pid: 0, startIdentity: 'start' })).rejects.toThrow();
   expect((await record()).identity).toEqual(firstIdentity);
   await owner.release();
-}, 5000);
+});
 
 it('rejects nonprivate ID-lock directories before changing ownership', async () => {
   const directory = join(root, 'id-locks');
@@ -394,7 +394,7 @@ it('rejects nonprivate ID-lock directories before changing ownership', async () 
   await chmod(directory, 0o755);
   await expect(claimIdLock(root, 'session-1', firstIdentity, probe)).rejects.toThrow();
   expect(await readdir(directory)).toEqual([]);
-}, 5000);
+});
 
 it('rejects a symlinked ID-lock directory without writing its target', async () => {
   const target = join(root, 'target');
@@ -402,7 +402,7 @@ it('rejects a symlinked ID-lock directory without writing its target', async () 
   await symlink(target, join(root, 'id-locks'));
   await expect(claimIdLock(root, 'session-1', firstIdentity, probe)).rejects.toThrow();
   expect(await readdir(target)).toEqual([]);
-}, 5000);
+});
 
 it('rejects a nonprivate process-lock directory before changing ownership', async () => {
   const locks = join(root, 'locks');
@@ -410,7 +410,7 @@ it('rejects a nonprivate process-lock directory before changing ownership', asyn
   await chmod(locks, 0o755);
   await expect(claimIdLock(root, 'session-1', firstIdentity, probe)).rejects.toThrow();
   await expect(readdir(join(root, 'id-locks'))).rejects.toMatchObject({ code: 'ENOENT' });
-}, 5000);
+});
 
 it('handoff retains one owner', async () => {
   const first = await claimIdLock(root, 'session-1', firstIdentity, probe);
@@ -420,7 +420,7 @@ it('handoff retains one owner', async () => {
   await first.release();
   const replacement = await claimIdLock(root, 'session-1', firstIdentity, probe);
   await replacement.release();
-}, 5000);
+});
 
 it('transferred lock is adopted by the named process', async () => {
   const launcher = await claimIdLock(root, 'session-1', firstIdentity, probe);
@@ -436,7 +436,7 @@ it('transferred lock is adopted by the named process', async () => {
   await repeated.release();
   await expect(claimIdLock(root, 'session-1', nextIdentity, probe)).rejects.toThrow(/owner/i);
   await replacement.release();
-}, 5000);
+});
 
 it('adopts a transferred lock in a separate process', async () => {
   const entry = join(root, 'adopt-worker.ts');
@@ -482,7 +482,7 @@ it('adopts a transferred lock in a separate process', async () => {
       child.once('exit', () => resolveExit()); child.send?.('stop');
     });
   }
-}, 5000);
+});
 
 it('repeated adoption does not invalidate an existing handle', async () => {
   const first = await claimIdLock(root, 'session-1', firstIdentity, probe);
@@ -493,7 +493,7 @@ it('repeated adoption does not invalidate an existing handle', async () => {
   await adopted.release();
   await expect(claimIdLock(root, 'session-1', firstIdentity, probe)).rejects.toThrow(/owner/i);
   await replacement.release();
-}, 5000);
+});
 
 it('same pid with different start identity cannot adopt', async () => {
   const owner = await claimIdLock(root, 'session-1', firstIdentity, probe);
@@ -501,7 +501,7 @@ it('same pid with different start identity cannot adopt', async () => {
   await expect(claimIdLock(root, 'session-1', reused, probe)).rejects.toThrow(/owner/i);
   expect((await record()).identity).toEqual(firstIdentity);
   await owner.release();
-}, 5000);
+});
 
 it('adopted handle release frees the lock', async () => {
   const launcher = await claimIdLock(root, 'session-1', firstIdentity, probe);
@@ -511,7 +511,7 @@ it('adopted handle release frees the lock', async () => {
   const replacement = await claimIdLock(root, 'session-1', firstIdentity, probe);
   expect((await record()).identity).toEqual(firstIdentity);
   await replacement.release();
-}, 5000);
+});
 
 it('reboot with same pid and start ticks reclaims and does not adopt', async () => {
   const old = await claimIdLock(root, 'session-1', firstIdentity, probe, bootA);
@@ -521,7 +521,7 @@ it('reboot with same pid and start ticks reclaims and does not adopt', async () 
   await expect(claimIdLock(root, 'session-1', nextIdentity, probe, bootB)).rejects.toThrow(/owner/i);
   expect((await record()).identity).toEqual(firstIdentity);
   await current.release();
-}, 5000);
+});
 
 it('reclaims a legacy empty boot record only when its owner is absent', async () => {
   const old = await claimIdLock(root, 'session-1', firstIdentity, probe);
@@ -536,7 +536,7 @@ it('reclaims a legacy empty boot record only when its owner is absent', async ()
   await old.release();
   expect(await current.isHeldByClaim!()).toBe(true);
   await current.release();
-}, 5000);
+});
 
 it('claims without a boot ID, without writing an empty field', async () => {
   const current = await claimIdLock(root, 'unknown', firstIdentity, probe, unknownBoot);
@@ -544,7 +544,7 @@ it('claims without a boot ID, without writing an empty field', async () => {
   expect(JSON.parse(await readFile(file, 'utf8'))).not.toHaveProperty('bootId');
   expect(await current.isHeldByClaim!()).toBe(true);
   await current.release();
-}, 5000);
+});
 
 it('uses process identity when the boot ID is unavailable', async () => {
   const original = await claimIdLock(root, 'session-1', firstIdentity, probe);
@@ -557,7 +557,7 @@ it('uses process identity when the boot ID is unavailable', async () => {
   await original.release();
   expect(await replacement.isHeldByClaim!()).toBe(true);
   await replacement.release();
-}, 5000);
+});
 
 it('reclaims an absent owner when the boot ID is unavailable', async () => {
   await claimIdLock(root, 'session-1', firstIdentity, probe);
@@ -565,11 +565,11 @@ it('reclaims an absent owner when the boot ID is unavailable', async () => {
   const replacement = await claimIdLock(root, 'session-1', nextIdentity, probe, unknownBoot);
   expect(await replacement.isHeldByClaim!()).toBe(true);
   await replacement.release();
-}, 5000);
+});
 
 it('retries an unavailable boot ID', async () => {
   let calls = 0;
   const current = await claimIdLock(root, 'unknown', firstIdentity, probe, { bootId: async () => ++calls === 1 ? '' : 'boot-a' });
   expect(await inspectIdLock(root, 'unknown')).toMatchObject({ bootId: 'boot-a', identity: firstIdentity });
   await current.release();
-}, 5000);
+});

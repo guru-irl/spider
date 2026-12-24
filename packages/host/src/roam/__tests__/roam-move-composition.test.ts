@@ -40,7 +40,7 @@ it("production composition leaves zero unbound effects", async () => {
     expect(runtime.bindings.globalDb).toBe(global.db);
     expect(await runtime.bindings.recovery!.workspaceRestores!()).toEqual([]);
   } finally { await runtime.close(); }
-}, 5000);
+});
 it("the import lock is not a session owner, but other observers still see the claim", async () => {
   const inventoryModule = await import("../../herdr/process-inventory");
   const { recordLocation } = await import("@spider/db-core/roam/catalog");
@@ -74,7 +74,7 @@ it("the import lock is not a session owner, but other observers still see the cl
     release(); await locked;
     expect(await participant.probe(sessionId)).toEqual({ kind: "absent" });
   } finally { release(); await locked?.catch(() => {}); await mounted.close(); }
-}, 5000);
+});
 
 it.each(["never-started", "exited-without-adoption"] as const)("rollback retains %s evidence inside its own locks, not another observer's", async kind => {
   const inventoryModule = await import("../../herdr/process-inventory");
@@ -123,7 +123,7 @@ it.each(["never-started", "exited-without-adoption"] as const)("rollback retains
     release(); await locked;
     expect(await participant.observation(home, operation)).toMatchObject({ owner: { kind: "absent" }, launchFailure, retired: true, activationCancelled: true });
   } finally { release(); await locked?.catch(() => {}); await mounted.close(); }
-}, 5000);
+});
 
 it("production move evidence queries the connected machine service broker", async () => {
   const { startMachineMoveSocket } = await import("@spider/roam/machine-move-socket");
@@ -145,7 +145,7 @@ it("production move evidence queries the connected machine service broker", asyn
     connected = false;
     await expect(mounted.bindings.evidence!.broker!.inspectFreezeBlockers(address)).rejects.toThrow("intercom-broker-unavailable");
   } finally { await mounted.close(); await service.close(); }
-}, 5000);
+});
 
 it("the real participant auth port blocks missing pi auth and warns that tools were not checked", async () => {
   const global = createReplica("global", HUB); fixtures.push(global);
@@ -160,7 +160,7 @@ it("the real participant auth port blocks missing pi auth and warns that tools w
     writeFileSync(join(agentDir, "auth.json"), '{"fixture-provider":{"type":"oauth"}}', { mode: 0o600 });
     expect(await runtime.bindings.participant!.auth()).toEqual([expect.objectContaining({ reason: "tool-auth-unverified", severity: "warning" })]);
   } finally { await runtime.close(); }
-}, 5000);
+});
 
 it("a production box waits locally for pushed move evidence and never dials the hub", async () => {
   const BOX = "00000000-0000-4000-8000-000000000002", global = createReplica("global", BOX); fixtures.push(global);
@@ -178,19 +178,19 @@ it("a production box waits locally for pushed move evidence and never dials the 
     }
     expect(calls).toEqual([]);
   } finally { await runtime.close(); }
-}, 5000);
+});
 
 it("doctor reports every unbound effect", () => {
   const diagnostics = moveBindingDiagnostics({});
   expect(diagnostics.map(item => item.reason)).toEqual(unboundMoveEffects({}).map(effect => moveEffectReason(effect)));
   expect(diagnostics.every(item => item.severity === "block")).toBe(true);
-}, 5000);
+});
 
 it("read-only doctor summarizes missing inventory before a production runtime mounts", () => {
   const global = createReplica("global", HUB); fixtures.push(global);
   expect(readMoveBindingDiagnostics(global.root)).toEqual([{ reason: "move-binding-inventory-unavailable", severity: "warning", repairCommand: "spider roam doctor" }]);
   expect(readLocal(global.db, "move-bindings", "inventory")).toBeUndefined();
-}, 5000);
+});
 
 it("composition refuses a missing pi instead of launching its own CLI argv", async () => {
   const global = createReplica("global", HUB); fixtures.push(global);
@@ -200,7 +200,7 @@ it("composition refuses a missing pi instead of launching its own CLI argv", asy
   vi.stubEnv("SPIDER_ROAM_PI", join(global.root, "missing-pi"));
   await expect(createHostMoveBindings({ root: global.root, globalDb: global.db, config, journal, sessionId: "session-a", transport: {} as never })).rejects.toThrow("participant-pi-unavailable");
   expect(readMoveBindingDiagnostics(global.root, join(global.root, "store.db"))).toContainEqual(expect.objectContaining({ reason: "participant-pi-unavailable" }));
-}, 5000);
+});
 
 it("disabled restore composes without pi but still advertises launch effects as unavailable", async () => {
   const global = createReplica("global", HUB); fixtures.push(global);
@@ -212,7 +212,7 @@ it("disabled restore composes without pi but still advertises launch effects as 
     operation: { id: "restore-a", kind: "restore-destroyed-home", machineId: HUB, expectedEpoch: 2, args: { sessionId: "session-a" } } });
   try { expect(unboundMoveEffects(runtime.bindings)).toEqual(["participant.pi", "readmitSource", "start"]); }
   finally { await runtime.close(); }
-}, 5000);
+});
 
 it("source terminal cleanup rejects a same-pid foreign lock with another start identity", async () => {
   const { claimIdLock } = await import("@spider/herdr/sessions/id-lock");
@@ -230,7 +230,7 @@ it("source terminal cleanup rejects a same-pid foreign lock with another start i
     const operation = { id: "cleanup-a", kind: "move-cleanup-terminal", machineId: HUB, expectedEpoch: 1, args: { sessionId: "session-a", moveId: "move-a", presentation: { status: "complete" } } };
     await expect(runtime.bindings.participant!.cleanupTerminal(operation, { owns: () => lock.isHeldByClaim!() })).rejects.toThrow("source-cleanup-lock-changed");
   } finally { await lock.release(); await runtime.close(); }
-}, 5000);
+});
 
 it("the hub obtains a box presentation target from that box's guarded readiness", async () => {
   const BOX = "00000000-0000-4000-8000-000000000002", global = createReplica("global", HUB); fixtures.push(global);
@@ -248,7 +248,7 @@ it("the hub obtains a box presentation target from that box's guarded readiness"
   const runtime = await createHostMoveBindings({ root: global.root, globalDb: global.db, config, journal, sessionId: "session-a", transport });
   try { expect(await runtime.bindings.handoff!.readyTarget(home)).toEqual(target); expect(calls).toEqual(["move-ready-target"]); }
   finally { await runtime.close(); }
-}, 5000);
+});
 
 it("production handoff captures before freeze and presents only a current ready target", async () => {
   const global = createReplica("global", HUB); fixtures.push(global);
@@ -285,7 +285,7 @@ it("production handoff captures before freeze and presents only a current ready 
     expect(await runtime.bindings.handoff!.presentReadyTarget(locator)).toMatchObject({ status: "complete" });
     expect(calls).toEqual(["prepare-handoff", "session-freeze", "present-ready"]);
   } finally { await runtime.close(); }
-}, 5000);
+});
 
 it.each(['box-to-box without a Mac view', 'app closed', 'service down', 'core-only'] as const)('production freeze proceeds with %s', async scenario => {
   const BOX = '00000000-0000-4000-8000-000000000002', global = createReplica('global', HUB); fixtures.push(global);
@@ -324,7 +324,7 @@ it.each(['box-to-box without a Mac view', 'app closed', 'service down', 'core-on
     } else expect(state.presentations).toEqual([]);
     expect(calls.every(call => ['placement', 'service', 'session-freeze'].includes(call))).toBe(true);
   } finally { await runtime.close(); }
-}, 5000);
+});
 
 it("revoked alias reuse and a home change during readiness cannot reach presentation effects", async () => {
   const BOX = '00000000-0000-4000-8000-000000000002', global = createReplica('global', HUB); fixtures.push(global);
@@ -356,7 +356,7 @@ it("revoked alias reuse and a home change during readiness cannot reach presenta
     expect(await ports.prepareHandoff({ sessionId: 'session-a', machineId: unknown, epoch: 2, moveId: 'move-a', updatedAt: 1 })).toMatchObject({ status: 'refused' });
     expect(calls).toEqual([]);
   } finally { await ports.dispose(); revocationDb.close(); }
-}, 5000);
+});
 
 it("source cleanup rejects a replacement lock token even for the same process identity", async () => {
   const { claimIdLock } = await import("@spider/herdr/sessions/id-lock"), global = createReplica("global", HUB); fixtures.push(global);
@@ -366,7 +366,7 @@ it("source cleanup rejects a replacement lock token even for the same process id
   const replacement = await claimIdLock(join(global.root, "herdr"), "session-a", identity, probe, { bootId: async () => "source-boot" });
   try { expect(await lock.isHeldByClaim!()).toBe(false); expect(await replacement.isHeldByClaim!()).toBe(true); }
   finally { await replacement.release(); }
-}, 5000);
+});
 
 
 it("an absent workspace mapping has a finite cause distinct from runtime construction failure", async () => {
@@ -379,7 +379,7 @@ it("an absent workspace mapping has a finite cause distinct from runtime constru
       args: { sessionId: "session-a", repoKey: "fixture", workspaceId: "workspace", moveId: "move-a" } }))
       .toMatchObject({ code: 1, causeCode: "move-workspace-unmapped", value: null });
   } finally { await mounted.close(); }
-}, 5000);
+});
 
 it.each(["00000000-0000-4000-8000-000000000002", HUB, null])("mapping uses the actual source root with home %s", async sourceMachine => {
   const BOX = "00000000-0000-4000-8000-000000000002", global = createReplica("global", HUB); fixtures.push(global);
@@ -409,4 +409,4 @@ it.each(["00000000-0000-4000-8000-000000000002", HUB, null])("mapping uses the a
     expect(requests).toMatchObject(sourceMachine === BOX ? [{ kind: "move-workspace-map", machineId: BOX, args: { destinationMachine: BOX, repoKey: "fixture", workspaceId: "workspace" } }] : []);
     expect(await mounted.bindings.mapping!(request, { file: "/fixture/remote/session.jsonl", cwd: "/fixture/outside", stores: ["global", "worktree:fixture:workspace"] })).toBeNull();
   } finally { await mounted.close(); }
-}, 5000);
+});

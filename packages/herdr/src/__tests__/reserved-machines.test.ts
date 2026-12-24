@@ -93,7 +93,7 @@ it('distinguishes clock identities from machine and SSH destinations', () => {
     'fixture.test.ts:4: unreserved test machine unsafe.example',
     'fixture.test.ts:5: unreserved test machine unsafe.example',
   ]);
-}, 5000);
+});
 
 it('recognizes deploy machine IDs without exempting UUID destinations', () => {
   const id = '00000000-0000-4000-8000-000000000003';
@@ -146,7 +146,7 @@ it.each([
   ['nested copy destination', 'const command = "scp remote:/file box.invalid:/file";', ['fixture.test.ts:1: unreserved test machine remote']],
 ])('preserves detection of %s', (_name, text, expected) => {
   expect(scanTestSource('fixture.test.ts', text)).toEqual(expected);
-}, 5000);
+});
 
 async function findTestFiles(root: string): Promise<string[]> {
   const files: string[] = [];
@@ -180,7 +180,7 @@ it('lists package tests without entering hidden or dependency folders', async ()
   } finally {
     await rm(root, { recursive: true, force: true });
   }
-}, 5000);
+});
 
 let listedFiles: Promise<readonly string[]> | undefined;
 function listTestFiles(): Promise<readonly string[]> {

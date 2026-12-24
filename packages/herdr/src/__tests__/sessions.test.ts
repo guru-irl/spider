@@ -364,7 +364,7 @@ it.each(['absent', 'reused'] as const)('reclaims a crashed lock owner only on pr
   expect(await jsonFiles(directory)).toHaveLength(1);
   let ran = false; await expect(withProcessLock(root, 'crash', async () => { ran = true; }, { reclaimReusedOwner: true, probe: async pid => pid === child.pid ? proof === 'absent' ? { kind: 'absent' } : { kind: 'live', startIdentity: 'reused' } : { kind: 'live', startIdentity: processStartTime(pid)! } })).resolves.toBeUndefined(); expect(ran).toBe(true);
   expect(await jsonFiles(directory)).toEqual([]);
-}, 5000);
+});
 
 it.each([['-e', 'relative-extension.js'], ['--no-extensions'], ['--extension=/absolute/extension.js']])('records explicit extension arguments for refusal, never replay: %j', async (...arguments_) => {
   const file = await session(); const environment = { agentDirectory: root, extensionArguments: arguments_ };

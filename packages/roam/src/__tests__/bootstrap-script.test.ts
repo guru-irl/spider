@@ -168,14 +168,14 @@ it.each([[0o600, true], [0o400, false], [0o000, false], [0o644, false], [0o1600,
   system.entries.set(system.authPi, { kind: "file", mode });
   expect(system.run(bootstrap.BOOTSTRAP_SCRIPT).value.auth.pi).toMatchObject({ present: true, modeSafe });
   expect(system.reads).not.toContain(system.authPi);
-}, 5000);
+});
 
 it("classifies a symlinked destination auth parent as unsafe rather than missing", () => {
   const system = fakeSystem();
   system.entries.set(posix.dirname(system.authPi), { kind: "symlink", target: "/home/fixture/other-agent" });
   expect(system.run(bootstrap.BOOTSTRAP_SCRIPT).value.auth.pi).toEqual({ present: true, readable: false, modeSafe: false });
   expect(system.reads).not.toContain(system.authPi);
-}, 5000);
+});
 
 it("reports only approved inventory fields from fake system resources", () => {
   const source = (bootstrap as { BOOTSTRAP_SCRIPT?: string }).BOOTSTRAP_SCRIPT;
@@ -189,7 +189,7 @@ it("reports only approved inventory fields from fake system resources", () => {
   expect(system.native).toMatchObject({ ready: true, opens: 1, closes: 1 });
   expect(system.filesystems).toEqual([posix.dirname(bootstrapPeer.cli)]);
   expect(system.calls.some(([command]) => ["sudo", "su", "ps"].includes(command))).toBe(false);
-}, 5000);
+});
 
 it("reports a safely absent roaming root and machine identity", () => {
   const source = (bootstrap as { BOOTSTRAP_SCRIPT?: string }).BOOTSTRAP_SCRIPT;
@@ -197,7 +197,7 @@ it("reports a safely absent roaming root and machine identity", () => {
   const system = fakeSystem(), reply = system.run(source!);
   expect(reply).toHaveProperty("value");
   expect(reply.value.roaming).toEqual({ rootExists: false, rootSafe: true, identityExists: false, machineId: null });
-}, 5000);
+});
 
 it("can inspect the user home itself when it is a private roaming root", () => {
   const source = (bootstrap as { BOOTSTRAP_SCRIPT?: string }).BOOTSTRAP_SCRIPT;
@@ -207,7 +207,7 @@ it("can inspect the user home itself when it is a private roaming root", () => {
   const reply = system.run(source!);
   expect(reply).toHaveProperty("value");
   expect(reply.value.roaming).toEqual({ rootExists: true, rootSafe: true, identityExists: false, machineId: null });
-}, 5000);
+});
 
 it("distinguishes a missing identity inside an existing private root", () => {
   const source = (bootstrap as { BOOTSTRAP_SCRIPT?: string }).BOOTSTRAP_SCRIPT;
@@ -218,7 +218,7 @@ it("distinguishes a missing identity inside an existing private root", () => {
   const reply = system.run(source!);
   expect(reply).toHaveProperty("value");
   expect(reply.value.roaming).toEqual({ rootExists: true, rootSafe: true, identityExists: false, machineId: null });
-}, 5000);
+});
 
 it("reports only the ID from an owned private machine identity", () => {
   const source = (bootstrap as { BOOTSTRAP_SCRIPT?: string }).BOOTSTRAP_SCRIPT;
@@ -236,7 +236,7 @@ it("reports only the ID from an owned private machine identity", () => {
   expect(system.opens[0].flags & 0x20000).not.toBe(0);
   expect(JSON.stringify(reply)).not.toContain("fixture-secret");
   expect(JSON.stringify(reply)).not.toContain(identity);
-}, 5000);
+});
 
 it("reports a malformed existing identity without copying its contents", () => {
   const source = (bootstrap as { BOOTSTRAP_SCRIPT?: string }).BOOTSTRAP_SCRIPT;
@@ -249,7 +249,7 @@ it("reports a malformed existing identity without copying its contents", () => {
   expect(reply).toHaveProperty("value");
   expect(reply.value.roaming).toEqual({ rootExists: true, rootSafe: true, identityExists: true, machineId: null });
   expect(JSON.stringify(reply)).not.toContain("fixture-secret");
-}, 5000);
+});
 
 it("caps an identity read when the file grows after its size check", () => {
   const source = (bootstrap as { BOOTSTRAP_SCRIPT?: string }).BOOTSTRAP_SCRIPT;
@@ -262,7 +262,7 @@ it("caps an identity read when the file grows after its size check", () => {
   expect(reply).toHaveProperty("value");
   expect(reply.value.roaming).toEqual({ rootExists: true, rootSafe: true, identityExists: true, machineId: null });
   expect(system.readLimits).toEqual([4097]);
-}, 5000);
+});
 
 it("does not inspect a roaming root outside the user home", () => {
   const source = (bootstrap as { BOOTSTRAP_SCRIPT?: string }).BOOTSTRAP_SCRIPT;
@@ -274,7 +274,7 @@ it("does not inspect a roaming root outside the user home", () => {
   expect(reply.value.roaming).toEqual({ rootExists: null, rootSafe: false, identityExists: null, machineId: null });
   expect(system.reads.some(name => name.startsWith("/outside"))).toBe(false);
   expect(JSON.stringify(reply)).not.toContain("/outside/private");
-}, 5000);
+});
 
 it.each([
   ["world-readable root", { kind: "directory", mode: 0o755 } as Entry, { kind: "file", mode: 0o600 } as Entry, null],
@@ -296,7 +296,7 @@ it.each([
   expect(reply.value.roaming).toEqual({ rootExists: true, rootSafe: false, identityExists, machineId: null });
   expect(system.reads).not.toContain(identity);
   expect(JSON.stringify(reply)).not.toContain("/outside/private");
-}, 5000);
+});
 
 it.each([
   ["world-readable directory", { kind: "directory", mode: 0o755 } as Entry],
@@ -312,7 +312,7 @@ it.each([
   expect(reply).toHaveProperty("value");
   expect(reply.value.roaming).toEqual({ rootExists: true, rootSafe: false, identityExists: null, machineId: null });
   expect(system.reads).not.toContain(identity);
-}, 5000);
+});
 
 it("does not load a native module resolved outside the user home", () => {
   const source = (bootstrap as { BOOTSTRAP_SCRIPT?: string }).BOOTSTRAP_SCRIPT;
@@ -323,7 +323,7 @@ it("does not load a native module resolved outside the user home", () => {
   expect(reply.value.spider.nativeModuleReady).toBe(false);
   expect(system.native.opens).toBe(0);
   expect(JSON.stringify(reply)).not.toContain("/outside/private");
-}, 5000);
+});
 
 it("discards auth and identity command output before it enters the probe", () => {
   const source = (bootstrap as { BOOTSTRAP_SCRIPT?: string }).BOOTSTRAP_SCRIPT;
@@ -334,7 +334,7 @@ it("discards auth and identity command output before it enters the probe", () =>
     expect(call.stdio).toEqual(["ignore", "ignore", "ignore"]);
   }
   expect(system.commandIO.filter(row => row.command === "git" && row.args[0] === "config" || row.command === "gh")).toHaveLength(4);
-}, 5000);
+});
 
 it("returns no outside-home pi path and reports missing resources without repairs", () => {
   const source = (bootstrap as { BOOTSTRAP_SCRIPT?: string }).BOOTSTRAP_SCRIPT;
@@ -354,7 +354,7 @@ it("returns no outside-home pi path and reports missing resources without repair
   expect(value.spider.nativeModuleReady).toBe(false);
   expect(system.calls.some(([command]) => command === "/outside/private/pi" || command === "sudo")).toBe(false);
   expect(JSON.stringify(value)).not.toContain("/outside/private");
-}, 5000);
+});
 
 it("reports configured CLI and auth metadata without returning paths or contents", () => {
   const source = (bootstrap as { BOOTSTRAP_SCRIPT?: string }).BOOTSTRAP_SCRIPT;
@@ -375,7 +375,7 @@ it("reports configured CLI and auth metadata without returning paths or contents
   expect(JSON.stringify(value)).not.toContain(binary);
   expect(JSON.stringify(value)).not.toContain("/outside/private");
   expect(JSON.stringify(value)).not.toContain("fixture-secret");
-}, 5000);
+});
 
 it("returns a negative auth status rather than following an unsafe fixed parent", () => {
   const source = (bootstrap as { BOOTSTRAP_SCRIPT?: string }).BOOTSTRAP_SCRIPT;
@@ -387,7 +387,7 @@ it("returns a negative auth status rather than following an unsafe fixed parent"
   expect(reply.value.auth.pi).toEqual({ present: true, readable: false, modeSafe: false });
   expect(reply.value.roaming).toEqual({ rootExists: null, rootSafe: false, identityExists: null, machineId: null });
   expect(system.reads).not.toContain(system.authPi);
-}, 5000);
+});
 
 it("refuses configured files beneath a symlinked parent", () => {
   const source = (bootstrap as { BOOTSTRAP_SCRIPT?: string }).BOOTSTRAP_SCRIPT;
@@ -403,7 +403,7 @@ it("refuses configured files beneath a symlinked parent", () => {
   expect(reply.value.cli.configured).toEqual([{ executable: null, auth: null }]);
   expect(system.reads).not.toContain(auth);
   expect(JSON.stringify(reply)).not.toContain("/outside/private");
-}, 5000);
+});
 
 const transientUnit = "hc-serve-0a1b2c3d.service", transientDirectory = "/run/user/1000/systemd/transient";
 const transientShow = (unit = transientUnit) => `systemctl --user show --property=Transient,FragmentPath,MainPID ${unit}`;
@@ -514,7 +514,7 @@ it("checks the explicitly configured core unit without returning its file path",
   expect(reply).toHaveProperty("value");
   expect(reply.value.core).toMatchObject({ unit: "session-host.service", unitExists: true, unitOwned: true });
   expect(JSON.stringify(reply)).not.toContain("/.config/systemd/user");
-}, 5000);
+});
 
 it("does not claim safe auth or core ownership for foreign or symlinked files", () => {
   const source = (bootstrap as { BOOTSTRAP_SCRIPT?: string }).BOOTSTRAP_SCRIPT;
@@ -529,7 +529,7 @@ it("does not claim safe auth or core ownership for foreign or symlinked files", 
   expect(value.auth.gh).toEqual({ present: true, readable: false, modeSafe: false });
   expect(value.core).toMatchObject({ unitExists: true, unitOwned: false, socketExists: true, socketOwned: false });
   expect(JSON.stringify(value)).not.toContain("/outside/private");
-}, 5000);
+});
 
 
 it("inspects only the configured destination sign-in metadata", () => {
@@ -543,4 +543,4 @@ it("inspects only the configured destination sign-in metadata", () => {
   system.entries.delete(file);
   expect(system.run(bootstrap.BOOTSTRAP_SCRIPT).value.auth.pi.present).toBe(false);
   expect(system.reads).not.toContain(file); expect(system.opens.map(row => row.name)).not.toContain(file);
-}, 5000);
+});

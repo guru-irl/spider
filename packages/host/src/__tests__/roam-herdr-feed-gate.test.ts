@@ -41,7 +41,7 @@ it("a refused Herdr session records presence without contacting hc or publishing
     expect(existsSync(f.feedPath)).toBe(false);
     expect(await f.presence.list()).toEqual([expect.objectContaining({ sessionId: f.h.owner!.sessionId, build: LOADED_BUILD })]);
   });
-}, 5000);
+});
 
 it("a frozen mounted feed does not publish on rename or shutdown", async ({ signal }) => {
   let admitted = true;
@@ -54,7 +54,7 @@ it("a frozen mounted feed does not publish on rename or shutdown", async ({ sign
     await f.emit("session_shutdown", { reason: "quit" });
     expect(await readFile(f.feedPath, "utf8")).toBe(before);
   });
-}, 5000);
+});
 
 it("waits for an aborted fixture to close before restoring the environment", async () => {
   let markStarted!: (root: string) => void;

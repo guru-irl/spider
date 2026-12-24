@@ -124,7 +124,7 @@ export function waitForSocketClose(socket: EventEmitter): Promise<void> {
 }
 export default function test(name: string, optionsOrBody: { concurrency?: boolean; timeout?: number; skip?: boolean } | (() => unknown), body?: () => unknown): void {
   const run = typeof optionsOrBody === 'object' && optionsOrBody.skip ? it.skip : it;
-  run(name, body ?? optionsOrBody as () => unknown, 5000);
+  run(name, body ?? optionsOrBody as () => unknown);
 }
 
 /** A runtime-owned credential and explicit enabled config for real broker fixtures. */

@@ -73,7 +73,7 @@ test('closed app and core never auto-start', async () => {
     expect(startAppOrCoreCalls).toEqual([]);
     expect(await readFile(join(h.f.root, 'app-calls.jsonl'), 'utf8')).toBe('');
   } finally { await h.close(); }
-}, 5000);
+});
 
 test('placement delegates each readiness without launching a legacy proxy', async () => {
   const h = await fixture();
@@ -97,7 +97,7 @@ test('placement delegates each readiness without launching a legacy proxy', asyn
     expect((await h.f.calls()).filter(call => ['kill', 'rm', 'label'].includes(call.argv[0]) && call.argv[1].includes('/'))).toEqual([]);
     expect((await stat(join(h.stateRoot, 'roam-placement.json'))).mode & 0o777).toBe(0o600);
   } finally { await h.close(); }
-}, 5000);
+});
 
 test('prunes only proven-removed slots and retains active or unknown sessions', async () => {
   const h = await fixture();
@@ -113,7 +113,7 @@ test('prunes only proven-removed slots and retains active or unknown sessions', 
     expect(state.slots.map(entry => entry.session).sort()).toEqual(['pending-session', 'session-1', 'unknown-session']);
     expect(await h.runs()).toEqual([]);
   } finally { await h.close(); }
-}, 5000);
+});
 
 test('prunes a proven-removed slot with a stale terminal association', async () => {
   const h = await fixture();
@@ -128,7 +128,7 @@ test('prunes a proven-removed slot with a stale terminal association', async () 
     expect(await h.registry.list()).toHaveLength(1);
     expect(await h.runs()).toEqual([]);
   } finally { await h.close(); }
-}, 5000);
+});
 
 test('retains a slot when its associated terminal cannot be observed', async () => {
   const h = await fixture();
@@ -142,7 +142,7 @@ test('retains a slot when its associated terminal cannot be observed', async () 
     expect(state.slots.map(entry => entry.session)).toEqual(['session-1']);
     expect(await h.runs()).toEqual([]);
   } finally { await h.close(); }
-}, 5000);
+});
 
 test('pruning a removed slot preserves the closed proxy claim for that terminal', async () => {
   const h = await fixture();
@@ -163,7 +163,7 @@ test('pruning a removed slot preserves the closed proxy claim for that terminal'
     expect(h.delegations).toEqual([]);
     expect(await h.runs()).toEqual([]);
   } finally { await h.close(); }
-}, 5000);
+});
 
 test('pending placement survives app closure', async () => {
   const h = await fixture();
@@ -191,7 +191,7 @@ test('pending placement survives app closure', async () => {
     expect(await h.create(app, hc).reconcile([ready(unplacedTerminal)])).toEqual({ pending: [unplacedTerminal] });
     expect((await store.read()).slots).toEqual([{ session: 'session-1', ...slot }]);
   } finally { await h.close(); }
-}, 5000);
+});
 
 test('a lost legacy launch reply stays pending without a second launcher', async () => {
   const h = await fixture();
@@ -211,7 +211,7 @@ test('a lost legacy launch reply stays pending without a second launcher', async
     expect(await inspectRoamPlacement(h.stateRoot)).toEqual([{ session: 'session-1', remote: 'box-1.invalid/t5', status: 'uncertain' }]);
     expect((await store.read()).slots).toEqual([{ session: 'session-1', ...slot }]);
   } finally { await h.close(); }
-}, 5000);
+});
 
 test('concurrent reconciliations delegate without legacy launches', async () => {
   const h = await fixture();
@@ -221,7 +221,7 @@ test('concurrent reconciliations delegate without legacy launches', async () => 
     expect(h.delegations).toEqual([delegated(), delegated()]);
     expect(await h.runs()).toEqual([]);
   } finally { await h.close(); }
-}, 5000);
+});
 
 test('a moved proxy teaches the slot for the next terminal', async () => {
   const h = await fixture();
@@ -238,7 +238,7 @@ test('a moved proxy teaches the slot for the next terminal', async () => {
     expect(h.delegations).toEqual([delegated(), delegated('t6', 's2', 'tb2')]);
     expect((await createPanePlacementStore(h.stateRoot).read()).slots).toContainEqual({ session: 'session-1', space: 's2', tab: 'tb2' });
   } finally { await h.close(); }
-}, 5000);
+});
 
 test('only exited proxies with matching ownership are removed', async () => {
   const h = await fixture();
@@ -261,7 +261,7 @@ test('only exited proxies with matching ownership are removed', async () => {
     await expect(h.hc.get(h.f.address('t3'))).rejects.toMatchObject({ code: 'not_found' });
     expect((await h.hc.get(h.f.address('t2'))).labels['spider.session']).toBe('another-session');
   } finally { await h.close(); }
-}, 5000);
+});
 
 
 test('closing a pane without removing its terminal does not reopen it', async () => {
@@ -278,7 +278,7 @@ test('closing a pane without removing its terminal does not reopen it', async ()
     expect(h.delegations).toEqual([delegated(), delegated()]);
     expect((await h.hc.get(h.f.address('t2'))).state).toBe('live');
   } finally { await h.close(); }
-}, 5000);
+});
 
 test('resolves an unqualified terminal by its connected core identity', async () => {
   const h = await fixture();
@@ -288,7 +288,7 @@ test('resolves an unqualified terminal by its connected core identity', async ()
     expect(await h.create(null).reconcile([ready('t5')])).toEqual({ pending: [] });
     expect(h.delegations).toEqual([delegated()]);
   } finally { await h.close(); }
-}, 5000);
+});
 
 test('an unresolved core remains pending without a launch', async () => {
   const h = await fixture();
@@ -297,7 +297,7 @@ test('an unresolved core remains pending without a launch', async () => {
     expect(await h.create(null).reconcile([ready('t5')])).toEqual({ pending: ['t5'] });
     expect(await h.runs()).toHaveLength(0);
   } finally { await h.close(); }
-}, 5000);
+});
 
 
 test('a leading-dash alias never becomes an executable attach address', async () => {
@@ -308,7 +308,7 @@ test('a leading-dash alias never becomes an executable attach address', async ()
     expect(h.delegations).toEqual([delegated()]);
     expect(await h.runs()).toEqual([]);
   } finally { await h.close(); }
-}, 5000);
+});
 
 test('one remote terminal cannot acquire proxies for two sessions', async () => {
   const h = await fixture();
@@ -322,7 +322,7 @@ test('one remote terminal cannot acquire proxies for two sessions', async () => 
     expect(h.delegations).toEqual([delegated()]);
     expect(await h.runs()).toEqual([]);
   } finally { await h.close(); }
-}, 5000);
+});
 
 test('cleanup leaves a terminal with a different remote core label alone', async () => {
   const h = await fixture();
@@ -337,7 +337,7 @@ test('cleanup leaves a terminal with a different remote core label alone', async
     await h.create(null).reconcile([ready('box-1.invalid/t6')]);
     expect((await h.hc.get(h.f.address('t2'))).state).toBe('finished');
   } finally { await h.close(); }
-}, 5000);
+});
 
 
 test('requires the resolved absolute hc binary', async () => {
@@ -347,7 +347,7 @@ test('requires the resolved absolute hc binary', async () => {
     expect(() => createRoamPlacement({ hc: h.hc, app: null, registry, hcBinary: 'hc', stateRoot: h.stateRoot, presentation: h.presentation })).toThrow();
     expect(await h.f.calls()).toEqual([]);
   } finally { await h.close(); }
-}, 5000);
+});
 
 
 test('a retryable legacy claim awaits service adoption instead of a legacy retry', async () => {
@@ -368,7 +368,7 @@ test('a retryable legacy claim awaits service adoption instead of a legacy retry
     expect(await inspectRoamPlacement(h.stateRoot)).toEqual([{ session: 'session-1', remote: 'box-1.invalid/t5', status: 'retryable' }]);
     expect((await store.read()).slots).toEqual([{ session: 'session-1', ...slot }]);
   } finally { await h.close(); }
-}, 5000);
+});
 
 test('an exhausted legacy claim stays exhausted across placement instances', async () => {
   const h = await fixture();
@@ -388,7 +388,7 @@ test('an exhausted legacy claim stays exhausted across placement instances', asy
     expect(await inspectRoamPlacement(h.stateRoot)).toEqual([{ session: 'session-1', remote: 'box-1.invalid/t5', status: 'exhausted' }]);
     expect((await store.read()).slots).toEqual([{ session: 'session-1', ...slot }]);
   } finally { await h.close(); }
-}, 5000);
+});
 
 test('refuses a nonprivate state directory before writing lock files', async () => {
   const h = await fixture();
@@ -398,7 +398,7 @@ test('refuses a nonprivate state directory before writing lock files', async () 
     await expect(rememberRoamSlot(h.stateRoot, 'session-1', slot)).rejects.toMatchObject({ code: 'unsafe-state-path' });
     expect(await readdir(locks)).toEqual(before);
   } finally { await h.close(); }
-}, 5000);
+});
 
 
 test('refuses a nonprivate existing lock directory before writing into it', async () => {
@@ -409,7 +409,7 @@ test('refuses a nonprivate existing lock directory before writing into it', asyn
     await expect(rememberRoamSlot(h.stateRoot, 'session-1', slot)).rejects.toMatchObject({ code: 'unsafe-state-path' });
     expect(await readdir(locks)).toEqual(before);
   } finally { await h.close(); }
-}, 5000);
+});
 
 
 test('closing a moved proxy keeps its last slot for the next terminal', async () => {
@@ -429,7 +429,7 @@ test('closing a moved proxy keeps its last slot for the next terminal', async ()
     await h.create().reconcile([ready('box-1.invalid/t6')]);
     expect(h.delegations).toEqual([delegated(), delegated('t5', 's2', 'tb2'), delegated('t6', 's2', 'tb2')]);
   } finally { await h.close(); }
-}, 5000);
+});
 
 
 test('a newly observed local session terminal can update the remembered slot', async () => {
@@ -450,7 +450,7 @@ test('a newly observed local session terminal can update the remembered slot', a
     await h.create().reconcile([ready('box-1.invalid/t6')]);
     expect(h.delegations).toEqual([delegated(), delegated('t6', 's3', 'tb3')]);
   } finally { await h.close(); }
-}, 5000);
+});
 
 
 test('changing a routing alias does not reopen the same core terminal', async () => {
@@ -461,7 +461,7 @@ test('changing a routing alias does not reopen the same core terminal', async ()
     await h.create(null).reconcile([ready('alias.invalid/t5')]);
     expect(h.delegations).toEqual([delegated(), delegated()]);
   } finally { await h.close(); }
-}, 5000);
+});
 
 
 test('a restarted remote core can reuse a terminal ID', async () => {
@@ -472,7 +472,7 @@ test('a restarted remote core can reuse a terminal ID', async () => {
     await h.create(null).reconcile([{ ...ready('box-1.invalid/t5'), core: 'new-remote-core' }]);
     expect(h.delegations).toEqual([delegated(), delegated('t5', 's1', 'tb1', 'new-remote-core')]);
   } finally { await h.close(); }
-}, 5000);
+});
 
 
 test('a returning app observes an existing legacy proxy without relaunch', async () => {
@@ -488,7 +488,7 @@ test('a returning app observes an existing legacy proxy without relaunch', async
     await h.create().reconcile([ready('box-1.invalid/t5')]);
     expect(h.delegations).toEqual([delegated(), delegated()]);
   } finally { await h.close(); }
-}, 5000);
+});
 
 
 test('refuses symlinked state without changing the target', async () => {
@@ -500,7 +500,7 @@ test('refuses symlinked state without changing the target', async () => {
     await expect(rememberRoamSlot(h.stateRoot, 'session-1', slot)).rejects.toMatchObject({ code: 'unsafe-state-path' });
     expect(await readFile(target, 'utf8')).toBe('untouched');
   } finally { await h.close(); }
-}, 5000);
+});
 
 test('roaming compatibility writes preserve generic placement state and revisions', async () => {
   const h = await fixture();

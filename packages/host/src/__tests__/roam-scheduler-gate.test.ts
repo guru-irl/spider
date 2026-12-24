@@ -24,4 +24,4 @@ it("keeps a due wakeup intact until admission returns", async () => {
   expect(sendUserMessage).toHaveBeenCalledOnce();
   expect(scheduler.listTriggers()).toEqual([]);
   scheduler.shutdown();
-}, 5000);
+});

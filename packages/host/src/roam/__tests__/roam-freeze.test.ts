@@ -90,7 +90,7 @@ it("freeze stops all producers before durable acknowledgement", async () => {
   expect(ordinaryWritesAfterAck).toBe(0);
   expect(unfinishedFreeze(f.first.root, "session-1")).toBe(true);
   expect(f.admitted()).toBe(false);
-}, 5000);
+});
 
 const stamp = "2026-01-02T00:00:00Z";
 const jsonLine = (entry: unknown) => `${JSON.stringify(entry)}\n`;
@@ -131,7 +131,7 @@ it.each([
   if (leaf !== "leaf-1") {
     expect(reopened.buildSessionContext().messages).toContainEqual(expect.objectContaining({ role: "compactionSummary", summary: "Saved summary" }));
   }
-}, 5000);
+});
 
 it("dormant control inspects and freezes a retain-none compaction", async () => {
   const f = fixture();
@@ -150,7 +150,7 @@ it("dormant control inspects and freezes a retain-none compaction", async () => 
   const ack = await control(f.operation);
   expect(ack).toMatchObject({ code: 0, reason: "frozen", value: { leaf: "later", owner: null } });
   expect(await control(f.operation)).toEqual(ack);
-}, 5000);
+});
 
 it.each([
   { name: "unknown boundary", tail: jsonLine(compact("compact", "leaf-1", "unknown")), leaf: "compact", error: /^Invalid compaction boundary$/ },
@@ -171,7 +171,7 @@ it.each([
   await expect(freeze.freezeParticipant(f.operation, f.ports)).rejects.toThrow(error);
   expect(f.journal.read("freeze-1").some(row => row.action === "done")).toBe(false);
   expect(f.stores.map(db => readSessionState(db, "session-1")?.state)).toEqual(["active", "active"]);
-}, 5000);
+});
 
 it("retains an earlier compaction as a valid ancestor boundary", async () => {
   const f = fixture();
@@ -180,7 +180,7 @@ it("retains an earlier compaction as a valid ancestor boundary", async () => {
   const ack = await freeze.freezeParticipant(f.operation, f.ports);
   expect(await freeze.freezeParticipant(f.operation, f.ports)).toEqual(ack);
   expect(await inspectSession(f.file, "session-1")).toMatchObject({ leaf: "second" });
-}, 5000);
+});
 
 it("refuses an incomplete discovered store roster without closing admission", async () => {
   const f = fixture();
@@ -192,7 +192,7 @@ it("refuses an incomplete discovered store roster without closing admission", as
   expect(f.stores.map(db => readSessionState(db, "session-1")?.state)).toEqual(["active", "active"]);
   expect(f.journal.readIntercomFence("session-1", "move-1")).toBeNull();
   expect(unfinishedFreeze(f.first.root, "session-1")).toBe(false);
-}, 5000);
+});
 
 it("does not reactivate a store without current participant ownership", async () => {
   const f = fixture();
@@ -200,7 +200,7 @@ it("does not reactivate a store without current participant ownership", async ()
   f.ports.gate.freeze = async () => { throw new Error("ownership unavailable"); };
   await expect(freeze.unfreezeParticipant(f.abort, f.ports)).rejects.toThrow(/ownership/);
   expect(f.stores.map(db => readSessionState(db, "session-1")?.state)).toEqual(["frozen", "frozen"]);
-}, 5000);
+});
 
 it("does not reactivate only a subset when the recovered roster changes", async () => {
   const f = fixture();
@@ -209,14 +209,14 @@ it("does not reactivate only a subset when the recovered roster changes", async 
   f.ports.expectedStores = ["worktree:fixture:workspace-0"];
   await expect(freeze.unfreezeParticipant(f.abort, f.ports)).rejects.toThrow(/roster/i);
   expect(f.stores.map(db => readSessionState(db, "session-1")?.state)).toEqual(["frozen", "frozen"]);
-}, 5000);
+});
 
 it("does not replay an acknowledgement after a store stops matching it", async () => {
   const f = fixture();
   await freeze.freezeParticipant(f.operation, f.ports);
   f.second.db.prepare("UPDATE roam_sessions SET state='active',move_id=NULL,freeze_seq=NULL WHERE session_id='session-1'").run();
   await expect(freeze.freezeParticipant(f.operation, f.ports)).rejects.toThrow(/frozen|barrier/i);
-}, 5000);
+});
 
 it("partial multi-store freeze reconciles before unfreeze and double resume", async () => {
   const f = fixture();
@@ -233,7 +233,7 @@ it("partial multi-store freeze reconciles before unfreeze and double resume", as
   expect(f.resumes()).toBe(1);
   expect(unfinishedFreeze(f.first.root, "session-1")).toBe(false);
   await expect(freeze.freezeParticipant(f.operation, f.ports)).rejects.toThrow(/cancel|abort/i);
-}, 5000);
+});
 
 it("returns exact blockers without cancelling work after producer drain", async () => {
   const f = fixture(), cancelledWork: string[] = [];
@@ -247,7 +247,7 @@ it("returns exact blockers without cancelling work after producer drain", async 
   expect(f.stores.map(db => readSessionState(db, "session-1")?.state)).toEqual(["active", "active"]);
   expect(f.admitted()).toBe(false);
   expect(unfinishedFreeze(f.first.root, "session-1")).toBe(true);
-}, 5000);
+});
 
 it.each(["unreachable", "wrong epoch", "commit not cancelled"] as const)("keeps a frozen source closed when abort proof is %s", async failure => {
   const f = fixture();
@@ -261,7 +261,7 @@ it.each(["unreachable", "wrong epoch", "commit not cancelled"] as const)("keeps 
   expect(f.admitted()).toBe(false);
   expect(f.resumes()).toBe(0);
   expect(unfinishedFreeze(f.first.root, "session-1")).toBe(true);
-}, 5000);
+});
 
 it("automatically retries a pending abort when the hub link returns", async () => {
   const f = fixture();
@@ -275,7 +275,7 @@ it("automatically retries a pending abort when the hub link returns", async () =
   expect(f.stores.map(db => readSessionState(db, "session-1")?.state)).toEqual(["active", "active"]);
   expect(f.admitted()).toBe(true);
   expect(f.resumes()).toBe(1);
-}, 5000);
+});
 
 it("a guarded reconnect retry releases the original watcher after success", async () => {
   const f = fixture();
@@ -290,7 +290,7 @@ it("a guarded reconnect retry releases the original watcher after success", asyn
   f.setAuthorization({ home: f.home, cancelledMoveId: "move-1" }); hubAvailable = true;
   f.restored(); await resumed;
   await vi.waitFor(() => expect(f.listeners()).toBe(0));
-}, 5000);
+});
 
 it.each(["wrong session", "partial tail"] as const)("refuses an invalid frozen transcript: %s", async failure => {
   const f = fixture();
@@ -301,7 +301,7 @@ it.each(["wrong session", "partial tail"] as const)("refuses an invalid frozen t
   expect(f.admitted()).toBe(false);
   expect(unfinishedFreeze(f.first.root, "session-1")).toBe(true);
   expect(f.journal.read("freeze-1").some(row => row.action === "done")).toBe(false);
-}, 5000);
+});
 
 it("dormant freeze uses the last physical leaf, not an earlier branch", async () => {
   const f = fixture();
@@ -309,14 +309,14 @@ it("dormant freeze uses the last physical leaf, not an earlier branch", async ()
   expect(await freeze.inspectDormantTranscript(f.file, "session-1")).toMatchObject({ leaf: "later", cwd: f.first.root });
   await expect(freeze.freezeParticipant(f.operation, f.ports)).rejects.toThrow(/physical leaf/i);
   expect(f.journal.read("freeze-1").some(row => row.action === "done")).toBe(false);
-}, 5000);
+});
 
 it("live freeze preserves an older selected leaf even if a later branch exists", async () => {
   const f = fixture();
   appendFileSync(f.file, JSON.stringify({ type: "message", id: "later", parentId: "leaf-1", timestamp: "2026-01-02T00:00:00Z", message: { role: "user", content: "later" } }) + "\n");
   f.ports.inspect = async () => ({ blockers: [], file: f.file, cwd: f.first.root, leaf: "leaf-1", owner: { bootId: "boot", pid: process.pid, startTime: "fixture" } });
   expect(await freeze.freezeParticipant(f.operation, f.ports)).toMatchObject({ leaf: "leaf-1" });
-}, 5000);
+});
 
 it.each(["duplicate", "missing parent"] as const)("refuses a dormant session with %s", async failure => {
   const f = fixture();
@@ -324,7 +324,7 @@ it.each(["duplicate", "missing parent"] as const)("refuses a dormant session wit
     timestamp: "2026-01-02T00:00:00Z", message: { role: "user", content: "fixture" } };
   appendFileSync(f.file, JSON.stringify(entry) + "\n");
   await expect(freeze.inspectDormantTranscript(f.file, "session-1")).rejects.toThrow();
-}, 5000);
+});
 
 it("does not acknowledge a transcript that changes during usage ingest", async () => {
   const f = fixture();
@@ -334,4 +334,4 @@ it("does not acknowledge a transcript that changes during usage ingest", async (
   expect(f.admitted()).toBe(false);
   expect(unfinishedFreeze(f.first.root, "session-1")).toBe(true);
   expect(f.journal.read("freeze-1").some(row => row.action === "done")).toBe(false);
-}, 5000);
+});

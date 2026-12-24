@@ -49,7 +49,7 @@ it.each([
     if (receipt) await waitForReceipt(receipt);
     rmSync(root, { recursive: true, force: true });
   }
-}, 5000);
+});
 
 const ownAddress: SessionAddress = { sessionId: "owner", scopeId: null };
 const otherAddress: SessionAddress = { sessionId: "other", scopeId: null };
@@ -150,7 +150,7 @@ it.each(cases)("returns exact blockers without stopping work: $name", async test
     expect(blockers.every(blocker => blocker.detail.length > 0)).toBe(true);
     expect(cancelledWork).toEqual([]);
   } finally { replica.close(); }
-}, 5000);
+});
 
 function idleContext(sessionId = "owner"): ExtensionContext {
   return {
@@ -185,7 +185,7 @@ it.each(sourceFailures)("refuses to report idle when $name evidence is unavailab
     expect(blockers.map(({ kind, id }) => [kind, id])).toEqual([["blocker-source-unavailable", name]]);
     expect(blockers[0].detail).toContain(name);
   } finally { replica.close(); }
-}, 5000);
+});
 
 it("reports missing activation and store evidence instead of an empty inventory", async () => {
   const replica = createReplica("worktree", "11111111-1111-4111-8111-111111111111");
@@ -195,7 +195,7 @@ it("reports missing activation and store evidence instead of an empty inventory"
     const noStores = await inspectBlockers(idleContext(), [], idlePorts());
     expect(noStores.map(({ kind, id }) => [kind, id])).toEqual([["blocker-source-unavailable", "run-stores"]]);
   } finally { replica.close(); }
-}, 5000);
+});
 
 it.each([
   { name: "activation", patch: { sessionId: "other" } },
@@ -206,7 +206,7 @@ it.each([
     const blockers = await inspectBlockers(idleContext(), [replica.db], idlePorts("owner", patch));
     expect(blockers.map(({ kind, id }) => [kind, id])).toEqual([["blocker-source-unavailable", "activation"]]);
   } finally { replica.close(); }
-}, 5000);
+});
 
 it("still reports bridge work when the broker cannot be inspected", async () => {
   const replica = createReplica("worktree", "11111111-1111-4111-8111-111111111111");
@@ -218,7 +218,7 @@ it("still reports bridge work when the broker cannot be inspected", async () => 
       ["blocker-source-unavailable", "broker"], ["intercom-dispatch", "bridge-mail"],
     ]);
   } finally { replica.close(); }
-}, 5000);
+});
 
 it("retains a pending bridge message and fails closed when the broker is unreadable", async () => {
   const replica = createReplica("worktree", "11111111-1111-4111-8111-111111111111");
@@ -233,7 +233,7 @@ it("retains a pending bridge message and fails closed when the broker is unreada
     const settled = { ...route, settlement: { kind: "receipt", messageId: "bridge-mail" } } as LocalRoute;
     expect((await inspectBlockers(idleContext(), [replica.db], idlePorts("owner", { broker, localRoutes: async () => [settled] }))).map(b => [b.kind, b.id])).toEqual([["blocker-source-unavailable", "broker"]]);
   } finally { replica.close(); }
-}, 5000);
+});
 
 it("blocks a move until the waiting child has an answer or is stopped", async () => {
   const replica = createReplica("worktree", "11111111-1111-4111-8111-111111111111");
@@ -286,7 +286,7 @@ it("inspects every owning run store and excludes foreign replicas without changi
     expect(snapshot()).toEqual(before);
     expect(cancelledWork).toEqual([]);
   } finally { first.close(); second.close(); }
-}, 5000);
+});
 
 it.each([
   { name: "matching notice", notice: "matching", file: "owner", blocked: false },
@@ -331,7 +331,7 @@ it.each([
     } finally { if (file === "unreadable") chmodSync(path, mode); }
     if (file !== "deleted") expect(readFileSync(path, "utf8")).toBe(before);
   } finally { replica.close(); }
-}, 5000);
+});
 
 it("does not expire a delivered but unrecorded cancelled child completion", async () => {
   const replica = createReplica("worktree", "11111111-1111-4111-8111-111111111111");
@@ -344,7 +344,7 @@ it("does not expire a delivered but unrecorded cancelled child completion", asyn
     expect(blockers.map(({ kind, id }) => [kind, id])).toEqual([["run-completion", run]]);
     expect(blockers[0].detail).toBe(`Waiting for bravo's completion notice to be recorded (run ${run}).`);
   } finally { replica.close(); }
-}, 5000);
+});
 
 it("includes the live pending pipeline once across stores without stopping it", async () => {
   const machine = "11111111-1111-4111-8111-111111111111";
@@ -360,7 +360,7 @@ it("includes the live pending pipeline once across stores without stopping it", 
     expect(blockers.map(({ kind, id }) => [kind, id])).toEqual([["pipeline", pipelineId]]);
     expect(store.get(firstRunId)?.status).toBe("done");
   } finally { coordinator.dispose(); teardownAll(); first.close(); second.close(); }
-}, 5000);
+});
 
 it("inspects local manifests for both sessions without changing or cancelling their jobs", async () => {
   const root = mkdtempSync(join(process.cwd(), ".spider/scratch/roam-local-jobs-"));
@@ -389,7 +389,7 @@ it("inspects local manifests for both sessions without changing or cancelling th
     expect((await inspectBlockers(idleContext("other"), [replica.db], ports("other"))).map(b => b.id)).toEqual(["foreign", "legacy"]);
     expect(readFileSync(legacy, "utf8")).toBe(before);
   } finally { replica.close(); rmSync(root, { recursive: true, force: true }); }
-}, 5000);
+});
 
 it("blocks local jobs whose process group and child evidence conflict", async () => {
   const root = mkdtempSync(join(process.cwd(), ".spider/scratch/roam-conflicting-jobs-"));
@@ -416,7 +416,7 @@ it("blocks local jobs whose process group and child evidence conflict", async ()
     const ports = idlePorts("owner", { localJobs: () => readLocalBackgroundJobs([root]) });
     expect((await inspectBlockers(idleContext(), [replica.db], ports)).map(b => b.id)).toEqual(["child-conflict", "conflict", "invalid-pid", "orphan"]);
   } finally { replica.close(); rmSync(root, { recursive: true, force: true }); }
-}, 5000);
+});
 
 it("does not trust an ambiguous receipt or incomplete local manifest as proof of idleness", async () => {
   const root = mkdtempSync(join(process.cwd(), ".spider/scratch/roam-uncertain-jobs-"));
@@ -434,7 +434,7 @@ it("does not trust an ambiguous receipt or incomplete local manifest as proof of
     expect((await inspectBlockers(idleContext("owner"), [replica.db], ports("owner"))).map(b => b.id)).toEqual(["ambiguous", "incomplete"]);
     expect((await inspectBlockers(idleContext("other"), [replica.db], ports("other"))).map(b => b.id)).toEqual(["incomplete"]);
   } finally { replica.close(); rmSync(root, { recursive: true, force: true }); }
-}, 5000);
+});
 
 const invalidSources: { name: string; patch: Partial<BlockerPorts> }[] = [
   { name: "activity", patch: { activity: { busy: () => null as never, bashRunning: () => false, promptOpen: () => false } } },
@@ -457,7 +457,7 @@ it.each(invalidSources)("blocks when $name returns malformed evidence", async ({
     const blockers = await inspectBlockers(idleContext(), [replica.db], idlePorts("owner", patch));
     expect(blockers.map(({ kind, id }) => [kind, id])).toEqual([["blocker-source-unavailable", name]]);
   } finally { replica.close(); }
-}, 5000);
+});
 
 it("blocks when Pi's idle state is unavailable", async () => {
   const replica = createReplica("worktree", "11111111-1111-4111-8111-111111111111");
@@ -466,7 +466,7 @@ it("blocks when Pi's idle state is unavailable", async () => {
     const blockers = await inspectBlockers(ctx, [replica.db], idlePorts());
     expect(blockers.map(({ kind, id }) => [kind, id])).toEqual([["blocker-source-unavailable", "pi-state"]]);
   } finally { replica.close(); }
-}, 5000);
+});
 
 it("blocks when Pi's editor evidence is not text", async () => {
   const replica = createReplica("worktree", "11111111-1111-4111-8111-111111111111");
@@ -475,7 +475,7 @@ it("blocks when Pi's editor evidence is not text", async () => {
     const blockers = await inspectBlockers(ctx, [replica.db], idlePorts());
     expect(blockers.map(({ kind, id }) => [kind, id])).toEqual([["blocker-source-unavailable", "pi-state"]]);
   } finally { replica.close(); }
-}, 5000);
+});
 
 it("blocks when the local job roots are absent or unspecified", async () => {
   const replica = createReplica("worktree", "11111111-1111-4111-8111-111111111111");
@@ -485,7 +485,7 @@ it("blocks when the local job roots are absent or unspecified", async () => {
       expect(blockers.map(({ kind, id }) => [kind, id])).toEqual([["blocker-source-unavailable", "local-jobs"]]);
     }
   } finally { replica.close(); }
-}, 5000);
+});
 
 it.each(["global", "repo"] as const)("declared %s tier does not need a runs table", async tier => {
   const worktree = createReplica("worktree", "11111111-1111-4111-8111-111111111111"), other = createReplica(tier, "11111111-1111-4111-8111-111111111111");
@@ -494,7 +494,7 @@ it.each(["global", "repo"] as const)("declared %s tier does not need a runs tabl
     expect(blockers).toEqual([]);
     expect(other.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='runs'").get()).toBeUndefined();
   } finally { other.close(); worktree.close(); }
-}, 5000);
+});
 
 it.each(["missing table", "query failure"])("declared worktree tier stays blocked on %s", async failure => {
   const worktree = createReplica("worktree", "11111111-1111-4111-8111-111111111111");
@@ -507,4 +507,4 @@ it.each(["missing table", "query failure"])("declared worktree tier stays blocke
     const blockers = await inspectBlockers(idleContext(), [worktree.db], idlePorts());
     expect(blockers).toEqual([{ kind: "blocker-source-unavailable", id: "run-store-1", detail: "Cannot inspect run-store-1 blocker evidence." }]);
   } finally { vi.restoreAllMocks(); worktree.close(); }
-}, 5000);
+});

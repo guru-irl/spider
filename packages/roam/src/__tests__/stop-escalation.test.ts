@@ -16,7 +16,7 @@ it("sends SIGTERM once and SIGKILL after the grace period to the same live owner
   expect(signals).toEqual(["91:SIGTERM"]);
   now++; await stop("session");
   expect(signals).toEqual(["91:SIGTERM", "91:SIGKILL"]);
-}, 5000);
+});
 
 it("starts a new grace period after PID reuse and never signals an uncertain owner", async () => {
   expect(create).toBeTypeOf("function");
@@ -29,7 +29,7 @@ it("starts a new grace period after PID reuse and never signals an uncertain own
   expect(signals).toEqual(["91:SIGTERM", "91:SIGTERM"]);
   now += 30_000; await stop("session");
   expect(signals).toEqual(["91:SIGTERM", "91:SIGTERM", "91:SIGKILL"]);
-}, 5000);
+});
 
 it("starts a fresh grace period when stop is reissued after an unobserved resume", async () => {
   expect(create).toBeTypeOf("function");
@@ -39,7 +39,7 @@ it("starts a fresh grace period when stop is reissued after an unobserved resume
   await stop("session"); now = 30_000; token = "second-stop"; await stop("session");
   expect(signals).toEqual(["91:SIGTERM", "91:SIGTERM"]);
   now += 30_000; await stop("session"); expect(signals.at(-1)).toBe("91:SIGKILL");
-}, 5000);
+});
 
 it("rechecks stopped intent and owner identity before escalating", async () => {
   expect(create).toBeTypeOf("function");
@@ -52,4 +52,4 @@ it("rechecks stopped intent and owner identity before escalating", async () => {
   stopped = true; now = 31_000; await stop("session");
   now = 61_000; changeDuringCheck = true; calls = 0; await stop("session");
   expect(signals).toEqual(["91:SIGTERM", "91:SIGTERM"]);
-}, 5000);
+});

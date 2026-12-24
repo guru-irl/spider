@@ -27,7 +27,7 @@ it("runs effects once across a concurrent and a completed duplicate launch", () 
   expect(api.beginRelease!(f)).toMatchObject({ kind: "duplicate", state: "finished" });
   expect(api.inspectRelease!(f, () => "absent")).toEqual({ state: "finished", value: installed });
   expect(effects).toBe(1);
-}, 5000);
+});
 
 it("retains structured npm diagnostics in the private receipt but omits them from observations", () => {
   const f = fixture(), first = release.beginRelease(f);
@@ -37,7 +37,7 @@ it("retains structured npm diagnostics in the private receipt but omits them fro
   const receiptFile = join(f.directory, "release-receipt.json");
   expect(JSON.parse(readFileSync(receiptFile, "utf8"))).toMatchObject({ state: "failed", reason: "npm-install-failed", diagnostic });
   expect(release.inspectRelease(f, () => "absent")).toEqual({ state: "failed", reason: "npm-install-failed" });
-}, 5000);
+});
 
 it("stores timeout evidence and rejects other extra diagnostic fields", () => {
   const f = fixture(), first = release.beginRelease(f);
@@ -50,7 +50,7 @@ it("stores timeout evidence and rejects other extra diagnostic fields", () => {
   release.finishRelease(f, first.token, { state: "failed", reason: "npm-install-failed", diagnostic });
   expect(JSON.parse(readFileSync(join(f.directory, "release-receipt.json"), "utf8")).diagnostic).toEqual(diagnostic);
   expect(release.inspectRelease(f, () => "absent")).toEqual({ state: "failed", reason: "npm-install-failed" });
-}, 5000);
+});
 
 it("refuses oversized or unrelated npm diagnostics in a receipt", () => {
   const f = fixture(), first = release.beginRelease(f);
@@ -73,7 +73,7 @@ it("refuses oversized or unrelated npm diagnostics in a receipt", () => {
       .toThrow(expect.objectContaining({ code: "invalid-release-receipt" }));
   }
   expect(release.inspectRelease(f, () => "live")).toEqual({ state: "started" });
-}, 5000);
+});
 
 it("bounds even a maximum-length structured npm diagnostic", () => {
   const f = fixture(), first = release.beginRelease(f);
@@ -83,7 +83,7 @@ it("bounds even a maximum-length structured npm diagnostic", () => {
   const stored = JSON.parse(readFileSync(join(f.directory, "release-receipt.json"), "utf8"));
   expect(stored.diagnostic).toEqual(diagnostic);
   expect(Buffer.byteLength(JSON.stringify(stored.diagnostic), "utf8")).toBeLessThanOrEqual(400);
-}, 5000);
+});
 
 it("trusts a terminal receipt while a same-ID duplicate briefly holds another lock", () => {
   expect(api.beginRelease).toBeTypeOf("function"); expect(api.finishRelease).toBeTypeOf("function"); expect(api.inspectRelease).toBeTypeOf("function");
@@ -93,7 +93,7 @@ it("trusts a terminal receipt while a same-ID duplicate briefly holds another lo
     token: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" }), { mode: 0o600 });
   expect(api.inspectRelease!(f, () => "live")).toEqual({ state: "finished", value: installed });
   expect(api.beginRelease!(f)).toMatchObject({ kind: "duplicate", state: "finished" });
-}, 5000);
+});
 
 it("recovers an interrupted atomic lock publication without replacing its owner", () => {
   expect(api.beginRelease).toBeTypeOf("function"); expect(api.inspectRelease).toBeTypeOf("function");
@@ -102,7 +102,7 @@ it("recovers an interrupted atomic lock publication without replacing its owner"
   linkSync(join(f.directory, "release.lock"), temporary);
   expect(api.inspectRelease!(f, () => "live")).toEqual({ state: "started" });
   expect(existsSync(temporary)).toBe(false);
-}, 5000);
+});
 
 it("refuses an operation ID reused with different release arguments", () => {
   expect(api.beginRelease).toBeTypeOf("function"); expect(api.inspectRelease).toBeTypeOf("function");
@@ -110,7 +110,7 @@ it("refuses an operation ID reused with different release arguments", () => {
   const changed = { ...f, digest: "b".repeat(64) };
   expect(() => api.beginRelease!(changed)).toThrow(expect.objectContaining({ code: "release-arguments-changed" }));
   expect(() => api.inspectRelease!(changed, () => "live")).toThrow(expect.objectContaining({ code: "release-arguments-changed" }));
-}, 5000);
+});
 
 it("does not replace a finished receipt when the installer exits during observation", () => {
   expect(api.beginRelease).toBeTypeOf("function"); expect(api.finishRelease).toBeTypeOf("function"); expect(api.inspectRelease).toBeTypeOf("function");
@@ -121,7 +121,7 @@ it("does not replace a finished receipt when the installer exits during observat
   });
   expect(result).toEqual({ state: "finished", value: installed });
   expect(JSON.parse(readFileSync(join(f.directory, "release-receipt.json"), "utf8")).state).toBe("finished");
-}, 5000);
+});
 
 it("turns a proved mid-install crash into a durable failure without replaying effects", () => {
   expect(api.beginRelease).toBeTypeOf("function"); expect(api.inspectRelease).toBeTypeOf("function");
@@ -131,7 +131,7 @@ it("turns a proved mid-install crash into a durable failure without replaying ef
   expect(JSON.parse(readFileSync(join(f.directory, "release-receipt.json"), "utf8"))).toMatchObject({ state: "failed", reason: "installer-interrupted" });
   expect(api.beginRelease!(f)).toMatchObject({ kind: "duplicate", state: "failed" });
   expect(effects).toBe(1);
-}, 5000);
+});
 
 it("reconciles a crash between lock creation and the started receipt", () => {
   expect(api.beginRelease).toBeTypeOf("function"); expect(api.inspectRelease).toBeTypeOf("function");
@@ -139,4 +139,4 @@ it("reconciles a crash between lock creation and the started receipt", () => {
   expect(api.inspectRelease!(f, () => "live")).toMatchObject({ state: "started" });
   expect(api.inspectRelease!(f, () => "absent")).toEqual({ state: "failed", reason: "installer-interrupted" });
   expect(api.beginRelease!(f)).toMatchObject({ kind: "duplicate", state: "failed" });
-}, 5000);
+});

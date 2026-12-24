@@ -17,7 +17,7 @@ it("publishes a disabled enrollment once and a lost reply repeats without replac
   expect(lstatSync(f.file).ino).toBe(before);
   expect(JSON.parse(readFileSync(f.file, "utf8"))).toMatchObject({ enabled: false, role: "box", machineId: f.box, hubMachineId: HUB, peers: [] });
   expect(lstatSync(f.file).mode & 0o777).toBe(0o600);
-}, 5000);
+});
 it("a matching enrollment preserves existing intercom configuration and enabled settings", () => {
   const f = fixture(); installBoxEnrollment(f.root, f.box, HUB, "fixture.service");
   const previous = { ...JSON.parse(readFileSync(f.file, "utf8")), enabled: true, syncMs: 180000 };
@@ -29,7 +29,7 @@ it("a matching enrollment preserves existing intercom configuration and enabled 
   expect(installBoxEnrollment(f.root, f.box, HUB, "fixture.service")).toBe("already-enrolled");
   expect(readFileSync(f.file)).toEqual(before); expect(lstatSync(f.file).ino).toBe(inode);
   expect(readFileSync(intercom)).toEqual(saved);
-}, 5000);
+});
 
 it.each([
   ["outbound replication peers", { peers: [{ machineId: OTHER, alias: "box-2.invalid", node: "/home/fixture/node", pi: "/home/fixture/pi", cli: "/home/fixture/cli", core: "/home/fixture/hc", globalRoot: "/home/fixture/global" }] }],
@@ -41,14 +41,14 @@ it.each([
   writeFileSync(f.file, JSON.stringify(previous)); const before = readFileSync(f.file), inode = lstatSync(f.file).ino;
   expect(() => installBoxEnrollment(f.root, f.box, HUB, "fixture.service")).toThrow("enrollment-conflict");
   expect(readFileSync(f.file)).toEqual(before); expect(lstatSync(f.file).ino).toBe(inode);
-}, 5000);
+});
 
 it("refuses malformed enrollment JSON without replacing it", () => {
   const f = fixture(); installBoxEnrollment(f.root, f.box, HUB, "fixture.service");
   const saved = Buffer.from('{"role":'); writeFileSync(f.file, saved);
   expect(() => installBoxEnrollment(f.root, f.box, HUB, "fixture.service")).toThrow("invalid-enrollment");
   expect(readFileSync(f.file)).toEqual(saved);
-}, 5000);
+});
 
 it.each(["hub", "machine", "symlink", "mode"])("refuses an unsafe or conflicting %s without replacing it", kind => {
   const f = fixture(); installBoxEnrollment(f.root, f.box, HUB, "fixture.service");
@@ -57,7 +57,7 @@ it.each(["hub", "machine", "symlink", "mode"])("refuses an unsafe or conflicting
   const before = readFileSync(f.file);
   expect(() => installBoxEnrollment(f.root, kind === "machine" ? OTHER : f.box, kind === "hub" ? OTHER : HUB, "fixture.service")).toThrow(/enrollment|identity/);
   expect(readFileSync(f.file)).toEqual(before);
-}, 5000);
+});
 it("a crash between write and publish leaves enrollment absent and a retry converges", () => {
   const f = fixture();
   expect(() => installBoxEnrollment(f.root, f.box, HUB, "fixture.service", { publish(source) {
@@ -65,4 +65,4 @@ it("a crash between write and publish leaves enrollment absent and a retry conve
   } })).toThrow("crash");
   expect(existsSync(f.file)).toBe(false);
   expect(installBoxEnrollment(f.root, f.box, HUB, "fixture.service")).toBe("enrolled");
-}, 5000);
+});

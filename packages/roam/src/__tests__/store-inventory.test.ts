@@ -48,7 +48,7 @@ it.each(["stores", "inventory"])("keyless %s discovers a registered store and an
   expect(global.db.prepare("SELECT count(*) AS n FROM roam_changes").get()).toEqual(before);
   expect(await handleAgentOperation(operation, ports)).toEqual(result);
   expect(ports.journal.read(operation.id).filter(row => row.action === "done")).toHaveLength(0);
-}, 5000);
+});
 it("reads registered, mapped and replica stores from a detached catalog", () => {
   const { global, worktree } = fixture();
   const repo = createReplica("repo", BOX); fixtures.push(repo);
@@ -70,7 +70,7 @@ it("reads registered, mapped and replica stores from a detached catalog", () => 
     try { expect(db?.prepare("SELECT store_key FROM roam_meta WHERE id=1").get()).toEqual({ store_key: key }); }
     finally { db?.close(); }
   }
-}, 5000);
+});
 
 it("omits deleted registered databases and a mapped worktree awaiting capture", async () => {
   const { global, worktree, ports } = fixture();
@@ -89,7 +89,7 @@ it("omits deleted registered databases and a mapped worktree awaiting capture", 
   ]));
   const result = await handleAgentOperation({ id: "missing", machineId: BOX, expectedEpoch: null, kind: "stores", args: {} }, ports);
   expect(result).toMatchObject({ code: 0, value: { stores: ["global"] } });
-}, 5000);
+});
 
 it.each(["EACCES", "SQLITE_CORRUPT"])("marks registered inspect failure %s ungathered with its path", code => {
   const { global, worktree } = fixture(), incomplete: string[] = [], problems: unknown[] = [];
@@ -130,14 +130,14 @@ it("rejects malformed or duplicate detached mapping redirects", () => {
   expect(() => openRoamStoreReadOnly(catalog, key)).toThrow(/duplicate/i);
   catalog.redirects = [{ peer_stream: `spider-local:mapping-redirect:${JSON.stringify([key, null])}` }];
   expect(() => openRoamStoreReadOnly(catalog, key)).toThrow(/invalid mapping redirect/i);
-}, 5000);
+});
 
 it("marks a registered store incomplete if it disappears before the read-only open", () => {
   const { global, worktree } = fixture(), incomplete: string[] = [];
   const keys = listStoreKeys(global.db, { open: () => undefined, onIncomplete: entry => incomplete.push(entry) });
   expect(keys).toEqual(["global"]);
   expect(incomplete).toEqual([worktree.db.raw.name]);
-}, 5000);
+});
 
 it("marks a registered file ungathered when it vanishes before read-only open", () => {
   const { global, worktree } = fixture(), incomplete: string[] = [], problems: unknown[] = [];
@@ -155,7 +155,7 @@ it("inventory reports an unreadable owned replica as ungathered", async () => {
   const result = await handleAgentOperation({ id: "unreadable", machineId: BOX, expectedEpoch: null, kind: "stores", args: {} }, ports);
   expect(result.code).toBe(0);
   expect(result.value).toMatchObject({ stores: ["global", expect.any(String)], ungathered: [expect.objectContaining({ scope: "replica", key: null, code: "corrupt" })] });
-}, 5000);
+});
 
 it("inventory ignores mismatched hashes and never follows replica symlinks", async () => {
   const { global, worktree, ports } = fixture();
@@ -166,7 +166,7 @@ it("inventory ignores mismatched hashes and never follows replica symlinks", asy
   const result = await handleAgentOperation({ id: "unsafe", machineId: BOX, expectedEpoch: null, kind: "stores", args: {} }, ports);
   expect(result).toMatchObject({ code: 0, value: { stores: ["global", worktree.storeKey] } });
   expect(JSON.stringify(result)).not.toContain(foreign.root);
-}, 5000);
+});
 
 it.each(["missing", "corrupt"])("reports a %s mapped scope without refusing readable stores", async mode => {
   const { global, worktree, ports } = fixture();
@@ -177,7 +177,7 @@ it.each(["missing", "corrupt"])("reports a %s mapped scope without refusing read
   expect(result).toMatchObject({ code: 0, value: { stores: ["global", worktree.storeKey], ungathered: [
     { key: "worktree:fixture-repo:hidden", scope: "worktree", path: file, code: mode === "missing" ? "missing" : "corrupt" },
   ] } });
-}, 5000);
+});
 
 it("reports a mapped identity once when its missing path is also registered", async () => {
   const { global, ports } = fixture(), path = join(global.root, "missing-checkout"), file = join(path, ".spider", "project.db");

@@ -140,7 +140,7 @@ it('registers an idle Pi after deploy admission reopens', async () => {
   });
   await f.joined;
   expect((await f.peer.listSessions()).filter(row => row.id === f.sessionId)).toHaveLength(1);
-}, 5000);
+});
 
 it('lets maintenance close during cold broker readiness without registering the Pi', async () => {
   const readiness = deferred<void>(), probing = deferred<void>();
@@ -184,7 +184,7 @@ it('does not initialize the mailbox after shutdown while deploy admission is clo
       expect(f.tools().some(tool => tool.name === 'intercom')).toBe(false);
     });
   } finally { vi.useRealTimers(); }
-}, 5000);
+});
 
 it('checks the actual broker roster by Pi session ID and owner PID, not by broker alias', async () => {
   const pi = new IntercomClient();
@@ -201,7 +201,7 @@ it('checks the actual broker roster by Pi session ID and owner PID, not by broke
   expect(await registered(item, owner)).toBe(true);
   expect(await registered({ ...item, session: 'broker-alias' }, owner)).toBe(false);
   expect(await registered(item, { ...owner, pid: owner.pid + 1 })).toBe(false);
-}, 5000);
+});
 
 it('an admitted session never acknowledges a dropped inbound message as injected', async () => {
   vi.stubEnv('PI_SUBAGENT_CHILD', '0');
@@ -256,7 +256,7 @@ it('an admitted session never acknowledges a dropped inbound message as injected
     await sender.disconnect();
     for (const handler of hooks.get('session_shutdown') ?? []) await handler({ reason: 'quit' }, ctx);
   }
-}, 5000);
+});
 
 it.each([
   ['duplicate', 'startup'], ['duplicate', 'broker'], ['duplicate', 'delivery'],
@@ -338,7 +338,7 @@ it.each([
     for (const handler of fixture.hooks.get('session_shutdown') ?? []) await handler({ reason: 'quit' }, fixture.ctx);
     await releaseOwner();
   }
-}, 5000);
+});
 
 it('delivers only the matching reply to an admitted ask during maintenance', async () => {
   vi.stubEnv('PI_SUBAGENT_CHILD','0');
@@ -382,7 +382,7 @@ it('delivers only the matching reply to an admitted ask during maintenance', asy
     await Promise.all([peer.disconnect(),intruder.disconnect()]);
     for(const handler of f.hooks.get('session_shutdown')??[]) await handler({reason:'quit'},f.ctx);
   }
-},5000);
+});
 
 it('does not receive or save broker mail after a running session freezes', async () => {
   vi.stubEnv('PI_SUBAGENT_CHILD', '0');
@@ -430,4 +430,4 @@ it('does not receive or save broker mail after a running session freezes', async
     await sender.disconnect();
     for (const handler of fixture.hooks.get('session_shutdown') ?? []) await handler({ reason: 'quit' }, fixture.ctx);
   }
-}, 5000);
+});

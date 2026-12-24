@@ -36,7 +36,7 @@ describe("replica derived data", () => {
     await accept(root, [deleted(next, clock(3000), "delete-todo")], effects, 2);
     expect(findSession(root, "newword")).toEqual([]);
     expect(notices).toEqual([root.storeKey, root.storeKey, root.storeKey]);
-  }, 5000);
+  });
 
   it("maintains active memory search and embedding state", async () => {
     const root = replica("repo");
@@ -57,7 +57,7 @@ describe("replica derived data", () => {
     expect(findMemory(root, "new")).toEqual([]);
     expect(findMemory(root, "hidden")).toEqual([]);
     expect(root.db.prepare("SELECT * FROM embed_queue WHERE owner_id = ?").all("mem-1")).toEqual([]);
-  }, 5000);
+  });
 
   it("memory tombstones clear search and embedding work", async () => {
     const root = replica("repo");
@@ -68,7 +68,7 @@ describe("replica derived data", () => {
     expect(findMemory(root, "obsolete")).toEqual([]);
     expect(root.db.prepare("SELECT * FROM embed_queue WHERE owner_id='mem-1'").all()).toEqual([]);
     expect(root.db.prepare("SELECT * FROM memory WHERE uuid='mem-1'").all()).toEqual([]);
-  }, 5000);
+  });
 
   it("native vectors for the replaced memory are removed without touching other owners", async () => {
     const root = replica("repo");
@@ -84,7 +84,7 @@ describe("replica derived data", () => {
     expect(root.db.prepare("SELECT owner_id FROM vector_map ORDER BY owner_id").all()).toEqual([{ owner_id: "other" }]);
     expect(root.db.prepare("SELECT owner_id FROM vector_map m JOIN vectors v ON v.rowid = m.rowid").all()).toEqual([{ owner_id: "other" }]);
     expect(root.db.prepare("SELECT COUNT(*) AS n FROM vectors").get()).toEqual({ n: 1 });
-  }, 5000);
+  });
 
   it("rollback restores memory search vectors and embedding queue", async () => {
     const root = replica("repo");
@@ -112,7 +112,7 @@ describe("replica derived data", () => {
     expect(findMemory(root, "new")).toEqual([]);
     expect(root.db.prepare("SELECT text FROM embed_queue").all()).toEqual([{ text: "old memory" }]);
     expect(root.db.prepare("SELECT owner_id FROM vector_map m JOIN vectors v ON v.rowid = m.rowid").all()).toEqual([{ owner_id: "mem-1" }]);
-  }, 5000);
+  });
 
   it("staged memory queues embeddings but does not enter active search", async () => {
     const root = replica("repo");
@@ -121,7 +121,7 @@ describe("replica derived data", () => {
     await accept(root, [staged], createReplicaEffects(() => {}));
     expect(findMemory(root, "staged")).toEqual([]);
     expect(root.db.prepare("SELECT text FROM embed_queue").all()).toEqual([{ text: "staged phrase" }]);
-  }, 5000);
+  });
 
   it("imported events produce only one post-commit invalidation and no operational event", async () => {
     const root = replica();
@@ -142,7 +142,7 @@ describe("replica derived data", () => {
       expect(notices).toEqual([root.storeKey]);
       expect(events).toEqual([]);
     } finally { remove(); }
-  }, 5000);
+  });
 
   it("session summaries do not replace imported excerpts", async () => {
     const root = replica();
@@ -153,7 +153,7 @@ describe("replica derived data", () => {
     await accept(root, [incoming], effects);
     expect(root.db.prepare("SELECT name,summary,content FROM sessions_fts WHERE id = ?").get(SESSION)).toEqual({ name: "fresh title", summary: "fresh summary", content: "private excerpt" });
     expect(root.db.prepare("SELECT id FROM sessions_fts WHERE sessions_fts MATCH ?").all("fresh")).toEqual([{ id: SESSION }]);
-  }, 5000);
+  });
 
   it("all local excerpts for the same session survive summary updates", async () => {
     const root = replica();
@@ -167,7 +167,7 @@ describe("replica derived data", () => {
       { name: "fresh title", summary: "fresh summary", content: "first excerpt" },
       { name: "fresh title", summary: "fresh summary", content: "second excerpt" },
     ]);
-  }, 5000);
+  });
 
   it("session deletion removes summary terms but retains local excerpts", async () => {
     const root = replica();
@@ -179,7 +179,7 @@ describe("replica derived data", () => {
     await accept(root, [deleted(first, clock(2000), "delete-session")], effects, 1);
     expect(root.db.prepare("SELECT id FROM sessions_fts WHERE sessions_fts MATCH 'obsolete'").all()).toEqual([]);
     expect(root.db.prepare("SELECT content FROM sessions_fts WHERE sessions_fts MATCH 'excerpt'").all()).toEqual([{ content: "local excerpt" }]);
-  }, 5000);
+  });
 
   it("unrelated imported FTS rows survive", async () => {
     const root = replica();
@@ -188,7 +188,7 @@ describe("replica derived data", () => {
     const before = root.db.prepare("SELECT * FROM sessions_fts WHERE id='other'").get();
     await accept(root, [session()], effects);
     expect(root.db.prepare("SELECT * FROM sessions_fts WHERE id='other'").get()).toEqual(before);
-  }, 5000);
+  });
 
   it("rollback restores derived state", async () => {
     const root = replica();
@@ -213,5 +213,5 @@ describe("replica derived data", () => {
     expect(findSession(root, "newword")).toEqual([]);
     expect(root.db.prepare("SELECT name AS text FROM sessions").get()).toEqual({ text: "oldword" });
     expect(notices).toEqual([root.storeKey]);
-  }, 5000);
+  });
 });

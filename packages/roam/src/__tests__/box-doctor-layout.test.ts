@@ -29,4 +29,4 @@ it("inspects the active custom-prefix SDK and destination agent directory", asyn
   const invalid = await runLocalDoctor({ root: f.root, inspectIntercomDoctor: true });
   expect(invalid.diagnostics.some(row => row.reason.startsWith("intercom-readiness-unavailable"))).toBe(true);
   expect(observed).toHaveLength(1);
-}, 5000);
+});

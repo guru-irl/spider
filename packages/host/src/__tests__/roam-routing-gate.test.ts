@@ -20,4 +20,4 @@ it("refuses tool routing and edit/write execution without opening a DB", async (
   }
   expect(db).not.toHaveBeenCalled();
   expect(delegate).not.toHaveBeenCalled();
-}, 5000);
+});

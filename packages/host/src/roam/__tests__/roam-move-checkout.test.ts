@@ -253,7 +253,7 @@ beforeEach(async context => {
   const completed = context.task.name.includes("completed");
   current = await fixture(!context.task.name.includes("unmapped repository"), context.task.name.includes("occupied"), completed);
   if (completed) await bindReportingFixture(current);
-}, 5000);
+});
 for (const checkpoint of ["prestage", "transfer"]) beforeEach(async context => {
   if (!context.task.name.includes("completed")) return;
   const journal = current.journals.get(HUB)!, record = journal.record;
@@ -263,7 +263,7 @@ for (const checkpoint of ["prestage", "transfer"]) beforeEach(async context => {
       : await current.runtime.control({ op: "recover", operationId: pendingOperation });
     pendingOperation = reply.operationId!;
   } finally { journal.record = record; }
-}, 5000);
+});
 
 describe(importTargets, () => {
   const operation = importOperation;
@@ -293,7 +293,7 @@ describe(importTargets, () => {
     if (!prepared) throw Error("Missing fixture workspace preparation");
     preparationReceipt = prepared.result;
   });
-  beforeEach(async () => { current = await fixture(true, false, false, preparedRepo); }, 5000);
+  beforeEach(async () => { current = await fixture(true, false, false, preparedRepo); });
   beforeEach(async () => {
     const f = current;
     f.importControl.realLocks = true;
@@ -303,7 +303,7 @@ describe(importTargets, () => {
     }
     await mapWorkspace(f.destination.db, { repoKey: REPO, workspaceId: WORKSPACE, path: f.repository });
     destinationWorktree = initializeStore(f.destination, WT);
-  }, 5000);
+  });
   beforeEach(async () => {
     const f = current, snapshot = { ...destinationBaseline, root: f.repository }, journal = f.journals.get(BOX)!;
     f.destination.db.prepare("UPDATE roam_workspace_maps SET snapshot_json=? WHERE repo_key=? AND workspace_id=?").run(JSON.stringify(snapshot), REPO, WORKSPACE);
@@ -314,7 +314,7 @@ describe(importTargets, () => {
       snapshotJson: JSON.stringify({ ...templateSnapshot, root: f.sourceRoot }), previousJson: JSON.stringify(snapshot) });
     expect(f.destination.db.prepare("SELECT count(*) AS count FROM roam_workspace_maps").get()).toEqual({ count: 4 });
     expect(f.destination.db.prepare("SELECT 1 FROM roam_locations WHERE session_id=?").get(SESSION)).toBeUndefined();
-  }, 5000);
+  });
   beforeEach(async () => {
     const f = current;
     // Start at the receiver's durable boundary. These tests exercise import, not export or transport.
@@ -341,7 +341,7 @@ describe(importTargets, () => {
         args: { check, parent: operation, exported: { workspace, session, workspaceArtifact, sessionArtifact }, claims,
           sessionId: SESSION, moveId: operation.id, sourceMachine: HUB } as unknown as Operation["args"] };
     } finally { incoming.close(); }
-  }, 5000);
+  });
   const importSession = () => current.dispatchImport(pending);
   function sessionFile(f: typeof current, workspace = f.repository) {
     const directory = workspace.replace(/^\//, "").replace(/\//g, "-");
@@ -356,7 +356,7 @@ describe(importTargets, () => {
     expect(reply.code).toBe(0);
     expect(reply.value!.session.file).toBe(sessionFile(f));
     expectInstalled(f, sessionFile(f));
-  }, 5000);
+  });
   it("an import refuses when its matching map disappears instead of guessing another workspace", async () => {
     const f = current;
     f.importControl.before = () => { f.destination.db.prepare("DELETE FROM roam_workspace_maps WHERE repo_key=? AND workspace_id=?").run(REPO, WORKSPACE); };
@@ -374,7 +374,7 @@ describe(importTargets, () => {
       expect(db.prepare("SELECT 1 FROM sqlite_master WHERE name='roam_operation_actions'").get()).toBeUndefined();
       expect(db.prepare("SELECT count(*) AS count FROM roam_changes WHERE body_json LIKE '%move-transfer-diagnostic%'").get()).toEqual({ count: 0 });
     }
-  }, 5000);
+  });
   it("a fresh import still uses the sole matching workspace map", async () => {
     const f = current;
     f.destination.db.prepare("DELETE FROM roam_workspace_maps WHERE repo_key!=? OR workspace_id!=?").run(REPO, WORKSPACE);
@@ -383,7 +383,7 @@ describe(importTargets, () => {
     expect(reply.code).toBe(0);
     expect(reply.value!.session.file).toBe(sessionFile(f));
     expectInstalled(f, sessionFile(f));
-  }, 5000);
+  });
   it("the first import lock uses the verified new checkout before its map exists", async () => {
     const f = current;
     f.destination.db.prepare("DELETE FROM roam_workspace_maps WHERE repo_key=? AND workspace_id=?").run(REPO, WORKSPACE);
@@ -397,7 +397,7 @@ describe(importTargets, () => {
         expect(f.destination.db.prepare("SELECT 1 FROM roam_workspace_maps WHERE repo_key=? AND workspace_id=?").get(REPO, WORKSPACE)).toBeUndefined();
       });
     } finally { await mounted.close(); }
-  }, 5000);
+  });
   it("an existing session location wins over the incoming workspace map", async () => {
     const f = current, file = join(f.destination.root, "remembered.jsonl");
     recordLocation(f.destination.db, { sessionId: SESSION, stores: ["global", `repo:${REPO}`, WT], home: null, file, cwd: f.repository });
@@ -406,7 +406,7 @@ describe(importTargets, () => {
     expect(reply.value!.session.file).toBe(file);
     expectInstalled(f, file);
     expect(existsSync(sessionFile(f))).toBe(false);
-  }, 5000);
+  });
 });
 
 it("a public move retains the remote workspace-plan error code", async () => {
@@ -432,7 +432,7 @@ it("a public move refuses an unmapped repository before seed or freeze with the 
   expect(f.worktree.prepare("SELECT count(*) AS count FROM roam_seed_progress").get()).toEqual({ count: 0 });
   expect(f.worktree.prepare("SELECT count(*) AS count FROM roam_sessions").get()).toEqual({ count: 0 });
   expect(sessionHome(f.source.db, SESSION)).toEqual(before); expect(existsSync(f.checkout)).toBe(false);
-}, 5000);
+});
 
 // Two real prestages and cancellation can exceed 5 s in CI.
 // Delete this case with the old move path.
@@ -458,7 +458,7 @@ it.skip("a public move creates a separate detached checkout during pre-stage and
   const retry = await f.runtime.control({ op: "move", session: SESSION, machine: "box.invalid" });
   expect(f.journals.get(HUB)!.read(retry.operationId!).some(row => row.action === "move-action-complete" && row.result.action === "prestage")).toBe(true);
   expect(statSync(f.checkout).ino).toBe(inode);
-}, 5000);
+});
 
 it("a completed public move reports the created checkout in JSON and text", async () => {
   const f = current;
@@ -468,7 +468,7 @@ it("a completed public move reports the created checkout in JSON and text", asyn
   expect(readFileSync(join(f.checkout, "tracked.txt"), "utf8")).toBe("original\n");
   expect(controlText(result, "box.invalid")).toContain(f.checkout);
   expect(safeControlOutcome(result)).toEqual(result);
-}, 5000);
+});
 
 it("an occupied checkout path refuses before seed and never overwrites private files", async () => {
   const f = current;
@@ -476,4 +476,4 @@ it("an occupied checkout path refuses before seed and never overwrites private f
   expect(result).toMatchObject({ code: 1, causeCode: "move-checkout-conflict" });
   expect(readFileSync(join(f.checkout, "private.txt"), "utf8")).toBe("untouched\n");
   expect(f.worktree.prepare("SELECT count(*) AS count FROM roam_seed_progress").get()).toEqual({ count: 0 });
-}, 5000);
+});

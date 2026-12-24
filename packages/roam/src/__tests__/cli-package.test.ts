@@ -76,7 +76,7 @@ it("help opens no DB and makes no hc call", async () => {
   expect(output.out.join("")).toMatch(/3.*durable pending/i);
   expect(output.err).toEqual([]);
   expect(existsSync(join(root, "global"))).toBe(false);
-}, 5000);
+});
 
 it("box rejects outbound peers", () => {
   const root = fixture();
@@ -84,14 +84,14 @@ it("box rejects outbound peers", () => {
   expect(() => loadConfig(save(root, value))).toThrow(/box.*peers/i);
   const accepted = loadConfig(save(root, { ...value, peers: [] }));
   expect(accepted.peers).toEqual([]);
-}, 5000);
+});
 
 it("rejects aliases and malformed UUIDs as machine identities", () => {
   const root = fixture();
   expect(() => loadConfig(save(root, { ...config(), machineId: "box-1.invalid", hubMachineId: "box-1.invalid" }))).toThrow(/identity/i);
   expect(() => loadConfig(save(root, { ...config(), peers: [{ ...peer(), machineId: "box-1.invalid" }] }))).toThrow(/identity/i);
   expect(() => loadConfig(save(root, { ...config(), hubMachineId: "00000000-0000-1000-8000-000000000001" }))).toThrow(/identity/i);
-}, 5000);
+});
 
 it("invalid arguments exit two", async () => {
   for (const args of [["nonsense"], ["roam", "status", "--unknown"], ["roam", "repo", "map", "only-key"], ["move", "session-1"], ["roam", "memory", "tag"]]) {
@@ -99,13 +99,13 @@ it("invalid arguments exit two", async () => {
     expect(await main(args, output.io), args.join(" ")).toBe(2);
     expect(output.err.join("")).toMatch(/usage|invalid/i);
   }
-}, 5000);
+});
 
 it("sync refuses when roaming is unavailable", async () => {
   const output = capture();
   expect(await main(["roam", "sync"], output.io)).toBe(1);
   expect(output.err.join("")).toMatch(/unavailable/i);
-}, 5000);
+});
 
 it.each([["move"], ["roam", "move"]])("the %j alias still points callers to relocate", async (...alias) => {
   const args = [...alias, "session-1", "box-1.invalid"], output = capture();
@@ -113,7 +113,7 @@ it.each([["move"], ["roam", "move"]])("the %j alias still points callers to relo
   expect(output.err.join("")).toMatch(/was replaced by spider roam relocate/i);
   expect(await main([...args, "--json"], output.io)).toBe(1);
   expect(JSON.parse(output.out.join(""))).toMatchObject({ code: 1, reason: "move-replaced", message: expect.stringContaining("spider roam relocate") });
-}, 5000);
+});
 
 it("uses fixed transfer defaults and permits explicit raises", () => {
   const root = fixture();
@@ -133,13 +133,13 @@ it("uses fixed transfer defaults and permits explicit raises", () => {
   expect(raised.limits.chunkBytes).toBe(400_000);
   expect(raised.limits.replyBytes).toBe(1_048_576);
   expect(DEFAULT_LIMITS.chunkBytes).toBe(393_216);
-}, 5000);
+});
 
 it.each(["box-1.invalid;box-2.invalid", "$(id);box-1.invalid", "-box-1.invalid", "box 1.invalid"]) ("preserves shell punctuation in a peer alias: %s", alias => {
   const root = fixture();
   const parsed = loadConfig(save(root, { ...config(), peers: [{ ...peer(), alias }] }));
   expect(parsed.peers[0].alias).toBe(alias);
-}, 5000);
+});
 
 it.each(["node", "pi", "cli", "core", "globalRoot"]) ("requires an absolute peer %s path", key => {
   const root = fixture();
@@ -147,7 +147,7 @@ it.each(["node", "pi", "cli", "core", "globalRoot"]) ("requires an absolute peer
   delete missing[key];
   expect(() => loadConfig(save(root, { ...config(), peers: [missing] }))).toThrow(/path/i);
   expect(() => loadConfig(save(root, { ...config(), peers: [{ ...peer(), [key]: "relative/path" }] }))).toThrow(/path/i);
-}, 5000);
+});
 
 it.each([
   { chunkBytes: 0 }, { replyBytes: -1 }, { applyTargetMs: 0.5 },
@@ -156,7 +156,7 @@ it.each([
 ])("rejects invalid limits without silently substituting defaults", limits => {
   const root = fixture();
   expect(() => loadConfig(save(root, { ...config(), limits }))).toThrow(/limit/i);
-}, 5000);
+});
 
 it("does not leak secret-bearing values in config diagnostics", () => {
   const root = fixture();
@@ -169,7 +169,7 @@ it("does not leak secret-bearing values in config diagnostics", () => {
   writeFileSync(file, `{"secret":"${secret}",`);
   expect(() => loadConfig(file)).toThrow(/config/i);
   try { loadConfig(file); } catch (error) { expect(String(error)).not.toContain(secret); }
-}, 5000);
+});
 
 function strictRoamBundle(): { root: string; directory: string } {
   const root = fixture(), directory = join(root, "dist/roam");
@@ -189,14 +189,14 @@ const assertStrictRoamBundle = (root: string) =>
 it("strict roaming bundle accepts the complete current set", () => {
   const { root } = strictRoamBundle();
   expect(() => assertStrictRoamBundle(root)).not.toThrow();
-}, 5000);
+});
 
 it("strict roaming bundle rejects an extra runtime entry", () => {
   const { root, directory } = strictRoamBundle();
   expect(() => assertStrictRoamBundle(root)).not.toThrow();
   writeFileSync(join(directory, "unexpected.mjs"), "#!/usr/bin/env node\nexport {};\n");
   expect(() => assertStrictRoamBundle(root)).toThrow(/unexpected runtime chunk/i);
-}, 5000);
+});
 
 it.each([
   ["pi imports", 'import "@earendil-works/pi-tui";', /pi import/i],
@@ -207,7 +207,7 @@ it.each([
   const { root, directory } = strictRoamBundle();
   writeFileSync(join(directory, "supervisor.mjs"), `#!/usr/bin/env node\n${statement}\n`);
   expect(() => assertStrictRoamBundle(root)).toThrow(error);
-}, 5000);
+});
 
 it.each([
   ['import "@spider/context";', /@spider\/context/],
@@ -223,7 +223,7 @@ it.each([
   expect(() => assertStrictRoamBundle(root)).not.toThrow();
   appendFileSync(cli, `${code}\n`);
   expect(() => assertStrictRoamBundle(root)).toThrow(error);
-}, 5000);
+});
 
 it("the legacy roaming bundle still works only when the helper is optional", () => {
   const root = fixture(), directory = join(root, "dist/roam");
@@ -231,7 +231,7 @@ it("the legacy roaming bundle still works only when the helper is optional", () 
   for (const entry of ["cli.mjs", "supervisor.mjs"]) writeFileSync(join(directory, entry), "#!/usr/bin/env node\nexport {};\n");
   expect(() => assertRoamBundle(root)).not.toThrow();
   expect(() => assertStrictRoamBundle(root)).toThrow(/roaming entries/i);
-}, 5000);
+});
 
 it.each([
   ["side effect", "cli.mjs", 'import /* marker */ "@earendil-works/pi-tui";'],
@@ -248,7 +248,7 @@ it.each([
   expect(() => assertRoamBundle(root)).not.toThrow();
   writeFileSync(join(directory, file), `#!/usr/bin/env node\n${statement}\n`);
   expect(() => assertRoamBundle(root)).toThrow(/pi import/i);
-}, 5000);
+});
 
 it("the roaming bundler refuses pi and keeps native SQLite external", async () => {
   const root = fixture(), entry = join(root, "entry.ts"), outDir = join(root, "out");
@@ -266,7 +266,7 @@ it("the roaming bundler refuses pi and keeps native SQLite external", async () =
   const bundle = readFileSync(join(outDir, "cli.mjs"), "utf8");
   expect(bundle).toMatch(/from ["']better-sqlite3["']/);
   expect(bundle).not.toContain("node_modules/better-sqlite3/");
-}, 5000);
+});
 
 it("ordinary artifact transfers do not load the conversation feed implementation", async () => {
   const result = await buildFixture({
@@ -278,7 +278,7 @@ it("ordinary artifact transfers do not load the conversation feed implementation
   expect(inputs.some(path => path.endsWith("/roam/src/artifacts.ts"))).toBe(true);
   expect(inputs.some(path => path.endsWith("/roam/src/bulk-transfer.ts"))).toBe(true);
   expect(inputs.filter(path => /\/conversation-feed(?:-protocol)?\.ts$/.test(path))).toEqual([]);
-}, 5000);
+});
 
 it("the journal workspace subpath bundles without pi or inlined SQLite", async () => {
   const root = fixture(), entry = join(root, "entry.ts"), outDir = join(root, "dist/roam");
@@ -292,7 +292,7 @@ it("the journal workspace subpath bundles without pi or inlined SQLite", async (
   expect(bundle).toContain('"better-sqlite3"');
   expect(bundle).not.toContain("node_modules/better-sqlite3/");
   expect(() => assertRoamBundle(root)).not.toThrow();
-}, 5000);
+});
 
 it("the intercom exchange codec bundles without pi or SQLite", async () => {
   const root = fixture(), entry = join(root, "codec.ts"), bundle = join(root, "codec.mjs");
@@ -306,7 +306,7 @@ it("the intercom exchange codec bundles without pi or SQLite", async () => {
   const loaded = await import(pathToFileURL(bundle).href) as { encodeExchange: unknown; decodeExchange: unknown };
   expect(loaded.encodeExchange).toBeTypeOf("function");
   expect(loaded.decodeExchange).toBeTypeOf("function");
-}, 5000);
+});
 
 it("the intercom store and codec subpaths bundle without pi or inlined SQLite", async () => {
   const root = fixture(), entry = join(root, "entry.ts"), outDir = join(root, "dist/roam");
@@ -326,7 +326,7 @@ it("the intercom store and codec subpaths bundle without pi or inlined SQLite", 
   const loaded = await import(pathToFileURL(fixtureBundle).href) as { openIntercomStore: unknown; encodeFrame: unknown };
   expect(loaded.openIntercomStore).toBeTypeOf("function");
   expect(loaded.encodeFrame).toBeTypeOf("function");
-}, 5000);
+});
 
 it("the standalone hub subpath bundles and loads without pi", async () => {
   const root = fixture(), entry = join(root, "entry.ts"), outDir = join(root, "dist/roam");
@@ -340,7 +340,7 @@ it("the standalone hub subpath bundles and loads without pi", async () => {
   writeFileSync(join(outDir, "supervisor.mjs"), "#!/usr/bin/env node\nexport {};\n");
   expect(() => assertRoamBundle(root)).not.toThrow();
   expect(typeof (await import(pathToFileURL(join(outDir, "cli.mjs")).href)).runStandaloneHub).toBe("function");
-}, 5000);
+});
 
 it("the standalone hub subpath bundles without pi in the fixture builder", async () => {
   const root = fixture(), entry = join(root, "entry.ts");
@@ -349,7 +349,7 @@ it("the standalone hub subpath bundles without pi in the fixture builder", async
   const result = await buildFixture({ entryPoints: [entry], outfile: fixtureBundle, external: ["better-sqlite3", "sqlite-vec"] });
   expect(Object.keys(result.metafile.inputs).some(path => path.endsWith("packages/roam/src/hub.ts"))).toBe(true);
   expect(typeof (await import(pathToFileURL(fixtureBundle).href)).runStandaloneHub).toBe("function");
-}, 5000);
+});
 
 it("importing the CLI in a directly executed host bundle does not run the CLI", async () => {
   const root = fixture(), entry = join(root, "host.ts"), bundle = join(root, "host.mjs");
@@ -362,7 +362,7 @@ it("importing the CLI in a directly executed host bundle does not run the CLI", 
   expect(result.stdout.trim()).toBe("host ready");
   expect(result.stderr).toBe("");
   expect(existsSync(join(root, "global"))).toBe(false);
-}, 5000);
+});
 
 it("the roaming CLI subpath bundles and runs through the fixture builder", async () => {
   const root = fixture(), entry = join(root, "entry.ts"), bundle = join(root, "fixture-cli.mjs"), globalRoot = join(root, "global");
@@ -376,7 +376,7 @@ it("the roaming CLI subpath bundles and runs through the fixture builder", async
   expect(output.out.join("")).toBe("Roaming is disabled.\n");
   expect(output.err).toEqual([]);
   expect(existsSync(globalRoot)).toBe(false);
-}, 5000);
+});
 
 it("workspace dependencies and lock metadata resolve the roaming package", () => {
   const workspace = JSON.parse(readFileSync("packages/roam/package.json", "utf8"));
@@ -388,7 +388,7 @@ it("workspace dependencies and lock metadata resolve the roaming package", () =>
   expect(lock.packages["packages/roam"]).toMatchObject({ name: "@spider/roam", version: "0.0.0", dependencies: workspace.dependencies });
   expect(lock.packages["packages/host"].dependencies["@spider/roam"]).toBe("0.0.0");
   expect(lock.packages[""].bin.spider).toBe("dist/roam/cli.mjs");
-}, 5000);
+});
 
 it("the package gate refuses a missing roaming executable or link script", () => {
   const skills = ["packages/superpowers/skills", "packages/pstack/skills", "packages/intercom/skills", "skills/setup-spider", "packages/superpowers/spider-skills"].flatMap(dir =>
@@ -409,12 +409,12 @@ it("the package gate refuses a missing roaming executable or link script", () =>
     expect(result.status).toBe(1);
     expect(result.stderr).toContain(missing);
   }
-}, 5000);
+});
 
 it("explains how to build missing roaming entries", () => {
   const root = fixture(), missing = join(root, "dist/roam");
   expect(() => copyBuiltRoamEntries(missing, join(root, "copy"))).toThrow(`${missing}: run npm run build:roam`);
-}, 5000);
+});
 
 it("the packaged roaming doctor reads actual loaded builds and leaves stores unchanged", async () => {
   const root = fixture(), globalRoot = join(root, "global"), bundleRoot = join(root, "built"), bin = join(root, "bin");
@@ -470,7 +470,7 @@ it("the packaged roaming doctor reads actual loaded builds and leaves stores unc
   expect(compatible.stdout).toMatch(/loaded build abcdef1@2026-01-02T03:04:05\.000Z v1\.0\.0, roaming schema 15/);
   expect(compatible.stdout).not.toMatch(/without the required release/);
   expect(snapshot(globalRoot)).toEqual(compatibleBefore);
-}, 5000);
+});
 
 describe("packed roaming package", () => {
   let archiveRoot: string, unpacked: string, paths: string[];
@@ -490,7 +490,7 @@ describe("packed roaming package", () => {
     expect(extracted.status).toBe(0);
     // GNU tar writes names to stdout; bsdtar writes "x name" to stderr.
     paths = `${extracted.stdout}\n${extracted.stderr}`.split("\n").map(path => path.replace(/^x /, ""));
-  }, 5000);
+  });
   afterAll(() => {
     if (archiveRoot) rmSync(archiveRoot, { recursive: true, force: true });
   });
@@ -508,7 +508,7 @@ describe("packed roaming package", () => {
       expect(source.startsWith("#!/usr/bin/env node\n")).toBe(true);
       if (process.platform !== "win32") expect(statSync(join(builtRoamEntries, file.split("/").at(-1)!)).mode & 0o777).toBe(0o700);
     }
-  }, 5000);
+  });
 
   it("packed entries print help, reject the old supervisor and fence an unenrolled v0 service", () => {
     const root = fixture();
@@ -527,7 +527,7 @@ describe("packed roaming package", () => {
     expect(v0.status).toBe(1);
     expect(v0.stderr).toMatch(/v0 home supervisor could not start/i);
     expect(existsSync(join(root, "global"))).toBe(false);
-  }, 5000);
+  });
 });
 
 it("repo map refuses a directory before opening the catalog", async () => {

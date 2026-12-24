@@ -97,14 +97,14 @@ async function fixture(queueMessages = 256) {
 it('receipts carry the original message origin and sequence', async () => {
   const f = await fixture(), receipt = await f.injected('stream-metadata');
   expect(receipt).toMatchObject({ originMachineId: A, sequence: 1 });
-}, 5000);
+});
 
 it.each(['origin', 'sequence'] as const)('refuses a live receipt with mismatched original %s metadata by name', async field => {
   const f = await fixture(), receipt = await f.injected(`bad-${field}`);
   const changed = { ...receipt, originMachineId: field === 'origin' ? B : A, sequence: field === 'sequence' ? 2 : 1 };
   await expect(f.send({ receipts: [changed] })).rejects.toThrow('receipt-stream-mismatch');
   expect(f.a.retained('outbound', receipt.receipt.messageId)?.state).toBe('injected');
-}, 5000);
+});
 
 it('refuses old-format receipts by name without a compatibility path', async () => {
   const f = await fixture(), receipt = await f.injected('old-format');
@@ -115,7 +115,7 @@ it('refuses old-format receipts by name without a compatibility path', async () 
     await expect(f.send({ protocol: 3 as never, receipts: [old as unknown as IntercomReceiptFrame] })).rejects.toMatchObject({ code: 'peer-version-mismatch', retryable: true });
   }
   expect(f.a.retained('outbound', 'old-format')?.state).toBe('injected');
-}, 5000);
+});
 
 it('settled receipt hash retention does not grow with pruned history', async () => {
   const f = await fixture();
@@ -125,7 +125,7 @@ it('settled receipt hash retention does not grow with pruned history', async () 
   for (let i = 32; i < 64; i++) f.settleStored(`history-${i}`);
   f.prune();
   expect(f.hashCount()).toBe(0);
-}, 5000);
+});
 
 it.each(['injected', 'not_injected'] as const)('bounds receipt hashes behind an unknown slot and validates above-watermark digests with %s recovery', async recovery => {
   const f = await fixture(4);
@@ -150,7 +150,7 @@ it.each(['injected', 'not_injected'] as const)('bounds receipt hashes behind an 
       receipt: { messageId: 'hole', status: 'not_injected', timestamp: 1000,
         evidence: { kind: 'absence', sessionId: bUser.sessionId, activationEpoch: bEndpoint.activationEpoch, excludedGeneration: bEndpoint.activationEpoch, complete: true } } } });
   expect(f.hashCount()).toBe(0); expect(sendNext().kind).toBe('accepted');
-}, 5000);
+});
 
 it('does not watermark a cancelled slot whose delivery is still unknown', async () => {
   const f = await fixture();
@@ -165,7 +165,7 @@ it('does not watermark a cancelled slot whose delivery is still unknown', async 
       evidence: { kind: 'entry', entryId: 'late-entry', sessionId: bUser.sessionId, activationEpoch: bEndpoint.activationEpoch } } };
   expect((await f.send({ receipts: [receipt] })).exchange.receiptAcknowledgements).toEqual([receipt]);
   expect(f.a.retained('outbound', original.identity.id)).toMatchObject({ state: 'injected', payloadRetained: false });
-}, 5000);
+});
 
 it('applies consumption evidence after an absence-resolved cancellation', async () => {
   const f = await fixture(), id = 'cancel-then-injected';
@@ -185,7 +185,7 @@ it('applies consumption evidence after an absence-resolved cancellation', async 
   expect(f.a.isSettledReceipt({ peer: B, frame: { ...receipt, from: bEndpoint } })).toBe(false);
   expect((await f.send({ receipts: [receipt] })).exchange.receiptAcknowledgements).toEqual([receipt]);
   expect(f.a.retained('outbound', id)).toMatchObject({ state: 'injected', payloadRetained: false });
-}, 5000);
+});
 
 it('a forged low-sequence receipt from an authenticated peer is only acknowledged', async () => {
   const f = await fixture(), receipt = await f.injected('settled-low');
@@ -200,7 +200,7 @@ it('a forged low-sequence receipt from an authenticated peer is only acknowledge
   expect(f.a.isSettledReceipt({ peer: '00000000-0000-4000-8000-000000000003', frame: forged })).toBe(false);
   await expect(f.send({ receipts: [{ ...forged, originMachineId: B }] })).rejects.toThrow('invalid-receipt');
   await expect(f.send({ receipts: [{ ...forged, from: { ...forged.from, address: { ...bUser, scopeId: 'other' } }, to: { ...aUser, scopeId: 'other' } }] })).rejects.toThrow('invalid-receipt');
-}, 5000);
+});
 
 it('migrates queued receipts from retained original identities once', async () => {
   const f = await fixture(), receipt = await f.injected('queued-upgrade');
@@ -209,7 +209,7 @@ it('migrates queued receipts from retained original identities once', async () =
   expect(receipt).toMatchObject({ originMachineId: A, sequence: 1 });
   f.prune();
   expect((await f.send({ receipts: [...f.b.pending({ kind: 'receipts', peer: A })] })).exchange.receiptAcknowledgements).toEqual([receipt]);
-}, 5000);
+});
 
 it('does not invent an original stream for a queued legacy origin-less rejection', async () => {
   const f = await fixture(), receipt = await f.injected('valid-before-rejection-upgrade');
@@ -217,7 +217,7 @@ it('does not invent an original stream for a queued legacy origin-less rejection
   expect(f.b.pending({ kind: 'receipts', peer: A })).toEqual([receipt]);
   expect(f.b.retained('inbound', 'legacy-rejected')).toMatchObject({ state: 'cancelled', failureReason: 'missing-origin', payloadRetained: false });
   expect(f.b.retained('inbound', 'legacy-rejected')?.originMachineId).toBeUndefined();
-}, 5000);
+});
 
 it("acknowledges re-sent pruned receipts without dropping later frames", async () => {
   const f = await fixture(), receipt = await f.injected("settled");
@@ -230,7 +230,7 @@ it("acknowledges re-sent pruned receipts without dropping later frames", async (
   expect(f.inbound).toEqual(["new-1", "new-2", "new-3"]);
   f.b.acknowledgeReceipt({ peer: A, frame: receipt });
   expect(f.b.pending({ kind: "receipts", peer: A })).toEqual([]);
-}, 5000);
+});
 
 it.each(['receiver_received', 'acknowledged'] as const)('acknowledges a previously validated %s receipt after terminal history is pruned', async status => {
   const f = await fixture(), terminal = await f.injected(`progress-${status}`);
@@ -241,7 +241,7 @@ it.each(['receiver_received', 'acknowledged'] as const)('acknowledges a previous
   const reply = await f.send({ receipts: [progress], frames: [f.frame(`after-${status}`, 1)] });
   expect(reply.exchange.receiptAcknowledgements).toEqual([progress]);
   expect(f.inbound).toEqual([`after-${status}`]);
-}, 5000);
+});
 
 it("keeps compact settled receipt evidence across a queue restart", async () => {
   const f = await fixture(), receipt = await f.injected("before-restart");
@@ -250,7 +250,7 @@ it("keeps compact settled receipt evidence across a queue restart", async () => 
   const reply = await f.send({ receipts: [receipt], frames: [f.frame("after-restart", 1)] });
   expect(reply.exchange.receiptAcknowledgements).toEqual([receipt]);
   expect(f.inbound).toEqual(["after-restart"]);
-}, 5000);
+});
 
 it("still validates receipts for newer unsettled messages and rejects changed pruned evidence", async () => {
   const f = await fixture(), receipt = await f.injected("old");
@@ -266,7 +266,7 @@ it("still validates receipts for newer unsettled messages and rejects changed pr
     kind: "entry" as const, entryId: "entry-newer", sessionId: bUser.sessionId, activationEpoch: "b-act" } } };
   expect((await f.send({ receipts: [valid] })).exchange.receiptAcknowledgements).toEqual([valid]);
   expect(f.a.retained("outbound", "newer")?.state).toBe("injected");
-}, 5000);
+});
 
 
 it("preserves settled receipt duplicates when a version-5 queue upgrades before pruning", async () => {
@@ -274,4 +274,4 @@ it("preserves settled receipt duplicates when a version-5 queue upgrades before 
   await f.upgradeFromV5(); f.prune();
   expect(f.a.retained("outbound", "before-upgrade")).toBeNull();
   expect((await f.send({ receipts: [receipt] })).exchange.receiptAcknowledgements).toEqual([receipt]);
-}, 5000);
+});

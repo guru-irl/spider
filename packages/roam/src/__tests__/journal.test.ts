@@ -40,7 +40,7 @@ it("same operation returns its durable result", () => {
     { action: "imported", result: { through: 7 } },
     { action: "done", result: { through: 7, digest: "abc" } },
   ]);
-}, 5000);
+});
 
 it("stores the operation identity and expected epoch without raw arguments", () => {
   const { file } = fixture();
@@ -55,7 +55,7 @@ it("stores the operation identity and expected epoch without raw arguments", () 
     expect(JSON.stringify(row)).not.toContain("artifact-1");
     expect(db.prepare("SELECT expected_epoch FROM roam_operations WHERE operation_id = ?").get("without-epoch")).toEqual({ expected_epoch: null });
   } finally { db.close(); }
-}, 5000);
+});
 
 function seedLegacyProvision(journal: ReturnType<typeof openJournal>, options: {
   outerKind?: string; childKind?: string; childMachine?: string; childResult?: Record<string, string | number>; marker?: Record<string, string>;
@@ -155,13 +155,13 @@ it("artifact reference checks retain exact pending work and recorded evidence", 
   expect(journal.hasArtifactReference("artifact-1")).toBe(true);
   expect(journal.hasArtifactReference("/fixture/private-snapshot.ndjson")).toBe(true);
   expect(journal.hasArtifactReference("unrelated")).toBe(false);
-}, 5000);
+});
 
 it("failed read-only calls cannot retain unrelated artifacts", () => {
   const { file } = fixture(), journal = openJournal(file);
   for (const kind of ["stores", "inventory", "cursor"]) journal.begin({ ...operation, id: kind, kind, args: {} });
   expect(journal.hasArtifactReference("orphan")).toBe(false);
-}, 5000);
+});
 it("artifact references match exact parsed identifiers rather than substrings", () => {
   const { file } = fixture(), journal = openJournal(file);
   journal.begin({ ...operation, id: "pull-artifact-extra", args: { artifactId: "artifact-extra" } });
@@ -169,7 +169,7 @@ it("artifact references match exact parsed identifiers rather than substrings", 
   expect(journal.hasArtifactReference("artifact")).toBe(false);
   expect(journal.hasArtifactReference("artifact-extra")).toBe(true);
   expect(journal.hasArtifactReference("/fixture/artifact-extra.ndjson")).toBe(true);
-}, 5000);
+});
 it("retention prunes released operations and actions but preserves pending recovery", () => {
   const { file } = fixture(), journal = openJournal(file);
   journal.begin(operation); journal.record(operation.id, "staged", { artifactId: "artifact-1" });
@@ -181,7 +181,7 @@ it("retention prunes released operations and actions but preserves pending recov
   expect(journal.prune(Date.now() + 2000, 1000)).toEqual([operation.id]);
   expect(journal.read(operation.id)).toEqual([]);
   expect(journal.begin({ ...operation, id: "pending", args: { artifactId: "pending-artifact" } }).kind).toBe("pending");
-}, 5000);
+});
 it("cancelling a superseded operation releases pending evidence but never replaces a committed result", () => {
   const { file } = fixture(), journal = openJournal(file);
   journal.begin(operation); journal.record(operation.id, "staged", { artifactId: "artifact-1" });
@@ -191,7 +191,7 @@ it("cancelling a superseded operation releases pending evidence but never replac
   const committed = { ...operation, id: "committed" };
   journal.begin(committed); journal.record(committed.id, "done", { through: 4 }); journal.cancel(committed.id);
   expect(journal.begin(committed)).toMatchObject({ kind: "done", result: { through: 4 } });
-}, 5000);
+});
 function copyCompletedOperations(file: string, template: string, ids: readonly string[]): void {
   // Copy a real completed operation in one transaction; this test targets pruning,
   // not the cost of hundreds of individually durable journal writes.
@@ -218,7 +218,7 @@ it("journal pruning is bounded and respects retained sync references", () => {
   expect(journal.prune(old, 1000, id => id === "read-0")).toHaveLength(255);
   expect(journal.prune(old, 1000, id => id === "read-0")).toHaveLength(4);
   expect(journal.read("read-0")).toHaveLength(1);
-}, 5000);
+});
 it("bounded journal sweeps advance past retained artifacts after reopening", () => {
   const { file } = fixture(), journal = openJournal(file);
   const clock = vi.spyOn(Date, "now").mockReturnValue(1_000);
@@ -232,7 +232,7 @@ it("bounded journal sweeps advance past retained artifacts after reopening", () 
   expect(journal.prune(4_000, 1_000)).toEqual([]);
   expect(openJournal(file).prune(4_000, 1_000)).toEqual(["completed-control"]);
   expect(journal.read("held-000")).toHaveLength(1);
-}, 5000);
+});
 it("changed arguments under one ID refuse before effect", () => {
   const { file } = fixture();
   const journal = openJournal(file);
@@ -241,7 +241,7 @@ it("changed arguments under one ID refuse before effect", () => {
   expect(() => journal.begin(changed)).toThrow(/arguments/i);
   expect(journal.read(operation.id)).toEqual([]);
   expect(journal.begin(operation)).toEqual({ kind: "pending", result: null });
-}, 5000);
+});
 
 it("canonical arguments ignore object key order but preserve array order and epoch", () => {
   const { file } = fixture();
@@ -256,7 +256,7 @@ it("canonical arguments ignore object key order but preserve array order and epo
   expect(() => journal.begin({ ...operation, expectedEpoch: 5 })).toThrow(/arguments/i);
   expect(() => journal.begin({ ...operation, kind: "export" })).toThrow(/arguments/i);
   expect(() => journal.begin({ ...operation, machineId: "00000000-0000-4000-8000-000000000002" })).toThrow(/arguments/i);
-}, 5000);
+});
 
 it("restart preserves pending actions", () => {
   const { file } = fixture();
@@ -272,7 +272,7 @@ it("restart preserves pending actions", () => {
   ]);
   restarted.record(operation.id, "done", { installed: true });
   expect(openJournal(file).begin(operation)).toEqual({ kind: "done", result: { installed: true } });
-}, 5000);
+});
 
 async function compileJournal(root: string): Promise<void> {
   await build({
@@ -305,7 +305,7 @@ console.log(JSON.stringify({state: journal.begin(op), actions: journal.read(op.i
   });
   openJournal(file).record(operation.id, "done", { installed: true });
   expect(JSON.parse(run("read").stdout).state).toEqual({ kind: "done", result: { installed: true } });
-}, 5000);
+});
 
 it("concurrent processes reserve the operation ID once", async () => {
   const { root, file } = fixture();
@@ -331,7 +331,7 @@ console.log(JSON.stringify(openJournal(process.argv[2]).begin(${JSON.stringify(o
   expect(results.map(result => result.code), results.map(result => result.stderr).join("\n")).toEqual([0, 0]);
   expect(results.map(result => JSON.parse(result.stdout).kind).sort()).toEqual(["new", "pending"]);
   expect(openJournal(file).read(operation.id)).toEqual([]);
-}, 5000);
+});
 
 it("terminal results cannot be replaced by a later retry", () => {
   const { file } = fixture();
@@ -343,7 +343,7 @@ it("terminal results cannot be replaced by a later retry", () => {
   expect(() => journal.record(operation.id, "more-work", {})).toThrow();
   expect(journal.read(operation.id)).toEqual([{ action: "done", result: { result: "committed" } }]);
   expect(openJournal(file).begin(operation)).toEqual({ kind: "done", result: { result: "committed" } });
-}, 5000);
+});
 
 it("rejects malformed operation data and records without a preceding begin", () => {
   const { file } = fixture();
@@ -355,7 +355,7 @@ it("rejects malformed operation data and records without a preceding begin", () 
   expect(() => journal.begin({ ...operation, machineId: "box-1.invalid" })).toThrow();
   expect(() => journal.begin({ ...operation, expectedEpoch: 0 })).toThrow();
   expect(journal.begin(operation)).toEqual({ kind: "new", result: null });
-}, 5000);
+});
 
 it("uses private files and leaves the separate freeze journal untouched", () => {
   const { file } = fixture();
@@ -372,7 +372,7 @@ it("uses private files and leaves the separate freeze journal untouched", () => 
     expect(lstatSync(dirname(file)).mode & 0o777).toBe(0o700);
     expect(lstatSync(file).mode & 0o777).toBe(0o600);
   }
-}, 5000);
+});
 
 it("repairs an owned existing journal directory and file to private modes", () => {
   const { file } = fixture();
@@ -387,7 +387,7 @@ it("repairs an owned existing journal directory and file to private modes", () =
     expect(lstatSync(dirname(file)).mode & 0o777).toBe(0o700);
     expect(lstatSync(file).mode & 0o777).toBe(0o600);
   }
-}, 5000);
+});
 
 it.skipIf(process.platform === "win32" || typeof process.getuid !== "function")("refuses a foreign-owned destination directory without changing it", () => {
   const { file } = fixture();
@@ -399,7 +399,7 @@ it.skipIf(process.platform === "win32" || typeof process.getuid !== "function")(
   finally { identity.mockRestore(); }
   expect(lstatSync(dirname(file)).mode & 0o777).toBe(0o755);
   expect(existsSync(file)).toBe(false);
-}, 5000);
+});
 
 it.skipIf(process.platform === "win32" || typeof process.getuid !== "function")("refuses a foreign-owned journal file without changing it", () => {
   const { file } = fixture();
@@ -412,7 +412,7 @@ it.skipIf(process.platform === "win32" || typeof process.getuid !== "function")(
   try { expect(() => openJournal(file)).toThrow(/unsafe/i); }
   finally { identity.mockRestore(); }
   expect(lstatSync(file).mode & 0o777).toBe(0o644);
-}, 5000);
+});
 
 it.each(["-wal", "-shm"])("refuses a symlink SQLite %s sidecar without touching its target", suffix => {
   const { root, file } = fixture();
@@ -422,7 +422,7 @@ it.each(["-wal", "-shm"])("refuses a symlink SQLite %s sidecar without touching 
   symlinkSync(target, file + suffix);
   expect(() => openJournal(file)).toThrow(/symlink|unsafe/i);
   expect(readFileSync(target, "utf8")).toBe("unchanged");
-}, 5000);
+});
 
 it("refuses symlink journal files and directories", () => {
   const { root, file } = fixture();
@@ -445,4 +445,4 @@ it("refuses symlink journal files and directories", () => {
   chmodSync(otherDir, 0o700);
   symlinkSync(otherDir, dirname(file));
   expect(() => openJournal(file)).toThrow(/symlink|unsafe/i);
-}, 5000);
+});

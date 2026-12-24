@@ -30,7 +30,7 @@ it("the public source revoke CLI does not treat a dropped pair route as a manage
   expect(err).toContain("intercom-revocation-unconfirmed");
   expect(f.calls.some(call => call.includes("stop spider-pair-pair-1-host.service"))).toBe(true);
   expect(f.calls.some(call => call.includes("machine rm spider-pair-pair-1"))).toBe(false);
-}, 5000);
+});
 
 
 it("stages an approved pair without changing either box's hub-only mode or relay route", async () => {
@@ -50,4 +50,4 @@ it("stages an approved pair without changing either box's hub-only mode or relay
     expect(config.intercom.mode).toBe("hub-only");
     expect(config.intercom.routes.find((route: { peer: { machineId: string } }) => route.peer.machineId === (machineId === A ? B : A)).kind).toBe("relay");
   }
-}, 5000);
+});

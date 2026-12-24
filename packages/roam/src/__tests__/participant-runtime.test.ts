@@ -69,14 +69,14 @@ it("standalone start activates mapped stores and running intent with no pi proce
   expect(result).toMatchObject({ code: 3, reason: "readiness-pending" }); expect(wakes).toBe(1);
   expect(f.worktree.db.prepare("SELECT state FROM roam_sessions").get()).toEqual({ state: "active" });
   expect(await createRunningIntentAuthority(f.global.db).get("s-1")).toMatchObject({ desired: "running", epoch: 2 });
-}, 5000);
+});
 it("standalone activation accepts the mixed location list written by a move", async () => {
   const f = fixture(), location = f.global.db.prepare("SELECT file,cwd FROM roam_locations WHERE session_id='s-1'").get() as { file: string; cwd: string };
   recordLocation(f.global.db, { sessionId: "s-1", stores: ["global", "repo:fixture-repo", f.worktree.storeKey], home: null, ...location });
   expect(await handleSessionOperation(f.operation, f.ports, { wake: async () => {} })).toMatchObject({ code: 3, reason: "readiness-pending" });
   expect(f.worktree.db.prepare("SELECT state FROM roam_sessions").get()).toEqual({ state: "active" });
   expect(await createRunningIntentAuthority(f.global.db).get("s-1")).toMatchObject({ desired: "running", epoch: 2 });
-}, 5000);
+});
 
 it.each(["null", "object", "string", "empty", "non-string", "unknown kind", "missing repository", "missing worktree repository", "missing workspace", "missing separator", "duplicate", "no worktree", "invalid JSON"])(
   "standalone activation refuses a %s location list before changing membership", async kind => {
@@ -89,7 +89,7 @@ it.each(["null", "object", "string", "empty", "non-string", "unknown kind", "mis
   expect(await handleSessionOperation(f.operation, f.ports, { wake: async () => {} })).toMatchObject({ code: 1, reason: "participant-stores-unavailable" });
   expect(f.worktree.db.prepare("SELECT state FROM roam_sessions").get()).toEqual({ state: "retired" });
   expect(await createRunningIntentAuthority(f.global.db).get("s-1")).toBeNull();
-}, 5000);
+});
 
 it("retrying activation cannot erase a later durable stop", async () => {
   const f = fixture(), authority = createRunningIntentAuthority(f.global.db), location = f.global.db.prepare("SELECT file,cwd FROM roam_locations WHERE session_id='s-1'").get() as { file: string; cwd: string };
@@ -98,14 +98,14 @@ it("retrying activation cannot erase a later durable stop", async () => {
   await expect(handleSessionOperation(f.operation, f.ports, { wake: async () => { throw new Error("must not wake"); } })).rejects.toThrow("stopped");
   expect(await authority.get("s-1")).toMatchObject({ desired: "stopped" });
   expect(f.worktree.db.prepare("SELECT state FROM roam_sessions").get()).toEqual({ state: "retired" });
-}, 5000);
+});
 
 it("hub scheduling disabled on a box does not refuse a trusted start", async () => {
   const f = fixture(), file = join(f.global.root, "roam", "config.json");
   writeFileSync(file, JSON.stringify({ ...f.ports.config, enabled: false }), { mode: 0o600 });
   expect(await handleSessionOperation(f.operation, f.ports, { wake: async () => {} })).toMatchObject({ code: 3, reason: "readiness-pending" });
   expect(await createRunningIntentAuthority(f.global.db).get("s-1")).toMatchObject({ desired: "running" });
-}, 5000);
+});
 
 it.each(["not-roamable", "importing", "trigger-drift"])("refuses %s global capture before participant effects", async condition => {
   const f = fixture(false); let wakes = 0;
@@ -116,7 +116,7 @@ it.each(["not-roamable", "importing", "trigger-drift"])("refuses %s global captu
   expect(await handleSessionOperation(f.operation, f.ports, { wake: async () => { wakes++; } })).toMatchObject({ code: 1, reason: "participant-capture-uninitialized" });
   expect(f.global.db.prepare("SELECT capture_enabled,importing,roamable,problem FROM roam_meta").get()).toEqual(before);
   expect(f.worktree.db.prepare("SELECT state FROM roam_sessions").get()).toEqual({ state: "retired" }); expect(wakes).toBe(0);
-}, 5000);
+});
 
 
 
@@ -129,7 +129,7 @@ it.each(["missing", "mode", "hub"])("refuses %s enrollment before effects", asyn
   else chmodSync(file, 0o644);
   expect(await handleAgentOperation(f.operation, f.ports)).toMatchObject({ code: 1, reason: "participant-config-unavailable" });
   expect(f.worktree.db.prepare("SELECT state FROM roam_sessions").get()).toEqual({ state: "retired" });
-}, 5000);
+});
 
 it.each([false, true])("core restart recreates one exact-file owner with enabled=%s", async enabled => {
   const f = fixture(enabled);
@@ -153,7 +153,7 @@ it.each([false, true])("core restart recreates one exact-file owner with enabled
   expect(launches).toBe(2); expect(owner.kind).toBe("live");
   expect(await handleSessionOperation(f.operation, f.ports, { wake: async () => {} })).toEqual(first);
   await supervisor.stop();
-}, 5000);
+});
 
 it("supervises the mixed location store list written by a move", async () => {
   const f = fixture(); await handleSessionOperation(f.operation, f.ports, { wake: async () => {} });
@@ -175,7 +175,7 @@ it("supervises the mixed location store list written by a move", async () => {
     await supervisor.reconcile();
     expect((await createIntentStore(f.global.root).get("s-1"))?.value).toMatchObject({ intent: { suspended: null }, supervision: { kind: "live" } });
   } finally { await supervisor.stop(); }
-}, 5000);
+});
 
 it.each(["null", "object", "string", "empty", "non-string", "unknown kind", "missing repository", "missing worktree repository", "missing workspace", "missing separator", "duplicate", "no worktree", "invalid JSON"])(
   "supervision refuses a %s location list before reserving a launch", async kind => {
@@ -204,7 +204,7 @@ it.each(["null", "object", "string", "empty", "non-string", "unknown kind", "mis
       event: "supervisor-hosting-error", sessionId: "s-1", code: "supervisor-hosting-error", check: "inspection", causeCode: "inspection-unavailable",
     }]);
   } finally { await supervisor.stop(); log.mockRestore(); }
-}, 5000);
+});
 
 it("hub readiness is advertised only for the matching live launch owner", async () => {
   const f = fixture(), location = f.global.db.prepare("SELECT file,cwd FROM roam_locations WHERE session_id='s-1'").get() as { file: string; cwd: string };
@@ -226,7 +226,7 @@ it("hub readiness is advertised only for the matching live launch owner", async 
   const adopted = await claimIdLock(root, "s-1", owner, probe, { bootId: async () => "boot-1", handoff });
   try { expect((await productionSupervisor.observeLocalHosting(f.global.root, { system })).readiness).toEqual([ready]); }
   finally { await adopted.release(); await launcher.release(); }
-}, 5000);
+});
 
 it("a directory hint re-reads durable intent before the periodic sweep", async () => {
   const createEvents = productionSupervisor.createSupervisorEvents;
@@ -269,7 +269,7 @@ it("a directory hint re-reads durable intent before the periodic sweep", async (
     expect(stops).toEqual(["s-1"]);
   } finally { await supervisor.stop(); }
   expect(closed).toHaveBeenCalledOnce();
-}, 5000);
+});
 
 it("core events trigger crash reconciliation without waiting for the sweep", async () => {
   const createEvents = productionSupervisor.createSupervisorEvents;
@@ -294,7 +294,7 @@ it("core events trigger crash reconciliation without waiting for the sweep", asy
     expect(launches).toBe(1);
   } finally { await supervisor.stop(); }
   expect(listeners.size).toBe(0);
-}, 5000);
+});
 
 it("an initialized provisioned box without a hub intent launches nothing", async () => {
   const f = fixture(false); let launches = 0;
@@ -306,7 +306,7 @@ it("an initialized provisioned box without a hub intent launches nothing", async
   f.worktree.db.prepare("UPDATE roam_sessions SET state='active' WHERE session_id='s-1'").run();
   await createRunningIntentAuthority(f.global.db).set({ sessionId: "s-1", epoch: 2, desired: "running", suspended: null, ...location, moveId: "move-1" }, "unproved-intent", { kind: "box-participant", machineId: BOX, hubMachineId: "00000000-0000-4000-8000-000000000003" });
   await supervisor.reconcile(); expect(launches).toBe(0); await supervisor.stop();
-}, 5000);
+});
 
 async function releasedStopFixture(released = true) {
   const f = fixture(false), authority = createRunningIntentAuthority(f.global.db);
@@ -556,7 +556,7 @@ it.each(["absent", "live", "unknown"] as const)("resume clears an adopted reserv
     expect((await store.get("s-1"))?.value.supervision.kind).toBe("launching");
     expect(wakes).toBe(0);
   }
-}, 5000);
+});
 
 it.each([
   ["same", "fixture-core", "fixture-core", /awaiting reconciliation/i],
@@ -597,7 +597,7 @@ it.each([
     expect(await authority.get("s-1")).toMatchObject({ desired: "stopped" });
     expect(wakes).toBe(0);
   } finally { vi.unstubAllEnvs(); }
-}, 5000);
+});
 
 it("resumes a stopped participant on a box with a different live legacy session", async () => {
   vi.spyOn(pairUpgrade, "inspectLegacyPairServices").mockReturnValue("legacy-upgrade-ready");
@@ -649,7 +649,7 @@ it("resume reports a blocking doctor and leaves the stopped intent unchanged", a
   expect(result).toMatchObject({ code: 1, reason: "participant-doctor-refused" });
   expect(await authority.get("s-1")).toMatchObject({ desired: "stopped", epoch: 2 });
   expect(doctor).toHaveBeenCalledOnce();
-}, 5000);
+});
 
 it("resume refuses an unavailable doctor and can retry after it succeeds", async () => {
   const f = fixture(false), authority = createRunningIntentAuthority(f.global.db), location = f.global.db.prepare("SELECT file,cwd FROM roam_locations WHERE session_id='s-1'").get() as { file: string; cwd: string };
@@ -661,7 +661,7 @@ it("resume refuses an unavailable doctor and can retry after it succeeds", async
   expect(await authority.get("s-1")).toMatchObject({ desired: "stopped" }); expect(wakes).toBe(0);
   expect(await handleSessionOperation(operation, f.ports, { wake: async () => { wakes++; } })).toMatchObject({ code: 0, reason: "resumed-intent" });
   expect(await authority.get("s-1")).toMatchObject({ desired: "running" }); expect(wakes).toBe(1); expect(doctor).toHaveBeenCalledTimes(2);
-}, 5000);
+});
 
 it.each(["session-stop", "session-resume"])("%s refuses an intent from a different home epoch", async kind => {
   const f = fixture(false), authority = createRunningIntentAuthority(f.global.db), location = f.global.db.prepare("SELECT file,cwd FROM roam_locations WHERE session_id='s-1'").get() as { file: string; cwd: string };
@@ -672,7 +672,7 @@ it.each(["session-stop", "session-resume"])("%s refuses an intent from a differe
   expect(await handleSessionOperation({ ...f.operation, id: `${kind}-2`, kind }, f.ports, { wake: async () => { wakes++; } })).toMatchObject({ code: 1, reason: "participant-intent-home-mismatch" });
   expect(await authority.get("s-1")).toMatchObject({ desired, epoch: 1 });
   expect(wakes).toBe(0); expect(doctor).not.toHaveBeenCalled();
-}, 5000);
+});
 
 it("a non-box machine with an intent refuses before effects", async () => {
   const f = fixture(false), authority = createRunningIntentAuthority(f.global.db), location = f.global.db.prepare("SELECT file,cwd FROM roam_locations WHERE session_id='s-1'").get() as { file: string; cwd: string };
@@ -680,14 +680,14 @@ it("a non-box machine with an intent refuses before effects", async () => {
   expect(() => createParticipantSupervisor({ root: f.global.root, agent: { ...f.ports, config: { ...f.ports.config, role: "hub" } },
     clock: { now: () => 1, later: () => () => {} }, events: { subscribe: () => () => {} }, owner: async () => { throw new Error("must not inspect"); },
     diagnostics: async () => [], stop: async () => ({ kind: "absent" }), notify: async () => {}, async launch() { throw new Error("must not launch"); } })).toThrow("participant-not-box");
-}, 5000);
+});
 
 it("standalone start rechecks persisted enrollment before effects", async () => {
   const f = fixture();
   writeFileSync(join(f.global.root, "roam", "config.json"), JSON.stringify({ ...f.ports.config, hubMachineId: "00000000-0000-4000-8000-000000000003" }), { mode: 0o600 });
   expect(await handleSessionOperation(f.operation, f.ports, { wake: async () => { throw new Error("must not wake"); } })).toMatchObject({ code: 1, reason: "participant-config-changed" });
   expect(f.worktree.db.prepare("SELECT state FROM roam_sessions").get()).toEqual({ state: "retired" });
-}, 5000);
+});
 
 it("box wake reserves exactly the requested session with an idempotent local launch id and no readiness wait", async () => {
   const { createBoxParticipantWake } = await import("../participant-runtime");
@@ -705,7 +705,7 @@ it("box wake reserves exactly the requested session with an idempotent local lau
   expect(await wake({ sessionId: "different-session", operationId: "start-1" })).toMatchObject({ ok: false });
   expect(await createIntentStore(f.global.root).get("different-session")).toBeNull();
   expect(wakes).toBe(2);
-}, 5000);
+});
 
 it.each(["same", "launch", "epoch", "file"] as const)("box wake recovers only its own complete reserved launch after a crash (%s)", async changed => {
   const { createBoxParticipantWake } = await import("../participant-runtime"), f = fixture(), authority = createRunningIntentAuthority(f.global.db);
@@ -719,7 +719,7 @@ it.each(["same", "launch", "epoch", "file"] as const)("box wake recovers only it
   const result = await wake({ sessionId: "s-1", operationId: "start-1" });
   expect(result).toEqual(changed === "same" ? { ok: true, launchId } : { ok: false, reason: "participant-launch-conflict" });
   expect(wakes).toBe(changed === "same" ? 1 : 0);
-}, 5000);
+});
 
 it.each(["supervisor-first", "wake-first"] as const)("the same intent joins one launch when %s", async order => {
   const { createBoxParticipantWake } = await import("../participant-runtime"), f = fixture();
@@ -750,7 +750,7 @@ it.each(["supervisor-first", "wake-first"] as const)("the same intent joins one 
     expect(await wake({ sessionId: "s-1", operationId: "different-operation" })).toEqual({ ok: false, reason: "participant-intent-unavailable" });
     expect(launches).toBe(1);
   } finally { await supervisor.stop(); }
-}, 5000);
+});
 
 it("wake joins when supervision creates the same idle intent before its reservation", async () => {
   const { createBoxParticipantWake } = await import("../participant-runtime"), f = fixture();
@@ -770,7 +770,7 @@ it("wake joins when supervision creates the same idle intent before its reservat
   expect(result).toMatchObject({ ok: true });
   expect(wakes).toBe(1);
   expect((await store.get("s-1"))?.value.supervision).toMatchObject({ kind: "launching", phase: "reserved" });
-}, 5000);
+});
 
 it("a confirmed crash gets one durable restart across a supervisor crash", async () => {
   const f = fixture();
@@ -813,7 +813,7 @@ it("a confirmed crash gets one durable restart across a supervisor crash", async
     expect([...liveOwners]).toEqual([restartId]);
     expect((await createIntentStore(f.global.root).get("s-1"))?.value.supervision.kind).toBe("live");
   } finally { await supervisor.stop(); }
-}, 5000);
+});
 
 it("retire-only durably stops every local session through the bounded stop port", async () => {
   const f = fixture();
@@ -823,7 +823,7 @@ it("retire-only durably stops every local session through the bounded stop port"
   expect(stopped).toEqual(["s-1"]);
   expect(await createRunningIntentAuthority(f.global.db).get("s-1")).toMatchObject({ desired: "stopped" });
   expect(f.worktree.db.prepare("SELECT state FROM roam_sessions WHERE session_id='s-1'").get()).toEqual({ state: "retired" });
-}, 5000);
+});
 
 
 
@@ -842,14 +842,14 @@ it.each([false, true])("production connection preserves ordinary hosting without
     transport: { resolve: async () => { requests++; throw new Error("must not contact hub"); } } as never, stopSessions: async () => {} });
   expect(await connection.handshake()).toEqual({ kind: "accepted", machineId: BOX, reason: "ok" });
   expect(requests).toBe(0);
-}, 5000);
+});
 
 it("retire-only durably stops a never-homed local session as well as homed sessions", async () => {
   const f = fixture(true, false), stopped: string[] = [];
   await participantSupervisor.retireParticipantSessions(f.ports, async id => { stopped.push(id); return { kind: "absent" }; });
   expect(stopped).toEqual(["s-1"]);
   expect(await createRunningIntentAuthority(f.global.db).get("s-1")).toMatchObject({ desired: "stopped", epoch: 2 });
-}, 5000);
+});
 
 it.each(["restart", "foreign"] as const)("box wake reports only a proved live launch for the current intent: %s", async mode => {
   const { createBoxParticipantWake } = await import("../participant-runtime"), f = fixture();
@@ -869,7 +869,7 @@ it.each(["restart", "foreign"] as const)("box wake reports only a proved live la
     const wake = createBoxParticipantWake({ root: f.global.root, db: f.global.db, config: f.ports.config, journal: f.ports.journal, wake: async () => {} });
     expect(await wake({ sessionId: "s-1", operationId: f.operation.id })).toEqual(mode === "restart" ? { ok: true, launchId } : { ok: false, reason: "participant-launch-conflict" });
   } finally { await adopted.release(); }
-}, 5000);
+});
 
 
 it("reports a corrupt restart journal even when crash history cannot advance", async () => {
@@ -913,7 +913,7 @@ it("reports exact doctor blockers and resumes a stopped origin without prior hub
   expect(await handleSessionOperation(operation, f.ports, { wake: async () => { wakes++; } })).toMatchObject({ code: 0, reason: "resumed-intent" });
   expect(await authority.get("s-1")).toMatchObject({ desired: "running", file: location.file, epoch: 2 });
   expect(readLocal(f.global.db, "participant-origin", "s-1")).toEqual(origin); expect(wakes).toBe(1);
-}, 5000);
+});
 
 
 it("retains resume diagnostics through hub control routing", async () => {
@@ -930,7 +930,7 @@ it("retains resume diagnostics through hub control routing", async () => {
   expect(result).toMatchObject({ code: 1, reason: "participant-doctor-refused", value: { diagnostics: [diagnostic] } });
   const safe = safeControlOutcome({ ...result, operationId: result.operationId ?? "", home: result.home ?? null, epoch: result.epoch ?? null, repairCommand: result.repairCommand ?? null });
   expect(controlText(safe)).toContain(diagnostic.reason); expect(controlText(safe)).toContain(`spider roam doctor ${BOX}`);
-}, 5000);
+});
 
 
 it("reports disabled destination capture without launching or changing the reservation", async () => {

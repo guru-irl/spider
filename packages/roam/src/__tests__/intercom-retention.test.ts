@@ -28,13 +28,13 @@ it.each(["originMessages", "machineMessages"] as const)("caps %s across arbitrar
   expect(f.store.retained("inbound", "accepted-0")).toMatchObject({ payloadRetained: true });
   expect(f.store.retained("inbound", "over-quota")).toBeNull();
   if (limit === "originMessages") expect(f.store.acceptInbound({ peer: C, frame: f.frame("other-origin", C, { ...to, sessionId: "third" }) }).kind).toBe("accepted");
-}, 5000);
+});
 it.each(["originBytes", "machineBytes"] as const)("caps %s before custody across arbitrary recipients", limit => {
   const f = fixture({ [limit]: 900 });
   const first = f.frame("first"), second = f.frame("second", limit === "machineBytes" ? C : A, { ...to, sessionId: "other" });
   expect(f.store.acceptInbound({ peer: A, frame: first }).kind).toBe("accepted");
   expect(f.store.acceptInbound({ peer: second.originMachineId, frame: second })).toEqual({ kind: "refused", reason: "queue-full" });
-}, 5000);
+});
 it("prunes acknowledged consumed history but keeps its cursor and acknowledges an old replay", () => {
   const f = fixture(), frame = f.frame("consumed");
   f.store.acceptInbound({ peer: A, frame }); f.store.beginDispatch({ id: frame.identity.id, endpoint, readiness: "ready" });
@@ -48,14 +48,14 @@ it("prunes acknowledged consumed history but keeps its cursor and acknowledges a
   try { expect(db.prepare("SELECT count(*) AS n FROM intercom_messages").get()).toEqual({ n: 0 }); } finally { db.close(); }
   f.restart(); expect(f.store.acceptInbound({ peer: A, frame }).kind).toBe("duplicate");
   expect(f.store.pending({ kind: "inbound", address: to })).toEqual([]);
-}, 5000);
+});
 it("prunes expired history after its tombstone and receipt are acknowledged", () => {
   const f = fixture(), frame = f.frame("expired"); f.store.acceptInbound({ peer: A, frame });
   f.advance(INTERCOM_PAYLOAD_MS + 1); f.store.expire();
   for (const receipt of f.store.pending({ kind: "receipts", peer: A })) f.store.acknowledgeReceipt({ peer: A, frame: receipt });
   f.advance(INTERCOM_PAYLOAD_MS + 1); f.store.expire();
   expect(f.store.retained("inbound", "expired")).toBeNull();
-}, 5000);
+});
 it("reports an expiry once even when the bridge and queue restart", async () => {
   const f = fixture(), notices: string[] = [];
   const peer = { machineId: C, alias: "peer.invalid", node: "/fixture/node", pi: "/fixture/pi", cli: "/fixture/cli", core: "/fixture/hc", globalRoot: "/fixture/global" };
@@ -65,7 +65,7 @@ it("reports an expiry once even when the bridge and queue restart", async () => 
     store: f.store, clock: f.clock, transport: {} as never, localPresence: () => [], authoritativeHome: () => null, onExpiry: event => { notices.push(event.id); } });
   let bridge = make(); await bridge.start(); await bridge.stop(); f.restart(); bridge = make(); await bridge.start(); await bridge.stop();
   expect(notices).toEqual(["notice"]);
-}, 5000);
+});
 it("does not expire an already injected ask when only its dispatch deadline passes", () => {
   const f = fixture(); const frame = makeMessageFrame({ from, endpoint, sequence: 1, originMachineId: A,
     message: { id: "question", timestamp: 1, expectsReply: true, remainingMs: 1000, content: { text: "x" } } });
@@ -75,7 +75,7 @@ it("does not expire an already injected ask when only its dispatch deadline pass
   f.advance(1001); expect(f.store.expire()).toEqual([]);
   expect(f.store.retained("inbound", "question")).toMatchObject({ state: "injected" });
   const db = openDbReadOnly(f.file)!; try { expect(db.prepare("SELECT ask_state FROM intercom_messages WHERE id='question'").get()).toEqual({ ask_state: "open" }); } finally { db.close(); }
-}, 5000);
+});
 
 it.each(["originMessages", "machineMessages"] as const)("includes delivered metadata and tombstones in %s rather than only payload bytes", limit => {
   const f = fixture({ [limit]: 1 }), first = f.frame("delivered");
@@ -87,14 +87,14 @@ it.each(["originMessages", "machineMessages"] as const)("includes delivered meta
   const tombstone = { kind: "tombstone" as const, identity: next.identity, endpoint: next.endpoint, originMachineId: next.originMachineId, reason: "cancelled" as const };
   expect(f.store.acceptInbound({ peer: next.originMachineId, frame: tombstone })).toEqual({ kind: "refused", reason: "queue-full" });
   expect(f.store.retained("inbound", "delivered")).toMatchObject({ state: "injected", payloadRetained: false });
-}, 5000);
+});
 it("aggregates refused frame diagnostics instead of retaining an unbounded identifier set", () => {
   const f = fixture();
   for (let i = 0; i < 50; i++) f.store.recordRejection(A, `forged-${i}`, "sender-unauthorized");
   const db = openDbReadOnly(f.file)!;
   try { expect(db.prepare("SELECT count(*) AS n FROM intercom_rejections").get()).toEqual({ n: 1 }); } finally { db.close(); }
   expect(f.store.rejectionDiagnostics()).toEqual([{ peer: A, reason: "intercom-sender-unauthorized", status: "blocked", since: 1000 }]);
-}, 5000);
+});
 
 it("retains an unassigned rejected slot until a valid successor advances its authenticated origin cursor", () => {
   const f = fixture(), bad = f.frame("missing");
@@ -106,4 +106,4 @@ it("retains an unassigned rejected slot until a valid successor advances its aut
   expect(f.store.acceptInbound({ peer: A, frame: good }).kind).toBe("accepted");
   f.store.expire(); expect(f.store.retained("inbound", "missing")).toBeNull();
   expect(f.store.retained("inbound", "successor")).toMatchObject({ state: "queued", originMachineId: A });
-}, 5000);
+});

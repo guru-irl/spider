@@ -169,7 +169,7 @@ export function earlierStepRunning(dir: string, token: string, alive: (pid: numb
   return false;
 }
 
-export const stepScript = `const mod = await import(process.argv[1]); const site = JSON.parse(process.argv[2]); await mod.runDeploySite(site,process.argv[3],process.argv[4]); try { const fs = await import('node:fs'); const path = await import('node:path'); console.log('SPIDER_USAGE_WARNINGS ' + fs.readFileSync(path.join(site.dir,'usage-warnings.json'),'utf8')); } catch {}`;
+export const stepScript = `const mod = await import(process.argv[1]); const site = JSON.parse(process.argv[2]); await mod.runDeploySite(site,process.argv[3],process.argv[4]); const fs = await import('node:fs'); const path = await import('node:path'); if (process.argv[3] === 'convert' && fs.existsSync(path.join(site.dir,'usage-upgraded'))) console.log(site.alias + ': usage upgraded'); try { console.log('SPIDER_USAGE_WARNINGS ' + fs.readFileSync(path.join(site.dir,'usage-warnings.json'),'utf8')); } catch {}`;
 /** Start the step once, then wait for its done or failed marker. A retry after
  * a dropped connection finds the step running and only waits. */
 export async function waitDetached(files: { done: string; busy: string; failed: string }, launch: () => void, io: {

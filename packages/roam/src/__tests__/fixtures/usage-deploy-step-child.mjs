@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import childProcess from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { createServer } from 'vite';
@@ -17,6 +18,12 @@ if (point) {
   fs.copyFileSync = (from, to, flags) => {
     const result = copy(from, to, flags);
     if (point === 'after-copy' && String(from) === join(site.dir, 'backup/usage/usage.db')) die();
+    return result;
+  };
+  const spawn = childProcess.spawnSync;
+  childProcess.spawnSync = (command, args, options) => {
+    const result = spawn(command, args, options);
+    if (point === 'after-copy' && command === '/bin/cp' && args[1] === join(site.dir, 'backup/usage/usage.db')) die();
     return result;
   };
   fs.accessSync = (path, mode) => {

@@ -93,14 +93,27 @@ export type UsageUpgradeResult =
   | { status: "missing" }
   | { status: "current" }
   | { status: "upgraded"; from: number; to: number; seconds: number; checked: true }
-  | { status: "failed"; reason: "locked" | "open-check-unavailable" | "unsupported-version" | "invalid-layout" | "check-failed" | "io-error" | "failed" };
+  | { status: "failed"; reason: "locked" | "open-check-unavailable" | "open-check-failed" | "disk-full" | "unsupported-version" | "invalid-layout" | "check-failed" | "checkpoint-failed" | "io-error" | "failed" };
+
+type UpgradeFailure = Extract<UsageUpgradeResult, { status: "failed" }>;
+function upgradeFailure(error: unknown, fallback: UpgradeFailure["reason"] = "failed"): UpgradeFailure {
+  const code = (error as { code?: unknown } | null)?.code;
+  const message = error instanceof Error ? error.message : "";
+  const reason = typeof code === "string" && /^SQLITE_(BUSY|LOCKED)/.test(code) ? "locked"
+    : typeof code === "string" && /^(ENOSPC|SQLITE_FULL(?:_|$))/.test(code) ? "disk-full"
+    : message === "usage-upgrade-check-failed" || (typeof code === "string" && /^SQLITE_(CORRUPT|NOTADB)/.test(code)) ? "check-failed"
+    : message.startsWith("Unsupported usage schema") ? "invalid-layout"
+    : typeof code === "string" && (/^SQLITE_(IOERR|CANTOPEN|READONLY)/.test(code) || /^E[A-Z0-9]+$/.test(code)) ? "io-error"
+    : fallback;
+  return { status: "failed", reason };
+}
 
 /** Upgrade an offline ledger. The caller must stop writers and back it up first. */
 export function upgradeUsage(file: string): UsageUpgradeResult {
   const started = performance.now();
   try { statSync(file); }
   catch (error) {
-    return (error as NodeJS.ErrnoException).code === "ENOENT" ? { status: "missing" } : { status: "failed", reason: "io-error" };
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? { status: "missing" } : upgradeFailure(error, "io-error");
   }
   // An idle file descriptor need not hold any SQLite lock. Check it before
   // opening our own connection; the exclusive lock protects the actual work.
@@ -108,10 +121,13 @@ export function upgradeUsage(file: string): UsageUpgradeResult {
   const lsof = ["/usr/sbin/lsof", "/usr/bin/lsof"].find(existsSync);
   if (!lsof) return { status: "failed", reason: "open-check-unavailable" };
   const paths = [file, ...[`${file}-wal`, `${file}-shm`].filter(existsSync)];
-  const holders = spawnSync(lsof, ["-w", "-n", "-t", "-f", "--", ...paths], { encoding: "utf8", timeout: 15000 });
-  if (holders.error || ![0, 1].includes(holders.status ?? -1) || holders.stderr.trim()) return { status: "failed", reason: "open-check-unavailable" };
-  const pids = holders.stdout.trim();
-  if (pids && !/^\d+(?:\s+\d+)*$/.test(pids)) return { status: "failed", reason: "open-check-unavailable" };
+  let holders: ReturnType<typeof spawnSync>;
+  try { holders = spawnSync(lsof, ["-w", "-n", "-t", "-f", "--", ...paths], { encoding: "utf8", timeout: 15000 }); }
+  catch { return { status: "failed", reason: "open-check-failed" }; }
+  if ((holders.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") return { status: "failed", reason: "open-check-unavailable" };
+  if (holders.error || ![0, 1].includes(holders.status ?? -1) || String(holders.stderr).trim()) return { status: "failed", reason: "open-check-failed" };
+  const pids = String(holders.stdout).trim();
+  if (pids && !/^\d+(?:\s+\d+)*$/.test(pids)) return { status: "failed", reason: "open-check-failed" };
   if (pids) return { status: "failed", reason: "locked" };
   let db: Db | undefined;
   try {
@@ -144,21 +160,14 @@ export function upgradeUsage(file: string): UsageUpgradeResult {
     db.close(); db = undefined;
     if (result.status === "upgraded" || result.status === "current") {
       try {
-        if (statSync(`${file}-wal`).size !== 0) return { status: "failed", reason: "check-failed" };
+        if (statSync(`${file}-wal`).size !== 0) return { status: "failed", reason: "checkpoint-failed" };
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       }
     }
     return result.status === "upgraded" ? { ...result, seconds: (performance.now() - started) / 1000 } : result;
   } catch (error) {
-    const code = (error as { code?: unknown } | null)?.code;
-    const message = error instanceof Error ? error.message : "";
-    const reason = typeof code === "string" && /^SQLITE_(BUSY|LOCKED)/.test(code) ? "locked"
-      : message === "usage-upgrade-check-failed" ? "check-failed"
-      : message.startsWith("Unsupported usage schema") ? "invalid-layout"
-      : typeof code === "string" && (/^SQLITE_(IOERR|CANTOPEN|FULL|READONLY)/.test(code) || /^(EACCES|EPERM|ENOSPC)$/.test(code)) ? "io-error"
-      : "failed";
-    return { status: "failed", reason };
+    return upgradeFailure(error);
   } finally { try { db?.close(); } catch { /* Do not expose native errors or paths. */ } }
 }
 

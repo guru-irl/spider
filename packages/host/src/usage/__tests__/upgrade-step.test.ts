@@ -2,12 +2,13 @@ import nodeFs, { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } fr
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { EventEmitter, once } from "node:events";
-import { spawn, spawnSync } from "node:child_process";
+import childProcess, { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { request } from "node:http";
 import { randomBytes } from "node:crypto";
 import type { MessagePort } from "node:worker_threads";
 import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
+import * as dbCore from "@spider/db-core";
 import { openDb, openDbReadOnly } from "@spider/db-core";
 import { openUsageLedger, openUsageLedgerReadOnly } from "../ledger.js";
 import { upgradeUsage } from "../migrate.js";
@@ -87,8 +88,49 @@ it("fails when the WAL is still nonempty after the upgrade closes", () => {
     path === `${file}-wal` ? nonempty : realStat(path, ...args)) as typeof nodeFs.statSync);
   syncBuiltinESMExports();
   try {
-    expect(upgradeUsage(file)).toEqual({ status: "failed", reason: "check-failed" });
+    expect(upgradeUsage(file)).toEqual({ status: "failed", reason: "checkpoint-failed" });
   } finally { spy.mockRestore(); syncBuiltinESMExports(); }
+});
+
+it("distinguishes a missing open-check tool from a failed check", () => {
+  oldFile();
+  const exists = nodeFs.existsSync;
+  const missing = vi.spyOn(nodeFs, "existsSync").mockImplementation(path =>
+    path === "/usr/sbin/lsof" || path === "/usr/bin/lsof" ? false : exists(path));
+  syncBuiltinESMExports();
+  try { expect(upgradeUsage(file)).toEqual({ status: "failed", reason: "open-check-unavailable" }); }
+  finally { missing.mockRestore(); syncBuiltinESMExports(); }
+  const failed = vi.spyOn(childProcess, "spawnSync").mockReturnValue({
+    pid: 0, output: [], stdout: "", stderr: "private error and path", status: 2, signal: null,
+  } as unknown as ReturnType<typeof childProcess.spawnSync>);
+  syncBuiltinESMExports();
+  try { expect(upgradeUsage(file)).toEqual({ status: "failed", reason: "open-check-failed" }); }
+  finally { failed.mockRestore(); syncBuiltinESMExports(); }
+});
+
+it.each([
+  ["ENOSPC", "disk-full"], ["SQLITE_FULL", "disk-full"],
+  ["EACCES", "io-error"], ["SQLITE_IOERR_WRITE", "io-error"],
+  ["SQLITE_CORRUPT", "check-failed"], ["SQLITE_NOTADB", "check-failed"],
+])("returns a safe reason for %s", (code, reason) => {
+  oldFile();
+  const open = vi.spyOn(dbCore, "openDbReadOnly").mockImplementation(() => {
+    throw Object.assign(new Error(`private detail ${file}`), { code });
+  });
+  try { expect(upgradeUsage(file)).toEqual({ status: "failed", reason }); }
+  finally { open.mockRestore(); }
+});
+
+it("distinguishes a full disk when inspecting the file", () => {
+  oldFile();
+  const realStat = nodeFs.statSync;
+  const spy = vi.spyOn(nodeFs, "statSync").mockImplementation(((path, ...args) => {
+    if (path === file) throw Object.assign(new Error(`private ${file}`), { code: "ENOSPC" });
+    return realStat(path, ...args);
+  }) as typeof nodeFs.statSync);
+  syncBuiltinESMExports();
+  try { expect(upgradeUsage(file)).toEqual({ status: "failed", reason: "disk-full" }); }
+  finally { spy.mockRestore(); syncBuiltinESMExports(); }
 });
 
 it("fails safely when another connection has the ledger open", () => {

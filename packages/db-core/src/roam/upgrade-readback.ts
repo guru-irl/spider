@@ -5,7 +5,7 @@ import type { Db } from "../db";
 import { assertBatchHeader, batchRecord, isRoamUuid, parseRoamJson, storeScope } from "./codec";
 import { canonicalScopedJson, portableEnvelope, readScopedStoreIdentity, scopedHomeDigest, scopedChangeDigest, scopedFileIdentity, type ScopedLedgerRow } from "./scoped-prefix";
 import { isLedgerEntity } from "./ledger-codec";
-import { LEDGER_DESCRIPTORS, LEDGER_ENTITIES, ledgerOwnerSql } from "./ledger-descriptors";
+import { LEDGER_DESCRIPTORS, LEDGER_ENTITIES, ledgerOwnerSql, type LedgerEntity } from "./ledger-descriptors";
 import { localEntries } from "./local-state";
 import * as state from "./upgrade-state";
 import type { ScopedPresentReceiver } from "./scoped-types";
@@ -406,11 +406,13 @@ function verifyCurrentRoot(db: Db, result: Pick<Completion, "project" | "root" |
   const missingWinner = db.prepare(`SELECT 1 FROM roam_versions v LEFT JOIN roam_changes c ON c.change_id=v.change_id
     WHERE c.change_id IS NULL AND v.entity IN (${LEDGER_ENTITIES.map(() => "?").join(",")}) LIMIT 1`).get(...LEDGER_ENTITIES);
   if (missingWinner) throw new SeedHistoryMismatch("Missing Ledger winning envelope");
+  // Preserve the full scan's row order when more than one winner would cause a refusal.
   const winners = db.prepare(`SELECT v.entity,v.row_key,v.deleted FROM roam_versions v
-    JOIN roam_changes c ON c.change_id=v.change_id WHERE c.writer_session=?`).all(result.root) as
-      Array<{ entity: string; row_key: string; deleted: number }>;
+    JOIN roam_changes c ON c.change_id=v.change_id
+    WHERE c.writer_session=? AND v.entity IN (${LEDGER_ENTITIES.map(() => "?").join(",")})
+    ORDER BY v.rowid`).all(result.root, ...LEDGER_ENTITIES) as
+      Array<{ entity: LedgerEntity; row_key: string; deleted: number }>;
   for (const winner of winners) {
-    if (!isLedgerEntity(winner.entity)) continue;
     if (winner.deleted !== 0 && winner.deleted !== 1) throw new SeedHistoryMismatch("Invalid Ledger tombstone");
     const row = version.get(winner.entity, winner.row_key) as (ScopedLedgerRow & { version_id: string; version_ms: number;
       version_count: number; version_machine: string; version_stream: string; deleted: number }) | undefined;

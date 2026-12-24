@@ -3,6 +3,7 @@ import { expect, it, vi } from "vitest";
 import type { Db } from "../db";
 import { acknowledgeStore, describeSeed, verifySeedHistory } from "../roam/upgrade-readback";
 import { applyBatch, applyBulkBatch } from "../roam/apply";
+import { LEDGER_ENTITIES } from "../roam/ledger-descriptors";
 import type { Change, LedgerChange } from "../roam/types";
 import { readScopedStoreIdentity } from "../roam/scoped-prefix";
 import type { Completion, HomeCut, Sha, StoreAck } from "../roam/upgrade-contracts";
@@ -202,6 +203,87 @@ it("verifies the exact installed seed without comparing receiver sequences", asy
   expect(ack.entries).toEqual([{ root: "root", result: result.result, kind: "verified", rows: result.rows }]);
   expect(destination.db.prepare("SELECT min(seq) AS first FROM roam_changes").get()).toEqual({ first: 101 });
   expect(acknowledgeStore(destination.db, [result], identity)).toEqual(ack);
+});
+
+it("reads back only Ledger winners for the acknowledged root", async () => {
+  const home = fixture();
+  const changes = addWork(home);
+  const result = completion(home, changes);
+  const destination = receiver();
+  await install(destination, home, changes);
+  const identity = pin(destination, result);
+  const { db } = destination;
+  const original = acknowledgeStore(db, [result], identity);
+
+  db.exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<128)
+    INSERT INTO roam_changes(change_id,entity,row_key,op,hlc_ms,hlc_count,origin_machine,origin_stream,
+      writer_session,writer_epoch,schema_version,body_json)
+    SELECT 'run-'||i,'run_events','run-'||i,'put',0,0,origin_machine,origin_stream,'root',1,15,'{}'
+    FROM n CROSS JOIN roam_changes WHERE entity='ledger_work';
+    INSERT INTO roam_changes(change_id,entity,row_key,op,hlc_ms,hlc_count,origin_machine,origin_stream,
+      writer_session,writer_epoch,schema_version,body_json)
+    SELECT 'foreign','ledger_work','foreign','put',0,0,origin_machine,origin_stream,'other-root',1,15,'{}'
+    FROM roam_changes WHERE row_key='w1';
+    INSERT INTO roam_versions
+    SELECT entity,row_key,change_id,hlc_ms,hlc_count,origin_machine,origin_stream,0
+    FROM roam_changes WHERE entity='run_events' OR writer_session='other-root';`);
+
+  const prepare = db.prepare.bind(db);
+  const winnerRows: unknown[][] = [];
+  const spy = vi.spyOn(db, "prepare").mockImplementation(sql => {
+    const statement = prepare(sql);
+    if (/SELECT v\.entity,v\.row_key,v\.deleted FROM roam_versions/.test(sql)) {
+      const all = statement.all.bind(statement);
+      vi.spyOn(statement, "all").mockImplementation((...params) => {
+        const rows = all(...params);
+        winnerRows.push(rows);
+        return rows;
+      });
+    }
+    return statement;
+  });
+  try {
+    expect(acknowledgeStore(db, [result], identity)).toEqual(original);
+    expect(winnerRows.map(rows => rows.length)).toEqual([changes.length]);
+  } finally {
+    spy.mockRestore();
+  }
+});
+
+it("reports invalid winners in version row order", async () => {
+  const home = fixture();
+  const changes = addWork(home);
+  const result = completion(home, changes);
+  const destination = receiver();
+  await install(destination, home, changes);
+  const identity = pin(destination, result);
+  destination.db.exec(`INSERT INTO roam_versions
+    SELECT entity,'extra-work',change_id,hlc_ms,hlc_count,origin_machine,origin_stream,0
+    FROM roam_versions WHERE entity='ledger_work';
+    INSERT INTO roam_versions
+    SELECT entity,'extra-owner',change_id,hlc_ms,hlc_count,origin_machine,origin_stream,2
+    FROM roam_versions WHERE entity='ledger_owners';`);
+  expect(acknowledgeStore(destination.db, [result], identity).entries).toEqual([
+    { root: "root", result: result.result, kind: "held", reason: "Unproved Ledger winning envelope" },
+  ]);
+});
+
+it.each(LEDGER_ENTITIES)("holds a %s winner that points at another kind of change", async entity => {
+  const home = fixture();
+  const changes = addWork(home);
+  const result = completion(home, changes);
+  const destination = receiver();
+  await install(destination, home, changes);
+  const identity = pin(destination, result);
+  destination.db.exec(`INSERT INTO roam_changes(change_id,entity,row_key,op,hlc_ms,hlc_count,origin_machine,origin_stream,
+      writer_session,writer_epoch,schema_version,body_json)
+    SELECT 'other','run_events','extra','put',0,0,origin_machine,origin_stream,'root',1,15,'{}'
+    FROM roam_changes WHERE entity='ledger_work'`);
+  destination.db.prepare(`INSERT INTO roam_versions
+    SELECT ?,row_key,change_id,hlc_ms,hlc_count,origin_machine,origin_stream,0 FROM roam_changes WHERE change_id='other'`).run(entity);
+  expect(acknowledgeStore(destination.db, [result], identity).entries).toEqual([
+    { root: "root", result: result.result, kind: "held", reason: "Unproved Ledger winning envelope" },
+  ]);
 });
 
 it("holds an installed row that differs from its original winning envelope", async () => {

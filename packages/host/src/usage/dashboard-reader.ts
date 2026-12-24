@@ -128,13 +128,13 @@ export function openDashboardReader(file: string, options: ReaderOptions): Dashb
               () => binding.latest?.accountLogin);
             // Preserve balance and budget selection independently of price eligibility.
             const single = peers.length === 0 && resolved.scope.kind === "all" && binding.price.single;
-            const eligible = peers.length === 0 && binding.price.eligible && schemaVersion >= 8 && calibrationMode === "auto";
-            const selectedCorrection = eligible && resolved.scope.kind === "account" &&
+            const eligible = peers.length === 0 && binding.price.eligible && schemaVersion >= 8;
+            const soleAccount = eligible && resolved.scope.kind === "account" &&
               !!resolved.sources.accountKey(binding.price.login ?? null);
             const until = peers.length ? image?.coveredUntil ?? null : undefined;
             const ctx: DashboardQueryContext = { db, instanceId, ...resolved, now: () => now, rates, collectionThrough: until,
               accountBalancesComplete: () => resolved.accountBalancesComplete() && (!peers.length || !!image?.ready && image.complete),
-              singleLocal: single, calibration: single && binding.price.eligible || selectedCorrection ? calibration : publishedOnly, calibrationMode,
+              singleLocal: single, calibration: single && binding.price.eligible || soleAccount ? calibration : publishedOnly, calibrationMode,
               monthlyBudget: single ? options.monthlyBudget : resolved.scope.kind === "account" && options.monthlyBudget ? () => {
                 if (!budgetOwner.observe(binding).budgetBound || !binding.latest) return;
                 const { accountLogin, resetDate } = binding.latest;
@@ -154,8 +154,8 @@ export function openDashboardReader(file: string, options: ReaderOptions): Dashb
               } };
             if (single) return read({ ...ctx, legacyTerminal: eligible });
             // Per-account fitting is deferred; counter history still supplies pace.
-            return read(Object.freeze({ ...ctx, legacyTerminal: selectedCorrection,
-              ...(selectedCorrection ? {} : { accountIntervals: () => [] }), counterOnlyPace: true }));
+            return read(Object.freeze({ ...ctx, legacyTerminal: soleAccount,
+              ...(soleAccount ? {} : { accountIntervals: () => [] }), counterOnlyPace: true }));
           }).deferred();
         });
       },

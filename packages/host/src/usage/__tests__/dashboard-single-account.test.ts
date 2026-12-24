@@ -22,17 +22,18 @@ it.each(correctionCases)("keeps main's correction for $name", scenario => {
   expect(overview(account).total.credits).toBe(scenario.thirty);
 });
 
-it("shows the sole account the same counter evidence as All, whatever is assigned", () => {
+it.each(["auto", "off"] as const)("shows the sole account the same counter evidence as All with correction %s", mode => {
   const f = createDashboardFixture(false); closers.push(f.close);
   const scenario = correctionCases[0]!; seedCorrectionCase(f, scenario);
   const reader = openDashboardReader(f.file, { instanceId: "fixture", serverBuild: "fixture", now: () => scenario.now,
-    calibrationMode: () => "auto" })!;
+    calibrationMode: () => mode })!;
   closers.push(() => reader.close());
   const calibration = (account?: string) => reader.snapshot(ctx => CALIBRATION_V4_ROUTES.find(r => r.path === "/api/calibration")!
     .handle(ctx, new URLSearchParams()) as CalibrationData, account);
   const account = reader.snapshot(ctx => ctx.accountOptions!()[0]!.id);
   const all = calibration();
   expect(all.correction.coveredHours).toBeGreaterThan(0);
+  expect(all.correction.factor === null).toBe(mode === "off");
   expect(all.intervals.some(row => row.ratio !== null)).toBe(true);
   const same = () => {
     const selected = calibration(account);

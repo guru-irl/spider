@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { createServer, type Socket } from 'node:net';
 import { fileURLToPath } from 'node:url';
 import { openDb, openDbReadOnly } from '@spider/db-core';
-import { expect, it, onTestFinished, vi } from 'vitest';
+import { beforeEach, expect, it, onTestFinished, vi } from 'vitest';
 import { USAGE_MIGRATIONS } from '../../../host/src/usage/migrate';
 import { HUB, nativeInput } from '../../../db-core/src/__tests__/fixtures/upgrade-plan';
 import { usageProcessIdentity } from '../../../host/src/usage/server-runtime';
@@ -18,6 +18,9 @@ import { backupStores, collectStores, convertStores } from '../deploy-min-data';
 import * as usageModule from '../deploy-min-usage';
 import * as ownerModule from '../deploy-min-owner';
 import type { Site } from '../deploy-min-site';
+
+// Linux sites run each step inside its own user service. Run the step as that service does.
+beforeEach(() => { vi.stubEnv('SPIDER_DEPLOY_DETACHED', '1'); });
 
 const operation = (name: string, ...args: unknown[]) => {
   const fn: unknown = Reflect.get(usageModule, name);

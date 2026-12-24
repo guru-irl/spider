@@ -40,6 +40,7 @@ import type { MachineId, StoreKey } from "@spider/db-core/roam/types";
 import { tagMemory } from "@spider/memory/tags";
 import { MOVE_REFUSAL_MESSAGES, type Operation, type Outcome } from "./contracts";
 import { dispatchArtifactCommand, handleAgentOperation } from "./agent";
+import { readArtifactInput, runPrivateAgent } from "./private-agent";
 import { openLocalCore, openLocalRuntime, readLocalIdentity } from "./runtime";
 import { listStoreKeys } from "./store-inventory";
 import { pruneMissingStores, StorePruneError } from "./store-prune";
@@ -184,21 +185,6 @@ function valid(args: readonly string[], literalFrom: number): boolean {
   }
 }
 
-async function readArtifactInput(limit: number, supplied?: Buffer): Promise<Buffer> {
-  if (supplied !== undefined) {
-    if (supplied.length > limit) throw new Error("request too large");
-    return Buffer.from(supplied);
-  }
-  if (process.stdin.isTTY) throw new Error("artifact bytes required");
-  const chunks: Buffer[] = []; let size = 0;
-  for await (const chunk of process.stdin) {
-    const bytes = Buffer.from(chunk); size += bytes.length;
-    if (size > limit) { process.stdin.destroy(); throw new Error("request too large"); }
-    chunks.push(bytes);
-  }
-  return Buffer.concat(chunks, size);
-}
-
 /** Parse before loading configuration, a database, or a transport. */
 function setupPendingCause(error: unknown): { code: string } {
   return { code: enrollmentCauseCode(error) };
@@ -285,15 +271,8 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { l
       return 0;
     } catch { io.err("Invalid or unavailable private intercom link.\n"); return 2; }
   }
-  if (argv[0] === "roam" && argv[1] === "agent" && argv[2] === "--v0") {
-    if (argv.length !== 3) { io.out(`${JSON.stringify({ ok: false, refusal: { code: "invalid-arguments", message: "Invalid private v0 request.", nextStep: "Use the private v0 agent protocol." } })}\n`); return 2; }
-    let input: unknown;
-    try { input = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(await readArtifactInput(4 * 1024 * 1024, options?.stdin))); }
-    catch { io.out(`${JSON.stringify({ ok: false, refusal: { code: "invalid-arguments", message: "Invalid private v0 request.", nextStep: "Send bounded UTF-8 JSON to the private v0 agent." } })}\n`); return 2; }
-    const result = await (options?.v0?.agent ?? runV0Agent)(input, root);
-    // A valid protocol reply is transport success; callers inspect its refusal.
-    io.out(`${JSON.stringify(result)}\n`); return 0;
-  }
+  if (argv[0] === "roam" && argv[1] === "agent" && argv[2] === "--v0")
+    return runPrivateAgent(root, argv, io, options?.v0?.agent ?? runV0Agent, options?.stdin);
   if (argv[0] === "roam" && argv[1] === "hub-v0") {
     if(argv.length!==2){io.err("Use spider roam hub-v0.\n");return 2;}
     try{await runV0Service(()=>startMaintenanceHub(root, () => (options?.v0?.hub ?? startV0Hub)(root)));return 0;}

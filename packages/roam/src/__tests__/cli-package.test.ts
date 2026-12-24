@@ -177,7 +177,7 @@ function strictRoamBundle(): { root: string; directory: string } {
   cpSync(resolve("package.json"), join(root, "package.json"));
   const pin = JSON.parse(readFileSync(join(root, "package.json"), "utf8")).devDependencies["@earendil-works/pi-coding-agent"];
   for (const mode of Object.keys(roamEntries)) {
-    const body = mode === "cli" ? 'import("./intercom-helper.mjs"); import("./cli-main.mjs");'
+    const body = mode === "cli" ? 'import("./intercom-helper.mjs"); import("./cli-main.mjs"); import("./agent-main.mjs");'
       : mode === "cli-main" ? `const runningPi = ${JSON.stringify(`spider-box-pi-pin:${pin}`)}.slice(18);` : "export {};";
     writeFileSync(join(directory, `${mode}.mjs`), `#!/usr/bin/env node\n${body}\n`);
   }
@@ -223,6 +223,14 @@ it.each([
   expect(() => assertStrictRoamBundle(root)).not.toThrow();
   appendFileSync(cli, `${code}\n`);
   expect(() => assertStrictRoamBundle(root)).toThrow(error);
+});
+
+it("accepts the previous complete roaming release without the new agent entry", () => {
+  const { root, directory } = strictRoamBundle();
+  rmSync(join(directory, "agent-main.mjs"));
+  expect(() => assertStrictRoamBundle(root)).toThrow(/dispatcher/i);
+  writeFileSync(join(directory, "cli.mjs"), '#!/usr/bin/env node\nimport("./intercom-helper.mjs"); import("./cli-main.mjs");\n');
+  expect(() => assertStrictRoamBundle(root)).not.toThrow();
 });
 
 it("the legacy roaming bundle still works only when the helper is optional", () => {

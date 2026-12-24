@@ -13,6 +13,7 @@ import { buildRoamFixture as buildRoamEntries } from "../../../../scripts/test-b
 import { stageArtifact, transferArtifact } from "../artifacts";
 import { DEFAULT_LIMITS, type Peer, type Transport } from "../contracts";
 import { openJournal } from "../journal";
+import { releaseDigest } from "../ledger-upgrade";
 
 const HUB = "00000000-0000-4000-8000-000000000001";
 const BOX = "00000000-0000-4000-8000-000000000002";
@@ -63,6 +64,68 @@ function fixture(identity = BOX, assigned = true, role: "hub" | "box" = "box", e
   });
   return { root, db, invoke };
 }
+
+it("binds the private agent entry to the confirmed release", () => {
+  const f = fixture(), pkg = join(f.root, "release"), dir = join(pkg, "dist", "roam");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(pkg, "package.json"), JSON.stringify({ name: "@guru-irl/spider", version: "1.2.3" }));
+  writeFileSync(join(dir, "cli.mjs"), "entry");
+  writeFileSync(join(dir, "cli-main.mjs"), "main");
+  const agent = join(dir, "agent-main.mjs");
+  writeFileSync(agent, "agent");
+  const before = releaseDigest(pkg);
+  writeFileSync(agent, "changed agent");
+  expect(releaseDigest(pkg)).not.toBe(before);
+  rmSync(agent);
+  expect(() => releaseDigest(pkg)).toThrow();
+});
+
+it("handles the packaged v0 agent without loading the full command bundle", async () => {
+  const f = fixture(), marker = join(f.root, "loaded-main"), hook = join(f.root, "track-loader.mjs");
+  writeFileSync(hook, `import { registerHooks } from 'node:module';
+    import { appendFileSync } from 'node:fs';
+    registerHooks({ resolve(specifier, context, next) {
+      if (specifier.endsWith('cli-main.mjs')) appendFileSync(${JSON.stringify(marker)}, specifier);
+      return next(specifier, context);
+    }});`);
+  const result = await f.invoke(["--global-root", f.root, "roam", "agent", "--v0"], Buffer.from("{}"),
+    { NODE_OPTIONS: `--import=${pathToFileURL(hook).href}` });
+  expect(result.status, result.stderr).toBe(0);
+  expect(JSON.parse(result.stdout)).toMatchObject({ ok: false, refusal: { code: "invalid-arguments" } });
+  expect(existsSync(marker)).toBe(false);
+});
+
+it("keeps packaged v0 data and usage requests scoped to the same roots", async () => {
+  const f = fixture();
+  const operation = { id: "v0-stores", machineId: BOX, expectedEpoch: null, kind: "stores", args: {} };
+  const data = Buffer.from(JSON.stringify({ version: 1, kind: "data", operation }));
+  const explicit = await f.invoke(["--global-root", f.root, "roam", "agent", "--v0"], data);
+  const implicit = await f.invoke(["roam", "agent", "--v0"], data);
+  expect(explicit.status, explicit.stderr).toBe(0);
+  expect(implicit.status, implicit.stderr).toBe(0);
+  expect(JSON.parse(explicit.stdout)).toEqual(JSON.parse(implicit.stdout));
+  expect(JSON.parse(explicit.stdout)).toMatchObject({ ok: true, value: { version: 1, outcome: { code: 1, reason: "roaming-disabled" } } });
+  const usage = Buffer.from(JSON.stringify({ version: 1, kind: "usage", mode: "snapshot", source: null, generation: null, through: null, after: null }));
+  const boxed = await f.invoke(["--global-root", f.root, "roam", "agent", "--v0"], usage);
+  const noRoot = await f.invoke(["roam", "agent", "--v0"], usage);
+  expect(JSON.parse(boxed.stdout)).toMatchObject({ ok: true, value: { ok: false, error: "disabled" } });
+  expect(JSON.parse(noRoot.stdout)).toMatchObject({ ok: true, value: { ok: false, error: "unauthorized" } });
+});
+
+it("keeps v0 argument and input refusals in the packaged CLI", async () => {
+  const f = fixture();
+  const badRoot = await f.invoke(["--global-root", "relative", "roam", "agent", "--v0"], Buffer.from("{}"));
+  expect(badRoot.status).toBe(2);
+  expect(badRoot.stderr).toContain("Invalid arguments");
+  const extra = await f.invoke(["--global-root", f.root, "roam", "agent", "--v0", "extra"], Buffer.from("{}"));
+  expect(extra.status).toBe(2);
+  expect(JSON.parse(extra.stdout)).toMatchObject({ ok: false, refusal: { code: "invalid-arguments" } });
+  for (const body of [Buffer.from([0xff]), Buffer.alloc(4 * 1024 * 1024 + 1, 32)]) {
+    const result = await f.invoke(["--global-root", f.root, "roam", "agent", "--v0"], body);
+    expect(result.status).toBe(2);
+    expect(JSON.parse(result.stdout)).toMatchObject({ ok: false, refusal: { code: "invalid-arguments" } });
+  }
+});
 
 // Guards an async helper without a separate child deadline; reintroduced spawnSync fails here.
 it("the packaged agent waits for an explicit release before exiting", async () => {

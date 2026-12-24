@@ -7,7 +7,7 @@ import * as hc from "@spider/herdr/client/hc";
 import * as liveness from "../../../herdr/src/client/liveness";
 import { HerdrError } from "@spider/herdr/client/parse";
 import { createTransport } from "../transport";
-import { createV0SyncTransport } from "../relocate/remote";
+import { createV0SyncTransport, guardV0PeerTransport } from "../relocate/remote";
 import { createSync } from "../sync";
 import { network, BOX } from "./sync-fixture";
 import type { CallOptions, Peer, Transport } from "../contracts";
@@ -114,6 +114,30 @@ it.each([
   expect(f.commands[0]).toContain("--v0");
   expect(existsSync(f.marker)).toBe(false);
   expect(existsSync(f.bodyFile)).toBe(false);
+});
+
+it("refuses a fallback resolver that returns a different machine", async () => {
+  const f = fixture();
+  let ran = false;
+  const fallback: Transport = { ...f.raw, request: undefined,
+    async resolve(peer) { return { ...peer, machineId: otherId }; },
+    async exec() { ran = true; return Buffer.from("unexpected"); } };
+  const guarded = guardV0PeerTransport(() => fallback, () => {});
+  await expect(guarded.request!(f.peer, ["roam", "agent", "--v0"], { timeoutMs: 10_000, maxBytes: 4096 }))
+    .rejects.toThrow(/identity/i);
+  expect(ran).toBe(false);
+});
+
+it("rechecks authorization after fallback resolution and before the request", async () => {
+  const f = fixture();
+  let authorized = true, ran = false;
+  const fallback: Transport = { ...f.raw, request: undefined,
+    async resolve(peer) { authorized = false; return peer; },
+    async exec() { ran = true; return Buffer.from("unexpected"); } };
+  const guarded = guardV0PeerTransport(() => fallback, () => { if (!authorized) throw new Error("peer revoked"); });
+  await expect(guarded.request!(f.peer, ["roam", "agent", "--v0"], { timeoutMs: 10_000, maxBytes: 4096 }))
+    .rejects.toThrow(/revoked/i);
+  expect(ran).toBe(false);
 });
 
 it("rejects an unenrolled identity without contacting the box", async () => {

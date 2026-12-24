@@ -50,6 +50,7 @@ function releaseAt(dir: string) {
   mkdirSync(entries, { recursive: true, mode: 0o700 });
   writeFileSync(join(pkg, "package.json"), JSON.stringify({ name: "@guru-irl/spider", version: "1.2.3" }));
   writeFileSync(join(entries, "cli.mjs"), "entry"); writeFileSync(join(entries, "cli-main.mjs"), "main");
+  writeFileSync(join(entries, "agent-main.mjs"), "agent");
   const original = nodeUrl.fileURLToPath;
   const spy = vi.spyOn(nodeUrl, "fileURLToPath").mockImplementation((value, options) =>
     String(value).endsWith("/packages/roam/src/ledger-upgrade.ts") ? join(entries, "cli-main.mjs") : original(value, options));

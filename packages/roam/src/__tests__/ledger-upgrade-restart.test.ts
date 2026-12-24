@@ -34,11 +34,12 @@ it("binds the confirmed release to the shipped CLI entries and package version",
   onTestFinished(() => rmSync(root, { recursive: true, force: true }));
   mkdirSync(join(root, "dist", "roam"), { recursive: true, mode: 0o700 });
   const manifest = join(root, "package.json"), cli = join(root, "dist", "roam", "cli.mjs"),
-    mainEntry = join(root, "dist", "roam", "cli-main.mjs");
+    mainEntry = join(root, "dist", "roam", "cli-main.mjs"), agentEntry = join(root, "dist", "roam", "agent-main.mjs");
   writeFileSync(manifest, JSON.stringify({ name: "@guru-irl/spider", version: "1.2.3" }));
-  writeFileSync(cli, "entry"); writeFileSync(mainEntry, "main");
+  writeFileSync(cli, "entry"); writeFileSync(mainEntry, "main"); writeFileSync(agentEntry, "agent");
   const hash = (value: string) => createHash("sha256").update(value).digest("hex");
   const expected = hash(canonicalScopedJson({ version: "1.2.3", entries: [
+    { path: "dist/roam/agent-main.mjs", sha256: hash("agent") },
     { path: "dist/roam/cli-main.mjs", sha256: hash("main") }, { path: "dist/roam/cli.mjs", sha256: hash("entry") },
   ] }));
   const api = upgrade as typeof upgrade & { releaseDigest?: (root: string) => Sha;
@@ -66,6 +67,7 @@ it("applies a confirmed empty native file only for the running release", () => {
   mkdirSync(entries, { recursive: true, mode: 0o700 }); mkdirSync(project, { mode: 0o700 });
   writeFileSync(join(pkg, "package.json"), JSON.stringify({ name: "@guru-irl/spider", version: "1.2.3" }));
   writeFileSync(join(entries, "cli.mjs"), "entry"); writeFileSync(join(entries, "cli-main.mjs"), "main");
+  writeFileSync(join(entries, "agent-main.mjs"), "agent");
   const original = nodeUrl.fileURLToPath;
   const spy = vi.spyOn(nodeUrl, "fileURLToPath").mockImplementation((value, options) =>
     String(value).endsWith("/packages/roam/src/ledger-upgrade.ts") ? join(entries, "cli-main.mjs") : original(value, options));

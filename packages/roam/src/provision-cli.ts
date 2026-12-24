@@ -554,6 +554,7 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: ProvisionC
       reportPermissionTightening(value.permissionTightenings, io.out);
       io.out(`${reason}\n`);
     } else if (reason === "consent-refused") reportDeclinedProvision(saved, io.err);
+    else if (reason === "release-differs") io.err("This box already runs another build from a fleet deploy. Update it with spider roam deploy.\n");
     else if (reason === "legacy-pair-present") reportLegacyPairRefusal(reason, io.err);
     else {
       io.err(`${reason}.\n`);
@@ -748,6 +749,7 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: ProvisionC
       await removeProvisionSource(input.root, operationId);
       if (saved.reason === "consent-refused") reportDeclinedProvision(enrollment, io.err);
       else if (saved.reason === "pi-in-use") reportPiInUse(peer.alias, io.err);
+      else if (saved.reason === "release-differs") io.err("This box already runs another build from a fleet deploy. Update it with spider roam deploy.\n");
       else if (enrollment && saved.reason !== "legacy-pair-present") {
         io.err(`${saved.reason}.\n`);
         reportFreshEnrollment(enrollment, io.err);
@@ -827,6 +829,7 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: ProvisionC
       reportDestinationEnable(peer.alias, io.err);
     }
     if (result.reason === "pi-in-use") reportPiInUse(peer.alias, io.err);
+    if (result.reason === "release-differs") io.err("This box already runs another build from a fleet deploy. Update it with spider roam deploy.\n");
     if (result.reason === "invalid-destination-settings") io.err("Destination Pi settings.json is not a JSON object. Left it unchanged.\n");
     if (result.reason === "core-pin-check-unavailable") io.err("Cannot inspect the hub configuration or global store. Run spider roam doctor on the hub before retrying.\n");
     if (result.reason === "legacy-pair-present" || result.reason === "legacy-pair-unverified" || result.reason.startsWith("legacy-pair-unverified-")) reportLegacyPairRefusal(result.reason, io.err);

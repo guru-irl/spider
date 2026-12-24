@@ -166,6 +166,7 @@ async function ownOnce(hub: Site): Promise<void> {
         writeFileSync(join(hub.dir, 'children.json'), JSON.stringify(stopped));
       }
     } catch (error) {
+      if (step === 'warm-sync') throw error;
       console.error(site.alias, step, error);
       if (!committed) throw error;
       let rows: { session: string; reason: string; address?: string }[] = [], timers: string[] = [];

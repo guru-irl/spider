@@ -1,4 +1,4 @@
-export type Step = 'stop' | 'sync' | 'quiet' | 'backup' | 'install' | 'collect' | 'convert' | 'repos' |
+export type Step = 'warm-sync' | 'stop' | 'sync' | 'quiet' | 'backup' | 'install' | 'collect' | 'convert' | 'repos' |
   'services' | 'restart' | 'controller' | 'restore' | 'revert' | 'cleanup';
 
 /** The box tunnels drop for a few seconds at a time. Retry only that. */
@@ -77,6 +77,8 @@ export async function deployFleet<Site>(sites: Site[], trial: boolean,
     }
   }
   try {
+    try { await run(sites[0], 'warm-sync', false); }
+    catch { console.log('Pre-stop sync failed or exceeded five minutes; continuing'); }
     // Box supervisors relaunch homed sessions, so they stop before the Pis.
     // The hub keeps its service for the final sync.
     const early = await Promise.allSettled(sites.slice(1).map(site => run(site, 'quiet', false)));

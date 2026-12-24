@@ -392,6 +392,330 @@ function pair() {
   return { ...base, other };
 }
 
+function independent() {
+  const base = fixture([BOX, BOX2, BOX3], true);
+  const { f, globalDb } = base;
+  const ids = [BOX, BOX2, BOX3];
+  const remotes = ids.map(id => f.remotes.get(id)!);
+  const hubs = remotes.map(remote => f.stores.openStore(remote.worktree.storeKey).db);
+  install(globalDb, pin(globalDb));
+  for (const remote of remotes) install(remote.global.db, pin(globalDb));
+  hubs.forEach(db => { globals.set(db, globalDb); install(db, pin(db)); });
+  remotes.forEach((remote, i) => { globals.set(remote.worktree.db, globalDb); install(remote.worktree.db, pin(hubs[i])); });
+  const holders = [pin(globalDb), ...remotes.map(remote => pin(remote.global.db)), ...hubs.map(pin),
+    ...remotes.map(remote => pin(remote.worktree.db))]
+    .sort((a, b) => canonicalScopedJson([a.key, a.machine]).localeCompare(canonicalScopedJson([b.key, b.machine])));
+  globalDb.raw.transaction(() => putPlan(globalDb, { hub: HUB, digest: generation, holders })).immediate();
+  return { ...base, remotes, hubs, keys: remotes.map(remote => remote.worktree.storeKey) };
+}
+
+function crowded() {
+  const base = fixture([BOX, BOX2], true);
+  const { f, globalDb } = base;
+  const boxes = [BOX, BOX2].map(id => f.remotes.get(id)!);
+  const keys = [0, 1, 2, 3].map(i => `worktree:fixture-repo:shared-${i}` as const);
+  const hubs = keys.map(key => f.stores.openStore(key).db);
+  install(globalDb, pin(globalDb));
+  for (const box of boxes) {
+    install(box.global.db, pin(globalDb));
+    box.global.db.prepare("DELETE FROM projects").run();
+  }
+  const holders: Pin[] = [pin(globalDb), ...boxes.map(box => pin(box.global.db))];
+  for (const [index, key] of keys.entries()) {
+    const hub = hubs[index];
+    globals.set(hub, globalDb); install(hub, pin(hub)); holders.push(pin(hub));
+    for (const [i, box] of boxes.entries()) {
+      const replica = createReplica("worktree", [BOX, BOX2][i]);
+      onTestFinished(() => replica.close());
+      replica.db.prepare("UPDATE roam_meta SET store_key=?").run(key);
+      box.global.db.prepare("INSERT INTO projects(project_key,real_path,db_path,created_at,last_seen_at) VALUES (?,?,?,1,1)")
+        .run(key, replica.root, replica.db.raw.name);
+      globals.set(replica.db, globalDb); install(replica.db, pin(hub)); holders.push(pin(replica.db));
+    }
+  }
+  holders.sort((a, b) => canonicalScopedJson([a.key, a.machine]).localeCompare(canonicalScopedJson([b.key, b.machine])));
+  globalDb.raw.transaction(() => putPlan(globalDb, { hub: HUB, digest: generation, holders })).immediate();
+  return { ...base, keys };
+}
+
+it.each([1, 2, 4])("serializes several stores on each peer at limit %i", async limit => {
+  const { f, keys, globalDb, sync } = crowded();
+  f.config.limits.peerConcurrency = limit;
+  const service = sync(); onTestFinished(() => service.stop());
+  const active = new Map<string, number>();
+  let peerPeak = 0;
+  f.hook(async peer => {
+    const count = (active.get(peer.machineId) ?? 0) + 1;
+    active.set(peer.machineId, count); peerPeak = Math.max(peerPeak, count);
+    await Promise.resolve();
+  });
+  f.replyHook((peer, _op, bytes) => { active.set(peer.machineId, active.get(peer.machineId)! - 1); return bytes; });
+  expect((await service.sync()).filter(row => row.code)).toEqual([]);
+  for (const key of keys) for (const id of [HUB, BOX, BOX2]) expect(readAck(globalDb, key, id)).toMatchObject({ manifest });
+  expect(peerPeak).toBe(1);
+  expect([...active.values()]).toEqual([0, 0]);
+});
+
+it.each(["global pull", "global push", "planned proof"] as const)("overlaps %s up to the peer limit", async stage => {
+  for (const limit of [1, 2, 3]) {
+    const { f, sync } = independent();
+    f.config.limits.peerConcurrency = limit;
+    const service = sync();
+    onTestFinished(() => service.stop());
+    const selected = new Set<string>(), seen = new Set<string>(), activePeers = new Map<string, number>();
+    let peak = 0, peerPeak = 0;
+    f.hook((peer, op) => {
+      const active = (activePeers.get(peer.machineId) ?? 0) + 1;
+      activePeers.set(peer.machineId, active); peerPeak = Math.max(peerPeak, active);
+      const candidate = stage === "global pull" ? op.kind === "inventory" && op.args.storeKey === "global"
+        : stage === "global push" ? op.kind === "cursor" && op.args.storeKey === "global"
+        : op.kind === "inventory" && op.args.storeKey !== "global";
+      if (candidate && !seen.has(peer.machineId)) {
+        seen.add(peer.machineId); selected.add(op.id); peak = Math.max(peak, selected.size);
+      }
+    });
+    f.replyHook((peer, op, bytes) => {
+      activePeers.set(peer.machineId, activePeers.get(peer.machineId)! - 1);
+      selected.delete(op.id);
+      return bytes;
+    });
+    expect((await service.sync()).filter(row => row.code)).toEqual([]);
+    expect(seen.size).toBe(3);
+    expect(peak).toBe(limit);
+    expect(peerPeak).toBe(1);
+    expect([...activePeers.values()]).toEqual([0, 0, 0]);
+    expect(selected.size).toBe(0);
+  }
+});
+
+it("waits for a blocked sibling when a holder loses its verify reply", async () => {
+  const { f, globalDb, remotes, hubs, keys, sync } = independent();
+  const service = sync();
+  let release!: () => void, entered!: () => void, lostReply!: () => void;
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  const reached = new Promise<void>(resolve => { entered = resolve; });
+  const replyLost = new Promise<void>(resolve => { lostReply = resolve; });
+  onTestFinished(async () => { release(); await service.drain(); service.stop(); });
+  const value = completion(pin(remotes[0].worktree.db), "failed-home");
+  home(remotes[0].worktree.db, value); waiting(hubs[0], value);
+  let lost = false;
+  f.replyHook((peer, op, bytes) => {
+    if (peer.machineId === BOX && op.args.storeKey === keys[0] && proof(op)?.kind === "verify") {
+      lost = true; lostReply(); return Buffer.from("lost");
+    }
+    return bytes;
+  });
+  f.hook((peer, op) => {
+    if (peer.machineId === BOX2 && op.args.storeKey === keys[1] && proof(op)?.kind === "verify") {
+      entered(); return blocked;
+    }
+  });
+  let settled = false;
+  const full = service.sync().then(result => { settled = true; return result; });
+  await Promise.all([reached, replyLost]);
+  const target = service.sync(BOX);
+  expect(settled).toBe(false);
+  release();
+  const [results, affected] = await Promise.all([full, target]);
+  expect(lost).toBe(true);
+  expect(results.filter(row => row.code)).toHaveLength(1);
+  expect(affected.some(row => row.code !== 0)).toBe(true);
+  expect(readRelease(globalDb, keys[0], value.root)).toBeUndefined();
+  expect(f.calls.some(call => call.operation.args.storeKey === keys[0] && proof(call.operation)?.kind === "release")).toBe(false);
+  expect(readAck(globalDb, keys[1], BOX2)).toMatchObject({ manifest, generation });
+});
+
+it("refuses a changed holder stream while its work is queued", async () => {
+  const { f, remotes, globalDb, keys, sync } = independent();
+  f.config.limits.peerConcurrency = 1;
+  const service = sync();
+  let release!: () => void, entered!: () => void;
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  const reached = new Promise<void>(resolve => { entered = resolve; });
+  onTestFinished(async () => { release(); await service.drain(); service.stop(); });
+  let held = false;
+  f.hook((peer, op) => {
+    if (!held && peer.machineId === BOX && op.args.storeKey === keys[0] && op.kind === "inventory") {
+      held = true; entered(); return blocked;
+    }
+  });
+  const running = service.sync();
+  await reached;
+  remotes[1].worktree.db.prepare("UPDATE roam_meta SET stream_id=?").run("00000000-0000-4000-8000-000000000099");
+  release();
+  const results = await running;
+  expect(results.some(row => row.code !== 0 && row.storeKey === keys[1])).toBe(true);
+  expect(readAck(globalDb, keys[1], BOX2)).toBeUndefined();
+  expect(readAck(globalDb, keys[2], BOX3)).toMatchObject({ manifest, generation });
+});
+
+it("lets a queued move run before the next planned exchange and drains both", async () => {
+  const { f, keys, sync } = independent();
+  const service = sync();
+  let release!: () => void, entered!: () => void;
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  const reached = new Promise<void>(resolve => { entered = resolve; });
+  onTestFinished(async () => { release(); await service.drain(); service.stop(); });
+  const order: string[] = [];
+  let held = false;
+  f.hook((peer, op) => {
+    if (peer.machineId !== BOX) return;
+    if (!held && op.args.storeKey === keys[0] && op.kind === "inventory") {
+      held = true; order.push("active"); entered(); return blocked;
+    }
+    if (held && op.args.storeKey === "global" && op.kind === "inventory") order.push("move");
+    if (held && op.args.storeKey === keys[0] && op.kind === "cursor") order.push("next");
+  });
+  const running = service.sync();
+  await reached;
+  const move = service.syncGlobal(f.peers[0]);
+  let drained = false;
+  const drain = service.drain().then(() => { drained = true; });
+  await Promise.resolve();
+  expect(drained).toBe(false);
+  release();
+  await move;
+  expect((await running).filter(row => row.code)).toEqual([]);
+  await drain;
+  expect(order.indexOf("active")).toBeLessThan(order.indexOf("move"));
+  expect(order.indexOf("move")).toBeLessThan(order.indexOf("next"));
+  expect(drained).toBe(true);
+});
+
+it("discovers a final row after a caller joins an unfinished quiet round", async () => {
+  const { f, key, project, sync } = pair();
+  const service = sync();
+  let release!: () => void, entered!: () => void;
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  const reached = new Promise<void>(resolve => { entered = resolve; });
+  onTestFinished(async () => { release(); await service.drain(); service.stop(); });
+  let held = false;
+  f.hook((peer, op) => {
+    if (!held && peer.machineId === BOX2 && op.args.storeKey === key && proof(op)?.kind === "verify") {
+      held = true; entered(); return blocked;
+    }
+  });
+  const running = service.sync();
+  await reached;
+  const joined = service.sync();
+  f.seed(BOX, "last-writer");
+  release();
+  expect(await running).toEqual([]);
+  expect(await joined).toEqual([]);
+  const next = await service.sync();
+  expect(next.filter(row => row.code)).toEqual([]);
+  expect(next.some(row => row.reason === "pulled")).toBe(true);
+  expect(project.prepare("SELECT name FROM sessions WHERE id='last-writer'").get()).toEqual({ name: "portable" });
+});
+
+it("attributes a failed follow-up pull only to its peer and continues with later peers", async () => {
+  const { f, key, globalDb, sender, plan, sync } = fixture([BOX, BOX2, BOX3]);
+  const holders = [...plan.holders];
+  for (const id of [BOX2, BOX3]) {
+    const box = f.remotes.get(id)!;
+    box.worktree.db.prepare("UPDATE roam_meta SET store_key=?").run(key);
+    box.worktree.storeKey = key;
+    install(box.global.db, pin(globalDb)); install(box.worktree.db, sender);
+    holders.push(pin(box.global.db), pin(box.worktree.db));
+  }
+  holders.sort((a, b) => canonicalScopedJson([a.key, a.machine]).localeCompare(canonicalScopedJson([b.key, b.machine])));
+  put(globalDb, ["plan"], { ...plan, holders });
+  const service = sync(); onTestFinished(() => service.stop());
+  f.seed(BOX, "source-row");
+  let verified = false, failed = false, laterPull = false;
+  f.replyHook((peer, op, bytes) => {
+    if (peer.machineId === BOX3 && op.args.storeKey === key && proof(op)?.kind === "verify") verified = true;
+    return bytes;
+  });
+  f.hook((peer, op) => {
+    if (!verified || op.args.storeKey !== key || op.kind !== "inventory") return;
+    if (peer.machineId === BOX2) { failed = true; throw Object.assign(new Error("unavailable"), { code: "unavailable" }); }
+    if (peer.machineId === BOX3) laterPull = true;
+  });
+  const [whole, healthy, affected, later] = await Promise.all([
+    service.sync(), service.sync(BOX), service.sync(BOX2), service.sync(BOX3),
+  ]);
+  expect(failed).toBe(true);
+  expect(whole.some(row => row.code !== 0)).toBe(true);
+  expect(whole).not.toEqual([]);
+  expect(healthy.filter(row => row.code)).toEqual([]);
+  expect(affected.some(row => row.code !== 0)).toBe(true);
+  expect(later.filter(row => row.code)).toEqual([]);
+  expect(laterPull).toBe(true);
+  const head = f.remotes.get(BOX3)!.stores.head(key);
+  expect(f.stores.cursor(key, BOX3, head.stream)).toBe(head.through);
+  for (const id of [BOX, BOX2, BOX3]) expect(readAck(globalDb, key, id)).toMatchObject({ manifest });
+  for (const id of [BOX, BOX3]) expect(loadPeerState(globalDb, id, f.config.limits.targetBatchBytes)).toMatchObject({
+    failures: 0, observation: { lastSyncAt: 1_000_000 },
+  });
+  expect(loadPeerState(globalDb, BOX2, f.config.limits.targetBatchBytes).failures).toBe(1);
+});
+
+it("pulls a planned push echo before the round finishes", async () => {
+  const { f, key, other, sync } = pair();
+  const service = sync();
+  onTestFinished(() => service.stop());
+  f.seed(BOX, "source-row");
+  const first = await service.sync();
+  expect(first.filter(row => row.code)).toEqual([]);
+  expect(first.some(row => row.reason === "pushed")).toBe(true);
+  const head = f.remotes.get(BOX2)!.stores.head(key);
+  expect(other.prepare("SELECT name FROM sessions WHERE id='source-row'").get()).toEqual({ name: "portable" });
+  expect(f.stores.cursor(key, BOX2, head.stream)).toBe(head.through);
+  expect(await service.sync()).toEqual([]);
+  const offset = f.calls.length;
+  expect(await service.sync()).toEqual([]);
+  expect(f.calls.slice(offset).filter(call => call.operation.kind === "inventory" && call.operation.args.storeKey === key)).toHaveLength(4);
+});
+
+it("forwards a new original row mixed with a planned push echo", async () => {
+  const { f, key, db, project, sync } = pair();
+  const service = sync();
+  onTestFinished(() => service.stop());
+  f.seed(BOX, "source-row");
+  f.remotes.get(BOX2)!.worktree.storeKey = key;
+  let verified = false, added = false;
+  f.hook((peer, op) => {
+    if (peer.machineId === BOX2 && op.args.storeKey === key && verified && !added && op.kind === "inventory") {
+      added = true; f.seed(BOX2, "late-original");
+    }
+  });
+  f.replyHook((peer, op, bytes) => {
+    if (peer.machineId === BOX2 && op.args.storeKey === key && proof(op)?.kind === "verify") verified = true;
+    return bytes;
+  });
+  expect((await service.sync()).filter(row => row.code)).toEqual([]);
+  expect(added).toBe(true);
+  expect(project.prepare("SELECT name FROM sessions WHERE id='late-original'").get()).toEqual({ name: "portable" });
+  expect((await service.sync()).filter(row => row.code)).toEqual([]);
+  expect(db.prepare("SELECT name FROM sessions WHERE id='late-original'").get()).toEqual({ name: "portable" });
+});
+
+it("keeps a lost follow-up export pending and reconciles it on the next round", async () => {
+  const { f, key, sync } = pair();
+  const service = sync();
+  onTestFinished(() => service.stop());
+  f.seed(BOX, "source-row");
+  let verified = false, lost = false;
+  f.replyHook((peer, op, bytes) => {
+    if (peer.machineId === BOX2 && op.args.storeKey === key && proof(op)?.kind === "verify") verified = true;
+    if (verified && !lost && peer.machineId === BOX2 && op.args.storeKey === key && op.kind === "export") {
+      lost = true; return Buffer.from("lost");
+    }
+    return bytes;
+  });
+  const first = await service.sync();
+  expect(lost).toBe(true);
+  expect(first.filter(row => row.code)).toHaveLength(1);
+  const pending = loadPeerState(f.global.db, BOX2, f.config.limits.targetBatchBytes).pending[`pull:${key}`];
+  expect(pending?.id).toBeTruthy();
+  f.replyHook(null);
+  expect((await service.sync()).filter(row => row.code)).toEqual([]);
+  expect(loadPeerState(f.global.db, BOX2, f.config.limits.targetBatchBytes).pending[`pull:${key}`]).toBeUndefined();
+  const head = f.remotes.get(BOX2)!.stores.head(key);
+  expect(f.stores.cursor(key, BOX2, head.stream)).toBe(head.through);
+});
+
 it("box home and second box: commits hub readback before forwarding and releases only the home", async () => {
   const { f, db, project, other, globalDb, key, receiver, sync } = pair();
   const value = completion(receiver, "box-home");

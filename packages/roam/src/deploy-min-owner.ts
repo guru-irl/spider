@@ -14,6 +14,20 @@ import { decode, encode, runDeploySite, stepScript, writeMigratedReport, type Si
 import type { Part } from './deploy-min-facts';
 import { warnForeignStore } from './deploy-min-data';
 import { routerTimerUnits, stoppedRouterTimers } from './deploy-min-agents';
+import { usageWarnings } from './deploy-min-usage';
+
+export function usageReplyWarnings(output: string): string[] {
+  try {
+    const line = output.split('\n').findLast(text => text.startsWith('SPIDER_USAGE_WARNINGS '));
+    const rows: unknown = JSON.parse(line?.slice('SPIDER_USAGE_WARNINGS '.length) ?? '[]');
+    return Array.isArray(rows) ? rows.filter((row): row is string => typeof row === 'string') : [];
+  } catch { return []; }
+}
+
+export function completeDeploy(run: string, stopped: Record<string, unknown>, warnings: Iterable<string>): void {
+  for (const warning of warnings) console.warn(warning);
+  console.log('Complete', run, 'Stopped children:', JSON.stringify(stopped));
+}
 
 const config = (root: string) => loadConfig(join(root, 'roam/config.json'));
 const entry = (dir: string) => pathToFileURL(join(dir, 'package/dist/roam/cli-main.mjs')).href;
@@ -93,6 +107,7 @@ function box(hub: Site, peer: ReturnType<typeof config>['peers'][number]) {
       node, '--input-type=module', '-e', stepScript, entry(dir), JSON.stringify({ ...site, committed }), step, randomUUID()];
     const output = await retryBoxStep(() => call(argv));
     if (output.length) process.stdout.write(output);
+    return usageReplyWarnings(output.toString());
   }
   return { alias, machine: peer.machineId, put, get, stage, run };
 }
@@ -121,7 +136,7 @@ async function ownOnce(hub: Site): Promise<void> {
   console.log(hub.trial ? 'Trial' : 'Apply', hub.run);
   await Promise.all(remote.map(site => site.stage(archive)));
   const sites = [{ alias: hub.alias, machine: hub.machine,
-    run: (step: Step, committed: boolean, hubSyncSuppressed?: boolean) => runDeploySite({ ...hub, committed, hubSyncSuppressed }, step),
+    run: async (step: Step, committed: boolean, hubSyncSuppressed?: boolean) => { await runDeploySite({ ...hub, committed, hubSyncSuppressed }, step); return usageWarnings(hub); },
     get: async (name: string) => readFileSync(join(hub.dir, name)),
     put: async (name: string, bytes: Buffer) => writeFileSync(join(hub.dir, name), bytes) }, ...remote];
   async function gather(name: string, flatten: boolean) {
@@ -137,13 +152,13 @@ async function ownOnce(hub: Site): Promise<void> {
     return encode(values);
   }
   let parts: Promise<Buffer> | undefined, homes: Promise<Buffer> | undefined;
-  const stopped: Record<string, unknown> = {};
+  const stopped: Record<string, unknown> = {}, usage = new Set<string>();
   await deployFleet(sites, hub.trial, async (site, step, committed, hubSyncSuppressed) => {
     console.log(new Date().toISOString(), site.alias, step);
     try {
       if (step === 'convert') await site.put('parts.gz', await (parts ??= gatherParts()));
       if (step === 'repos') await site.put('all-homes.gz', await (homes ??= gather('homes.gz', true)));
-      await site.run(step, committed, hubSyncSuppressed);
+      for (const warning of await site.run(step, committed, hubSyncSuppressed)) usage.add(warning);
       if (step === 'stop') {
         stopped[`${site.alias}:${step}`] = JSON.parse((await site.get('stopped-children.json')).toString());
         writeFileSync(join(hub.dir, 'children.json'), JSON.stringify(stopped));
@@ -176,5 +191,5 @@ async function ownOnce(hub: Site): Promise<void> {
       }
     }
   }, site => site.alias);
-  console.log('Complete', hub.run, 'Stopped children:', JSON.stringify(stopped));
+  completeDeploy(hub.run, stopped, usage);
 }

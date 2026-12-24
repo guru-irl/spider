@@ -6,6 +6,7 @@ import { extensionShim } from '../../../scripts/extension-shim.mjs';
 import { gzipSync, gunzipSync } from 'node:zlib';
 import { agents } from './deploy-min-agents';
 import { backupStores, collectStores, convertStores, restoreStores } from './deploy-min-data';
+import { backupUsage, convertUsage, restoreUsage, stopUsageDashboard } from './deploy-min-usage';
 import { once, type Step } from './deploy-min';
 import type { Part } from './deploy-min-facts';
 import { requestV0Services, type V0SyncOutcome } from './relocate/service';
@@ -140,7 +141,7 @@ export function earlierStepRunning(dir: string, token: string, alive: (pid: numb
   return false;
 }
 
-export const stepScript = `const mod = await import(process.argv[1]); await mod.runDeploySite(JSON.parse(process.argv[2]),process.argv[3],process.argv[4])`;
+export const stepScript = `const mod = await import(process.argv[1]); const site = JSON.parse(process.argv[2]); await mod.runDeploySite(site,process.argv[3],process.argv[4]); try { const fs = await import('node:fs'); const path = await import('node:path'); console.log('SPIDER_USAGE_WARNINGS ' + fs.readFileSync(path.join(site.dir,'usage-warnings.json'),'utf8')); } catch {}`;
 /** Start the step once, then wait for its done or failed marker. A retry after
  * a dropped connection finds the step running and only waits. */
 export async function waitDetached(files: { done: string; busy: string; failed: string }, launch: () => void, io: {
@@ -256,18 +257,18 @@ async function runStep(site: Site, step: Step): Promise<void> {
   const read = <T>(name: string): T => decode<T>(readFileSync(join(dir, name)));
   const output = (name: string, value: unknown) => writeFileSync(join(dir, name), encode(value));
   switch (step) {
-    case 'stop': return launch.stop();
+    case 'stop': await launch.stop(); return stopUsageDashboard(site);
     case 'sync': return syncDeploy(root);
     case 'quiet': return launch.quiet();
-    case 'backup': writeFileSync(stores, JSON.stringify(backupStores(root, dir, trial))); return;
+    case 'backup': writeFileSync(stores, JSON.stringify(backupStores(root, dir, trial))); backupUsage(site); return;
     case 'install': return switchPackage(site, false);
     case 'collect': output('part.gz', collectStores(root, dir, machine, readStores(), trial)); return;
-    case 'convert': output('homes.gz', convertStores(read('parts.gz'), machine, run, null, readStores())); return;
+    case 'convert': output('homes.gz', convertStores(read('parts.gz'), machine, run, null, readStores())); convertUsage(site); return;
     case 'repos': convertStores(read('parts.gz'), machine, run, read('all-homes.gz'), readStores()); return;
     case 'services': return launch.services(site.committed);
     case 'restart': return launch.restart(false, site.committed, site.hubSyncSuppressed, trial);
     case 'controller': return launch.restart(true, site.committed, site.hubSyncSuppressed, trial);
-    case 'restore': return restoreStores(readStores());
+    case 'restore': restoreStores(readStores()); return restoreUsage(site);
     case 'cleanup': if (trial) cleanTrial(dir); return;
     case 'revert': return switchPackage(site, true);
   }

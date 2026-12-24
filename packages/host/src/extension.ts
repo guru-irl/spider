@@ -57,6 +57,7 @@ import { Check } from "typebox/schema";
 import { registerLoopSchedule, type SessionScheduler, type LoopArgs, type ScheduleArgs } from "./loop/index";
 import { registerAutoReload } from "./auto-reload.js";
 import { trackReloadActivity } from "./reload-activity.js";
+import { shareTurnEnd } from "./turn-end.js";
 import { createTimeMath } from "./loop/time-math";
 import { registerUsage } from "./usage/mount.js";
 import { makeRunCostFormatter } from "./run-credits.js";
@@ -1081,7 +1082,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
   const ordinaryWorkAllowed = () => hostWorkAllowed(admission);
   const activeTurnAllowed = () => hostTurnAllowed(admission);
   const sessionPresenceAllowed = () => isOrdinaryWorkAllowed(admission.inspect()) && admitDeploy(paths.globalRoot, 'session', activationContext?.sessionManager?.getSessionId());
-  const activity = trackReloadActivity(hostPi as unknown as ExtensionAPI);
+  const activity = trackReloadActivity(shareTurnEnd(hostPi as unknown as ExtensionAPI));
   const delivery = installCompactionDelivery(activity.pi, () => !!activationContext && ordinaryWorkAllowed(),
     () => decisionDelivery.steered(), () => intercom?.observeDelivery());
   // Pi awaits each hook, even a synchronous one. Retire delivery and fence

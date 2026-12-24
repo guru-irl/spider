@@ -1014,8 +1014,30 @@ describe("automatic reload", () => {
     expect(harness.reload).toHaveBeenCalledOnce();
   });
 
+  it("does not add a turn-end boundary handler for reload activity", () => {
+    expect(harness.hooks.get("turn_end") ?? []).toHaveLength(0);
+  });
+
+  it("waits for quiet after the agent ends even when the last message was earlier", async () => {
+    installReadyBuild(harness.file, updated);
+    await harness.emit("session_start", { type: "session_start", reason: "startup" });
+    await vi.advanceTimersByTimeAsync(55_000);
+    harness.state.streaming = true;
+    await harness.emit("agent_start");
+    await harness.emit("message_end");
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(harness.reload).not.toHaveBeenCalled();
+    await harness.emit("turn_end");
+    await harness.emit("agent_end");
+    harness.state.streaming = false;
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(harness.reload).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(harness.reload).toHaveBeenCalledOnce();
+  });
+
   it.each([
-    ["a turn ends", "turn_end"],
+    ["an agent run ends", "agent_end"],
     ["a message finishes", "message_end"],
     ["terminal activity with an empty editor", "terminal"],
   ] as const)("waits 20 seconds after %s", async (_description, activity) => {

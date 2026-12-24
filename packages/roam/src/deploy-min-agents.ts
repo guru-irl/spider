@@ -641,7 +641,10 @@ export function agents(root: string, dir: string, alias: string, controller: str
         address = await findRunningTerminal(p.pid, terminalAddresses, async target => {
           const value = await readTerminal(target); return { state: 'live', pid: value.raw.pid };
         }) as PresenceRecord['hcAddress'];
-        if (address) ({ raw, record } = await readTerminal(address));
+        if (address) {
+          ({ raw, record } = await readTerminal(address));
+          if (raw.pid !== p.pid) { raw = undefined; record = undefined; }
+        }
       } catch { /* A missing pane is not a deploy gate. */ }
       if (!address || !file || !record || !raw) {
         const command = `${quote(process.env.SPIDER_ROAM_PI || join(dirname(process.execPath), 'pi'))} ${file ? `--session ${quote(file)}` : '--resume'}`;
@@ -661,7 +664,8 @@ export function agents(root: string, dir: string, alias: string, controller: str
       saved.push({ address, file, record, session: header.id, name: (raw as { name?: unknown }).name === 'steamer' ? 'steamer' : undefined });
       captures.push({ agent: saved[saved.length - 1], session: header.id, pid: p.pid, birth: p.startIdentity });
     }
-    if (!again) writeFileSync(join(dir, 'stop-warnings.json'), JSON.stringify(warnings), { mode: 0o600 });
+    if (!again) try { writeFileSync(join(dir, 'stop-warnings.json'), JSON.stringify(warnings), { mode: 0o600 }); }
+    catch { console.warn('Could not save stop warnings'); }
     if (!again) writeFileSync(join(dir, 'exited-agents.json'), JSON.stringify(gone.map(p => p.sessionId ?? `PID ${p.pid}`)), { mode: 0o600 });
     if (!again && !existsSync(roster)) writeFileSync(roster, JSON.stringify(await captureRegistrations(captures)), { mode: 0o600 });
     for (const a of saved) if (a.record.keep) await terminalKeep(core.socket, core.coreId, a.address, false);
@@ -682,8 +686,9 @@ export function agents(root: string, dir: string, alias: string, controller: str
     }
     const stopped = [];
     // Record the old identities before any signal, including a partial stop.
-    writeFileSync(join(dir, again ? 'rollback-signalled-agents.json' : 'signalled-agents.json'), JSON.stringify(
-      captures.map(({ session, pid, birth }) => ({ session, pid, birth }))), { mode: 0o600 });
+    const signalling = captures.filter(({ pid, birth }) => targets.some((p, index) => readings[index] && p.pid === pid && p.startIdentity === birth));
+    if (signalling.length) writeFileSync(join(dir, again ? 'rollback-signalled-agents.json' : 'signalled-agents.json'), JSON.stringify(
+      signalling.map(({ session, pid, birth }) => ({ session, pid, birth }))), { mode: 0o600 });
     try {
       for (const [index, p] of targets.entries()) {
         if (!readings[index]) continue;
@@ -708,7 +713,11 @@ export function agents(root: string, dir: string, alias: string, controller: str
     let client: ReturnType<typeof createHcClient> | undefined;
     let selected: Agent[] = [], items: RestartItem[] = [];
     try {
-      if (!last && existsSync(join(dir, 'stop-warnings.json'))) for (const warning of JSON.parse(readFileSync(join(dir, 'stop-warnings.json'), 'utf8')) as string[]) note(warning);
+      if (!last && existsSync(join(dir, 'stop-warnings.json'))) try {
+        const saved: unknown = JSON.parse(readFileSync(join(dir, 'stop-warnings.json'), 'utf8'));
+        if (!Array.isArray(saved) || saved.some(value => typeof value !== 'string')) throw Error('Invalid warnings');
+        for (const warning of saved) note(warning);
+      } catch { note('Could not read stop warnings'); }
       const exited = join(dir, 'exited-agents.json');
       if (!last && existsSync(exited)) for (const session of JSON.parse(readFileSync(exited, 'utf8')) as string[])
         note(`${session}: exited before the deploy stopped it; not restarted`);

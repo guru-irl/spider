@@ -2,6 +2,7 @@ import { expect, it, onTestFinished, vi } from 'vitest';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import childProcess from 'node:child_process';
+import nodeFs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { performance } from 'node:perf_hooks';
@@ -20,6 +21,14 @@ import { createReplica } from '../../../db-core/src/__tests__/roam-v14-replica';
 import { BOX, HUB } from '../../../db-core/src/__tests__/fixtures/upgrade-plan';
 import { supervisorOwnsHome } from '../relocate/supervisor';
 import type { RelocateHome } from '../relocate/types';
+
+it('restarts despite an unreadable advisory warning list', async () => {
+  const root = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, 'bad-stop-warning-'));
+  onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(join(root, 'stop-warnings.json'), '[');
+  await expect(agents(root, root, 'fixture.invalid', '', 'fixture.invalid').restart(false)).resolves.toBeUndefined();
+  expect(readFileSync(join(root, 'restart-warnings.json'), 'utf8')).toContain('warning');
+});
 
 it('writes a restart failure report when the exited-agent list is incomplete', async () => {
   const root = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, 'exited-agents-'));
@@ -356,22 +365,24 @@ it('stops agents even when the router idle probe reports busy', async () => {
   await expect(agents(root, dir, 'fixture.invalid', '', 'fixture.invalid').stop()).resolves.toBeUndefined();
 });
 
-it.each(['address', 'record', 'unavailable', 'file'] as const)('handles a missing %s while stopping a session', async missing => {
+it.each(['address', 'record', 'unavailable', 'file', 'changed'] as const)('handles a missing %s while stopping a session', async missing => {
   const root = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, 'missing-pane-'));
   onTestFinished(() => { vi.restoreAllMocks(); rmSync(root, { recursive: true, force: true }); });
   const file = join(root, 'session with spaces.jsonl'), pid = 987651;
   writeFileSync(file, JSON.stringify({ type: 'session', id: 'saved', cwd: '/work', version: 3 }) + '\n');
   await createProcessPresence(join(root, 'herdr')).record({ sessionId: 'saved' as PresenceRecord['sessionId'],
     sessionFile: missing === 'file' ? null : file, pid, startIdentity: 'birth', kind: 'top-level', sessionName: 'named session',
-    hcAddress: missing === 'address' || missing === 'unavailable' ? null : 'old' as PresenceRecord['hcAddress'] });
+    hcAddress: missing === 'address' || missing === 'unavailable' || missing === 'changed' ? null : 'old' as PresenceRecord['hcAddress'] });
   let stopped = false;
   vi.spyOn(handoff, 'processStartIdentity').mockImplementation(() => stopped ? null : 'birth');
   vi.spyOn(local, 'probeLocalProcess').mockResolvedValue({ kind: 'live', pi: true, startIdentity: 'birth' });
   vi.spyOn(hc, 'observeCoreIdentity').mockResolvedValue({ coreId: 'fixture', socket: 'fixture', sessionNamespace: 'fixture' } as Awaited<ReturnType<typeof hc.observeCoreIdentity>>);
   vi.spyOn(hc, 'invokeCli').mockResolvedValue({ terminals: missing === 'unavailable' ? [] : [{ address: 'found' }] } as never);
+  let terminalReads = 0;
   vi.spyOn(hc, 'getTerminalRecord').mockImplementation(async (_binary, _env, _core, address) => {
     if (missing === 'record' && address === 'old') throw Error('missing');
-    return { pid, state: 'live', keep: false, argv: ['pi'], cwd: '/work', labels: {}, restart_env: {} };
+    const terminalPid = missing === 'changed' && ++terminalReads > 1 ? pid + 1 : pid;
+    return { pid: terminalPid, state: 'live', keep: false, argv: ['pi'], cwd: '/work', labels: {}, restart_env: {} };
   });
   vi.spyOn(IntercomClient.prototype, 'connect').mockResolvedValue();
   vi.spyOn(IntercomClient.prototype, 'disconnect').mockResolvedValue();
@@ -388,6 +399,60 @@ it.each(['address', 'record', 'unavailable', 'file'] as const)('handles a missin
     expect(warnings).toContain(missing === 'file' ? '--resume' : `--session '${file}'`);
     expect(warnings).toMatch(/already running/i);
   }
+});
+
+it('continues stopping when the advisory warning file cannot be written', async () => {
+  const root = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, 'warning-file-'));
+  onTestFinished(() => { vi.restoreAllMocks(); syncBuiltinESMExports(); rmSync(root, { recursive: true, force: true }); });
+  vi.spyOn(hc, 'observeCoreIdentity').mockResolvedValue({ coreId: 'fixture', socket: 'fixture', sessionNamespace: 'fixture' } as Awaited<ReturnType<typeof hc.observeCoreIdentity>>);
+  const write = nodeFs.writeFileSync;
+  vi.spyOn(nodeFs, 'writeFileSync').mockImplementation(((file, data, options) => {
+    if (String(file) === join(root, 'stop-warnings.json')) throw Object.assign(Error('disk error'), { code: 'EIO' });
+    return write(file, data, options);
+  }) as typeof write);
+  syncBuiltinESMExports();
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  await expect(agents(root, root, 'fixture.invalid', '', 'fixture.invalid').stop()).resolves.toBeUndefined();
+  expect(warn.mock.calls.flat().join(' ')).toContain('warning');
+});
+
+it('does not need a signal journal when there are no agents to signal', async () => {
+  const root = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, 'no-signal-journal-'));
+  onTestFinished(() => { vi.restoreAllMocks(); syncBuiltinESMExports(); rmSync(root, { recursive: true, force: true }); });
+  vi.spyOn(hc, 'observeCoreIdentity').mockResolvedValue({ coreId: 'fixture', socket: 'fixture', sessionNamespace: 'fixture' } as Awaited<ReturnType<typeof hc.observeCoreIdentity>>);
+  const write = nodeFs.writeFileSync;
+  vi.spyOn(nodeFs, 'writeFileSync').mockImplementation(((file, data, options) => {
+    if (String(file) === join(root, 'signalled-agents.json')) throw Object.assign(Error('disk error'), { code: 'EIO' });
+    return write(file, data, options);
+  }) as typeof write);
+  syncBuiltinESMExports();
+  await expect(agents(root, root, 'fixture.invalid', '', 'fixture.invalid').stop()).resolves.toBeUndefined();
+});
+
+it('does not need a signal journal when a saved agent has already exited', async () => {
+  const root = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, 'already-exited-'));
+  onTestFinished(() => { vi.restoreAllMocks(); syncBuiltinESMExports(); rmSync(root, { recursive: true, force: true }); });
+  const file = join(root, 'session.jsonl'), pid = 987651;
+  writeFileSync(file, JSON.stringify({ type: 'session', id: 'saved', cwd: '/work', version: 3 }) + '\n');
+  await createProcessPresence(join(root, 'herdr')).record({ sessionId: 'saved' as PresenceRecord['sessionId'], sessionFile: file,
+    pid, startIdentity: 'birth', kind: 'top-level', sessionName: null, hcAddress: 'saved' as PresenceRecord['hcAddress'] });
+  let probes = 0;
+  vi.spyOn(handoff, 'processStartIdentity').mockImplementation(() => ++probes === 1 ? 'birth' : null);
+  vi.spyOn(local, 'probeLocalProcess').mockResolvedValue({ kind: 'live', pi: true, startIdentity: 'birth' });
+  vi.spyOn(hc, 'observeCoreIdentity').mockResolvedValue({ coreId: 'fixture', socket: 'fixture', sessionNamespace: 'fixture' } as Awaited<ReturnType<typeof hc.observeCoreIdentity>>);
+  vi.spyOn(hc, 'getTerminalRecord').mockResolvedValue({ pid, state: 'live', keep: false, argv: ['pi'], cwd: '/work', labels: {}, restart_env: {} });
+  vi.spyOn(IntercomClient.prototype, 'connect').mockResolvedValue();
+  vi.spyOn(IntercomClient.prototype, 'disconnect').mockResolvedValue();
+  vi.spyOn(IntercomClient.prototype, 'listSessions').mockResolvedValue([]);
+  const write = nodeFs.writeFileSync;
+  vi.spyOn(nodeFs, 'writeFileSync').mockImplementation(((path, data, options) => {
+    if (String(path) === join(root, 'signalled-agents.json')) throw Object.assign(Error('disk error'), { code: 'EIO' });
+    return write(path, data, options);
+  }) as typeof write);
+  syncBuiltinESMExports();
+  const kill = vi.spyOn(process, 'kill');
+  await expect(agents(root, root, 'fixture.invalid', '', 'fixture.invalid').stop()).resolves.toBeUndefined();
+  expect(kill).not.toHaveBeenCalled();
 });
 
 it('writes the pre-stop broker registration before signalling a saved session', async () => {

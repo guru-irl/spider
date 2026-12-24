@@ -180,6 +180,7 @@ export function ensureQueryIndexes(db: Db, scope: "global" | "repo" | "worktree"
   const indexes = [
     ...(scope === "worktree" ? [
       { label: "run events index", sql: "CREATE INDEX IF NOT EXISTS idx_run_events_run_id ON run_events(run_id, id)" },
+      { label: "run events search index", sql: "CREATE INDEX IF NOT EXISTS idx_run_events_session_time ON run_events(session_id, ts DESC, id DESC)" },
       { label: "Ledger writer index", sql: `CREATE INDEX IF NOT EXISTS ${LEDGER_WRITER_INDEX} ${LEDGER_WRITER_INDEX_ON}` },
       { label: "notification index", sql: "CREATE INDEX IF NOT EXISTS idx_events_notifications ON events(session_id, ts) WHERE phase='after' AND tool='notify'" },
     ] : []),
@@ -357,6 +358,7 @@ export function migrate(
       return {
         needsWrite: layout.needsWrite || needsDecisions() || needsConversations(),
         missingIndex: actualScope === "worktree" && (!indexPresent(db, "run_events", "idx_run_events_run_id") ||
+          !indexPresent(db, "run_events", "idx_run_events_session_time") ||
           !indexPresent(db, "roam_changes", LEDGER_WRITER_INDEX) ||
           !indexPresent(db, "events", "idx_events_notifications")) ||
           actualScope !== "global" && (!indexPresent(db, "vector_map", "idx_vector_map_owner") || !indexPresent(db, "embed_queue", "idx_embed_queue_owner")),

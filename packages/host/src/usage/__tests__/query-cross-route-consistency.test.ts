@@ -1,10 +1,10 @@
 import { afterEach, expect, it } from "vitest";
-import { resolveAccount, type ChargeKey } from "../account-scope.js";
+import type { ChargeKey } from "../account-scope.js";
 import type { AccountInterval } from "../account-series.js";
-import type { DashboardQueryContext, Period } from "../dashboard-contract.js";
+import type { DashboardQueryContext, DashboardReader, Period } from "../dashboard-contract.js";
 import type { CalibrationData, OverviewDataV4, SessionData, SessionsData } from "../dashboard-v4-contract.js";
 import { CALIBRATION_V4_ROUTES } from "../query-calibration.js";
-import { openDashboardReader, readDashboardCounter } from "../dashboard-reader.js";
+import { openDashboardReader } from "../dashboard-reader.js";
 import { OVERVIEW_V4_ROUTES, queryOverviewV4, querySessions } from "../query-overview-v4.js";
 import { withChargeFactor } from "./fixtures/query-correction.js";
 import { querySession, sessionRoute } from "../query-session.js";
@@ -53,9 +53,9 @@ it("drifting daily fits give the same calls identical credits on both pages and 
   price:{status:"priced",aic,components:{input:0,cacheRead:0,cacheWrite:aic,output:0},rateVersion:"synthetic",tier:"base",confidence:"estimated"}});
  f.ledger.apply(dashboardBatch([priced("first",M+D+3600000,10),priced("last",M+D+7200000,20),priced("compact",M+D+7200001,30)]));
  const reader=openDashboardReader(f.file,{instanceId:"drift",serverBuild:"fixture",now:()=>M+D+12*3600000,calibrationMode:()=>"auto"})!;closers.push(()=>reader.close());
- {
+ reader.snapshot(base => {
   // Intra-day counter drift makes an endpoint at the last call visibly different.
-  const ctx = withChargeFactor(reader.snapshot(ctx => ctx), point => (point-M-D)/D);
+  const ctx = withChargeFactor(base, point => (point-M-D)/D);
   const preset=queryOverviewV4(ctx,{range:"24h",from:0,to:0,tz:"UTC",unit:"credits",buckets:[]});
   const custom=queryOverviewV4(ctx,customRange(M+D,M+D+3*3600000));
   const session=querySession(ctx,"human","UTC");
@@ -65,31 +65,32 @@ it("drifting daily fits give the same calls identical credits on both pages and 
   expect(readCorrectedTotal(ctx,{start:M+D,end:M+D+3*3600000})).toBe(preset.sessions.rows[0].value.credits);
   expect(sumValues([...session.ownCallBins.map(b=>b.value),...session.compaction.map(e=>e.value)]).credits).toBe(session.total.credits);
   expect(session.idleGaps[0].cacheWriteCredits).toBeCloseTo(10,5);
- }
+ });
 });
 it("stored owner-null child stays off both human pages and retains unattributed credits", () => {
  const f=createDashboardFixture(false);closers.push(f.close);
  f.ledger.apply(dashboardBatch([dashboardCall("orphan",{ts:M+D,sessionId:"child",actor:"subagent",runId:"missing-run"})],{
   sessions:[{id:"child",ownerSessionId:null,name:"Child",nameSource:"id",nameOrder:0,project:null,firstActivity:null,lastActivity:null}]}));
  const reader=openDashboardReader(f.file,{instanceId:"owner",serverBuild:"fixture",now:()=>M+7*D,calibrationMode:()=>"off"})!;closers.push(()=>reader.close());
- { const ctx=reader.snapshot(ctx=>ctx);
+ reader.snapshot(ctx => {
   const overview=queryOverviewV4(ctx,customRange(M,M+7*D));
   expect(overview.sessions.rows.map(r=>r.id)).toEqual(["unattributed-runs"]);
   expect(()=>querySession(ctx,"child","UTC")).toThrowError(expect.objectContaining({code:"not-found"}));
   const unattributed=querySession(ctx,"unattributed-runs","UTC");
   expect(unattributed.total).toEqual(overview.sessions.rows[0].value);
   expect(unattributed.total).toMatchObject({calls:1,credits:1});
- }
+ });
 });
 it("metadata-free sessions use the same seven-character fallback on both pages", () => {
  const f=createDashboardFixture(false);closers.push(f.close);const id="1234567890-abcdef";
  f.ledger.apply(dashboardBatch([dashboardCall("fallback",{ts:M+D,sessionId:id})]));
  const reader=openDashboardReader(f.file,{instanceId:"fallback",serverBuild:"fixture",now:()=>M+7*D,calibrationMode:()=>"off"})!;closers.push(()=>reader.close());
- { const ctx=reader.snapshot(ctx=>ctx);expect(queryOverviewV4(ctx,customRange(M,M+7*D)).sessions.rows[0].name).toBe("1234567");expect(querySession(ctx,id,"UTC").name).toBe("1234567");}
+ reader.snapshot(ctx => {expect(queryOverviewV4(ctx,customRange(M,M+7*D)).sessions.rows[0].name).toBe("1234567");expect(querySession(ctx,id,"UTC").name).toBe("1234567");});
 });
 
 const now = M + 15.5 * D, at = M + 15 * D, hour = D / 24;
-function accountFixture(sameGroup = false, childSession = "child") {
+function accountFixture<T>(run: (fixture: { a: string; b: string; reader: DashboardReader; contexts: DashboardQueryContext[]; empty: DashboardQueryContext }) => T,
+  sameGroup = false, childSession = "child"): T {
   const f = createDashboardFixture(false); closers.push(f.close);
   const priced = (id: string, ts: number, aic: number, extra: Parameters<typeof dashboardCall>[1] = {}) =>
     dashboardCall(id, { ts, sessionId: "human", price: { status: "priced", aic,
@@ -122,26 +123,34 @@ function accountFixture(sameGroup = false, childSession = "child") {
         CASE WHEN call_id IN ('other','unsupported') THEN 'other' ELSE 'right' END
       FROM call_occurrences WHERE call_id!='uncertain'`);
   const aliases = new Map([["seat-a", "Primary"], ["seat-b", "Secondary"], ["seat-c", "Empty"]]);
-  const reader = openDashboardReader(f.file, { instanceId: "fixture", serverBuild: "fixture", now: () => now, calibrationMode: () => "off" })!;
+  const reader = openDashboardReader(f.file, { instanceId: "fixture", serverBuild: "fixture", now: () => now,
+    calibrationMode: () => "off", accountAliases: aliases })!;
   closers.push(() => reader.close());
-  const base = reader.snapshot(ctx => ctx), version = Number(base.db.pragma("user_version"));
-  const resolve = (account?: string) => resolveAccount(base.db, version, base.revision, account, aliases);
-  const options = resolve().accountOptions();
+  const options = reader.snapshot(ctx => ctx.accountOptions!());
   const id = (label: string) => options.find(row => row.label === label)!.id;
-  function context(account?: string): DashboardQueryContext {
-    const resolved = resolve(account);
-    const { db, instanceId, rates, calibration, calibrationMode } = base;
-    return { db, instanceId, now: base.now, rates, calibration, calibrationMode, ...resolved, status: () => ({ ...base.status(), counter: readDashboardCounter(base.db, now, resolved.sources) }) };
+  const a = id("Primary"), b = id("Secondary"), scopes = [a, b, "unknown", undefined, id("Empty")];
+  function collect(index: number, contexts: DashboardQueryContext[]): { value: T } | { error: unknown } {
+    if (index === scopes.length) {
+      // These query tests intentionally supply the global fitter without reader policy flags.
+      // Keep that fixture while obtaining each source from its live snapshot.
+      const calibration = contexts[3]!.calibration;
+      const query = contexts.map(({ db, instanceId, now, rates, calibrationMode, revision, scope, sources,
+        accountOptions, accountBalanceOptions, accountBalancesComplete, status }) => ({ db, instanceId, now, rates,
+        calibration, calibrationMode, revision, scope, sources, accountOptions, accountBalanceOptions, accountBalancesComplete, status }));
+      try { return { value: run({ a, b, reader, contexts: query.slice(0, 4), empty: query[4]! }) }; }
+      catch (error) { return { error }; }
+    }
+    return reader.snapshot(ctx => collect(index + 1, [...contexts, ctx]), scopes[index]);
   }
-  const a = id("Primary"), b = id("Secondary");
-  return { a, b, context, contexts: [a, b, "unknown", undefined].map(context), empty: context(id("Empty")) };
+  const result = collect(0, []);
+  if ("error" in result) throw result.error;
+  return result.value;
 }
 const route = (path: string) => [...OVERVIEW_V4_ROUTES, ...CALIBRATION_V4_ROUTES].find(r => r.path === path)!;
 const overview = (ctx: DashboardQueryContext) => route("/api/overview").handle(ctx, new URLSearchParams("range=month")) as OverviewDataV4;
 const detail = (ctx: DashboardQueryContext, id = "human") => sessionRoute(id).handle(ctx, new URLSearchParams()) as SessionData;
 
-it("partitions canonical charges, agents, sessions and unsupported tokens across payer routes", () => {
-  const { a, b, contexts, empty } = accountFixture();
+it("partitions canonical charges, agents, sessions and unsupported tokens across payer routes", () => accountFixture(({ a, b, contexts, empty }) => {
   const results = contexts.map(overview);
   expect(results.map(r => r.total.credits)).toEqual([14, 5, 2, 21]);
   expect(results.map(r => r.total.calls)).toEqual([3, 2, 1, 6]);
@@ -162,10 +171,9 @@ it("partitions canonical charges, agents, sessions and unsupported tokens across
     if (i === 3) expect(results[i]!.balances?.rows.map(row => row.label)).toContain("Secondary");
   }
   expect(route("/api/sessions").handle(contexts[0]!, new URLSearchParams("offset=1"))).toMatchObject({ total: 1, rows: [] });
-});
+}));
 
-it("keeps a run under its human session when only its parent calls used another account", () => {
-  const { contexts } = accountFixture(false, "human");
+it("keeps a run under its human session when only its parent calls used another account", () => accountFixture(({ contexts }) => {
   const secondary = contexts[1]!;
   expect(overview(secondary).sessions.rows[0]).toMatchObject({ id: "human", value: { calls: 1, credits: 5 } });
   const session = detail(secondary);
@@ -173,10 +181,10 @@ it("keeps a run under its human session when only its parent calls used another 
   expect(session.runs.map(row => row.id)).toEqual(["reviewer"]);
   expect(session.stats.ownCalls).toBe(0);
   expect(session.span).toMatchObject({ first: at + 2 * hour, last: at + 2 * hour });
-});
+}, false, "human"));
 
-it("uses only visible owner links, activity, run metadata and style ranks when switching accounts", () => {
-  const { a, context, contexts } = accountFixture(), primary = contexts[0]!, secondary = contexts[1]!;
+it("uses only visible owner links, activity, run metadata and style ranks when switching accounts", () => accountFixture(({ a, reader, contexts }) => {
+  const primary = contexts[0]!, secondary = contexts[1]!;
   overview(secondary);
   const first = overview(primary), session = detail(primary);
   expect(session.runs.map(run => [run.id, run.value.credits])).toEqual([["worker", 4]]);
@@ -188,12 +196,11 @@ it("uses only visible owner links, activity, run metadata and style ranks when s
   expect(detail(secondary).runs.map(run => run.id)).toEqual(["reviewer"]);
   expect(first.models[0]!.style).toEqual(overview(secondary).models[0]!.style);
   expect(overview(primary)).toEqual(first);
-  expect(detail(context(a)).models[0]!.style).toEqual(first.models[0]!.style);
+  expect(reader.snapshot(ctx => detail(ctx).models[0]!.style, a)).toEqual(first.models[0]!.style);
   expect([...readCorrectedComponents(primary, ["first", "other", "copy", "uncertain"]).keys()]).toEqual(["first"]);
-});
+}));
 
-it("isolates month defaults, balances, status, daily evidence and calls today", () => {
-  const { contexts } = accountFixture();
+it("isolates month defaults, balances, status, daily evidence and calls today", () => accountFixture(({ contexts }) => {
   const results = contexts.map(overview);
   expect(results.map(r => r.range.from)).toEqual([M + 13 * D, M, M, M]);
   expect(results.map(r => r.pace.allowance)).toEqual([400, 900, null, null]);
@@ -209,10 +216,9 @@ it("isolates month defaults, balances, status, daily evidence and calls today", 
   expect(contexts.map(ctx => route("/api/status").handle(ctx, new URLSearchParams()))).toMatchObject([
     { latestCounterAt: at + 6 * hour }, { latestCounterAt: at + 7 * hour }, { latestCounterAt: null }, { latestCounterAt: null },
   ]);
-});
+}));
 
-it("applies each charge's own factor before grouping and keeps unresolved calls published", () => {
-  const { a, b, contexts } = accountFixture();
+it("applies each charge's own factor before grouping and keeps unresolved calls published", () => accountFixture(({ a, b, contexts }) => {
   const corrected = contexts.map(ctx => ({ ...ctx, calibrationMode: "auto" as const,
     chargeFactor(key: ChargeKey, id: string, ts: number, aic: number, endpoint: number) {
       expect(endpoint).toBe(now - 1);
@@ -229,20 +235,18 @@ it("applies each charge's own factor before grouping and keeps unresolved calls 
   expect(readCorrectedTotal(all, { start: at, end: now })).toBe(25.5);
   expect(readCorrectedComponents(all, ["other"]).get("other")!.cacheWriteCredits).toBe(2.5);
   expect(overview({ ...all, calibrationMode: "off" }).total.credits).toBe(21);
-});
+}));
 
-it("does not apply the first correction to other payers in the same model, session and UTC day", () => {
-  const { a, contexts } = accountFixture(true);
+it("does not apply the first correction to other payers in the same model, session and UTC day", () => accountFixture(({ a, contexts }) => {
   const all = { ...contexts[3]!, calibrationMode: "auto" as const, chargeFactor: (key: ChargeKey) => key.accountId === a ? 1.5 : 0.5 };
   expect(overview(all).total.credits).toBe(25.5);
   const session = detail(all);
   expect(session.total.credits).toBe(23.5);
   expect(session.ownCallBins.map(row => row.value.credits)).toEqual([10.5, 2.5, 4.5]);
   expect(session.idleGaps.map(row => row.cacheWriteCredits)).toEqual([2.5, 4.5]);
-});
+}, true));
 
-it("uses whole merged spans for pace and calibration without returning internal evidence or bridging a gap", () => {
-  const { contexts } = accountFixture();
+it("uses whole merged spans for pace and calibration without returning internal evidence or bridging a gap", () => accountFixture(({ contexts }) => {
   const start = M + 13 * D, end = at + 6 * hour;
   const span = (from: number, to: number, delta: number): AccountInterval => ({ start: from, end: to,
     counterDelta: delta, ratio: 0.5, publishedEstimate: delta * 2, direct: 0, inferred: delta * 2,
@@ -261,10 +265,9 @@ it("uses whole merged spans for pace and calibration without returning internal 
   expect(overview(ctx).pace.rateSource).toBe("pi");
   spans.length = 0;
   expect(route("/api/calibration").handle(ctx, new URLSearchParams())).toMatchObject({ intervals: [], correction: { accountCounter: null } });
-});
+}));
 
-it("rejects a detached status scope and never consults global fits for resolved reads", () => {
-  const { contexts } = accountFixture();
+it("rejects a detached status scope and never consults global fits for resolved reads", () => accountFixture(({ contexts }) => {
   const primary = contexts[0]!;
   expect(() => route("/api/status").handle({ ...primary, sources: undefined }, new URLSearchParams())).toThrow("ledger-unavailable");
   const stale = { ...primary, status: contexts[3]!.status };
@@ -275,7 +278,7 @@ it("rejects a detached status scope and never consults global fits for resolved 
     expect(overview(isolated).total).toEqual(overview(ctx).total);
     expect(route("/api/calibration").handle(isolated, new URLSearchParams())).toMatchObject({ correction: { factor: null } });
   }
-});
+}));
 
 it("does not borrow a newer reset when the other account was last sampled before its start", () => {
   const f = createDashboardFixture(false); closers.push(f.close);
@@ -288,8 +291,7 @@ it("does not borrow a newer reset when the other account was last sampled before
   expect(data.pace).toMatchObject({ allowance: null, used: null, counterAvailable: false });
 });
 
-it("uses the projected selection for All without consulting the local call or owner indexes", () => {
-  const { contexts } = accountFixture();
+it("uses the projected selection for All without consulting the local call or owner indexes", () => accountFixture(({ contexts }) => {
   const all = contexts[3]!, sources = all.sources!;
   // Simulate a peer winner that is shadowed in the local graph and absent
   // from its dimension registry. The projected selection is already final.
@@ -311,4 +313,4 @@ it("uses the projected selection for All without consulting the local call or ow
   expect(readCorrectedTotal(ctx, { start: at, end: now })).toBe(5);
   expect(route("/api/calibration").handle(ctx, new URLSearchParams())).toMatchObject({ ingestion: { callsToday: 1 }, intervals: [] });
   expect(route("/api/status").handle(ctx, new URLSearchParams())).toMatchObject({ latestCounterAt: null });
-});
+}));

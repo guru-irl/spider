@@ -214,11 +214,11 @@ export function sessionCandidatesSql(ctx: DashboardQueryContext, columns: string
     return `WITH raw_session_candidates AS (SELECT ${columns} FROM ${sources.calls} c WHERE ${match}), session_candidates AS MATERIALIZED (
       SELECT * FROM raw_session_candidates)`;
   }
-  const raw = byId ? `SELECT ${columns} FROM calls c WHERE c.id IN (SELECT value FROM json_each(@ids))`
-    : `SELECT ${columns} FROM calls c INDEXED BY calls_session_read WHERE c.session_id IN (SELECT value FROM json_each(@sessions))
-      UNION ALL SELECT ${columns} FROM calls c INDEXED BY calls_run_detail WHERE c.run_id IN (SELECT value FROM json_each(@runs))
+  const raw = byId ? `SELECT ${columns},c.rowid FROM calls c WHERE c.id IN (SELECT value FROM json_each(@ids))`
+    : `SELECT ${columns},c.rowid FROM calls c INDEXED BY calls_session_read WHERE c.session_id IN (SELECT value FROM json_each(@sessions))
+      UNION ALL SELECT ${columns},c.rowid FROM calls c INDEXED BY calls_run_detail WHERE c.run_id IN (SELECT value FROM json_each(@runs))
         AND (c.session_id IS NULL OR c.session_id NOT IN (SELECT value FROM json_each(@sessions)))
-      ${unattributed ? `UNION ALL SELECT ${columns} FROM calls c INDEXED BY calls_session_read WHERE c.session_id IS NULL AND c.run_id IS NULL` : ""}`;
+      ${unattributed ? `UNION ALL SELECT ${columns},c.rowid FROM calls c INDEXED BY calls_session_read WHERE c.session_id IS NULL AND c.run_id IS NULL` : ""}`;
   const selection = selectionCtes.replace("WHERE r.is_report = 1", "WHERE r.run_id IN (SELECT id FROM relevant_runs) AND r.is_report = 1")
     .replace("SELECT parent, child FROM usage_run_edges", "SELECT parent, child FROM usage_run_edges WHERE parent IN (SELECT id FROM relevant_runs)");
   return `WITH RECURSIVE raw_session_candidates AS MATERIALIZED (${raw}),

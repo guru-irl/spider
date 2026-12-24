@@ -39,7 +39,7 @@ function fixture(trial = false) {
     db.exec("INSERT INTO counter_snapshots(ts,credits_used,raw) VALUES (123,17,'wal-only')");
     for (const suffix of ['', '-wal', '-shm']) if (existsSync(seed + suffix)) copyFileSync(seed + suffix, join(root, 'usage.db') + suffix);
   } finally { db.close(); }
-  const site: Site = { root, dir, pkg, agentDir: root, trial, alias: 'site-a', machine: 'site-a', controller: '', run: 'test' };
+  const site: Site = { root, dir, pkg, agentDir: root, trial, alias: 'site-a', machine: 'fixture.invalid', controller: '', run: 'test' };
   return { root, dir, pkg, site, file: join(root, 'usage.db'), backup: join(dir, 'backup/usage/usage.db') };
 }
 function moduleFor(pkg: string, body: string) {
@@ -251,6 +251,22 @@ it('warns on a held rollback, retains the backup, and can retry', () => {
   expect(warning(f.dir)).toContain('ls -l');
   operation('restoreUsage', f.site);
   expect(contents(f.file)).toEqual({ version: 7, rows: oldRows });
+});
+
+it('keeps the newer file if a process opens it while the backup is copied back', () => {
+  const f = fixture(); moduleFor(f.pkg, upgrade); operation('convertUsage', f.site);
+  const original = nodeFs.copyFileSync;
+  let reader: ReturnType<typeof openDbReadOnly>;
+  fsSpy('copyFileSync', ((from, to, flags) => {
+    const result = original(from, to, flags);
+    if (String(from) === f.backup) reader = openDbReadOnly(f.file);
+    return result;
+  }) as typeof original);
+  onTestFinished(() => { reader?.close(); });
+  operation('restoreUsage', f.site);
+  expect(reader?.pragma('user_version')).toBe(10);
+  expect(contents(f.file).version).toBe(10); expect(contents(f.backup).version).toBe(7);
+  expect(warning(f.dir)).toContain(String(process.pid));
 });
 
 it('does not lose the live file if rollback runs out of space', () => {

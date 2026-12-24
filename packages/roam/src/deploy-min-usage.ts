@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { accessSync, constants, copyFileSync, existsSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statfsSync, statSync, writeFileSync } from 'node:fs';
+import { accessSync, closeSync, constants, copyFileSync, existsSync, fsyncSync, mkdtempSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statfsSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { openDbReadOnly, openSqliteRaw } from '@spider/db-core';
 import { processStartIdentity } from '@spider/herdr/jobs/handoff';
@@ -96,7 +96,8 @@ export function restoreUsage(site: Site): void {
     temp = mkdtempSync(join(dirname(file), '.usage-restore-')); const staged = join(temp, 'usage.db');
     copyUsage(saved, staged, false); checkpoint(staged, true);
     if (version(staged) !== version(saved)) throw Error('backup version check failed');
-    checkpoint(file); // Preserve the newer version if interrupted before the rename.
+    const fd = openSync(staged, 'r+'); try { fsyncSync(fd); } finally { closeSync(fd); }
+    holders(file); checkpoint(file); // Preserve the newer version if interrupted before the rename.
     for (const s of ['-wal', '-shm']) rmSync(file + s, { force: true }); renameSync(staged, file);
   } catch (error) { warn(site, error instanceof Error ? `${(error as NodeJS.ErrnoException).code ?? error.message}` : String(error), true); }
   finally { if (temp) try { rmSync(temp, { recursive: true, force: true }); } catch { /* Keep the backup for manual recovery. */ } }

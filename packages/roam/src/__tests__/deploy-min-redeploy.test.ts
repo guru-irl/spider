@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterAll, beforeAll, expect, it, onTestFinished, vi } from 'vitest';
-import { migrate, openDb, openDbReadOnly, resolveProjectReadOnlyIn } from '@spider/db-core';
+import { migrate, openDb, openDbAt, openDbReadOnly, resolveProjectReadOnlyIn } from '@spider/db-core';
 import { assertStartupUpgradeSafe, readPlan, readUpgrade } from '@spider/db-core/roam/upgrade-state';
 import { canonicalScopedJson } from '@spider/db-core/roam/scoped-prefix';
 import { evidenceDigest } from '@spider/db-core/roam/upgrade-evidence';
@@ -126,11 +126,13 @@ function unindexed(blocked = false) {
   return fixture;
 }
 
-function hasWriterIndex(file: string) {
+function hasIndex(file: string, name: string) {
   const db = openDbReadOnly(file)!;
-  try { return !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='index' AND name=?").get(writerIndex); }
+  try { return !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='index' AND name=?").get(name); }
   finally { db.close(); }
 }
+
+function hasWriterIndex(file: string) { return hasIndex(file, writerIndex); }
 
 function redeploySite({ source, dir }: ReturnType<typeof migrated>, trial: boolean): Site {
   return { root: source.globalRoot, dir, trial, machine: HUB, alias: 'hub', pkg: dir,
@@ -188,6 +190,47 @@ it('warns and finishes repos when SQLite cannot build the index', async () => {
   await dataStep(site, 'repos');
   expect(log).toHaveBeenCalledWith(expect.stringMatching(/Could not create Ledger writer index:.*already a table/));
   expect(hasWriterIndex(fixture.work)).toBe(false);
+});
+
+it('continues past a locked store and builds its index on a later open', async () => {
+  const fixture = unindexed();
+  const { work, source, dir } = fixture;
+  const repo = source.repos[0].path, repoIndex = 'idx_vector_map_owner';
+  const db = openDb(repo);
+  try {
+    db.exec(`DROP INDEX IF EXISTS ${repoIndex};
+      CREATE TABLE padding (bytes BLOB);
+      INSERT INTO padding VALUES (zeroblob(${8 * 1024 * 1024}));
+      DROP TABLE padding;`);
+  } finally { db.close(); }
+  expect(statSync(work).size).toBeGreaterThanOrEqual(8 * 1024 * 1024);
+  expect(statSync(repo).size).toBeGreaterThanOrEqual(8 * 1024 * 1024);
+  expect(hasWriterIndex(work)).toBe(false);
+  expect(hasIndex(repo, repoIndex)).toBe(false);
+
+  const site = redeploySite(fixture, false);
+  await collectAndConvert(site);
+  const part = decode<{ migratedPins: { path: string }[] }>(readFileSync(join(dir, 'part.gz')));
+  expect(part.migratedPins.map(pin => pin.path).filter(path => path === work || path === repo)).toEqual([work, repo]);
+  const lock = openDb(work, { checkpointOnClose: false });
+  try {
+    lock.pragma('locking_mode = EXCLUSIVE');
+    lock.exec('BEGIN EXCLUSIVE');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      await dataStep(site, 'repos');
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining(`Could not prepare query indexes for ${work}:`));
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('database is locked'));
+      expect(hasIndex(repo, repoIndex)).toBe(true);
+    } finally { warn.mockRestore(); }
+  } finally {
+    if (lock.raw.inTransaction) lock.exec('ROLLBACK');
+    lock.close();
+  }
+  expect(hasWriterIndex(work)).toBe(false);
+  openDbAt(work, 'worktree').close();
+  expect(hasWriterIndex(work)).toBe(true);
 });
 
 it('rolls back after a repos interruption and accepts fresh pins on redeploy', async () => {

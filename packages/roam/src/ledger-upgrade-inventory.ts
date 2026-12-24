@@ -11,6 +11,7 @@ import { isRoamUuid, parseJournalJson, parseRoamJson } from "@spider/db-core/roa
 import { canonicalScopedJson } from "@spider/db-core/roam/scoped-prefix";
 import { LEDGER_ENTITIES } from "@spider/db-core/roam/ledger-descriptors";
 import { GENERATED_LEDGER_LAYOUT } from "@spider/db-core/roam/ledger-layout";
+import { LEDGER_WRITER_INDEX, LEDGER_WRITER_INDEX_ON } from "@spider/db-core/roam/schema";
 import { parseLocationStores } from "@spider/db-core/roam/catalog";
 import { matchesSavedInodeAtSamePath } from "@spider/db-core/roam/store-links";
 import { validUnicode } from "@spider/db-core/roam/hlc";
@@ -554,6 +555,7 @@ export function assertPreservedCutover(backup: Buffer | string, current: Buffer 
     }
     const addedIndexes = new Map([
       ["idx_run_events_run_id", "CREATE INDEX idx_run_events_run_id ON run_events(run_id, id)"],
+      [LEDGER_WRITER_INDEX, `CREATE INDEX ${LEDGER_WRITER_INDEX} ${LEDGER_WRITER_INDEX_ON}`],
       ["idx_vector_map_owner", "CREATE INDEX idx_vector_map_owner ON vector_map(owner_kind, owner_id)"],
       ["idx_embed_queue_owner", "CREATE INDEX idx_embed_queue_owner ON embed_queue(owner_kind, owner_id)"],
       ["idx_decisions_session_answer_seq", "CREATE UNIQUE INDEX idx_decisions_session_answer_seq\n  ON decisions (session_id, answer_seq) WHERE answer_seq IS NOT NULL"],

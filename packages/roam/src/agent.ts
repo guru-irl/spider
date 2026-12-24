@@ -441,7 +441,9 @@ async function importBatch(operation: Operation, request: ImportRequest, ports: 
       const attemptId = randomUUID();
       ports.journal.record(operation.id, "validation-attempt", { attemptId });
       const now = Date.now(), limit = ports.config.limits;
-      const options = { hubMachine: ports.config.hubMachineId, effects: store.effects, now, sessionHome: (id: string) => sessionHome(ports, id) };
+      const homeHistoryDb = () => openStore(ports, "global").db;
+      const options = { hubMachine: ports.config.hubMachineId, effects: store.effects, now,
+        sessionHome: (id: string) => replicationHome(homeHistoryDb, id), homeHistoryDb };
       const evidence = { header: request.header, sha256: manifest.sha256, byteLength: manifest.byteLength };
       if (request.bulk) {
         committed = await receiveBulk({ ...evidence, bulk: request.bulk }, limit,

@@ -22,6 +22,7 @@ import { readScopedStoreIdentity } from "../roam/scoped-prefix";
 import { readScopedReceipt } from "../roam/scoped-receipts";
 import type { ScopedIntent } from "../roam/scoped-types";
 import type { RecordChange, ReplicationHome } from "../roam/types";
+import { replica } from "./roam-apply-fixture";
 
 const probe = vi.hoisted(() => vi.fn(() => { throw new Error("Unexpected Git discovery"); }));
 vi.mock("node:child_process", () => ({ execFileSync: probe }));
@@ -64,10 +65,10 @@ function store(id = destination) {
   return db;
 }
 
-function capture() {
+function capture(epoch = 7) {
   const source = store(machine);
   function add(id: string) {
-    source.prepare("INSERT INTO roam_sessions(session_id,epoch,state) VALUES (?,7,'active')").run(id);
+    source.prepare("INSERT INTO roam_sessions(session_id,epoch,state) VALUES (?,?,'active')").run(id, epoch);
     source.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES (?,1,?)").run(id, machine);
     source.prepare("INSERT INTO ledger_owners VALUES (?,?,2,2)").run(project, id);
   }
@@ -78,7 +79,7 @@ function capture() {
   const receiver = readScopedStoreIdentity(target);
   const intent: ScopedIntent = {
     phase: "push-destination", role: "worktree", planDigest: digest, operationId: digest, sessionId: session, moveId,
-    expectedHome: moving, hubMachine: machine, sourceMachine: machine, destinationMachine: destination,
+    expectedHome: { ...moving, epoch: epoch + 1 }, hubMachine: machine, sourceMachine: machine, destinationMachine: destination,
     cursor: { sender: { storeKey: project, machineId: machine, stream }, after: 0, receiver },
   };
   const policy = createExportPolicy((_, machineId) => ({ machineId, reference: "history" }));
@@ -190,11 +191,187 @@ it("checks an unseen older loser against the current owner's newer version", asy
   expect(target.prepare("SELECT count(*) FROM roam_changes WHERE entity='ledger_owners'").pluck().get()).toBe(2);
 });
 
+it("imports one-epoch-old work from the stopped peer but not other authors or epochs", async () => {
+  const { target, pull } = capture();
+  const page = await pull();
+  const stopped = { ...home, epoch: 8, moveId, state: "stopped" as const, destination: null };
+  const hub = { ...options, hubMachine: destination };
+  for (const current of [
+    { ...stopped, machineId: destination },
+    { ...stopped, sessionId: "another-session" },
+    { ...stopped, epoch: 10 },
+    { ...stopped, state: "running" as const },
+    { ...stopped, moveId: null },
+  ]) {
+    expect(() => applyBatch(target, page, { ...hub, sessionHome: () => current })).toThrow(/Ledger/);
+    expect(target.prepare("SELECT * FROM roam_cursors").all()).toEqual([]);
+    expect(target.prepare("SELECT * FROM ledger_owners").all()).toEqual([]);
+  }
+  expect(applyBatch(target, page, { ...hub, sessionHome: () => stopped }).through).toBe(2);
+  expect(target.prepare("SELECT revision FROM ledger_owners WHERE session_id=?").pluck().get(session)).toBe(2);
+});
+
 it("does not let the former peer send unseen history to the hub", async () => {
   const { target, pull } = capture();
   const page = await pull();
   expect(() => applyBatch(target, page, { ...at(settled), hubMachine: destination })).toThrow(/Ledger/);
   expect(target.prepare("SELECT * FROM roam_cursors").all()).toEqual([]);
+});
+
+it.each(["stayed", "left", "returned", "missing transition", "stopped epoch"] as const)(
+  "checks the hub's home history for unseen Ledger work: %s", async scenario => {
+    const { target, pull, rows } = capture();
+    const page = scenario === "stopped epoch" ? await pageOf(rows.map(row => ({ ...row, writerEpoch: 8 }))) : await pull();
+    const { db: global } = replica("global", destination);
+    global.exec("UPDATE roam_meta SET capture_enabled=1");
+    const save = global.prepare(`INSERT INTO session_homes (session_id,machine_id,epoch,move_id,updated_at,state,destination)
+      VALUES (?,?,?,?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET machine_id=excluded.machine_id, epoch=excluded.epoch,
+      move_id=excluded.move_id, updated_at=excluded.updated_at, state=excluded.state, destination=excluded.destination`);
+    const write = (epoch: number, state: string, owner: string, move: string | null, towards: string | null = null) =>
+      save.run(session, owner, epoch, move, epoch, state, towards);
+    write(1, "running", destination, null);
+    write(2, "moving", destination, moveId, machine);
+    write(3, "running", machine, moveId);
+    write(4, "stopped", machine, moveId);
+    write(5, "running", machine, moveId);
+    write(6, "stopped", machine, moveId);
+    write(7, "running", machine, moveId);
+    let owner = machine, lastMove = moveId;
+    if (scenario === "left" || scenario === "returned") {
+      lastMove = `v0-${receiverStream}`;
+      write(8, "moving", machine, lastMove, destination);
+      write(9, "running", destination, lastMove);
+      owner = destination;
+    } else {
+      write(8, "stopped", machine, moveId);
+      write(9, "running", machine, moveId);
+    }
+    if (scenario === "returned") {
+      lastMove = "v0-00000000-0000-4000-8000-000000000005";
+      write(10, "moving", destination, lastMove, machine);
+      owner = machine;
+    } else write(10, "stopped", owner, lastMove);
+    write(11, "running", owner, lastMove);
+    if (scenario === "missing transition")
+      global.prepare("DELETE FROM roam_changes WHERE entity='session_homes' AND json_extract(body_json,'$.epoch')=8").run();
+    const current = { ...home, machineId: owner, epoch: 11, moveId: lastMove, state: "running", destination: null, updatedAt: 11 };
+    const settings = { ...at(current), hubMachine: destination, homeHistoryDb: () => global };
+    if (scenario === "stayed") {
+      expect(applyBatch(target, page, settings).through).toBe(2);
+      expect(target.prepare("SELECT revision FROM ledger_owners").pluck().get()).toBe(2);
+    } else {
+      expect(() => applyBatch(target, page, settings)).toThrow(/Ledger|history/);
+      expect(target.prepare("SELECT * FROM roam_cursors").all()).toEqual([]);
+      expect(target.prepare("SELECT * FROM ledger_owners").all()).toEqual([]);
+    }
+  });
+
+type HomeStep = [epoch: number, state: "running" | "stopped" | "moving", owner: string, move: string | null, towards?: string];
+
+function recordedHomes(steps: HomeStep[]) {
+  const { db } = replica("global", destination);
+  db.exec("UPDATE roam_meta SET capture_enabled=1");
+  const save = db.prepare(`INSERT INTO session_homes (session_id,machine_id,epoch,move_id,updated_at,state,destination)
+    VALUES (?,?,?,?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET machine_id=excluded.machine_id, epoch=excluded.epoch,
+    move_id=excluded.move_id, updated_at=excluded.updated_at, state=excluded.state, destination=excluded.destination`);
+  for (const [epoch, state, owner, move, towards] of steps) save.run(session, owner, epoch, move, epoch, state, towards ?? null);
+  const [epoch, state, owner, move, towards] = steps[steps.length - 1];
+  return { db, current: { sessionId: session, machineId: owner, epoch, moveId: move, updatedAt: epoch, state, destination: towards ?? null } };
+}
+
+const arrived: HomeStep[] = [
+  [1, "running", destination, null], [2, "moving", destination, moveId, machine], [3, "running", machine, moveId],
+];
+const secondMove = `v0-${receiverStream}`;
+
+it.each([
+  { name: "home recorded before schema 15", epoch: 3, oldHome: true, steps: [
+    ...arrived, [4, "stopped", machine, moveId], [5, "running", machine, moveId],
+    [6, "stopped", machine, moveId], [7, "running", machine, moveId],
+  ] as HomeStep[] },
+  { name: "box-born home without a move ID", epoch: 1, oldHome: false, steps: [
+    [1, "running", machine, null], [2, "stopped", machine, null], [3, "running", machine, null],
+  ] as HomeStep[] },
+  { name: "undone return followed by Stop and Start", epoch: 3, oldHome: false, steps: [
+    ...arrived, [4, "moving", machine, secondMove, destination], [5, "running", machine, secondMove],
+    [6, "stopped", machine, secondMove], [7, "running", machine, secondMove],
+  ] as HomeStep[] },
+])("imports delayed work from a current stay: $name", async ({ epoch, oldHome, steps }) => {
+  const { source, target, pull } = capture(epoch);
+  const { db, current } = recordedHomes(steps);
+  if (oldHome) {
+    db.prepare(`UPDATE roam_changes SET schema_version=14 WHERE entity='session_homes'
+      AND json_extract(body_json,'$.epoch')<=3`).run();
+    expect(db.prepare(`SELECT schema_version FROM roam_changes WHERE entity='session_homes'
+      AND json_extract(body_json,'$.epoch')=3`).pluck().get()).toBe(14);
+  }
+  expect(source.prepare("SELECT writer_epoch,schema_version FROM roam_changes WHERE entity='ledger_owners'").get())
+    .toEqual({ writer_epoch: epoch, schema_version: 15 });
+  const receipt = applyBatch(target, await pull(), { ...at(current), hubMachine: destination, homeHistoryDb: () => db });
+  expect(receipt.through).toBe(2);
+  expect(target.prepare("SELECT revision FROM ledger_owners").pluck().get()).toBe(2);
+  expect(target.prepare("SELECT last_seq FROM roam_cursors").pluck().get()).toBe(2);
+});
+
+it("refuses delayed box-born work without a complete home history", async () => {
+  const { target, pull } = capture(1);
+  const { db, current } = recordedHomes([
+    [1, "running", machine, null], [2, "stopped", machine, null], [3, "running", machine, null],
+  ]);
+  const page = await pull();
+  const settings = { ...at(current), hubMachine: destination };
+  expect(() => applyBatch(target, page, settings)).toThrow(/Ledger/);
+  db.prepare("DELETE FROM roam_changes WHERE entity='session_homes' AND json_extract(body_json,'$.epoch')=2").run();
+  expect(() => applyBatch(target, page, { ...settings, homeHistoryDb: () => db })).toThrow(/history/);
+  expect(target.prepare("SELECT * FROM roam_cursors").all()).toEqual([]);
+  expect(target.prepare("SELECT * FROM ledger_owners").all()).toEqual([]);
+});
+
+it.each([
+  { name: "forced away", epoch: 3, steps: [...arrived, [4, "running", destination, secondMove]] as HomeStep[] },
+  { name: "forced away and moved back", epoch: 3, steps: [
+    ...arrived, [4, "running", destination, secondMove], [5, "moving", destination, moveId, machine],
+    [6, "running", machine, moveId], [7, "stopped", machine, moveId], [8, "running", machine, moveId],
+  ] as HomeStep[] },
+  { name: "previous stay after A-B-A with a reused move ID", epoch: 3, steps: [
+    ...arrived, [4, "moving", machine, secondMove, destination], [5, "running", destination, secondMove],
+    [6, "moving", destination, moveId, machine], [7, "running", machine, moveId],
+    [8, "stopped", machine, moveId], [9, "running", machine, moveId],
+  ] as HomeStep[] },
+  { name: "moving epoch before an undo", epoch: 4, steps: [
+    ...arrived, [4, "moving", machine, secondMove, destination], [5, "running", machine, secondMove],
+    [6, "stopped", machine, secondMove], [7, "running", machine, secondMove],
+    [8, "stopped", machine, secondMove], [9, "running", machine, secondMove],
+  ] as HomeStep[] },
+  { name: "future uncommitted epoch", epoch: 10, steps: [
+    ...arrived, [4, "stopped", machine, moveId], [5, "running", machine, moveId],
+    [6, "stopped", machine, moveId], [7, "running", machine, moveId],
+  ] as HomeStep[] },
+])("refuses work from outside a proved running home: $name", async ({ epoch, steps }) => {
+  const { target, pull } = capture(epoch);
+  const { db, current } = recordedHomes(steps);
+  const page = await pull();
+  expect(() => applyBatch(target, page, { ...at(current), hubMachine: destination, homeHistoryDb: () => db })).toThrow(/Ledger|history/);
+  expect(target.prepare("SELECT * FROM roam_cursors").all()).toEqual([]);
+  expect(target.prepare("SELECT * FROM ledger_owners").all()).toEqual([]);
+});
+
+it("keeps a newer winner when delayed same-stay work arrives", async () => {
+  const { target, rows, pull } = capture(3);
+  const [parent, owner] = rows;
+  if (owner.entity !== "ledger_owners" || !owner.body) throw new Error("Missing owner");
+  const { db, current } = recordedHomes([
+    ...arrived, [4, "stopped", machine, moveId], [5, "running", machine, moveId],
+    [6, "stopped", machine, moveId], [7, "running", machine, moveId],
+  ]);
+  const settings = { ...at(current), hubMachine: destination, homeHistoryDb: () => db };
+  const newer = { ...owner, changeId: "newer-current-stay", body: { ...owner.body, revision: 3 },
+    clock: { ...owner.clock, count: owner.clock.count + 1 }, writerEpoch: 7 };
+  const priorStream = "00000000-0000-4000-8000-000000000005";
+  applyBatch(target, await pageOf([parent, newer], priorStream), settings);
+  expect(applyBatch(target, await pull(), settings).through).toBe(2);
+  expect(target.prepare("SELECT revision FROM ledger_owners").pluck().get()).toBe(3);
+  expect(target.prepare("SELECT count(*) FROM roam_changes WHERE entity='ledger_owners'").pluck().get()).toBe(2);
 });
 
 it("receipts an exact peer replay already imported before the move settled", async () => {

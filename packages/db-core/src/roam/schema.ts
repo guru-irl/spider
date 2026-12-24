@@ -99,6 +99,10 @@ export const STORE_LINK_SCHEMA = `
     CREATE INDEX IF NOT EXISTS idx_roam_folder_common ON roam_folder_associations(git_common_dir);
   `;
 
+// Use the proof's exact predicate, including malformed Ledger-like entities it must reject.
+export const LEDGER_WRITER_INDEX = "idx_roam_changes_ledger_writer";
+export const LEDGER_WRITER_INDEX_ON = "ON roam_changes(writer_session) WHERE entity LIKE 'ledger_%'";
+
 export function ensureStoreLinkSchema(catalog: Db): void {
   catalog.exec(STORE_LINK_SCHEMA);
 }

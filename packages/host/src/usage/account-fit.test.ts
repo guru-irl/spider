@@ -92,6 +92,23 @@ it("fits a scoped whole day, and corrects only the exact selected charge", () =>
   }, a.accountId);
 });
 
+it("keeps a charge key and clock bound when the supporting polls are not adjacent", () => {
+  f.db.exec("UPDATE poll_attempts SET source_sequence=source_sequence+10 WHERE attempt_id<>'first0'");
+  f.db.exec("UPDATE poll_attempts SET source_sequence=source_sequence-9 WHERE attempt_id<>'first0'");
+  f.db.prepare(`INSERT INTO poll_attempts(attempt_id,source_sequence,state,started_at,finished_at,sampled_at,interval_ms,
+    uncertainty_ms,login,credits_used,reset_date,clock_epoch,start_mono,finish_mono)
+    SELECT 'middle',2,state,?,?,?,interval_ms,uncertainty_ms,login,400,reset_date,clock_epoch,?,?
+    FROM poll_attempts WHERE attempt_id='first0'`).run(ts, ts, ts, ts, ts);
+  f.db.prepare("INSERT INTO counter_snapshots VALUES(?,?,400,NULL,NULL,?,'{}')").run(ts, "seat-a", reset);
+  reconcile();
+  inspect((ctx, all) => {
+    expect(all.chargeKeys(["first"]).get("first")).toEqual(a);
+    const charge = [...databaseRows(ctx, input(all))({ start, end }).calls].find(c => c.id === "first");
+    expect(charge).toMatchObject({ kind: "inferred", key: { account: a.accountId, resetEnd: Date.parse(reset) } });
+    expect(charge?.uncertaintyMs).not.toBeNull();
+  });
+});
+
 it("corrects each account and reset independently without a combined or unattributed fit", () => {
   now = next + day;
   inspect((ctx, all) => {

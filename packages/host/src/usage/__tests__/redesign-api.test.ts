@@ -19,7 +19,7 @@ import { createDashboardFixture, dashboardBatch, dashboardCall, DASHBOARD_NOW as
 
 const H = "parent-session", M = 60000;
 const rateVersions = ["copilot-public-2026-10-04", "copilot-public-2026-11-11", "copilot-public-2026-11-13",
-  "copilot-public-2026-11-17", "copilot-public-2026-11-18", "copilot-public-2026-12-01", "copilot-public-2026-12-12", "copilot-public-2027-05-17"];
+  "copilot-public-2026-11-17", "copilot-public-2026-11-18", "copilot-public-2026-12-01", "copilot-public-2026-12-12", "copilot-public-2026-12-21", "copilot-public-2027-05-17"];
 const human = (id = H, ownerSessionId: string | null = null): SessionMeta => ({ id, ownerSessionId, name: `Name ${id}`, nameSource: "name", project: "synthetic", firstActivity: null, lastActivity: null, nameOrder: 1 });
 const run = (id: string, extras: Partial<RunMeta> = {}): RunMeta => ({ id, dbPath: "synthetic/runs.db", project: null, repo: null, sessionId: H, parentRunId: null, agent: null, role: "worker", name: id, model: null, thinking: null, phase: null, startedAt: null, endedAt: null, status: null, ...extras });
 let f: DashboardFixture;

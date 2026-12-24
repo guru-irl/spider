@@ -264,7 +264,8 @@ export function createStorePort(config: RoamConfig, globalDb: Db, options: { all
           const apply = async (run: (options: Parameters<typeof applyBatch>[2]) => ApplyReceipt | Promise<ApplyReceipt>) => {
             for (let retry = 0;; retry++) {
               db = openStore(key).db;
-              try { return await run({ hubMachine: config.hubMachineId, effects, now: Date.now(), sessionHome: id => replicationHome(() => globalDb, id) }); }
+              try { return await run({ hubMachine: config.hubMachineId, effects, now: Date.now(),
+                sessionHome: id => replicationHome(() => globalDb, id), homeHistoryDb: () => globalDb }); }
               catch (error) { if (!(error instanceof MappingFenceError) || retry >= 1) throw error; }
             }
           };

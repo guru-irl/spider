@@ -103,6 +103,13 @@ export interface PlacementV1 {
 }
 export type SessionPlacement = LegacySessionPlacement | PlacementV1;
 export interface RelocateRequest { sessionId: SessionId; destinationMachine: MachineId }
+export interface RelocateCheckResult {
+  sessionId: SessionId;
+  sourceMachine: MachineId | null;
+  destinationMachine: MachineId;
+  checked: readonly string[];
+  notChecked: readonly string[];
+}
 export interface LegacyRelocatePlan {
   version?: undefined;
   moveId: RelocateId;
@@ -112,8 +119,16 @@ export interface LegacyRelocatePlan {
   destinationPrerequisites: readonly string[];
   startedAt: number;
 }
+export interface RelayPlan {
+  via: MachineId;
+  target: MachineId;
+  first: RelocateId;
+  leg: 1 | 2;
+  resume: boolean;
+}
 export interface ContextRelocatePlan {
   version: 1;
+  relay?: RelayPlan;
   startupRows?: 1 | 2;
   compareRows?: true;
   preparedBase?: PreparedRefV1;
@@ -139,6 +154,9 @@ export interface PreparedCaptureV1 {
   delta: ArtifactManifest & { kind: "session" };
 }
 export type RelocatePlan = LegacyRelocatePlan | ContextRelocatePlan;
+export function arrivalState(plan: RelocatePlan): "running" | "stopped" {
+  return plan.version === 1 && plan.relay ? plan.relay.leg === 1 || !plan.relay.resume ? "stopped" : "running" : plan.source.state;
+}
 /** Legacy capture evidence; live moves have no workspace artifact. */
 export interface CapturedSession {
   session: SessionManifest;
@@ -304,7 +322,7 @@ export interface RelocateAdapters {
 }
 
 export type V0PublicControl =
-  | { kind: "relocate"; session: string; machine: string }
+  | { kind: "relocate"; session: string; machine: string; check?: true }
   | { kind: "set-home"; session: string; machine: string; force: true; confirmation: string | null };
 export interface V0ControlServices {
   relocate(request: RelocateRequest): Promise<RelocateOutcome>;

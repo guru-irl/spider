@@ -15,6 +15,7 @@ import { parseLogicalPath, type FolderIdentity } from "./logical-path";
 import { decodeManagedHome, readManagedHome } from "./home";
 import { parseWorkspaceConfigChanges } from "./project-config";
 import { moveRowKinds } from "./ledger-gate";
+import { arrivalState } from "./types";
 import type { ArrivalStoreProof, CapturedSession, ContextCapturedSession, ContextInstalledSession, ContextRelocatePlan, InstalledSession, LegacyRelocatePlan, LegacySessionPlacement, PlacementV1, PreparedCaptureV1, RelocateCheckpoint, RelocateId, RelocateHome, RelocateJournal, RelocatePlan, RelocateStep, SessionId, SessionPlacement, SettledHome, StartupRowsProof } from "./types";
 
 function hasPrivateDiagnostic(text: string): boolean {
@@ -130,8 +131,9 @@ export function parseContextPlan(value: unknown): ContextRelocatePlan {
   const capability = Object.hasOwn(object(value), "startupRows");
   const prepared = Object.hasOwn(object(value), "preparedBase");
   const compare = Object.hasOwn(object(value), "compareRows");
+  const relay = Object.hasOwn(object(value), "relay");
   const p = fields(value, "version", "moveId", "source", "sourcePlacement", "destinationPlacement", "startedAt",
-    ...(capability ? ["startupRows"] : []), ...(prepared ? ["preparedBase"] : []), ...(compare ? ["compareRows"] : []));
+    ...(capability ? ["startupRows"] : []), ...(prepared ? ["preparedBase"] : []), ...(compare ? ["compareRows"] : []), ...(relay ? ["relay"] : []));
   if (p.version !== 1 || (capability && p.startupRows !== 1 && p.startupRows !== 2) || (compare && p.compareRows !== true)) throw new Error("Invalid context move version");
   parseMoveId(p.moveId); integer(p.startedAt);
   const h = parseMoveHome(p.source), s = parsePlacementV1(p.sourcePlacement), d = parsePlacementV1(p.destinationPlacement);
@@ -139,6 +141,15 @@ export function parseContextPlan(value: unknown): ContextRelocatePlan {
       h.machineId !== s.machineId || s.machineId === d.machineId || s.historyMachine !== d.historyMachine ||
       !s.logicalPath || !isDeepStrictEqual(s.logicalPath, d.logicalPath) || !isDeepStrictEqual(s.stores, d.stores))
     throw new Error("Invalid context move plan");
+  if (relay) {
+    const r = fields(p.relay, "via", "target", "first", "leg", "resume");
+    machine(r.via); machine(r.target); parseMoveId(r.first);
+    if (typeof r.resume !== "boolean" || r.via === r.target ||
+        (r.leg === 1 ? r.first !== p.moveId || s.machineId === r.via || d.machineId !== r.via ||
+          r.target === s.machineId || r.resume !== (h.state === "running") :
+          r.leg !== 2 || s.machineId !== r.via || d.machineId !== r.target || h.state !== "stopped" || h.moveId === null))
+      throw new Error("Invalid relay plan");
+  }
   if (prepared) {
     const base = fields(p.preparedBase, "kind", "scope", "generation", "bodyBytes", "bodySha256");
     const scope = fields(base.scope, "moveId", "departure", "sessionId", "historyMachine", "sourceMachine", "sourceEpoch", "destinationMachine", "route");
@@ -339,7 +350,7 @@ export function parseCheckpoint(value: unknown): RelocateCheckpoint {
     if (p.version === 1) {
       const final = r.disposition === "undone" ? p.sourcePlacement : p.destinationPlacement;
       if (r.moveId !== p.moveId || h.moveId !== p.moveId || h.epoch !== p.source.epoch + 2 || h.updatedAt !== p.startedAt ||
-          h.machineId !== final.machineId || h.state !== p.source.state || (h.state === "running" && !isDeepStrictEqual(r.placement, final)))
+          h.machineId !== final.machineId || h.state !== (r.disposition === "undone" ? p.source.state : arrivalState(p)) || (h.state === "running" && !isDeepStrictEqual(r.placement, final)))
         throw new Error("Context move result does not match the saved plan");
     }
     if (h.state === "stopped") {
@@ -393,7 +404,7 @@ export function readLocalArrival(journal: Pick<Journal, "read">, home: SettledHo
   const plan = parseContextPlan(incoming?.result.plan);
   if (plan.moveId !== home.moveId || home.sessionId !== placement.sessionId || home.machineId !== placement.machineId ||
       !isDeepStrictEqual(plan.destinationPlacement, placement) || home.epoch < plan.source.epoch + 2 ||
-      home.epoch === plan.source.epoch + 2 && (home.state !== plan.source.state || home.updatedAt !== plan.startedAt))
+      home.epoch === plan.source.epoch + 2 && (home.state !== arrivalState(plan) || home.updatedAt !== plan.startedAt))
     throw new Error("The local arrival does not match this home");
   const installed = parseContextInstalledSession(record?.result.installed, plan);
   if (receipt && !isDeepStrictEqual(receipt.result, arrivalReceipt(installed))) throw new Error("The arrival read-back differs from the install receipt");

@@ -22,6 +22,7 @@ import { convertedLegacyArrival, isConvertedLegacyPlacement, recoverBoxLegacyLog
 import { nativeOriginRecord, readManagedPlacementValue } from "./local-records";
 import { assertBoxDepartureSpace } from "./box-departure";
 import { oversizedTranscript } from "./ordinary-source";
+import { arrivalState } from "./types";
 import type { ContextRelocatePlan, MovingHome, PlacementV1, RelocateAdapterOptions, RelocateId, SessionId, SettledHome } from "./types";
 
 const decisions = "relocate-context-decision";
@@ -41,7 +42,7 @@ export function contextMovingHome(plan: ContextRelocatePlan): MovingHome {
     moveId: plan.moveId, updatedAt: plan.startedAt };
 }
 export function contextArrivalHome(plan: ContextRelocatePlan): SettledHome {
-  return { ...plan.source, machineId: plan.destinationPlacement.machineId, epoch: plan.source.epoch + 2,
+  return { ...plan.source, state: arrivalState(plan), machineId: plan.destinationPlacement.machineId, epoch: plan.source.epoch + 2,
     moveId: plan.moveId, destination: null, updatedAt: plan.startedAt };
 }
 export function assertContextMoving(plan: ContextRelocatePlan, options: RelocateAdapterOptions): void {

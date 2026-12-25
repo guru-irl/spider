@@ -98,6 +98,7 @@ type Fixture = {
   addOldWork(): void;
   addSibling(): string;
   freshFolder(name?: string, parent?: string): { id: SessionId; project: string; projectFile: string; transcript: string };
+  restartHub(): Promise<void>;
   dropNextJoinReply(): void;
   onStop(hook: (id: string) => void): void;
   onInstall(hook: () => void): void;
@@ -476,7 +477,7 @@ ${options.orphanBeforeCut || options.parentRunBeforeCut ? `{
     runtimes.set(source.machine, runtime);
     onTestFinished(() => runtime.close());
   }
-  const hub = runtimes.get(HUB)!;
+  let hub = runtimes.get(HUB)!;
   expect(readUpgrade(hub.options.globalDb).kind).toBe("upgrade");
   expect(readPlan(hub.options.globalDb).holders.some(pin => pin.key === WORK_KEY && pin.machine === OTHER)).toBe(options.threeHolders === true);
   if (!options.orphanBeforeCut && !options.parentRunBeforeCut) {
@@ -526,7 +527,14 @@ ${options.orphanBeforeCut || options.parentRunBeforeCut ? `{
     owners.set(id, [{ machine: HUB, pid: 83005, cwd: project, file, epoch: 1 }]);
     return { id, project, projectFile, transcript: file };
   }
-  return { f, hub, runtimes, calls, dataCalls, joinCalls, offline, stores, owners, stops, launches, nativeHub, nativeBox, oldTranscript, addOldWork, addSibling, freshFolder,
+  return { f, get hub() { return hub; }, runtimes, calls, dataCalls, joinCalls, offline, stores, owners, stops, launches, nativeHub, nativeBox, oldTranscript, addOldWork, addSibling, freshFolder,
+    async restartHub() {
+      await hub.close();
+      hub = createV0Runtime(f.sources[0].globalRoot, { transport, liveHub: options.liveHub });
+      runtimes.set(HUB, hub);
+      setGlobalDbPathForTests(hub.options.globalDb.raw.name);
+      onTestFinished(() => hub.close());
+    },
     dropNextJoinReply: () => { loseJoinReply = true; },
     onStop: (hook: (id: string) => void) => { onStop = hook; }, onInstall: (hook: () => void) => { onInstall = hook; },
     onCall: hook => { onCall = hook; },

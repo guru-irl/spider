@@ -108,6 +108,25 @@ describe("roaming derived-state work", () => {
     expect(work[1]).toBeLessThan(work[0] * 8);
   });
 
+  it("retains excerpt identities when a session is deleted and recreated in one batch", async () => {
+    const root = replica();
+    const insert = root.db.prepare("INSERT INTO sessions_fts(id,name,summary,content) VALUES (?,?,?,?)");
+    insert.run("session-1", "staletitle", "stalesummary", "firstexcerpt");
+    insert.run("session-1", "staletitle", "stalesummary", "secondexcerpt");
+    insert.run("session-1", "staletitle", "stalesummary", null);
+    insert.run("other", "othertitle", null, "otherexcerpt");
+    const first = session();
+    const recreated = { ...session(clock(3000), "recreated"), body: { ...first.body!, name: "freshname", summary: "freshsummary" } };
+    await measuredApply(root, [first, deleted(first, clock(2000), "removed"), recreated]);
+    expect(root.db.prepare("SELECT rowid,id,name,summary,content FROM sessions_fts ORDER BY rowid").all()).toEqual([
+      { rowid: 1, id: "session-1", name: "freshname", summary: "freshsummary", content: "firstexcerpt" },
+      { rowid: 2, id: "session-1", name: "freshname", summary: "freshsummary", content: "secondexcerpt" },
+      { rowid: 4, id: "other", name: "othertitle", summary: null, content: "otherexcerpt" },
+    ]);
+    expect(root.db.prepare("SELECT id FROM sessions_fts WHERE sessions_fts MATCH 'portable OR staletitle OR stalesummary'").all()).toEqual([]);
+    expect(root.db.prepare("SELECT id FROM sessions_fts WHERE sessions_fts MATCH 'freshname' ORDER BY rowid").all()).toEqual([{ id: "session-1" }, { id: "session-1" }]);
+  });
+
   it("does not update another session when a deleted lexical rowid is reused", async () => {
     const root = replica();
     const first = session();

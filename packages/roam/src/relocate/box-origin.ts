@@ -24,6 +24,8 @@ import type { PlacementV1, RelocateAdapterOptions, RunningHome, SessionId } from
 
 export type BoxOrigin = { placement: PlacementV1; folder: FolderIdentity; file: FolderIdentity; stopped: boolean;
   owner: { pid: number; startIdentity: string } };
+export const sameBoxPlacement = (actual: PlacementV1, selected: PlacementV1) =>
+  isDeepStrictEqual({ ...actual, logicalPath: selected.logicalPath }, selected);
 const kind = "relocate-box-origin";
 const conflict = (message: string) => new MoveRefusal("source-binding-unproved", message);
 const sameOrigin = (a: BoxOrigin, b: BoxOrigin) => isDeepStrictEqual(a.placement, b.placement) &&
@@ -167,7 +169,19 @@ export function saveBoxOrigin(options: RelocateAdapterOptions, candidate: BoxOri
 /** Park only an absent transcript in the existing home-relative linked folder. */
 export function parkBoxOrigin(candidate: BoxOrigin, options: RelocateAdapterOptions): PlacementV1 {
   const source = candidate.placement, id = source.sessionId;
-  const cwd = join(homedir(), ...source.logicalPath!);
+  let cwd = join(homedir(), ...source.logicalPath!);
+  if (!lstatSync(cwd, { throwIfNoEntry: false })) {
+    const missing = cwd, components = source.logicalPath!;
+    const separate = components.findIndex(part => /^(?:.+-)?roam-[a-f0-9]{8}$/.test(part));
+    const rows = separate < 0 ? [] : options.globalDb.prepare(`SELECT path FROM roam_folder_associations
+      WHERE worktree_key=? AND repo_key=? ORDER BY path LIMIT 2`).all(...source.stores) as { path: string }[];
+    if (rows.length !== 1) throw new MoveRefusal("source-binding-unproved", `The hub folder ${missing} is missing and no unique linked folder can be selected.`,
+      "Restore the folder or resolve the hub's linked folder associations, then retry.");
+    const association = readFolderAssociation(options.globalDb, rows[0].path);
+    if (!association || association.path !== rows[0].path) throw conflict("The hub folder association changed.");
+    verifyAssociatedFolder(association);
+    cwd = join(association.path, ...components.slice(separate + 1));
+  }
   if (realpathSync(cwd) !== cwd) throw conflict("The home-relative hub folder is missing or changed.");
   const stat = lstatSync(cwd, { bigint: true });
   if (!stat.isDirectory() || stat.isSymbolicLink() || stat.ino === 0n) throw conflict("The home-relative hub folder is not a verified directory.");
@@ -214,7 +228,7 @@ export function parkBoxOrigin(candidate: BoxOrigin, options: RelocateAdapterOpti
   const file = join(directory, `${stamp}_${id}.jsonl`);
   if (lstatSync(file, { throwIfNoEntry: false })) throw conflict("The hub's reserved transcript already exists.");
   const origin = { machineId: options.config.machineId, folder: { path: cwd, dev: String(stat.dev), ino: String(stat.ino) }, file };
-  const parked = parsePlacementV1({ ...source, machineId: options.config.machineId, cwd, file, nativeOrigin: origin });
+  const parked = parsePlacementV1({ ...source, machineId: options.config.machineId, logicalPath: nativeLogicalPath(cwd, homedir()), cwd, file, nativeOrigin: origin });
   contextStoreLinks(parked, options);
   options.globalDb.raw.transaction(() => {
     if (readExactHome(options.globalDb, id).kind !== "absent" || readLocal(options.globalDb, kind, id) !== undefined ||

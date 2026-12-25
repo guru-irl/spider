@@ -3,7 +3,7 @@ import { beginPhase, SyncTimings, type PeerSyncTiming, type SyncTiming } from ".
 import { isPlanned, readUpgrade } from "@spider/db-core/roam/upgrade-state";
 import { assertDispatch, dispatchPeers } from "./peer-policy";
 import { admittedSessions, convertLegacyPair, isJoinedPair, notePairCursor, sessionFilterIdentity } from "./unplanned-join";
-import { assertPeerAdmitted, checkHub, checkReply, checkStep, checkDelivery, checkPrefixReady, GlobalProofFailures, HistoryRequired, proofFrameBytes, proveStore, sealedThrough, upgradePlan } from "./ledger-upgrade-sync";
+import { assertPeerAdmitted, checkHub, checkReply, checkStep, checkDelivery, checkPrefixReady, checkRecordedDelivery, GlobalProofFailures, HistoryRequired, proofFrameBytes, proveStore, sealedThrough, upgradePlan } from "./ledger-upgrade-sync";
 import type { Pin, Plan } from "@spider/db-core/roam/upgrade-contracts";
 import type { ExchangeSeed } from "./ledger-upgrade-contracts";
 import { listStoreKeys, parseUngathered, type UngatheredStore } from "./store-inventory";
@@ -431,7 +431,9 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       if (info.stream !== holder.stream || info.ledgerProofV1 !== true || typeof info.sealedThrough !== "number" ||
           typeof info.through !== "number" || !Number.isSafeInteger(info.through) || info.through < info.sealedThrough)
         throw new SyncFailure(1, "Ledger proof capability or stream mismatch");
-      checkDelivery((stores as StoreAdapter).openStore(key).db, { ...holder, through: info.sealedThrough });
+      const { db } = (stores as StoreAdapter).openStore(key);
+      checkDelivery(db, { ...holder, through: info.sealedThrough });
+      if (moveExchange) checkRecordedDelivery(db, holder);
     }
     let acceptRelayRefs = config.role === "hub" && !movePriority && info.relayRefsV1 === true;
     const memoryReplayAvailable = info.memoryReplayV1 === true;
@@ -443,7 +445,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
     for (;;) {
       remaining?.();
       const cursor = stores.cursor(key, peer.machineId, info.stream);
-      const pending = attempt(peer, "pull", key, cursor, holder ? info.through as number : exchange?.cut.through,
+      const pending = attempt(peer, "pull", key, cursor, exchange?.cut.through ?? (holder ? info.through as number : undefined),
         { ...(acceptRelayRefs && { relayRefs: "requested" }), ...(memoryReplayBefore !== undefined && { memoryReplayBefore }), ...(offer !== undefined && { bulkBytes: offer }) });
       if (!pending) break;
       if (pending.abandonBulk && !pending.exported) {
@@ -1254,7 +1256,8 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       await trackScopedSync(queueSync(globalDb, async () => {
         const results: Outcome<ApplyReceipt>[] = [];
         const publication = { kind: "global" } as const;
-        await pull(peer, "global", results, publication);
+        const holder = upgradePlan(globalDb)?.holders.find(row => row.machine === peer.machineId && row.key === "global");
+        await pull(peer, "global", results, publication, holder);
         await push(peer, "global", results, () => {}, publication);
       }, { machineId: peer.machineId }));
     },
@@ -1296,7 +1299,8 @@ export function createSync(ports: SyncPorts): SyncAdapter {
         const results: Outcome<ApplyReceipt>[] = [];
         for (const cut of saved) {
           const exchange = { kind: "cut", cut, remaining, move } as const;
-          if (direction === "pull") await pull(enrolled, cut.key, results, exchange);
+          if (direction === "pull") await pull(enrolled, cut.key, results, exchange,
+            upgradePlan(globalDb)?.holders.find(row => row.machine === enrolled.machineId && row.key === cut.key));
           else await push(enrolled, cut.key, results, () => {}, exchange);
         }
         for (const cut of saved) {

@@ -228,11 +228,52 @@ export function applyFeedHeartbeat(feed, text) {
   } catch { return feed; }
 }
 
+// The app can lose both a promise and its timer. A read normally ends within one
+// refresh, so after two the next poll replaces it, before live rows look stale.
+const FEED_LOST_MS = 2 * FEED_REFRESH_MS;
+export function createFeedLoad(discard = () => {}) {
+  let active = null;
+  const ready = () => !active || Date.now() - active.started > FEED_LOST_MS;
+  return {
+    ready,
+    run(work) {
+      if (!ready()) return active.promise;
+      if (active) { active.lost(); discard(); }
+      const load = active = { started: Date.now() };
+      // Callers of a replaced load continue without a result.
+      const lost = new Promise(resolve => { load.lost = resolve; });
+      let result;
+      try { result = work(() => active === load); } catch (error) { result = Promise.reject(error); }
+      load.promise = Promise.race([result, lost]).finally(() => {
+        if (active === load) active = null;
+      });
+      return load.promise;
+    },
+    cancel() { active = null; },
+  };
+}
+
 // Two attempts fit in one refresh interval, even if both time out.
 const FEED_ATTEMPT_MS = FEED_REFRESH_MS / 2;
 
 /** Hold one lease per mod copy and transfer only changed, validated feeds. */
 export function createFeedReader(config, ports) {
+  let reader = createFeedLease(config, ports), closed = false;
+  return {
+    read(options) { return reader.read(options); },
+    contentTimes() { return reader.contentTimes(); },
+    stamps() { return reader.stamps(); },
+    /** Leave everything a lost read still holds to the old lease. */
+    reset() {
+      if (closed) return;
+      void reader.close().catch(() => {});
+      reader = createFeedLease(config, ports);
+    },
+    close() { closed = true; return reader.close(); },
+  };
+}
+
+function createFeedLease(config, ports) {
   let connection = null, starting = null, closing = null, cache = new Map();
   const bounded = async (work, deadline) => {
     const remaining = Math.min(FEED_ATTEMPT_MS, deadline - Date.now());

@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { readFileSync } from 'node:fs';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { createUiModules } from './strict-mod-api.mjs';
 import { HerdrLabelContract } from '../contracts.js';
 import * as data from '../../assets/mods/spider-panel/data.js';
-import { createFeedReader } from '../../assets/shared/feed.js';
+import { createFeedLoad, createFeedReader } from '../../assets/shared/feed.js';
 import emptyRunName from './fixtures/empty-run-name.json' with { type: 'json' };
 
 const entries = [
@@ -31,7 +31,7 @@ function mount(overrides?: typeof entries, readTextFile: (path: string) => strin
     },
   };
   const api = { ...kit, ...base, ...data, ...herdr, herdr,
-    svg: (svgPath: string) => Object.assign(kit.svg(), { svgPath }), FEED_REFRESH_MS: 5000,
+    svg: (svgPath: string) => Object.assign(kit.svg(), { svgPath }), FEED_REFRESH_MS: 5000, createFeedLoad,
     createFeedReader: () => ({ read: async () => ({ feeds: [], errors: [], liveOwners: new Set() }), close: async () => {} }), ...ports,
   };
   const Rail = new Function('api', `const { ${Object.keys(api).join(', ')} } = api; ${source}; return SpiderRail;`)(api);
@@ -74,6 +74,41 @@ it('shows current decisions on the next rail refresh after a reader is replaced'
   expect(rail.count('decisions')).toBe('1');
   generation++; decisions = 2;
   rail.timers.find(timer => timer.ms === 5000)!.tick(); await rail.drain();
+  expect(rail.count('decisions')).toBe('2');
+});
+
+it('recovers rail counts when a read and its timer are lost', async ({ onTestFinished }) => {
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(100_000);
+  const terminal = emptyRunName.owner.terminal.address;
+  let starts = 0, requests = 0;
+  const closes: number[] = [];
+  let old!: (response: any) => void, fresh!: (response: any) => void;
+  const response = (decisions: number) => {
+    const feed = { ...structuredClone(emptyRunName), updatedAt: Date.now(), needs: { openDecisions: decisions, waiting: true } };
+    const entry = { source: feed.sessionId, stamp: String(decisions), updatedAt: feed.updatedAt, ownerLive: true };
+    return { ok: true, json: async () => ({ version: 1, entries: [entry], changes: [{ ...entry, feed }], errors: [] }) };
+  };
+  const rail = mount(undefined, undefined, {
+    createFeedReader,
+    spaces: () => [{ id: 'work', active: true, tabs: [{ id: 'tab' }] }],
+    panes: () => [{ terminal, tab: 'tab' }], terminals: () => [{ address: terminal, state: 'live', labels: {} }],
+    exec: async () => ({ code: 0, stdout: JSON.stringify({ version: 1, port: 42000 + ++starts, pid: starts, token: 'a'.repeat(64) }), stderr: '' }),
+    fetch: (url: string) => {
+      if (url.endsWith('/close')) { closes.push(Number(new URL(url).port)); return Promise.resolve({ ok: true, json: async () => ({}) }); }
+      return new Promise(resolve => { if (++requests === 1) old = resolve; else fresh = resolve; });
+    },
+  });
+  onTestFinished(async () => { old?.(response(1)); fresh?.(response(2)); await rail.view.close(); clock.mockRestore(); });
+  const flush = async () => { for (let i = 0; i < 40; i++) await Promise.resolve(); };
+  await flush(); expect(requests).toBe(1);
+  clock.mockReturnValue(110_001);
+  rail.timers.find(timer => timer.ms === 5000)!.tick(); await flush();
+  expect(requests).toBe(2);
+  old(response(1)); await flush();
+  expect(rail.count('decisions')).toBeUndefined();
+  expect(rail.view.feedLoad.ready()).toBe(false);
+  expect(closes).not.toContain(42002);
+  fresh(response(2)); await flush();
   expect(rail.count('decisions')).toBe('2');
 });
 

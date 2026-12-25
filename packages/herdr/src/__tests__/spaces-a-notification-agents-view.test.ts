@@ -3,6 +3,7 @@
 import { expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import * as quickExit from '../../assets/agents/quick-exit.js';
+import { createFeedLoad } from '../../assets/shared/feed.js';
 type SpacesAVersion = '0.1.21';
 import * as sound from '../../assets/mods/spider-panel/sound.js';
 
@@ -16,7 +17,7 @@ function fixture(version: SpacesAVersion, sharedState = new Map<string, unknown>
   const cx: any = { timer, notify() {}, spawn(fn: Function) { const result = Promise.resolve().then(() => fn(cx)); result.catch(() => {}); return result; } };
   const herdr: any = { checking: () => checking, notify: (payload: unknown) => toasts.push(payload), playSound: (sound: string) => { calls.push(sound); if (state.failSound) throw new Error('device unavailable'); } };
   const ports: any = {
-    View: class {}, ...sound, ...quickExit, openOverlay() {}, closeOverlay() {}, layout: () => ({}), window: () => ({}),
+    View: class {}, ...sound, ...quickExit, createFeedLoad, openOverlay() {}, closeOverlay() {}, layout: () => ({}), window: () => ({}),
     createMoveDisplays: () => ({ tick() {}, observe() {}, value: () => null, hasLive: () => false, close() {} }), globalThis: { window: {} }, spiderPlaySound: herdr.playSound, spiderPostToast: herdr.notify, props: () => props, herdr, shared: (key: string) => sharedState.get(key), setShared: (key: string, value: unknown) => sharedState.set(key, value),
     createFeedReader: () => ({ read: async () => { state.reads++; return structuredClone(state); }, close: async () => {} }),
     watchFolder: () => { const p: any = new Promise(() => {}); p.cancel = () => {}; return p; },

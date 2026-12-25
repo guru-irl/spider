@@ -312,7 +312,7 @@ export function createLocalIO(options: RelocateAdapterOptions, shellInspection: 
 }
 
 type StopRetryCommand = "relocate" | "set-home --force";
-function busy<T>(blockers: readonly string[], retry: StopRetryCommand = "relocate", scope: "session" | "checkout" = "session"): V0Result<T> {
+export function busy<T>(blockers: readonly string[], retry: StopRetryCommand = "relocate", scope: "session" | "checkout" = "session"): V0Result<T> {
   const unique = new Set(blockers);
   const list = [...unique].filter(item => !item.endsWith(" (pi)") || !unique.has(`${item.slice(0,-1)}; this session)`));
   const shown = list.slice(0,12);
@@ -320,6 +320,8 @@ function busy<T>(blockers: readonly string[], retry: StopRetryCommand = "relocat
   const note = scope === "checkout" ? " Close or /reload each listed pi." : "";
   return refusal("session-busy",`Local processes or jobs are still present: ${shown.join(", ")}${more}.${note}`,`Close these, then rerun ${retry}.`);
 }
+// Another agent's Pi can be starting or exiting in the same folder. Look again before refusing.
+const settleTries = 20, settlePauseMs = 500;
 function unverifiedStop(retry: StopRetryCommand = "relocate"): V0Result<void> {
   return refusal("stop-check-failed","The local session or its jobs could not be checked safely.",`Close the local pi session and its jobs, then rerun ${retry}.`);
 }
@@ -543,9 +545,13 @@ export async function stopLocalSession(sessionId: SessionId, moving: MovingHome 
     }
     target = null;
     substep = "writer-blockers";
-    const blockers = await io.writerBlockers(sessionId, placement, moving !== null);
-    if (expired()) return timedOut();
+    let blockers = await io.writerBlockers(sessionId, placement, moving !== null);
+    for (let left = settleTries; blockers.length && left && !expired(); left--) {
+      await io.pause(settlePauseMs);
+      blockers = await io.writerBlockers(sessionId, placement, moving !== null);
+    }
     if (blockers.length) return busy(blockers, "relocate", placement ? "session" : "checkout");
+    if (expired()) return timedOut();
     substep = "inspect-lock";
     const held = await io.inspect(sessionId);
     if (expired()) return timedOut();
@@ -836,8 +842,14 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
     } catch { return {owner:{kind:"unknown",blockers:["The local lock, terminal or session writers could not be checked"]}}; }
   }
   async function owner(id: SessionId, placement?: SessionPlacement, purpose?: "start"): Promise<SessionOwner> {
-    const result = (await inspectOwner(id,placement,purpose)).owner;
-    return purpose !== "start" && result.kind === "unknown" ? {kind:"unknown"} : result;
+    let result = (await inspectOwner(id,placement,purpose)).owner;
+    if (purpose === "start") return result;
+    if (!placement) return result.kind === "unknown" ? {kind:"unknown"} : result;
+    for (let left = settleTries; result.kind === "unknown" && left; left--) {
+      await io.pause(settlePauseMs);
+      result = (await inspectOwner(id,placement)).owner;
+    }
+    return result;
   }
   async function runnable(home: RunningHome, placement: SessionPlacement): Promise<boolean> {
     if (home.machineId !== options.config.machineId || home.sessionId !== placement.sessionId || placement.machineId !== home.machineId) return false;

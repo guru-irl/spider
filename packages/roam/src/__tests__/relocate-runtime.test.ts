@@ -26,7 +26,7 @@ import { exportBatch } from "@spider/db-core/roam/export";
 import { recordLocation } from "@spider/db-core/roam/catalog";
 import * as seedApi from "@spider/db-core/roam/seed";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
-import type { InstalledSession, RelocateAdapterOptions, RelocateHome, RelocatePlan, RunningHome, SessionId, LegacySessionPlacement as SessionPlacement } from "../relocate/types";
+import type { InstalledSession, RelocateAdapterOptions, RelocateHome, PlacementV1, RelocatePlan, RunningHome, SessionId, LegacySessionPlacement as SessionPlacement } from "../relocate/types";
 import type { Peer, RoamConfig } from "../contracts";
 import { DEFAULT_LIMITS, disabledIntercom } from "../contracts";
 import { readLocalIdentity } from "../runtime";
@@ -859,6 +859,20 @@ describe("v0 local runtime",()=>{
   f.options.homes.read = async () => moving;
   runs.db.prepare("UPDATE runs SET status='done' WHERE id='run-a'").run();
   expect(await local.stop(id, moving)).toEqual({ok: true, value: undefined});
+ });
+ it("looks again when another pi is only starting or exiting in the same folder", async () => {
+  const f = runtimeFixture(), {moving, placement} = localCheckout(f); let sightings = 2;
+  f.io.writerBlockers = async () => sightings-- > 0 ? ["PID 4242 (pi)"] : [];
+  const local = createLocalRuntime(f.options, f.io);
+  const { repoKey: _repo, workspaceId: _workspace, repository: _repository, ...rest } = placement;
+  const capture = {...rest, version: 1 as const, logicalPath: null, nativeOrigin: null,
+   stores: ["worktree:repo:workspace", "repo:repo"] as unknown as PlacementV1["stores"]};
+  expect(await local.stop(id, moving)).toEqual({ok: true, value: undefined});
+  sightings = 2;
+  expect(await local.owner(id, capture)).toEqual({kind: "free"});
+  sightings = Infinity;
+  expect(await local.owner(id, capture)).toEqual({kind: "unknown", blockers: ["PID 4242 (pi)"]});
+  expect(await local.stop(id, moving)).toMatchObject({ok: false, refusal: {code: "session-busy", message: expect.stringContaining("PID 4242 (pi)")}});
  });
  it("starts locally with its live detached job but still refuses to move it away", async () => {
   const f = runtimeFixture(), {moving, placement} = localCheckout(f);

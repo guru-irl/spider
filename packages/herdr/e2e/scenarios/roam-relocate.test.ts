@@ -59,6 +59,7 @@ function assertArrival(before: Buffer, after: Buffer, id: string, source: string
   // The receiving machine names itself with its local alias, set by the roaming fixture.
   const alias = box ? 'dest.invalid' : 'mac';
   const content = `Moved to ${alias} in ${dest}. Only the session and Spider context moved. Workspace files stayed on the previous machine.` +
+    ' The destination folder may be empty or contain different files.' +
     (box ? ' See the box agent instructions before setting up the workspace.' : '') +
     ' Open questions do not move with you. Run ask list and post again any question you still need answered.';
   // Check both legs even on a base without arrival-note finalization.

@@ -31,6 +31,7 @@ import { tmpdir } from "node:os";
 import { describe, expect, it, vi } from "vitest";
 import { openJournal } from "../journal";
 import * as staging from "../staging";
+import * as sessionFile from "../session-file";
 import { createRelocateJournal } from "../relocate/journal";
 import { contextMovingHome } from "../relocate/context-placement";
 import { relocate } from "../relocate/relocate";
@@ -120,7 +121,100 @@ it("gives a remote linked start the readiness wait on top of the control deadlin
   expect(moved).toMatchObject({ ok: true, value: { home: { machineId: receiver, state: "running" } } });
   // The box can wait up to readyMs for the linked session row before it launches pi.
   const { controlMs, readyMs } = f.config.limits;
-  expect(f.calls.filter(call => call.input.kind === "start").map(call => call.timeoutMs)).toEqual([controlMs + readyMs]);
+  const transcriptMs = Math.max(controlMs, Math.min(f.config.limits.importMs, f.config.limits.directMs));
+  expect(f.calls.filter(call => call.input.kind === "start").map(call => call.timeoutMs)).toEqual([Math.max(controlMs + readyMs, transcriptMs)]);
+});
+
+it("allows long transcript capture, staging, and install without weakening Stop's deadline", async () => {
+  const f = await contextRelocateFixture();
+  expect(await f.relocate()).toMatchObject({ ok: true });
+  expect(await f.relocate(origin)).toMatchObject({ ok: true });
+  const { controlMs, readyMs, importMs, directMs } = f.config.limits;
+  const transcriptMs = Math.max(controlMs, Math.min(importMs, directMs));
+  for (const kind of ["stage-transcript", "install", "finalize-arrival"] as const)
+    expect(f.calls.filter(call => call.input.kind === kind).map(call => call.timeoutMs)).toEqual([transcriptMs]);
+  expect(f.calls.filter(call => call.input.kind === "capture").map(call => call.timeoutMs))
+    .toEqual([Math.max(readyMs + controlMs, transcriptMs)]);
+  expect(f.calls.filter(call => call.input.kind === "stop").map(call => call.timeoutMs)).toEqual([readyMs + controlMs]);
+});
+
+it("allows a post-commit locate to scan the entire transcript", async () => {
+  const f = await contextRelocateFixture();
+  expect(await f.relocate()).toMatchObject({ ok: true });
+  expect(await f.runtime.adapters.ports.locate(receiver, movingSession)).toMatchObject({ ok: true });
+  const { controlMs, importMs, directMs } = f.config.limits;
+  expect(f.calls.filter(call => call.input.kind === "locate").at(-1)?.timeoutMs)
+    .toBe(Math.max(controlMs, Math.min(importMs, directMs)));
+});
+
+it("allows config acknowledgment to verify a stopped arrival transcript", async () => {
+  const f = await contextRelocateFixture({ stopped: true });
+  const moved = await f.relocate();
+  if (!moved.ok || moved.value.home.state !== "stopped") throw new Error("Expected a stopped arrival");
+  await f.runtime.adapters.start.reviewConfig!(moved.value.home, "fixture-generation");
+  const { controlMs, importMs, directMs } = f.config.limits;
+  expect(f.calls.filter(call => call.input.kind === "review-config").at(-1)?.timeoutMs)
+    .toBe(Math.max(controlMs, Math.min(importMs, directMs)));
+});
+
+it.each(["finalizeArrivalNote", "inspectSession"] as const)("answers before its caller gives up when %s takes too long", async step => {
+  const f = await contextRelocateFixture({ nativeEffects: true });
+  const { readyMs, importMs, directMs } = f.config.limits;
+  // The call may last this long in total, including the waiting before and after the scan.
+  const slow = Math.min(importMs, directMs) - readyMs;
+  let reached = false;
+  const delay = () => { if (!reached) { reached = true; f.advance(slow); } };
+  if (step === "finalizeArrivalNote") {
+    const finish = sessionFile.finalizeArrivalNote;
+    vi.spyOn(sessionFile, step).mockImplementation(async (...args) => { delay(); return finish(...args); });
+    expect(await f.relocate()).toMatchObject({ ok: false, refusal: { code: "start-pending" } });
+  } else {
+    const moved = await f.relocate();
+    if (!moved.ok || !("placement" in moved.value) || moved.value.home.state !== "running") throw new Error("Expected a running arrival");
+    const { home, placement } = moved.value;
+    f.exitOwner(receiver);
+    const inspect = sessionFile.inspectSession;
+    vi.spyOn(sessionFile, step).mockImplementation(async (...args) => { if (args[0] === f.boxTranscript) delay(); return inspect(...args); });
+    expect(await f.onBox(() => f.target.adapters.ports.start(home, placement))).toMatchObject({ ok: false, refusal: { code: "start-pending" } });
+    expect(f.launches).toEqual([receiver]);
+  }
+  expect(reached).toBe(true);
+});
+
+it("finishes a slow arrival note without consuming the readiness wait", async () => {
+  const f = await contextRelocateFixture();
+  const finish = sessionFile.finalizeArrivalNote;
+  let slow = false;
+  vi.spyOn(sessionFile, "finalizeArrivalNote").mockImplementation(async (input, ports) => {
+    slow = true;
+    f.advance(f.config.limits.readyMs + 1);
+    return finish(input, ports);
+  });
+  const result = await f.relocate();
+  expect(slow).toBe(true);
+  expect(result).toMatchObject({ ok: true });
+  expect(arrivalNotes(f.boxTranscript)).toHaveLength(1);
+});
+
+it("starts after a slow transcript verification without losing the readiness wait", async () => {
+  const f = await contextRelocateFixture({ nativeEffects: true });
+  const moved = await f.relocate();
+  if (!moved.ok || !("placement" in moved.value) || moved.value.home.state !== "running") throw new Error("Expected a running arrival");
+  const { home, placement } = moved.value;
+  f.exitOwner(receiver);
+  const inspect = sessionFile.inspectSession;
+  let slow = false;
+  vi.spyOn(sessionFile, "inspectSession").mockImplementation(async (...args) => {
+    if (args[0] === f.boxTranscript && !slow) {
+      slow = true;
+      f.advance(f.config.limits.readyMs + 1);
+    }
+    return inspect(...args);
+  });
+  const result = await f.onBox(() => f.target.adapters.ports.start(home, placement));
+  expect(slow).toBe(true);
+  expect(result).toMatchObject({ ok: true });
+  expect(f.launches).toEqual([receiver, receiver]);
 });
 
 it("admits a finalized arrival through the current verified repo link", async () => {
@@ -401,8 +495,8 @@ it("finishes a push with two busy periods separated by transfer progress", async
 it.each(["pull", "push"] as const)("keeps the move retryable when its %s transcript lease stays busy", async direction => {
   const f = await contextRelocateFixture();
   if (direction === "pull") expect(await f.relocate()).toMatchObject({ ok: true });
-  const lease = holdHubTranscriptLease(f, direction, direction === "pull" ? 8 : 3);
-  // Pull runs out of the file budget, while push has less total transfer time.
+  const lease = holdHubTranscriptLease(f, direction, 8);
+  // A shorter transfer budget must not shorten the bounded peer-slot wait.
   if (direction === "push") f.config.limits.transferMs = 12_000;
   const waits = driveTranscriptSlotWaits(f, lease.busy, attempt => {
     if (attempt > 7) throw new Error("The move waited past its fixture budget");
@@ -412,7 +506,7 @@ it.each(["pull", "push"] as const)("keeps the move retryable when its %s transcr
   vi.spyOn(runtime, "readLocalIdentity").mockReturnValue(f.config);
   const exit = await main(["roam", "relocate", movingSession, target, "--json"],
     { out: chunk => out.push(chunk), err() {} }, { v0: { catalog: [{ id: movingSession, name: null }], services: f.runtime.services } });
-  expect(lease.begins()).toBe(direction === "pull" ? 8 : 3);
+  expect(lease.begins()).toBe(8);
   expect(exit).toBe(1);
   const receipt = JSON.parse(out.join(""));
   expect(receipt).toMatchObject({ ok: false, step: direction === "pull" ? "pull-source" : "push-destination",
@@ -432,7 +526,7 @@ it.each(["pull", "push"] as const)("keeps the move retryable when its %s transcr
     } finally { db.close(); }
   }
   expect(receipt.refusal.message).toContain(slotBusyReason);
-  expect(waits).toEqual(direction === "pull" ? [2_000, 5_000, 5_000, 5_000, 5_000, 5_000, 3_000] : [2_000, 5_000, 5_000]);
+  expect(waits).toEqual([2_000, 5_000, 5_000, 5_000, 5_000, 5_000, 3_000]);
   lease.unlock();
   expect(await f.relocate(target)).toMatchObject({ ok: true, value: { home: { machineId: target, state: "running", moveId: receipt.moveId } } });
   expect(f.runtime.options.journal.lookupOperation?.(operation.id)).toMatchObject({ state: "done" });

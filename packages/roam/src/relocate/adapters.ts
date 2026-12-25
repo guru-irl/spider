@@ -35,6 +35,7 @@ import { resolveControlMachine } from "../commands";
 import { createRelocateJournal, errorDiagnostic, json, parseMoveStoreLinks, parseContextCapture, parseContextInstall, parseContextPlan, parseHome, parsePreparedCapture, preparedDeltaLimit, preparedHeaderLimit, parsePlacement, parsePlacementV1, parseStartupRowsProof, text, object } from "./journal";
 import { createV0ArtifactTransport, createV0SyncTransport, decodeStopObservation, handleRelocateAgent, refusal, reviewLocalCheckout } from "./remote";
 import { callV0 } from "./peer-call";
+import { transcriptCallMs } from "./local-stop";
 import { createLocalRuntime, exactHome, requestLocalStop, SessionSeedBusy, seedBusyRefusal, seedLocalWorktree } from "./local";
 import { captureContextSession, installContextArrival, rebuildContextReturn, stageContextArrival, stagingRoot, stopContextSource } from "./transfer";
 import { inspectNativeMoveSource, prepareNativeMoveSource, bindNativeMoveSource, nativeOriginRecord, nativeReturnLogicalPath, verifiedHubProjectPath } from "./ordinary-source";
@@ -449,9 +450,12 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
     }
   }
   const fence = (plan: ContextRelocatePlan): MoveSyncFence => ({ hubMachineId: options.config.hubMachineId, moveId: plan.moveId, movingEpoch: plan.source.epoch + 1 });
-  const contextRpc = (machine: string, kind: string, plan: ContextRelocatePlan, fields: Record<string, unknown> = {}, pinned?: Peer) =>
-    rpc(machine, { version: 1, kind, hubMachineId: options.config.hubMachineId, plan: wireContextPlan(plan), ...fields },
-      kind === "stop" || kind === "capture" ? options.limits.readyMs + options.limits.controlMs : options.limits.controlMs, pinned);
+  const contextRpc = (machine: string, kind: string, plan: ContextRelocatePlan, fields: Record<string, unknown> = {}, pinned?: Peer) => {
+    const { controlMs, readyMs } = options.limits;
+    const timeout = ["capture", "stage-transcript", "install"].includes(kind) ? transcriptCallMs(options.limits)
+      : kind === "stop" ? readyMs + controlMs : controlMs;
+    return rpc(machine, { version: 1, kind, hubMachineId: options.config.hubMachineId, plan: wireContextPlan(plan), ...fields }, timeout, pinned);
+  };
   const stopUnreachable = () => refusal("source-unreachable", "The box v0 agent is unreachable.", "Restore contact with the box, then retry Stop.");
   const invalidStopReply = () => refusal("home-unavailable", "The v0 Stop reply could not be verified.", "Check roaming on the box, then retry Stop.");
   const sourceMachine = options.config.machineId;
@@ -506,7 +510,8 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
   const machines={
     async locate(machineId:string,id:SessionId):Promise<V0Result<SessionPlacement>> {
       if(machineId===options.config.machineId)return local.locate(machineId,id);
-      try{const result=await rpc(machineId,{version:1,kind:"locate",sessionId:id});if(!result.ok)return result;const placement=parsePlacement(result.value.placement);return placement.machineId===machineId && placement.sessionId===id?{ok:true,value:placement}:refusal("destination-copy-missing","The remote copy has a different identity.");}catch{return refusal("destination-copy-missing","No verified destination copy is available.");}
+      const timeout = transcriptCallMs(options.limits);
+      try{const result=await rpc(machineId,{version:1,kind:"locate",sessionId:id},timeout);if(!result.ok)return result;const placement=parsePlacement(result.value.placement);return placement.machineId===machineId && placement.sessionId===id?{ok:true,value:placement}:refusal("destination-copy-missing","The remote copy has a different identity.");}catch{return refusal("destination-copy-missing","No verified destination copy is available.");}
     },
     async publishHome(home:Parameters<RelocatePorts["publishHome"]>[0],machineId:string,strict = false, contextMove = false):Promise<V0Result<void>> {
       if (machineId === sourceMachine) {
@@ -521,7 +526,8 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
       if (placement.version !== 1 || home.moveId === null) return { ok: true, value: undefined };
       if (home.machineId === sourceMachine) return local.finalizeArrival(home, placement);
       try {
-        const reply = await rpc(home.machineId, { version: 1, kind: "finalize-arrival", hubMachineId: options.config.hubMachineId, home, placement });
+        const timeout = transcriptCallMs(options.limits);
+        const reply = await rpc(home.machineId, { version: 1, kind: "finalize-arrival", hubMachineId: options.config.hubMachineId, home, placement }, timeout);
         return reply.ok ? { ok: true, value: undefined } : reply;
       } catch { return refusal("start-pending", "The committed arrival note has not been confirmed on its machine."); }
     },
@@ -532,7 +538,7 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
     },
     async start(home:RunningHome,placement:SessionPlacement):Promise<V0Result<{terminal:string}>> {
       if (home.machineId === options.config.machineId) return local.start(home, placement, { waitForSessionRow: true });
-      const timeout = options.limits.controlMs + options.limits.readyMs;
+      const timeout = transcriptCallMs(options.limits);
       try{const reply=await rpc(home.machineId,{version:1,kind:"start",home,placement},timeout);if(!reply.ok)return reply;text(reply.value.terminal);return {ok:true,value:{terminal:reply.value.terminal}};}catch{return refusal("start-pending","The destination launch reply is pending.");}
     },
     async confirm(home:RunningHome,placement:SessionPlacement,exact?:true,admitted?:true):Promise<V0Result<{terminal:string}>> {
@@ -560,7 +566,8 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
     async reviewConfig(home, generation) {
       if (home.machineId === sourceMachine) return reviewLocalCheckout(options, home, generation);
       try {
-        const reply = await rpc(home.machineId, { version: 1, kind: "review-config", sourceMachine, home, generation });
+        const timeout = transcriptCallMs(options.limits);
+        const reply = await rpc(home.machineId, { version: 1, kind: "review-config", sourceMachine, home, generation }, timeout);
         return reply.ok ? { ok: true, value: undefined } : reply;
       } catch {
         return refusal("source-unreachable", "The box did not acknowledge the config review.", "Check spider roam status before retrying Start.");

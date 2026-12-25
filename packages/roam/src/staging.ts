@@ -732,8 +732,8 @@ export function openStaging(root: string, peer: string, limits: Limits): Staging
     privateDirectory(pages); privateDirectory(parent);
     return join(parent, String(index));
   };
+  // Callers validate and resolve the manifest before deriving chunk paths.
   const chunkPath = (manifest: ArtifactManifest, index: number): string => {
-    validateManifest(manifest, storedManifestLimits(manifest, limits));
     if (!Number.isSafeInteger(index) || index < 0 || index >= manifest.chunks.length) throw new Error("Invalid artifact chunk index");
     const chunk = manifest.chunks[index];
     const parent = join(privateIncomingArtifact(root, peer, manifest.id), "chunks");

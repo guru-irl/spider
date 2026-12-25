@@ -301,7 +301,7 @@ export function assertBoxHub(machine: MachineId, options: RelocateAdapterOptions
   if (moveMachineRole(options) !== "box" || options.config.role !== "box" || machine !== options.config.hubMachineId ||
       machine === options.config.machineId || !options.config.enabled) throw conflict("Only the enrolled hub may authorize this box move.");
 }
-async function withBoxDecision<T>(decision: BoxDecision, options: RelocateAdapterOptions, bytes: bigint, run: () => Promise<T>): Promise<T> {
+async function withBoxDecision<T>(decision: BoxDecision, options: RelocateAdapterOptions, bytes: bigint, run: () => Promise<T>, timeoutMs?: number): Promise<T> {
   const { request, folder, policySha256 } = decision, home = homedir();
   if (!policySha256) throw policyMissing();
   const { policy } = approvedPolicy(options, home, policySha256);
@@ -309,12 +309,12 @@ async function withBoxDecision<T>(decision: BoxDecision, options: RelocateAdapte
     approvedPolicy(options, home, policySha256);
     if (boxSessionFile(request.sessionId, options) !== decision.placement.file) throw conflict("The destination Pi agent directory changed.");
   };
-  return withProvedMoveFolder({ root: options.root, box: options.config.machineId, home, request, policy }, folder, bytes, checkApproval, run);
+  return withProvedMoveFolder({ root: options.root, box: options.config.machineId, home, request, policy }, folder, bytes, checkApproval, run, timeoutMs);
 }
 
 export function withLocalMovePlacement<T>(plan: ContextRelocatePlan, side: "source" | "destination", options: RelocateAdapterOptions,
-  bytes: bigint, run: () => Promise<T>): Promise<T> {
-  return withAuthorizedMovePlacement(plan, side, options, bytes, () => assertContextMoving(plan, options), run);
+  bytes: bigint, run: () => Promise<T>, timeoutMs?: number): Promise<T> {
+  return withAuthorizedMovePlacement(plan, side, options, bytes, () => assertContextMoving(plan, options), run, timeoutMs);
 }
 
 export async function withCommittedArrivalWrite<T>(plan: ContextRelocatePlan, home: SettledHome, options: RelocateAdapterOptions,
@@ -355,7 +355,7 @@ function boxPlanDecision(plan: ContextRelocatePlan, placement: PlacementV1, opti
 }
 
 async function withAuthorizedMovePlacement<T>(plan: ContextRelocatePlan, side: "source" | "destination", options: RelocateAdapterOptions,
-  bytes: bigint, assertHome: () => void, run: () => Promise<T>): Promise<T> {
+  bytes: bigint, assertHome: () => void, run: () => Promise<T>, timeoutMs?: number): Promise<T> {
   const placement = side === "source" ? plan.sourcePlacement : plan.destinationPlacement;
   if (placement.machineId !== options.config.machineId) throw conflict("This move does not name this machine for the requested step.");
   assertHome();
@@ -371,7 +371,7 @@ async function withAuthorizedMovePlacement<T>(plan: ContextRelocatePlan, side: "
   return withBoxDecision(decision, options, bytes, () => {
     assertHome();
     return run();
-  });
+  }, timeoutMs);
 }
 
 function recordPlan(plan: ContextRelocatePlan, options: RelocateAdapterOptions): void {

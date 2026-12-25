@@ -185,8 +185,8 @@ function writeWhole(file: string, value: string | Buffer) {
   renameSync(`${file}.new`, file);
 }
 
-export async function contextRelocateFixture({ stopped = false, baseline, nativeEffects = false, siblingAgent = false, startupRows = false }: {
-  stopped?: boolean; baseline?: VisitedSnapshot; nativeEffects?: boolean; siblingAgent?: boolean; startupRows?: boolean;
+export async function contextRelocateFixture({ stopped = false, baseline, nativeEffects = false, siblingAgent = false, startupRows = false, overlapBoxCalls = false }: {
+  stopped?: boolean; baseline?: VisitedSnapshot; nativeEffects?: boolean; siblingAgent?: boolean; startupRows?: boolean; overlapBoxCalls?: boolean;
 } = {}): Promise<ContextRelocateFixture> {
   if (stopped && baseline) throw new Error("Visited snapshots start running");
   const caseRoot = fixtureRoot("mv-");
@@ -377,9 +377,15 @@ export async function contextRelocateFixture({ stopped = false, baseline, native
   cleanup.push(() => { for (const handle of immediates) clearImmediate(handle); immediates.clear(); timers.clear(); });
   let hook: BoxHook | undefined;
   let boxAgentEnv: string | undefined = boxAgent;
-  let inBox = false;
+  let inBox = false, overlap = 0;
+  let drained: (() => void) | undefined;
   async function withBoxEnv<T>(run: () => Promise<T>): Promise<T> {
-    if (inBox) throw new Error("box calls overlap; process.env is shared");
+    if (inBox) {
+      if (!overlapBoxCalls) throw new Error("box calls overlap; process.env is shared");
+      overlap++;
+      try { return await run(); }
+      finally { if (--overlap === 0) drained?.(); }
+    }
     inBox = true;
     const before = { HOME: process.env.HOME, PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR, SPIDER_GLOBAL_ROOT: process.env.SPIDER_GLOBAL_ROOT };
     process.env.HOME = boxHome;
@@ -390,6 +396,8 @@ export async function contextRelocateFixture({ stopped = false, baseline, native
     setGlobalDbPathForTests(box.db.raw.name);
     try { return await run(); }
     finally {
+      while (overlap) await new Promise<void>(resolve => { drained = resolve; });
+      drained = undefined;
       paths.globalRoot = hub.root;
       setGlobalDbPathForTests(hub.db.raw.name);
       for (const [key, value] of Object.entries(before)) {

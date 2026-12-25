@@ -142,6 +142,13 @@ function cohort(mode: string) {
           gitCommonDir: common, worktreeKey: key, repoKey: "repo:fixture-repo" });
       }
     } finally { global.close(); }
+    if (machine === box) {
+      for (const file of [source.projects[0].path, source.repos[0].path]) {
+        const store = openDb(file, { fileMustExist: true });
+        try { expect(store.pragma("wal_checkpoint(TRUNCATE)")).toMatchObject([{ busy: 0 }]); }
+        finally { store.close(); }
+      }
+    }
     const content = collectOffline(source, { cohort, scratchRoot: f.control });
     expect(content.errors).toEqual([]);
     expect(content.files.flatMap(file => file.errors)).toEqual([]);
@@ -349,6 +356,7 @@ async function releasedPair(stateOnly = false) {
   expect((await pair.sync.sync()).filter(r => r.code)).toEqual([]);
   expect(seedSession(pair.source.db, root, 1, key, 65_536, pair.source.globalDb).complete).toBe(true);
   expect((await pair.sync.sync()).filter(r => r.code)).toEqual([]);
+  expect(moveRows(pair.source.db, key, root)).toEqual(moveRows(pair.target.db, key, root));
   return { base, ...pair };
 }
 
@@ -400,6 +408,7 @@ it.each([false, true])("moves work written before the first proof round, restart
   expect((await sync.sync()).filter(r => r.code)).toEqual([]);
   expect((await sync.sync()).filter(r => r.code)).toEqual([]);
   expect(readWork(target.db, owner, receipt.id).revision).toBe(1);
+  expect(moveRows(source.db, key, id)).toEqual(moveRows(target.db, key, id));
   expect(assertReleased(source.globalDb, key, id)).toMatchObject({ root: id });
 
   const identity = vi.spyOn(handoff, "processStartIdentity").mockReturnValue("ledger-fixture-process");

@@ -69,7 +69,8 @@ type _StorePort = Assert<Equal<StorePort, {
   head(key: StoreKey): StoreBarrier;
   list(peer: MachineId): readonly StoreKey[]; cursor(key: StoreKey, machine: MachineId, stream: string): number;
   accept(key: StoreKey, artifact: StoreBatchArtifact, beforeApply?: () => void, movePriority?: boolean): Promise<ApplyReceipt>;
-  export(key: StoreKey, after: number, targetBytes: number, batchId: string, bulkBytes?: number): Promise<StoreBatchArtifact>;
+  export(key: StoreKey, after: number, targetBytes: number, batchId: string, bulkBytes?: number,
+    sessions?: Readonly<Record<string, import("@spider/db-core/roam/export").SessionStart>>): Promise<StoreBatchArtifact>;
 }>>;
 type _SyncService = Assert<Equal<SyncService, {
   start(): void; stop(): void; sync(peer?: MachineId): Promise<readonly (Outcome<ApplyReceipt> & { storeKey?: StoreKey })[]>;

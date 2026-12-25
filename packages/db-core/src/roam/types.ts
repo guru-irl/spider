@@ -30,7 +30,7 @@ export type LedgerChange = Pick<OrdinaryChange, "changeId" | "rowKey" | "clock">
 } & ({ op: "put"; body: JsonObject } | { op: "delete"; body: null });
 export type Change = OrdinaryChange | LedgerChange;
 export type RecordChange = Change & { seq: number };
-export type BatchRecord = RecordChange | { seq: number; relayedChangeId: string };
+export type BatchRecord = RecordChange | { seq: number; relayedChangeId: string } | { seq: number; withheld: true };
 export type StoredRecord = RecordChange | (Omit<OrdinaryChange, "schema" | "entity"> & { schema: 14; entity: Entity; seq: number });
 export interface BatchHeader {
   protocol: 1; schema: typeof SCHEMA_VERSION; batchId: string; senderMachine: MachineId; senderStream: string;

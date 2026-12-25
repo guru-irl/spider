@@ -453,7 +453,7 @@ function gapFor(header: BatchHeader, row: BatchRecord, reason: string) {
   if (checked.seq <= header.after || checked.seq > header.through || !reason.trim()) throw new Error("Invalid gap evidence");
   // A relay reference is not an envelope. Its original must be proved before it
   // can be classified; do not turn an unexplained reference into a receipt.
-  if ("relayedChangeId" in checked) throw new Error("Gap requires the original roaming envelope");
+  if ("relayedChangeId" in checked || "withheld" in checked) throw new Error("Gap requires the original roaming envelope");
   return { version: 1, sender: header.senderMachine, stream: header.senderStream, seq: checked.seq,
     id: checked.changeId, digest: scopedChangeDigest(checked),
     root: checked.entity === "session_homes" ? checked.rowKey : checked.writerSession, reason };

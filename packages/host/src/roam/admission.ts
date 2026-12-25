@@ -332,7 +332,7 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
           }
           if (ticket !== generation) return;
           const away = lookup.kind === "unavailable" && lookup.awayMachine;
-          if (registering && lookup.kind === "unavailable" && !away) {
+          if (registering && lookup.kind === "unavailable" && !away && !lookup.fenceUnreadable) {
             // This session began here without a home. Keep it working and look again after its next answer.
             discoverable = true; publishResult("ordinary", null); return;
           }
@@ -512,15 +512,17 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
           ownershipVerified = true;
           stage = "readiness";
           if (ports.ready) await guarded(() => ports.ready!(id, file, epoch!, home));
+          if (ticket === generation) {
+            if (reopening) freeze = undefined;
+            admitted = true;
+            if (preparationFailed && !late) warn(moveSetupMessage(setupFailure!));
+            if (!setupFailure) await recordDiagnostic(null);
+          }
           if (ticket !== generation) {
             // The session ended meanwhile. Its new record must not say that it still runs.
             if (registering && ending) await ports.stopped?.(id);
             return;
           }
-          if (reopening) freeze = undefined;
-          admitted = true;
-          if (preparationFailed && !late) warn(moveSetupMessage(setupFailure!));
-          if (!setupFailure) await recordDiagnostic(null);
           publishResult("ordinary", home, setupFailure ? moveSetupMessage(setupFailure) : undefined);
           if (!late) watchSignals();
         } catch (error) {

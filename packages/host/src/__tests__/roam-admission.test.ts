@@ -722,28 +722,30 @@ it('does not register a run without a terminal when it ends', async () => {
   expect(tries).toBe(0); expect(f.gate.inspect().kind).toBe('ordinary');
 });
 
-it.each(['quit', 'reload'])('records a new session as stopped only if it ends while registering (%s)', async reason => {
+it.each([['quit', 'ready'], ['reload', 'ready'], ['quit', 'diagnostic']])('records a new session as stopped only if it ends while registering (%s during %s)', async (reason, during) => {
   vi.stubEnv('PI_SUBAGENT_CHILD', '0');
   const f = fixture(snapshot({ home: null, states: [], participating: false }));
   let written = false, enter!: () => void, finish!: () => void; const order: string[] = [];
   const entered = new Promise<void>(resolve => { enter = resolve; }), waiting = new Promise<void>(resolve => { finish = resolve; });
   Object.assign(f.ports, { captureVersion: () => written ? 'written' : 'no-session-file',
     prepare: async () => { if (!written) return 'pending-file'; f.setSnapshot(snapshot({ home: null, states: [{ ...active, epoch: 1 }] })); },
-    ready: async () => { enter(); await waiting; order.push('running'); }, stopped: async (id: string) => { order.push(`stopped ${id}`); } });
+    ready: async () => { if (during === 'ready') { enter(); await waiting; } order.push('running'); },
+    setupDiagnostic: async () => { if (order.length && during === 'diagnostic') { enter(); await waiting; } }, stopped: async (id: string) => { order.push(`stopped ${id}`); } });
   await f.emit('session_start'); written = true; await f.emit('agent_end'); await entered;
   const ending = f.emit('session_shutdown', { reason }); finish(); await ending; await f.gate.close();
   expect(order).toEqual(reason === 'quit' ? ['running', `stopped ${sessionId}`] : ['running']);
 });
 
-it('stops a new session whose home turns out to be on another machine', async () => {
+it.each([['on another machine', { awayMachine: 'away.invalid' }, 'away.invalid'], ['behind a fence that cannot be read', { fenceUnreadable: true }, 'away-home fence']] as const)(
+  'stops a new session whose home turns out to be %s', async (_name, lookup, detail) => {
   vi.stubEnv('PI_SUBAGENT_CHILD', '0');
   const f = fixture(snapshot({ home: null, states: [], participating: false }));
   let written = false;
   Object.assign(f.ports, { captureVersion: () => written ? 'written' : 'no-session-file', prepare: async () => written ? undefined : 'pending-file',
-    v0Lookup: async () => written ? { kind: 'unavailable', awayMachine: 'away.invalid' } : { kind: 'unmanaged' } });
+    v0Lookup: async () => written ? { kind: 'unavailable', ...lookup } : { kind: 'unmanaged' } });
   await f.emit('session_start'); written = true; await f.emit('agent_end');
   await vi.waitFor(() => expect(f.gate.inspect().kind).toBe('blocked'));
-  expect(f.gate.inspect().blockers[0]?.detail).toContain('away.invalid');
+  expect(f.gate.inspect().blockers[0]?.detail).toContain(detail);
 });
 
 it('keeps a new session working if registering stops after some of its rows were prepared', async () => {

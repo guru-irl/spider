@@ -169,7 +169,7 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
     session = undefined;
     ports.setContext?.(undefined);
   };
-  let signalled = false, watchingSignals = false;
+  let signalled = false, watchingSignals = false, ending = false;
   const observed = new Set<string>();
   const observedV0 = new Set<string>();
   let v0Managed = false;
@@ -512,7 +512,11 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
           ownershipVerified = true;
           stage = "readiness";
           if (ports.ready) await guarded(() => ports.ready!(id, file, epoch!, home));
-          if (ticket !== generation) return;
+          if (ticket !== generation) {
+            // The session ended meanwhile. Its new record must not say that it still runs.
+            if (registering && ending) await ports.stopped?.(id);
+            return;
+          }
           if (reopening) freeze = undefined;
           admitted = true;
           if (preparationFailed && !late) warn(moveSetupMessage(setupFailure!));
@@ -615,6 +619,7 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
     if (event.reason !== "reload" || !ordinaryWorkAllowed()) delete reloadState[RELOAD_ADMISSION];
     if (event.reason === "reload" && admittedLaunch?.sessionId === sessionId) reloadState[RELOAD_LAUNCH] = admittedLaunch;
     // Revoke access before a pending admission or an incoming control request can resume.
+    ending = event.reason !== "reload";
     endSession();
     // In-flight owner reads must see that this admission is no longer current.
     const control = v0Control;

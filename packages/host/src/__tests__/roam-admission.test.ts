@@ -722,6 +722,19 @@ it('does not register a run without a terminal when it ends', async () => {
   expect(tries).toBe(0); expect(f.gate.inspect().kind).toBe('ordinary');
 });
 
+it.each(['quit', 'reload'])('records a new session as stopped only if it ends while registering (%s)', async reason => {
+  vi.stubEnv('PI_SUBAGENT_CHILD', '0');
+  const f = fixture(snapshot({ home: null, states: [], participating: false }));
+  let written = false, enter!: () => void, finish!: () => void; const order: string[] = [];
+  const entered = new Promise<void>(resolve => { enter = resolve; }), waiting = new Promise<void>(resolve => { finish = resolve; });
+  Object.assign(f.ports, { captureVersion: () => written ? 'written' : 'no-session-file',
+    prepare: async () => { if (!written) return 'pending-file'; f.setSnapshot(snapshot({ home: null, states: [{ ...active, epoch: 1 }] })); },
+    ready: async () => { enter(); await waiting; order.push('running'); }, stopped: async (id: string) => { order.push(`stopped ${id}`); } });
+  await f.emit('session_start'); written = true; await f.emit('agent_end'); await entered;
+  const ending = f.emit('session_shutdown', { reason }); finish(); await ending; await f.gate.close();
+  expect(order).toEqual(reason === 'quit' ? ['running', `stopped ${sessionId}`] : ['running']);
+});
+
 it('stops a new session whose home turns out to be on another machine', async () => {
   vi.stubEnv('PI_SUBAGENT_CHILD', '0');
   const f = fixture(snapshot({ home: null, states: [], participating: false }));

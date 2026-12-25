@@ -279,6 +279,8 @@ export async function serveV0Control(root: string, services: V0HubControlService
         if (end < 0 || end >= max || end !== bytes.length - 1) throw new Error();
         request = parse(bytes.subarray(0, end));
         if (request.kind !== "intercom-link" && end >= MAX_REQUEST) throw new Error();
+        // A relocation can make progress for longer than the ordinary control idle limit.
+        if (request.kind === "relocate") socket.setTimeout(0);
       }
       catch { void send({ version: 1, error: "invalid-arguments" }); return; }
       const task = (async () => {
@@ -369,6 +371,7 @@ export function requestV0Services(root: string, syncTimeoutMs: number = CONTROL_
       const deadline = request.kind === "sync" ? setTimeout(timeout, syncTimeoutMs) : undefined;
       if (request.kind !== "sync") socket.setTimeout(CONTROL_TIMEOUT, timeout);
       socket.once("error", fail); socket.once("connect", () => {
+        if (request.kind === "relocate") socket.setTimeout(0);
         submission.attempted = true;
         try { socket.write(encoded); } catch (error) { fail(error); }
       });

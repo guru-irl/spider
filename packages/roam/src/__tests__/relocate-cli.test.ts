@@ -4,7 +4,7 @@ import { once } from "node:events";
 import { processStartIdentity } from "@spider/herdr/jobs/handoff";
 import { readSessionMetadata } from "@spider/herdr/spaces/discovery";
 import { claimIdLock, type IdLockHandle } from "@spider/herdr/sessions/id-lock";
-import { createConnection, createServer } from "node:net";
+import { createConnection, createServer, Socket } from "node:net";
 import { PassThrough } from "node:stream";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, truncateSync, unlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -112,6 +112,30 @@ async function rawControl(root: string, frame: string): Promise<unknown> {
   for await (const chunk of socket) chunks.push(chunk);
   return JSON.parse(Buffer.concat(chunks).toString());
 }
+
+it("keeps a relocation control request open beyond the ordinary idle deadline", async () => {
+  const root = socketRoot(), f = fixture(), entered = deferred(), release = deferred();
+  const active = new Map<Socket, () => void>();
+  vi.spyOn(Socket.prototype, "setTimeout").mockImplementation(function (this: Socket, timeout, callback) {
+    if (timeout === 0) active.delete(this);
+    else if (callback) active.set(this, callback);
+    return this;
+  });
+  const services = { ...f.services, async relocate() {
+    entered.resolve(); await release.promise;
+    return { ok: false as const, home: null, moveId: null, step: "pull-source" as const,
+      refusal: { code: "transfer-failed" as const, message: "Transfer needs a retry.", nextStep: "Retry the move." } };
+  } };
+  const server = await serveV0Control(root, services);
+  const result = requestV0Services(root).relocate({ sessionId: home.sessionId, destinationMachine: box }).catch(error => error);
+  try {
+    await entered.promise;
+    // Expire the idle timers without waiting for wall-clock time.
+    for (const timeout of [...active.values()]) timeout();
+    release.resolve();
+    expect(await result).toMatchObject({ ok: false, refusal: { code: "transfer-failed" } });
+  } finally { release.resolve(); await result; await server.close(); }
+});
 
 describe("manual sync socket", () => {
   it("routes only valid sync frames and preserves the selector", async () => {

@@ -1533,16 +1533,17 @@ it("live hub resolves the first peer without restarting its listener", async () 
     cli: "/home/demo/cli.mjs", core: "/home/demo/bin/hc", globalRoot: "/home/demo/spider", agentDir: "/home/demo/agent" };
   vi.stubEnv("HC_SOCKET", join(root, "hc.sock")); vi.stubEnv("HC_SESSION", "live-roster");
   vi.spyOn(liveness, "requireCoreAvailable").mockResolvedValue(undefined);
-  vi.spyOn(hcApi, "invokeCli").mockImplementation(async (_binary, argv) => argv[0] === "server"
-    ? { core: { id: "local-core" }, version: "0.1.16" }
-    : { machines: [{ name: "build-box", id: "box-core", state: "connected" }] });
-  let removeDuringResolve = false;
+  let removeBeforeSend = false;
+  vi.spyOn(hcApi, "invokeCli").mockImplementation(async (_binary, argv) => {
+    if (argv[0] === "server") return { core: { id: "local-core" }, version: "0.1.16" };
+    if (removeBeforeSend) writeConfig(config);
+    return { machines: [{ name: "build-box", id: "box-core", state: "connected" }] };
+  });
   const calls: string[] = [];
   vi.spyOn(bytesClient, "invokeBytes").mockImplementation(async (_binary, argv, _env, options) => {
     expect(argv.slice(0, 3)).toEqual(["exec", "--on", "build-box"]);
     if (argv.includes("cat")) {
       calls.push("identity");
-      if (removeDuringResolve) writeConfig(config);
       return Buffer.from(JSON.stringify({ machineId: box }));
     }
     expect(argv.slice(-3)).toEqual(["roam", "agent", "--v0"]);
@@ -1570,9 +1571,10 @@ it("live hub resolves the first peer without restarting its listener", async () 
     await expect(client.sync({ machineId: box })).resolves.toMatchObject({ reason: "Synchronization needs attention" });
     expect(calls).toEqual(["identity", "stores"]);
     expect(lstatSync(listener).ino).toBe(inode);
-    removeDuringResolve = true;
+    removeBeforeSend = true;
     await expect(client.sync({ machineId: box })).resolves.toMatchObject({ reason: "Synchronization needs attention" });
-    expect(calls).toEqual(["identity", "stores", "identity"]);
+    expect(calls).toEqual(["identity", "stores"]);
+    removeBeforeSend = false;
     await expect(client.sync({ machineId: box })).resolves.toMatchObject({ code: 2, reason: "machine-not-enrolled" });
     const journal = openDb(join(roam, "journal.db"));
     try { revokeMachine(journal, box); } finally { journal.close(); }
@@ -1580,7 +1582,7 @@ it("live hub resolves the first peer without restarting its listener", async () 
     await expect(client.sync({ machineId: box })).resolves.toMatchObject({ code: 1, reason: "machine-revoked" });
     writeConfig({ ...config, peers: [peer], coreUnit: false });
     await expect(client.sync({})).resolves.toMatchObject({ code: 1, reason: "roaming-disabled" });
-    expect(calls).toEqual(["identity", "stores", "identity"]);
+    expect(calls).toEqual(["identity", "stores"]);
     expect(lstatSync(listener).ino).toBe(inode);
   } finally { await running.stop(); }
 });

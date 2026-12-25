@@ -67,7 +67,8 @@ function fixture() {
     if (result.out.length > options.maxBytes) throw new HerdrError("reply-too-large", "reply exceeds cap");
     return result.out;
   });
-  const raw = createTransport({ binary: peer.core, env: { HC_SOCKET: join(root, "hc.sock") }, enrolled: [peer] });
+  const enrolled = [peer];
+  const raw = createTransport({ binary: peer.core, env: { HC_SOCKET: join(root, "hc.sock") }, enrolled });
   const transport = createV0SyncTransport(raw) as RequestTransport;
   const operation = { id: "op-1", machineId, expectedEpoch: null, kind: "stores", args: {} };
   const request = async () => {
@@ -77,7 +78,7 @@ function fixture() {
   };
   const requestBody = (stdin: Buffer) => raw.request!(peer, ["roam", "agent", "--v0"], { timeoutMs: 10_000, maxBytes: 4096, stdin });
   const legacyRequest = () => raw.request!(peer, ["roam", "agent", JSON.stringify(operation)], { timeoutMs: 10_000, maxBytes: 4096 });
-  return { request, requestBody, legacyRequest, raw, changeCore: (id: string) => { coreId = id; }, peer, identity, cli, marker, bodyFile, commands,
+  return { request, requestBody, legacyRequest, raw, changeCore: (id: string) => { coreId = id; }, forget: () => { enrolled.length = 0; }, peer, identity, cli, marker, bodyFile, commands,
     dropAfterCall: () => { dropAfterCall = true; }, beforeCall: (fn: () => void) => { beforeCall = fn; } };
 }
 
@@ -102,6 +103,14 @@ it.each([["first", 0], ["later", 1]] as const)("sends no body to a wrong machine
   f.changeCore("replacement-core");
   writeFileSync(f.identity, JSON.stringify({ machineId: otherId }));
   await expect(f.request()).rejects.toMatchObject({ code: "machine-mismatch" });
+  expect(f.commands.map(command => command[0])).toEqual(["cat"]);
+  expect(existsSync(f.marker)).toBe(false);
+});
+
+it("sends nothing to a machine removed while its identity is checked", async () => {
+  const f = fixture();
+  f.beforeCall(f.forget);
+  await expect(f.request()).rejects.toMatchObject({ code: "machine-not-enrolled" });
   expect(f.commands.map(command => command[0])).toEqual(["cat"]);
   expect(existsSync(f.marker)).toBe(false);
 });

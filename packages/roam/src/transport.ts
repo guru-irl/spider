@@ -62,7 +62,8 @@ function snapshotCall(options: CallOptions): CallOptions {
     ...(options.signal === undefined ? {} : { signal: options.signal }),
     ...(options.stdinForTimeout === undefined ? {} : { stdinForTimeout: options.stdinForTimeout }),
     ...(options.onStdinHandoff === undefined ? {} : { onStdinHandoff: options.onStdinHandoff }),
-    ...(options.onConnected === undefined ? {} : { onConnected: options.onConnected }) };
+    ...(options.onConnected === undefined ? {} : { onConnected: options.onConnected }),
+    ...(options.beforeSend === undefined ? {} : { beforeSend: options.beforeSend }) };
 }
 function privateProtocol(argv: readonly string[]): boolean {
   return argv[0] === 'roam' && (argv[1] === 'agent' || argv[1] === 'observe' || argv[1] === 'artifact' && argv[2] === 'receive' ||
@@ -397,6 +398,8 @@ function transportPorts(options: TransportOptions, journal?: Journal, reservatio
         if (!known || !sameCore(known.core, core) || !samePeer(known.peer, configured))
           acceptIdentity(configured, known, core, await client.exec(configured.alias, ['cat', '--', file],
             { timeoutMs: remainingMs, maxBytes: DEFAULT_LIMITS.replyBytes, signal }));
+        enrollment(peer);
+        call.beforeSend?.();
         return client.exec(configured.alias, args, { ...call, maxBytes: Math.max(call.maxBytes, 2), timeoutMs: remainingMs, signal });
       }, { signal: call.signal, onConnected: call.onConnected });
       if (bytes.length === 2 && bytes[0] === 0) {

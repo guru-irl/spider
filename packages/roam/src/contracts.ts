@@ -105,6 +105,8 @@ export interface CallOptions {
   /** Called once after the child has spawned and the complete stdin has been handed to its pipe. */
   onStdinHandoff?: () => void;
   onConnected?: (connected: boolean) => void;
+  /** Runs right before private data is sent, after any identity check. Throw to stop the request. */
+  beforeSend?: () => void;
 }
 export interface Transport {
   resolve(peer: Peer, options?: { timeoutMs?: number; signal?: AbortSignal }): Promise<Peer>;

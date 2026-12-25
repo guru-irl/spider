@@ -1,10 +1,10 @@
 import { expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { LOCAL, convertedFixture, held, sessionData } from "./relocate-converted-fixture";
+import { LOCAL, OLD, OTHER, convertedFixture, held, sessionData } from "./relocate-converted-fixture";
 import { HUB, BOX } from "../../../db-core/src/__tests__/fixtures/upgrade-plan";
 import { commitChange } from "@spider/ledger";
-import { moveRows } from "../relocate/ledger-gate";
+import { assertLedgerArrival, moveRows } from "../relocate/ledger-gate";
 
 it("moves an old Mac agent in an unplanned folder out and back", async () => {
   const f = await convertedFixture();
@@ -28,4 +28,25 @@ it("moves an old Mac agent in an unplanned folder out and back", async () => {
   expect(held(f.nativeHub.projectFile)).toEqual(heldBefore);
   expect(readFileSync(f.nativeHub.transcript, "utf8")).toBe(text);
   expect(f.owners.get(LOCAL)?.map(owner => owner.machine)).toEqual([HUB]);
+}, 90_000);
+
+it.each([OLD, LOCAL])("recovers %s after its box is lost and moves it again", async id => {
+  const f = await convertedFixture({ liveHub: true });
+  if (id === OLD) f.addOldWork();
+  const out = await f.hub.services.relocate({ sessionId: id, destinationMachine: BOX });
+  expect(out, JSON.stringify(out)).toMatchObject({ ok: true, value: { home: { machineId: BOX, state: "running" } } });
+  if (!out.ok || !("placement" in out.value)) throw new Error("First move failed");
+  const key = out.value.placement.stores[0];
+  f.offline.add(BOX);
+  f.owners.delete(id); // The lost box cannot be inspected or stopped.
+  const forced = await f.hub.services.setHome({ sessionId: id, destinationMachine: HUB, force: true,
+    confirmation: `reassign ${id} to ${HUB}; source will not run` });
+  expect(forced, JSON.stringify(forced)).toMatchObject({ ok: true, value: { machineId: HUB, state: "running" } });
+  expect(f.owners.get(id)?.map(owner => owner.machine)).toEqual([HUB]);
+  if (!forced.ok) throw new Error("Force failed");
+  const local = f.hub.options.ledger!.open(key);
+  expect(() => assertLedgerArrival(f.hub.options.globalDb, local, HUB, forced.value)).not.toThrow();
+  const again = await f.hub.services.relocate({ sessionId: id, destinationMachine: OTHER });
+  expect(again, JSON.stringify(again)).toMatchObject({ ok: true, value: { home: { machineId: OTHER, state: "running" } } });
+  expect(f.owners.get(id)?.map(owner => owner.machine)).toEqual([OTHER]);
 }, 90_000);

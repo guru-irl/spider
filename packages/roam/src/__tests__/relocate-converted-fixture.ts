@@ -109,7 +109,7 @@ type Fixture = {
 let archivedSeed: readonly ArchiveFile[] | undefined, archiveRoot: string | undefined;
 afterAll(() => { if (archiveRoot) rmSync(archiveRoot, { recursive: true, force: true }); });
 
-async function convertedFixture(options: { orphanBeforeCut?: true | "deleted"; liveHub?: boolean; parentRunBeforeCut?: boolean; threeHolders?: boolean } = {}): Promise<Fixture> {
+async function convertedFixture(options: { orphanBeforeCut?: true | "deleted"; liveHub?: boolean; parentRunBeforeCut?: boolean; threeHolders?: boolean; nativeReportsOnly?: boolean } = {}): Promise<Fixture> {
   if (!archivedSeed) {
     archiveRoot = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, "v14-seed-"));
     archivedSeed = archivedGlobalOnlySeed(archiveRoot);
@@ -188,7 +188,9 @@ async function convertedFixture(options: { orphanBeforeCut?: true | "deleted"; l
     const wt = legacyReplica("worktree", machine), repo = legacyReplica("repo", machine);
     for (const replica of [wt, repo]) replica.db.exec("UPDATE roam_meta SET store_key=NULL,capture_enabled=0");
     wt.db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES (?,1,?)").run(id, machine);
-    wt.db.prepare("INSERT INTO todos(uuid,session_id,seq,text,created_at,done) VALUES (?,?,1,'local work',1,0)").run(uuid.repeat(32), id);
+    if (!(options.nativeReportsOnly && id === LOCAL)) {
+      wt.db.prepare("INSERT INTO todos(uuid,session_id,seq,text,created_at,done) VALUES (?,?,1,'local work',1,0)").run(uuid.repeat(32), id);
+    }
     wt.db.prepare("INSERT INTO todos(uuid,session_id,seq,text,created_at,done) VALUES (?,'orphan',1,'held original',2,0)").run("f".repeat(32));
     wt.db.close(); repo.db.close();
     const projectFile = join(state, "project.db"), repoFile = join(state, "repo.db");
@@ -334,6 +336,17 @@ ${options.orphanBeforeCut || options.parentRunBeforeCut ? `{
   for (const site of stores) for (const store of site.stores) {
     const db = openDbReadOnly(store.target)!;
     try { expect(Number(db.pragma("user_version"))).toBe(15); } finally { db.close(); }
+  }
+  if (options.nativeReportsOnly) {
+    const db = openDb(nativeHub.projectFile, { fileMustExist: true });
+    try {
+      db.prepare("INSERT INTO ledger_owners(project,session_id,revision,next_number) VALUES (?,?,1,1)").run(nativeHub.project, LOCAL);
+      db.prepare("INSERT INTO ledger_report_causes(project,session_id,event_id,group_id) VALUES (?,?,?,?)")
+        .run(nativeHub.project, LOCAL, "report-cause", "report-group");
+      db.prepare(`INSERT INTO ledger_publications(publication_id,project,session_id,version,group_id,covered_revision,
+        published_at,headline,unresolved,paused_count,corrects) VALUES (?,?,?,1,?,1,?,'Published',0,0,NULL)`)
+        .run("report-publication", nativeHub.project, LOCAL, "report-group", stamp);
+    } finally { db.close(); }
   }
 
   vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[0].globalRoot);

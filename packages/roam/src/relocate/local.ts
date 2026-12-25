@@ -632,6 +632,9 @@ export async function seedLocalWorktree(db: Db, key: StoreKey, sessionId: Sessio
     if (batch > 1 && checkHome) await checkHome();
     const seed = () => seedSession(db, sessionId, epoch, key, options.limits.hardBatchBytes, options.globalDb);
     const seeded = localOnly ? db.raw.transaction(() => {
+      if (db.prepare("SELECT 1 FROM roam_seed_progress WHERE session_id=? AND entity='sessions' AND complete=1").get(sessionId) &&
+          !db.prepare("SELECT 1 FROM roam_versions WHERE entity='sessions' AND row_key=?").get(sessionId))
+        throw new Error("Completed session seed has no root version");
       assertLocalUnprovedRows(db, sessionId, options.config.machineId);
       return seed();
     }).immediate() : seed();

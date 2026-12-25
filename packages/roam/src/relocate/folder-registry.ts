@@ -12,7 +12,7 @@ import { assertMovePolicy, compileNamePattern, policyMissing, withPolicyWrite, t
 
 export type MoveStores = readonly [Extract<StoreKey, `worktree:${string}:${string}`>, Extract<StoreKey, `repo:${string}`>];
 export type NativeOrigin = { machineId: MachineId; folder: FolderIdentity; file: string };
-export type MoveTargetRequest = { moveId: RelocateId; sessionId: SessionId; sourceMachine: MachineId; expectedEpoch: number; logicalPath: LogicalPath; stores: MoveStores; verifiedHubProject?: LogicalPath; requireLinks?: true };
+export type MoveTargetRequest = { moveId: RelocateId; sessionId: SessionId; sourceMachine: MachineId; expectedEpoch: number; logicalPath: LogicalPath; stores: MoveStores; verifiedHubProject?: LogicalPath; requireLinks?: true; historyMachine?: MachineId };
 export function parseMoveStores(value: unknown): MoveStores {
   if (!Array.isArray(value) || value.length !== 2 || value.some(key => typeof key !== 'string' || key.length > 4096 || /[\x00-\x1f\x7f]/.test(key)))
     throw new Error('Invalid move store pair');

@@ -39,6 +39,7 @@ import type { SessionOutcome, SessionStatus, StartRequest, StopRequest } from ".
 import { createRelocateAdapters } from "./adapters";
 import { inspectRelocation } from "./check";
 import { handleReadOnlyAgent } from "./check-local";
+import { initializeBoxOriginHome } from "./box-origin";
 import { checkHello, createV0SyncTransport, createV0ArtifactTransport, dispatchRelocateAgent, guardV0PeerTransport, isBoxDeparture, parseAgentRequest,
   refusal, type RelocateAgentRequest } from "./remote";
 import { lowerBoxDeparturePriority } from "./box-departure-priority";
@@ -385,7 +386,11 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
                 }
                 return home;
               },
-              async initialize(id, source) { const home = await homes.initialize(id, source); mark(home); return home; },
+              async initialize(id, source) {
+                const home = await initializeBoxOriginHome(options, id, source, () => homes.initialize(id, source));
+                mark(home);
+                return home;
+              },
               async compareAndSwap(expected, next) {
                 const result = await homes.compareAndSwap(expected, next);
                 if (result.kind === "applied" && result.home.state === "moving") mark(result.home);

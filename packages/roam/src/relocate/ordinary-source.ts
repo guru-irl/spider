@@ -117,8 +117,8 @@ export async function liveNativeSessions(root: string, sessionBytes: number, sel
   return sessions;
 }
 
-export async function hasNativeSessionTranscript(id: SessionId): Promise<boolean> {
-  try { return (await nativeTranscripts(id)).length === 1; }
+export async function hasNativeSessionTranscript(id: SessionId): Promise<boolean | "ambiguous"> {
+  try { const count = (await nativeTranscripts(id)).length; return count > 1 ? "ambiguous" : count === 1; }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
     throw error;

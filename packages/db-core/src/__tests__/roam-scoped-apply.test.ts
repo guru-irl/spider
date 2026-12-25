@@ -150,6 +150,30 @@ it("commits rows and receipt without changing normal sync state", async () => {
   } finally { db.close(); }
 });
 
+it("receipts a scoped rewrite without replacing a local child event body", async () => {
+  const { root, sessionProof } = await worktree();
+  const original = { ...note("child-event", 1, "local summary", clock(1020)), body: {
+    uuid: "child-event", run_id: null, session_id: SESSION, ts: 1, type: "child_transcript",
+    tool: "local tool", summary: "local summary", payload: '{"version":1,"directory":"/private"}',
+  } };
+  await legacy(root, [original], 7);
+  const intent = intentFor(root, "worktree");
+  const rewritten = { ...original, changeId: "portable-child", clock: clock(1030), body: {
+    ...original.body, tool: null, summary: null, payload: '{"version":1}',
+  } };
+  const value = exchange(intent, [record(9, rewritten)], [sessionProof]);
+  const admission = admit(root.db);
+  expect(() => applyScopedExchange(root.db, value, admission)).not.toThrow();
+  expect(root.db.prepare("SELECT tool,summary,payload FROM run_events WHERE uuid='child-event'").get())
+    .toEqual({ tool: "local tool", summary: "local summary", payload: '{"version":1,"directory":"/private"}' });
+  expect(() => assertScopedReadBack(root.db, value, admission)).not.toThrow();
+  disturbProjection(root.db, "UPDATE run_events SET payload='tampered' WHERE uuid='child-event'");
+  expect(() => assertScopedReadBack(root.db, value, admission)).toThrow();
+  disturbProjection(root.db, "UPDATE run_events SET payload='{\"version\":1,\"directory\":\"/private\"}' WHERE uuid='child-event'");
+  disturbProjection(root.db, "UPDATE run_events SET ts=999 WHERE uuid='child-event'");
+  expect(() => assertScopedReadBack(root.db, value, admission)).toThrow();
+});
+
 it("does not leave a receipt when a later row fails", async () => {
   const { root, intent, sessionProof } = await worktree();
   const delta = [record(8, newNote), record(11, removed)];

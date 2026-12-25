@@ -1,0 +1,32 @@
+import { expect, it } from "vitest";
+import { seedSession } from "@spider/db-core/roam/seed";
+import { nativeSeedProject, readRelease } from "@spider/db-core/roam/upgrade-state";
+import { canonicalScopedJson } from "@spider/db-core/roam/scoped-prefix";
+import { HUB } from "../../../db-core/src/__tests__/fixtures/upgrade-plan";
+import { convertedFixture, LOCAL } from "./relocate-converted-fixture";
+
+it("uses a verified native root without a release but refuses held or damaged proof", async () => {
+  const f = await convertedFixture();
+  const { assertMoveRowRoot } = await import("../relocate/ledger-gate");
+  const { inspectNativeMoveSource, bindNativeMoveSource } = await import("../relocate/ordinary-source");
+  const native = await inspectNativeMoveSource(LOCAL, f.hub.options);
+  expect(native.ok).toBe(true); if (!native.ok) throw new Error("Native source missing");
+  const home = { sessionId: LOCAL, machineId: HUB, epoch: 1, state: "running" as const, destination: null, moveId: null, updatedAt: 0 };
+  const placement = bindNativeMoveSource(native.value, home, f.hub.options);
+  const key = placement.stores[0], db = f.hub.options.ledger!.open(key);
+  let seeded;
+  do { seeded = seedSession(db, LOCAL, 1, key, 65536, f.hub.options.globalDb); } while (!seeded.complete && !seeded.retryable);
+  expect(seeded.complete).toBe(true);
+  expect(readRelease(f.hub.options.globalDb, key, LOCAL)).toBeUndefined();
+  expect(() => assertMoveRowRoot(db, key, LOCAL)).not.toThrow();
+  db.prepare("INSERT INTO ledger_held_todos(session_id) VALUES (?)").run(LOCAL);
+  expect(() => assertMoveRowRoot(db, key, LOCAL)).toThrow();
+  db.prepare("DELETE FROM ledger_held_todos WHERE session_id=?").run(LOCAL);
+  expect(() => assertMoveRowRoot(db, key, LOCAL)).not.toThrow();
+  const project = nativeSeedProject(db)!;
+  const proofKey = canonicalScopedJson(["root", project, LOCAL]);
+  const before = db.prepare("SELECT proof FROM roam_ledger_upgrade WHERE k=?").pluck().get(proofKey);
+  expect(before).toBeDefined();
+  db.prepare("UPDATE roam_ledger_upgrade SET proof='{}' WHERE k=?").run(proofKey);
+  expect(() => assertMoveRowRoot(db, key, LOCAL)).toThrow();
+}, 90_000);

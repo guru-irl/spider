@@ -18,6 +18,7 @@ import type {
 } from "@spider/db-core/roam/types";
 import { HARD_BULK_APPLY_ROWS, HARD_BULK_BYTES } from "@spider/db-core/roam/bulk-codec";
 import type { StoreBatchArtifact } from "./bulk-format";
+import type { SessionStart } from "@spider/db-core/roam/export";
 import type { MoveSyncOptions, MoveTransportScope, StoreCut } from "./move-store-cuts";
 import type { BootstrapOptions, Inventory } from "./provision-contracts";
 import type { AgentOperationKind } from "./cause-codes";
@@ -143,7 +144,8 @@ export interface StorePort {
   list(peer: MachineId): readonly StoreKey[];
   cursor(key: StoreKey, machine: MachineId, stream: string): number;
   accept(key: StoreKey, artifact: StoreBatchArtifact, beforeApply?: () => void, movePriority?: boolean): Promise<ApplyReceipt>;
-  export(key: StoreKey, after: number, targetBytes: number, batchId: string, bulkBytes?: number): Promise<StoreBatchArtifact>;
+  export(key: StoreKey, after: number, targetBytes: number, batchId: string, bulkBytes?: number,
+    sessions?: Readonly<Record<string, SessionStart>>): Promise<StoreBatchArtifact>;
 }
 export type SyncOutcome = Outcome<ApplyReceipt> & { storeKey?: StoreKey };
 export interface SyncService {
@@ -151,6 +153,8 @@ export interface SyncService {
   sync(peer?: MachineId): Promise<readonly SyncOutcome[]>;
   barriers(peer: MachineId, required: readonly StoreBarrier[]): Promise<boolean>;
   syncMoveCuts?(peer: Peer, direction: "pull" | "push", cuts: readonly StoreCut[], move?: MoveSyncOptions): Promise<readonly StoreCut[]>;
+  /** Settle this peer's active push, convert an old pair, and discard its saved unfiltered batch. */
+  prepareJoinedSession?(peer: Peer, key: StoreKey, stream: string): Promise<void>;
   /** Home publication is ordinary global replication, not a move-store operation. */
   syncGlobal?(peer: Peer): Promise<void>;
 }

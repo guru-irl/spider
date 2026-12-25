@@ -168,11 +168,6 @@ async function convertedFixture(options: { orphanBeforeCut?: true | "deleted"; l
     work.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES (?,1,?)").run(OLD, HUB);
     work.prepare("INSERT INTO todos(uuid,session_id,seq,text,created_at,done) VALUES (?,?,1,'unmoved work',1,0)").run("c".repeat(32), OLD);
     work.exec("UPDATE roam_meta SET capture_enabled=1");
-    if (options.parentRunBeforeCut) {
-      work.prepare("INSERT INTO roam_sessions(session_id,epoch,state) VALUES (?,1,'active')").run(OLD);
-      work.prepare("INSERT INTO runs(id,session_id,agent,name,status,origin_machine) VALUES ('precut-run',?,'worker','Fixture','queued',?)").run(PARENT, HUB);
-      work.prepare("INSERT INTO runs(id,session_id,agent,name,status,origin_machine) VALUES ('sibling-precut-run',?,'worker','Sibling','queued',?)").run(OLD, HUB);
-    }
     if (options.orphanBeforeCut) {
       work.prepare("INSERT INTO roam_sessions(session_id,epoch,state) VALUES ('absent-at-cut',1,'active')").run();
       work.prepare("INSERT INTO run_events(uuid,session_id,ts,type) VALUES ('old-event','absent-at-cut',1,'note')").run();
@@ -250,6 +245,10 @@ ${options.orphanBeforeCut || options.parentRunBeforeCut ? `{
   const target = openDb(${JSON.stringify(f.sources[1].projects[0].path)});
   try {
     const { machine_id, stream_id, store_key } = work.prepare('SELECT * FROM roam_meta').get();
+    ${options.parentRunBeforeCut ? `const { seedSession } = await load('roam/seed.ts');
+    if (!seedSession(work, 'never-moved', 1, store_key, 65536).complete) throw new Error('Incomplete v14 sibling seed');
+    work.prepare("INSERT INTO runs(id,session_id,agent,name,status,origin_machine) VALUES ('precut-run','parent','worker','Fixture','queued',?)").run(machine_id);
+    work.prepare("INSERT INTO runs(id,session_id,agent,name,status,origin_machine) VALUES ('sibling-precut-run','never-moved','worker','Sibling','queued',?)").run(machine_id);` : ""}
     const after = target.prepare('SELECT last_seq FROM roam_cursors WHERE peer_machine=? AND peer_stream=?').pluck().get(machine_id, stream_id) ?? 0;
     const data = await exportBatch(work, { after, targetBytes: 65536, batchId: 'old-event-delivery', relayRefs: false }, { encode: (_, body) => body });
     const valid = await validateBatch(data, { storeKey: store_key, senderMachine: machine_id, senderStream: stream_id, now: Date.now(), peerToHub: false });

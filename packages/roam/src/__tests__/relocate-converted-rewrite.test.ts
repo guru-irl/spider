@@ -15,6 +15,10 @@ it("moves a released session to a non-holder and back with its edits", async () 
   const original = source.prepare(`SELECT c.seq,c.schema_version FROM roam_versions v JOIN roam_changes c ON c.change_id=v.change_id
     WHERE v.entity='runs' AND v.row_key='precut-run'`).get() as { seq: number; schema_version: number };
   expect(original.schema_version).toBe(14); expect(original.seq).toBeLessThanOrEqual(cut);
+  const holder = f.runtimes.get(BOX)!.options.ledger!.open(WORK_KEY);
+  expect(holder.prepare("SELECT id,origin_machine FROM sessions WHERE id=?").get(OLD)).toEqual({ id: OLD, origin_machine: HUB });
+  expect(holder.prepare("SELECT id,session_id FROM runs WHERE id IN ('precut-run','sibling-precut-run') ORDER BY id").all())
+    .toEqual([{ id: "precut-run", session_id: PARENT }, { id: "sibling-precut-run", session_id: OLD }]);
   for (const [id, run] of [[PARENT, "precut-run"], [OLD, "sibling-precut-run"]] as const) {
     const owner = { project: WORK_KEY, sessionId: id };
     const work = commitChange(source, owner, { op: "add", operationId: `work-${id}`, goal: `Work for ${id}`,

@@ -19,14 +19,15 @@ export async function boxBorn(options: { filenameId?: string; stopped?: boolean;
   const id = "ac14a867-7941-4717-8111-f8cfbf092ce0" as SessionId;
   const box = f.runtimes.get(BOX)!;
   const root = f.f.sources.find(source => source.machine === BOX)!.projects[0].project;
-  const project = options.separate ? `${root}-roam-f8e07abd` : options.subfolder ? join(root, "packages") : root;
+  const linkedRoot = options.separate ? `${root}-roam-f8e07abd` : root;
   if (options.separate) {
-    mkdirSync(project, { recursive: true });
-    const stat = lstatSync(project, { bigint: true });
+    mkdirSync(linkedRoot, { recursive: true });
+    const stat = lstatSync(linkedRoot, { bigint: true });
     box.options.globalDb.prepare(`INSERT INTO roam_folder_associations(path,dev,ino,git_common_dir,worktree_key,repo_key)
       SELECT ?,?,?,git_common_dir,worktree_key,repo_key FROM roam_folder_associations WHERE path=?`)
-      .run(project, String(stat.dev), String(stat.ino), root);
+      .run(linkedRoot, String(stat.dev), String(stat.ino), root);
   }
+  const project = options.subfolder ? join(linkedRoot, "packages") : linkedRoot;
   if (options.subfolder) {
     mkdirSync(project, { recursive: true });
     mkdirSync(join(f.f.sources.find(source => source.machine === HUB)!.projects[0].project, "packages"), { recursive: true });

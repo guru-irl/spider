@@ -5,18 +5,20 @@ import { isDeepStrictEqual } from "node:util";
 import { openDbReadOnly, resolveProjectReadOnlyIn } from "@spider/db-core";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { containsPath, openLinkedStore, readFolderAssociation, verifyAssociatedFolder, verifyStoreLink } from "@spider/db-core/roam/store-links";
-import { inspectIdLock, localBootId } from "@spider/herdr/sessions/id-lock";
+import { claimIdLock, inspectIdLock, localBootId } from "@spider/herdr/sessions/id-lock";
+import { processStartIdentity } from "@spider/herdr/jobs/handoff";
 import { createSessionLeases } from "@spider/herdr/sessions/lease";
 import { loadHerdrConfig } from "../host-config";
 import { inspectSession } from "../session-file";
 import { contextStoreLinks } from "./context-placement";
 import { parseMoveStores } from "./folder-registry";
 import { readExactHome } from "./home";
+import { MacSessionOccupied } from "./home-refusals";
 import { object, parseFolderIdentity, parsePlacementV1 } from "./journal";
 import { probeLocalProcess } from "./local";
 import { nativeOriginRecord, readLocalRecord, readManagedPlacementValue, writeLocalRecord } from "./local-records";
 import { MoveRefusal, nativeLogicalPath, type FolderIdentity } from "./logical-path";
-import type { PlacementV1, RelocateAdapterOptions, SessionId } from "./types";
+import type { PlacementV1, RelocateAdapterOptions, RunningHome, SessionId } from "./types";
 
 export type BoxOrigin = { placement: PlacementV1; folder: FolderIdentity; file: FolderIdentity; stopped: boolean;
   owner: { pid: number; startIdentity: string } };
@@ -165,6 +167,26 @@ export function parkBoxOrigin(candidate: BoxOrigin, options: RelocateAdapterOpti
     writeLocalRecord(options.globalDb, "relocate-managed", id, parked);
   }).immediate();
   return parked;
+}
+
+export async function assertHubOriginFree(options: RelocateAdapterOptions, id: SessionId): Promise<void> {
+  if (await inspectIdLock(join(options.root, "herdr"), id)) throw new MacSessionOccupied(new Error("Hub ID lock occupied"));
+}
+
+/** Hold the hub's ID lock across the first-home write, including retries. */
+export async function initializeBoxOriginHome(options: RelocateAdapterOptions, id: SessionId, source: string,
+  initialize: () => Promise<RunningHome>): Promise<RunningHome> {
+  const born = hubBoxOrigin(options, id);
+  if (!born) return initialize();
+  if (born.placement.machineId !== source) throw conflict("The saved first-home source changed.");
+  let held: Awaited<ReturnType<typeof claimIdLock>>;
+  try {
+    const startIdentity = processStartIdentity(process.pid), boot = await localBootId();
+    if (!startIdentity || !boot) throw new Error("Hub process identity unavailable");
+    held = await claimIdLock(join(options.root, "herdr"), id, { pid: process.pid, startIdentity }, probeLocalProcess,
+      { bootId: async () => boot, exclusive: true });
+  } catch (error) { throw new MacSessionOccupied(error); }
+  try { return await initialize(); } finally { await held.release(); }
 }
 
 export function hubBoxOrigin(options: RelocateAdapterOptions, id: SessionId): BoxOrigin | undefined {

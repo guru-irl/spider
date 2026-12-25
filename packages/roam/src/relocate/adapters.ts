@@ -32,7 +32,7 @@ import { callV0, createV0ArtifactTransport, createV0SyncTransport, decodeStopObs
 import { createLocalRuntime, exactHome, requestLocalStop, SessionSeedBusy, seedBusyRefusal, seedLocalWorktree } from "./local";
 import { captureContextSession, installContextArrival, rebuildContextReturn, stageContextArrival, stagingRoot, stopContextSource } from "./transfer";
 import { inspectNativeMoveSource, prepareNativeMoveSource, bindNativeMoveSource, nativeOriginRecord, nativeReturnLogicalPath, verifiedHubProjectPath } from "./ordinary-source";
-import { hubBoxOrigin, parkBoxOrigin, parseBoxOrigin, type BoxOrigin } from "./box-origin";
+import { assertHubOriginFree, hubBoxOrigin, parkBoxOrigin, parseBoxOrigin, type BoxOrigin } from "./box-origin";
 import { assertContextMoving, assertPinnedMoveLinks, contextMovingHome, authorizeContextDestination, inspectContextSource, localContextPlacement, moveMachineRole, nativeReturnPlacement, wireContextPlan } from "./context-placement";
 import { assertParkedGeneration, assertParkedRoute, hasParkedDeparture, preparedRoute, selectParkedBase } from "./prepared-transcript";
 import { expectedStartupProof, packStartupPages, prepareStartupIndex, prepareStartupRows } from "./startup-rows";
@@ -544,6 +544,8 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
       if (!home) {
         const native = await inspectNativeMoveSource(request.sessionId, options);
         if (!native.ok && native.refusal.code === "session-not-found") {
+          try { await assertHubOriginFree(options, request.sessionId); }
+          catch { return refusal("session-busy", "The session ID is occupied or cannot be checked on the Mac.", "Close the Mac owner, then retry the move."); }
           const found = await findBoxOrigin(request.sessionId);
           if (!found.ok) return found;
           if (found.value.stopped) {

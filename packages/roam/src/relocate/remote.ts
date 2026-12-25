@@ -255,7 +255,7 @@ export async function dispatchRelocateAgent(r: RelocateAgentRequest, options: Re
   priorityIssue?: DeparturePriorityIssue): Promise<V0Result<unknown>> {
   const id = "sessionId" in r ? r.sessionId : "plan" in r ? r.plan.source.sessionId
     : "source" in r ? r.source.sessionId : "home" in r ? r.home.sessionId : "target" in r ? r.target.sessionId : undefined;
-  const moveTraffic = "plan" in r || r.kind === "source" || r.kind === "destination" ||
+  const moveTraffic = "plan" in r || r.kind === "origin-find" || r.kind === "source" || r.kind === "destination" ||
     (r.kind === "data" || r.kind === "artifact") && r.move !== undefined;
   if (id && options.cutover?.sessionBlockers[id] || moveTraffic && options.cutover?.globalBlockers.length)
     return refusal("legacy-record-unconverted", "The saved roaming records must be settled or converted first.");

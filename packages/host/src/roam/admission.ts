@@ -228,6 +228,8 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
     if (pinned === previous) pinned = undefined;
   }
   async function start(current: NonNullable<typeof session>, reopening = false, late = false): Promise<void> {
+    // Nobody asked a new session to move. The next start warns if it can't.
+    const registering = late && preparationPending;
     const { id, file, interactive, header } = current;
     if (initialLaunch === undefined && reloadLaunch?.sessionId === id) initialLaunch = reloadLaunch;
     reloadLaunch = undefined;
@@ -544,7 +546,7 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
             try { await release(); } catch { detail = `late-admission-lock-release-failed. ${detail}`; }
             if (ticket === generation) {
               participating = false; ownershipVerified = false; epoch = null; discoverable = false;
-              publish("ordinary", null, detail); warn(detail);
+              publish("ordinary", null, detail); if (!registering) warn(detail);
             }
           }
         }
@@ -678,7 +680,11 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
     }
     turnActive = true;
   });
-  pi.on('agent_end', () => { turnActive = false; });
+  pi.on('agent_end', () => {
+    turnActive = false;
+    // Pi has now written the transcript that a new session on a box needs to register for moves.
+    if (preparationPending) void gate.refreshInitialHome().catch(() => {});
+  });
   pi.on("tool_call", () => ordinaryWorkAllowed() ? undefined : { block: true, reason: reason() });
   pi.on("user_bash", () => {
     if (hostWorkAllowed(gate)) return;

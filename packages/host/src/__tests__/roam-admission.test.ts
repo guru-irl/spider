@@ -658,6 +658,42 @@ it.each([false, true])('keeps a running session working throughout late readines
   }
 });
 
+it('registers a new session after its first answer has written the transcript', async () => {
+  vi.stubEnv('PI_SUBAGENT_CHILD', '0');
+  const f = fixture(snapshot({ home: null, states: [], participating: false }));
+  let written = false, prepared = 0, ready = 0;
+  Object.assign(f.ports, { captureVersion: () => written ? 'written' : 'no-session-file',
+    prepare: async () => {
+      if (!written) return 'pending-file';
+      prepared++; f.setSnapshot(snapshot({ home: null, states: [{ ...active, epoch: 1 }] })); },
+    ready: async () => { ready++; } });
+  await f.emit('session_start');
+  expect(f.gate.inspect()).toEqual({ kind: 'ordinary', home: null, blockers: [] });
+  await f.emit('agent_end');
+  expect(ready).toBe(0);
+  written = true;
+  await f.emit('agent_end');
+  await vi.waitFor(() => expect(ready).toBe(1));
+  await f.gate.whenSettled(); await f.emit('agent_end'); await f.gate.whenSettled();
+  expect({ prepared, ready }).toEqual({ prepared: 1, ready: 1 });
+  expect(f.gate.inspect()).toEqual({ kind: 'ordinary', home: null, blockers: [] });
+  expect(f.warnings).toEqual([]); expect(f.ctx.abort).not.toHaveBeenCalled();
+});
+
+it('keeps a new session working quietly if its folder cannot take part in moves', async () => {
+  vi.stubEnv('PI_SUBAGENT_CHILD', '0');
+  const f = fixture(snapshot({ home: null, states: [], participating: false }));
+  let written = false, tries = 0;
+  Object.assign(f.ports, { captureVersion: () => written ? 'written' : 'no-session-file',
+    prepare: async () => { if (!written) return 'pending-file'; tries++; throw new Error('participant-store-mapping-failed'); } });
+  await f.emit('session_start'); written = true; await f.emit('agent_end');
+  await vi.waitFor(() => expect(f.gate.inspect().blockers[0]?.detail).toContain('participant-store-mapping-failed'));
+  await f.emit('agent_end'); await f.gate.whenSettled();
+  // The doctor can name the reason, and the next start warns about it.
+  expect(f.gate.inspect().kind).toBe('ordinary'); expect(f.warnings).toEqual([]); expect(tries).toBe(1);
+  expect(await f.emit('input')).toBeUndefined(); expect(await f.emit('tool_call')).toBeUndefined();
+});
+
 it('late freeze recovery keeps the running session ordinary and releases provisional ownership', async () => {
   vi.stubEnv('PI_SUBAGENT_CHILD', '0');
   const f = fixture(snapshot({ home: null, states: [], participating: false }));

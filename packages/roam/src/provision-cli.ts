@@ -214,7 +214,7 @@ function reportLegacyPairRefusal(reason: string, err: (text: string) => void): v
   err(`${reason}. ${guidance}\n`);
 }
 function reportPermissionTightening(count: number | null, out: (text: string) => void): void {
-  out(count === null ? "Installer permission tightenings: unavailable for this saved operation.\n"
+  out(count === null ? "Installer permission tightenings: unavailable.\n"
     : `Installer permission tightenings: ${count === MAX_PERMISSION_TIGHTENINGS ? "at least " : ""}${count} entries.\n`);
 }
 function reportPiInUse(target: string, err: (text: string) => void): void {

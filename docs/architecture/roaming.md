@@ -350,15 +350,7 @@ it does not store npm output or URLs.
 After fixing either error, retry without `--operation-id` or use a new operation
 ID. The same operation ID does not retry a failed release installation.
 
-The configured agent directory must already exist under the destination's home.
-Set the box's core environment to export `PI_CODING_AGENT_DIR` with that
-directory. The box's `agentDirectory` setting must agree too. Spider's units
-and hosted-session launcher set the directory explicitly, so the systemd user
-manager does not need an override. If the manager has a non-empty override,
-it must resolve to the configured directory. Provisioning refuses a mismatch
-with `agent-directory-mismatch` before installation. It does not change or restart
-the core. Changing the core environment can require a restart that kills its
-terminals, so arrange that separately before provisioning.
+The configured agent directory must already exist under the destination's home. Set the box's core environment to export `PI_CODING_AGENT_DIR` with that directory. The box's `agentDirectory` setting must agree too. The roaming supervisor and hosted-session launcher set the directory explicitly; pair connector units do not. For those managed launches, the systemd user manager does not need an override. If the manager has a non-empty override, it must resolve to the configured directory. Provisioning refuses a mismatch with `agent-directory-mismatch` before installation. It does not change or restart the core. Changing the core environment can require a restart that kills its terminals, so arrange that separately before provisioning.
 
 Remote agent operations, broker startup, doctor, and the supervisor all receive
 the configured directory. Local box commands use the box environment.

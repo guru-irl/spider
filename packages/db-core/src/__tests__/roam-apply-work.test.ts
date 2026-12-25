@@ -1,10 +1,13 @@
 import { describe, expect, it } from "vitest";
+import { join } from "node:path";
+import { openDb } from "../db";
 import { applyBatch } from "../roam/apply";
 import { migrate } from "../migrate";
 import { createReplicaEffects } from "../roam/effects";
 import type { Change } from "../roam/types";
 import { A, NOW, batch, clock, deleted, memory, replica, session } from "./roam-apply-fixture";
 import { measureDerivedRows } from "./roam-sql-work";
+import { V13 } from "./fixtures/historical-schemas";
 
 async function measuredApply(root: ReturnType<typeof replica>, changes: Change[]) {
   const incoming = await batch(root, changes);
@@ -51,6 +54,24 @@ describe("roaming derived-state work", () => {
     expect(root.db.prepare("SELECT count(*) AS n FROM vector_map").get()).toEqual({ n: 32 });
     expect(root.db.prepare("SELECT count(*) AS n FROM embed_queue").get()).toEqual({ n: 32 });
     expect(root.db.pragma("user_version")).toBe(15);
+  });
+
+  it.each(["global", "repo", "worktree"] as const)("keeps fresh and v13-migrated %s owner indexes in parity", scope => {
+    const root = replica(scope), old = openDb(join(root.root, "v13.db"));
+    try {
+      old.exec(V13[scope]); old.raw.pragma("user_version = 13");
+      migrate(old, scope, { machineId: A, globalRoot: root.root });
+      const indexes = [["embed_queue", "idx_embed_queue_owner"], ["vector_map", "idx_vector_map_owner"]] as const;
+      for (const db of [root.db, old]) {
+        expect(db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name IN ('idx_embed_queue_owner','idx_vector_map_owner') ORDER BY name").all())
+          .toEqual(scope === "global" ? [] : indexes.map(([, name]) => ({ name })));
+        if (scope !== "global") for (const [table, name] of indexes) {
+          expect(db.prepare(`PRAGMA index_info('${name}')`).all().map(row => (row as { name: string }).name)).toEqual(["owner_kind", "owner_id"]);
+          expect(db.prepare(`EXPLAIN QUERY PLAN SELECT rowid FROM ${table} WHERE owner_kind=? AND owner_id=?`).all("memory", "sample"))
+            .toEqual([expect.objectContaining({ detail: expect.stringContaining(name) })]);
+        }
+      }
+    } finally { old.close(); }
   });
 
   it.each([false, true])("memory apply scales with winners instead of rescanning owners, replacing=%s", async replacing => {
@@ -106,6 +127,25 @@ describe("roaming derived-state work", () => {
     }
     expect(work[0]).toBeGreaterThan(0);
     expect(work[1]).toBeLessThan(work[0] * 8);
+  });
+
+  it("retains excerpt identities when a session is deleted and recreated in one batch", async () => {
+    const root = replica();
+    const insert = root.db.prepare("INSERT INTO sessions_fts(id,name,summary,content) VALUES (?,?,?,?)");
+    insert.run("session-1", "staletitle", "stalesummary", "firstexcerpt");
+    insert.run("session-1", "staletitle", "stalesummary", "secondexcerpt");
+    insert.run("session-1", "staletitle", "stalesummary", null);
+    insert.run("other", "othertitle", null, "otherexcerpt");
+    const first = session();
+    const recreated = { ...session(clock(3000), "recreated"), body: { ...first.body!, name: "freshname", summary: "freshsummary" } };
+    await measuredApply(root, [first, deleted(first, clock(2000), "removed"), recreated]);
+    expect(root.db.prepare("SELECT rowid,id,name,summary,content FROM sessions_fts ORDER BY rowid").all()).toEqual([
+      { rowid: 1, id: "session-1", name: "freshname", summary: "freshsummary", content: "firstexcerpt" },
+      { rowid: 2, id: "session-1", name: "freshname", summary: "freshsummary", content: "secondexcerpt" },
+      { rowid: 4, id: "other", name: "othertitle", summary: null, content: "otherexcerpt" },
+    ]);
+    expect(root.db.prepare("SELECT id FROM sessions_fts WHERE sessions_fts MATCH 'portable OR staletitle OR stalesummary'").all()).toEqual([]);
+    expect(root.db.prepare("SELECT id FROM sessions_fts WHERE sessions_fts MATCH 'freshname' ORDER BY rowid").all()).toEqual([{ id: "session-1" }, { id: "session-1" }]);
   });
 
   it("does not update another session when a deleted lexical rowid is reused", async () => {

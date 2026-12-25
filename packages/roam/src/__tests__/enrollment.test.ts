@@ -44,6 +44,15 @@ it("a matching enrollment preserves existing intercom configuration and enabled 
   expect(readFileSync(intercom)).toEqual(saved);
 });
 
+it("retains the original diagnostic unit when reprovisioning reports another unit", () => {
+  const f = fixture();
+  expect(installBoxEnrollment(f.root, f.box, HUB, "first.service")).toBe("enrolled");
+  const before = readFileSync(f.file);
+  expect(installBoxEnrollment(f.root, f.box, HUB, "second.service")).toBe("already-enrolled");
+  expect(readFileSync(f.file)).toEqual(before);
+  expect(JSON.parse(before.toString())).toMatchObject({ coreUnit: "first.service" });
+});
+
 it.each([
   ["outbound replication peers", { peers: [{ machineId: OTHER, alias: "box-2.invalid", node: "/home/fixture/node", pi: "/home/fixture/pi", cli: "/home/fixture/cli", core: "/home/fixture/hc", globalRoot: "/home/fixture/global" }] }],
   ["invalid enabled setting", { enabled: "yes" }],

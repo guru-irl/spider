@@ -1,9 +1,10 @@
 import { afterEach, expect, it, vi } from "vitest";
 import fs, { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
-import { spawnSync } from "node:child_process";
+import childProcess, { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { createReplica } from "@spider/db-core/testutil";
+import * as processIdentity from "../../../subagents/src/process-identity";
 import { openJournal } from "../journal";
 import { main } from "../cli";
 import { runProvisionCli } from "../provision-cli";
@@ -73,6 +74,30 @@ it.each([0, 17, 1_000_000])("shows a path-free permission count %i in provision 
   expect(err).toContain(message);
 });
 
+it("reports an unavailable permission count without implying a fresh operation was saved", async () => {
+  vi.spyOn(processIdentity, "processStartTime").mockReturnValue("fixture-start");
+  // The message does not depend on archive packing; keep its two tar replies in process.
+  vi.spyOn(childProcess, "execFileSync").mockImplementation(((command: string, args: readonly string[]) => {
+    if (command !== "tar" || args[0] !== "-czf" || typeof args[1] !== "string") throw new Error("unexpected process");
+    writeFileSync(args[1], "fixture archive", { mode: 0o600 });
+    return Buffer.alloc(0);
+  }) as never);
+  vi.spyOn(childProcess, "spawnSync").mockImplementation(((command: string, args: readonly string[], options: { input: Buffer }) => {
+    if (command !== "tar" || args.join(" ") !== "-xOzf - package/dist/roam/cli-main.mjs" ||
+        options.input.toString() !== "fixture archive") throw new Error("unexpected process");
+    const stdout = JSON.stringify(`spider-box-pi-pin:${manifest.devDependencies["@earendil-works/pi-coding-agent"]}`);
+    return { pid: 123, output: [null, stdout, ""], stdout, stderr: "", status: 0, signal: null };
+  }) as never);
+  syncBuiltinESMExports();
+  const f = fixture();
+  vi.spyOn(provisionModule, "provision").mockImplementation(async request => ({ code: 0, reason: "installed", operationId: request.operation.id,
+    home: null, epoch: null, repairCommand: null, value: { hostingReady: true, permissionTightenings: null } }));
+  const args = ["roam", "provision", "box-1.invalid", "--use-destination-auth", "--yes", "--release", f.release];
+  expect(await main(args, f.io), f.errors()).toBe(0);
+  expect(f.output()).toContain("Installer permission tightenings: unavailable.\n");
+  expect(f.output()).not.toContain("saved operation");
+});
+
 it("replays a historical completed operation with an unavailable permission count", async () => {
   const f = fixture(), configFile = join(f.root, "roam", "config.json"), config = JSON.parse(fs.readFileSync(configFile, "utf8"));
   config.enabled = true; writeFileSync(configFile, JSON.stringify(config), { mode: 0o600 });
@@ -90,7 +115,7 @@ it("replays a historical completed operation with an unavailable permission coun
   out = ""; err = "";
   expect(await main([...args, "--json"], io)).toBe(0);
   expect(JSON.parse(out)).toMatchObject({ value: { hostingReady: true, permissionTightenings: null } });
-  expect(err).toContain("Installer permission tightenings: unavailable for this saved operation.");
+  expect(err).toContain("Installer permission tightenings: unavailable.\n");
   expect(out).not.toContain("permission-tightening.json");
 });
 

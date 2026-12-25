@@ -516,6 +516,16 @@ it("checks the explicitly configured core unit without returning its file path",
   expect(JSON.stringify(reply)).not.toContain("/.config/systemd/user");
 });
 
+it.each(["alias", "resolved"] as const)("does not claim ownership of a persistent unit alias with %s fragment", fragment => {
+  const system = fakeSystem(), unit = "hc.service", directory = "/home/fixture/.config/systemd/user";
+  system.entries.set(`${directory}/${unit}`, { kind: "symlink", target: `${directory}/actual.service` });
+  system.commands.set(transientShow(unit), { status: 0, stdout: `Transient=no\nFragmentPath=${directory}/${fragment === "alias" ? unit : "actual.service"}\nMainPID=4321\n` });
+  system.setInput({ pi: bootstrapPeer.pi, cli: bootstrapPeer.cli, checks: [], coreUnit: unit });
+  expect(system.run(bootstrap.BOOTSTRAP_SCRIPT).value.core).toMatchObject(fragment === "alias"
+    ? { unit, unitExists: true, unitOwned: false, transient: false, socketOwned: true }
+    : { unit: null, unitExists: false, unitOwned: false, transient: null, socketOwned: true });
+});
+
 it("does not claim safe auth or core ownership for foreign or symlinked files", () => {
   const source = (bootstrap as { BOOTSTRAP_SCRIPT?: string }).BOOTSTRAP_SCRIPT;
   expect(typeof source).toBe("string");

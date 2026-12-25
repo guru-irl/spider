@@ -421,15 +421,11 @@ async function renderFrames(paneColumns = { herdr: [40, 40], roaming: [46, 46], 
       } finally { screen.dispose(); }
     }
     // The Decisions and Status images use the actual in-process screen renderers.
-    const decisions = [
-      { id: 'D1', title: 'Cache strategy', why: 'Stock reads are slow during inventory refresh. The cache policy determines how fresh the displayed counts stay.',
-        question: 'Which cache policy should the stock API use?', revision: 1, seenRevision: 1, multiSelect: false,
-        options: [{ label: 'Write-through', effect: 'Refresh counts on each write. Reads stay current, but writes do more work.' },
-          { label: 'Short TTL', effect: 'Let counts expire after 30 seconds. Writes stay fast, but counts can lag.' }],
-        recommended: { label: 'Write-through', reason: 'Stock counts need to stay current during checkout.' } },
-      { id: 'D2', title: 'Release timing', why: 'The stock update needs a release window.', question: 'When should we release?',
-        revision: 2, seenRevision: 1, multiSelect: false, options: [{ label: 'Today', effect: 'Release after the checks pass.' }] },
-    ];
+    const decisionFixture = { id: 'D1', title: 'Cache strategy', why: 'Stock reads are slow during inventory refresh. The cache policy determines how fresh the displayed counts stay.',
+      question: 'Which cache policy should the stock API use?', revision: 1, seenRevision: 1, multiSelect: false,
+      options: [{ label: 'Write-through', effect: 'Refresh counts on each write. Reads stay current, but writes do more work.' },
+        { label: 'Short TTL', effect: 'Let counts expire after 30 seconds. Writes stay fast, but counts can lag.' }],
+      recommended: { label: 'Write-through', reason: 'Stock counts need to stay current during checkout.' } };
     const nowStatus = Date.UTC(2030, 3, 15);
     const screenPorts = { theme: agentTheme.piTheme(theme, 'nerd'), projectPath: cwd, sessionName: owner,
       close() {}, requestRender() {} };
@@ -454,11 +450,11 @@ async function renderFrames(paneColumns = { herdr: [40, 40], roaming: [46, 46], 
         { lines: ['The endpoint is ready for release.'], work: { state: 'Blocked', goal: 'Release the stock API', blocker: 'Cache policy decision', next: 'Apply the chosen policy', links: 1 } },
         { lines: ['The endpoint and paging checks pass.'], work: { state: 'Ongoing', goal: 'Ship low-stock alerts', next: 'Review the alert tests', links: 2 } },
         { lines: ['The paging contract is documented.'], work: { state: 'Delivered', goal: 'Document cursor paging', outcome: 'Guide verified against the API', links: 1 } },
-      ], hints: [['↑↓', 'move'], ['Enter', 'open in Ledger'], ['v', 'links'], ['h', 'history'], ['r', 'refresh'], ['Esc', 'close']] };
+      ], hints: [['↑↓', 'move'], ['Enter', 'open in Ledger'], ['v', 'links'], ['h', 'history'], ['b', 'blockers'], ['r', 'refresh'], ['Esc', 'close']] };
     const featureStatus = { rows: statusUI.renderLedgerStatus(report, 0, 0, featureWidth, 25, screenPorts.theme, clock,
       label => highlight.renderOpaquePill(theme, label, { fg: theme.colors.text, bg: theme.colors.selectedBg })).lines };
     const decision = new decisionUI.DecisionScreen({ ...screenPorts, height: () => 25, shortcutHint: 'Option+Shift+D',
-      readOpen: () => [decisions[0]], markSeen() {}, submit() {}, takeWithdrawal() {}, drafts: new Map(),
+      readOpen: () => [decisionFixture], markSeen() {}, submit() {}, takeWithdrawal() {}, drafts: new Map(),
       renderMarkdown: (text, width) => decisionUI.renderDecisionPreview(text, width, markdown) });
     const featureDecision = { rows: decision.render(featureWidth) };
     decision.dispose();
@@ -541,7 +537,7 @@ const number = (text, name) => {
   assert.ok(match, `Missing mod constant ${name}`);
   return Number(match[1]);
 };
-const geometry = { rail: number(railSource, 'RAIL_WIDTH'), panel: Math.min(look.dock.size.px, 352), panelPadding: look.dock.padding };
+const geometry = { rail: number(railSource, 'RAIL_WIDTH') };
 assert.equal(look.pane.radius, 0);
 const sessionPatch = paneSource.split('/* spider-look:spider-header-name */')[1];
 const sessionShape = sessionPatch.match(/\.px\((\d+)\)\.h\((\d+)\).*?\.rounded\((\d+)\)/s).slice(1).map(Number);
@@ -725,7 +721,7 @@ function sidebar(scene) {
   });
   const shop = { space: space.id, space_name: space.name, cwd };
   const agents = [agent('pi-1', owner, 'done', { ...shop, ...spacePanes }, !grid),
-    agent(`${roaming || grid ? `${remote}/` : ''}pi-2`, teammate, 'done', { ...shop, pane: 'pane-2', tab: 'work' }, grid)];
+    agent(`${roaming || grid ? `${remote}/` : ''}pi-2`, teammate, scene === 'herdr' ? 'working' : 'done', { ...shop, pane: 'pane-2', tab: 'work' }, grid)];
   if (grid) agents.push(agent('pi-3', guide, 'idle', { space: guideSpace.id, space_name: guideSpace.name, cwd: guideFolder, pane: 'pane-3', tab: 'guide' }));
   const sessionId = roaming ? moveSession : feed.sessionId;
   const rows = roaming ? [] : [worker, scout, reviewer].map(({ name, status }, i) => ({
@@ -743,8 +739,8 @@ function sidebar(scene) {
     <div class="space-list">${modHtml(spaces)}</div><div class="agent-list">${modHtml(tree)}</div>
     <div class="side-footer">${workspaceChrome(true)}</div></aside>`;
 }
-function rail(open) {
-  const layout = () => ({ id: 'panel', hidden: !open, children: [{ id: 'panel-body', active: 'spider' }] });
+function rail() {
+  const layout = () => ({ id: 'panel', hidden: true, children: [{ id: 'panel-body', active: 'spider' }] });
   const Rail = modExport(railSource, { View, div, svg, v_flex, ...panelData, ...herdrHost, herdr: herdrHost,
     panes: () => scope.panes, terminals: () => scope.terminals, spaces: () => scope.spaces, layout, Date: { now: () => now },
     shared: key => key === `spider.dock-view/${space.id}` ? { view: 'notifications', filter: 'all' } : null,
@@ -765,7 +761,7 @@ function pane(name, frame, { focused = false, machine: home = local, parent, men
     <div class="pane-body terminal">${frameHtml(frame, true)}</div>${menuOpen ? `<div class="machine-menu">${menuHtml}</div>` : ''}</section>`;
 }
 function shell(scene) {
-  const [first, second, third, fourth] = frames[scene], open = false, grid = scene === 'herdr-grid';
+  const [first, second, third, fourth] = frames[scene], grid = scene === 'herdr-grid';
   const ownerPane = pane(owner, first, { focused: !grid, menuOpen: !moves && scene === 'roaming',
     move: scene === 'roaming' ? moves?.active : null, accent: ownerAccent });
   const workerPane = frame => pane(worker.name, frame, { parent: owner });
@@ -773,11 +769,11 @@ function shell(scene) {
   const panes = (scene === 'herdr'
     ? pane(teammate, first, { accent: peerAccent }) + pane(owner, second, { focused: true, accent: ownerAccent })
     : ownerPane + peer()) + (grid ? workerPane(third) + pane(guide, fourth, { accent: guideAccent, folder: guideFolder }) : '');
-  return `<main class="window herdr ${scene}">${sidebar(scene)}<div class="work"><div class="work-body no-panel">
-    <div class="panes ${grid ? 'grid' : ''}">${panes}</div>${scene === 'roaming' ? moves?.active.toast ?? '' : ''}</div></div>${rail(open)}</main>${geometryStyle}`;
+  return `<main class="window herdr ${scene}">${sidebar(scene)}<div class="work"><div class="work-body">
+    <div class="panes ${grid ? 'grid' : ''}">${panes}</div>${scene === 'roaming' ? moves?.active.toast ?? '' : ''}</div></div>${rail()}</main>${geometryStyle}`;
 }
 function featureShell(name) {
-  return `<main class="window herdr feature"><div class="work"><div class="work-body no-panel"><div class="panes single">${pane(owner, frames[name], { focused: true, accent: ownerAccent })}</div></div></div>${rail(false)}</main>${geometryStyle}`;
+  return `<main class="window herdr feature"><div class="work"><div class="work-body"><div class="panes single">${pane(owner, frames[name], { focused: true, accent: ownerAccent })}</div></div></div>${rail()}</main>${geometryStyle}`;
 }
 const webs = {
   orbit: `<svg viewBox="0 0 1280 360" fill="none" aria-hidden="true"><g transform="translate(1110 180)" stroke="#343438">
@@ -840,7 +836,7 @@ try {
   }
   const captures = [
     ...scenes.map(([name, width, height]) => [name, shell(name), width, height, {
-      herdr: 'Herdr workspace with two agent panes and Notifications open',
+      herdr: 'Herdr workspace with a chat pane and the Ledger',
       roaming: 'A Herdr session moving to build-box, with progress in the sidebar, machine pill, and popup',
       'herdr-grid': 'Four Herdr panes with the Agents sidebar and no open panel',
     }[name]]),
@@ -929,14 +925,16 @@ try {
       assert.equal(await page.locator('[data-mod-id="rail-all-pressed"]').count(), 0);
     }
     if (title === 'herdr-grid') {
-      assert.equal(await page.locator('.notice-panel').count(), 0);
       assert.match(await page.locator('[data-mod-id="ag-list"]').innerText(), new RegExp(`${guide}\\s+47m`));
     }
     if (title === 'herdr') {
       assert.equal(await page.locator('[data-mod-id="finished-toggle-pi-1"]').innerText(), '2 finished');
       assert.match(await page.locator('.pane').last().innerText(), /Ledger/);
+      const peerStatus = await page.locator('[data-mod-id="ag-pi-2"] > :last-child').innerText();
+      assert.match(peerStatus, /^[\uE3C9-\uE3E3]$/, 'The running peer must show a working indicator');
     }
     const text = await page.locator('main').innerText();
+    if (title === 'status') assert.match(text, /\bb\s+blockers\b/, 'Status must show the blockers shortcut');
     if (['agents-table', 'run-view', 'transcript', 'skills'].includes(title)) {
       assert.doesNotMatch(text, /—|…/, `${title} has a missing or truncated value`);
       assert.match(await page.locator('.pane-header').innerText(), /atlas/);

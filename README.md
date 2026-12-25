@@ -36,7 +36,7 @@ See the [full install, update, and removal instructions](docs/reference.md#insta
 
 [Herdr](docs/guide/herdr.md) is an optional terminal workspace for your pi sessions. The sidebar lists live sessions with their subagents, consoles, and running commands. Open a running subagent to read along or send it a correction. The run continues when you close its viewer.
 
-The buttons on the right open Reports, Sessions, Machines, Notifications, Decisions, and Status. To set up Herdr, run `/herdr-setup` in pi and follow the [Herdr setup guide](docs/guide/herdr.md#set-up-the-integration).
+The buttons on the right open Reports, Sessions, Machines, Notifications, Decisions, and Status updates. To set up Herdr, run `/herdr-setup` in pi and follow the [Herdr setup guide](docs/guide/herdr.md#set-up-the-integration).
 
 ![Herdr shows a chat and the Ledger in side-by-side panes, with sessions and a worker in the sidebar](docs/assets/readme/herdr.png)
 
@@ -44,7 +44,7 @@ The buttons on the right open Reports, Sessions, Machines, Notifications, Decisi
 
 Give independent tasks to subagents and keep working. They run in the background and report back when they finish. You can run tasks in parallel, one after another, or as a pipeline where every stage starts with a fresh subagent. For larger work, ask a planner to write a plan first.
 
-Run `/agents` to see every run. Select one to read its transcript. While it's running, you can type a message to steer it. See the [subagent guide](docs/guide/subagents.md).
+Run `/agents` to see active runs, or `/agents <run-id>` to open a finished one. Select a run to read its transcript. While it's running, you can usually type a message to steer it. Transcripts need pi 1.5.2 or 1.6.0. See the [subagent guide](docs/guide/subagents.md).
 
 ![The Agents table lists each subagent's role, name, turns, time, thinking level, and task](docs/assets/readme/agents-table.png)
 
@@ -62,9 +62,9 @@ A small edit doesn't need the same model as an open-ended design. If your sessio
 | Difficult: a diagnosis, or constraints that affect each other | `gpt-6.2-sol`, xhigh |
 | Architecture: an open-ended design with conflicting constraints | `gpt-6.3-astra`, medium |
 
-The launch card shows every pick. If spider isn't sure, it says so and uses the routine pick. To choose yourself, name a `model`, a `thinking` level, or a `profile`. To turn routing off, set `"models.workerRouting": false` in your global config.
+The launch card shows every pick. If spider isn't sure, it says so and uses the routine pick. If your account can't use the picked model, the launch stops with an error. To choose yourself, name a `model`, a `thinking` level, or a `profile`. To turn routing off, set `"models.workerRouting": false` in your global config.
 
-A planner that writes a plan with the `writing-plans` skill gets the architecture pick without sorting. To sort any other task, spider sends up to the first 2,048 characters of its text to a Copilot classifier. That text can include names and paths. See [automatic worker routing](docs/guide/subagents.md#automatic-worker-routing).
+A planner that writes a plan with the `writing-plans` skill gets the architecture pick without sorting. To sort a worker's task, spider sends up to the first 2,048 characters of its text to a Copilot classifier. That text can include names and paths. See [automatic worker routing](docs/guide/subagents.md#automatic-worker-routing).
 
 ![A launch card with three workers. Spider picked a different model and thinking level for each one.](docs/assets/readme/routing.png)
 
@@ -94,7 +94,7 @@ Open `/decisions` to answer. On macOS, Option+Shift+D opens Decisions and Option
 
 ### Move a session to another machine (preview)
 
-Start a session on your Mac and continue it on another machine without opening a new chat. Run `spider roam relocate <session> <machine>` on your Mac. The conversation moves with its Ledger, status reports, and project memory. Use `mac` as the machine to bring it back. Add `--check` to see what would block a move without starting one.
+Start a session on your Mac and continue it on a Linux machine without opening a new chat. Run `spider roam relocate <session> <machine>` on your Mac. The conversation moves with its Ledger, status reports, and project memory. Use `mac` as the machine to bring it back. Add `--check` to see what would block a move without starting one.
 
 Herdr shows the progress and reopens the session, in the same tab when it can. Subagents and background jobs must finish before a session can move. Your checkout and uncommitted changes stay where they are, on both machines.
 

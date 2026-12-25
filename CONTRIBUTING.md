@@ -36,7 +36,7 @@ env -u PI_SUBAGENT_CHILD -u PI_SUBAGENT_RUN_ID \
   npm test -- packages/host/src/__tests__/config-reader-guard.test.ts
 ```
 
-- Run targeted tests while you work. To run the full gate locally when needed:
+- Run targeted tests while you work. First, [prepare the compatibility sources](#run-compatibility-tests). To run the full gate locally when needed:
 
 ```bash
 npm run check:lockfile

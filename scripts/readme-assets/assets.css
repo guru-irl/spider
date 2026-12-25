@@ -59,11 +59,9 @@ main { overflow: hidden; }
 .agent-list { flex: 1; min-height: 0; overflow: hidden; }
 .side-footer { flex: none; height: 41px; margin-top: auto; }
 .work { display: grid; min-width: 0; min-height: 0; }
-.work-body { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) var(--geo-panel);
+.work-body { position: relative; display: grid; grid-template-columns: minmax(0, 1fr);
   min-width: 0; min-height: 0; padding: var(--herdr-work-padding); }
-.work-body.no-panel { grid-template-columns: minmax(0, 1fr); }
 .panes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--pane-gap); min-width: 0; min-height: 0; }
-.herdr:has(.notice-panel) .panes { grid-template-columns: minmax(0, 1.18fr) minmax(0, .82fr); }
 .panes.grid { grid-template-rows: repeat(2, minmax(0, 1fr)); }
 .pane { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden;
   border: var(--herdr-pane-line) solid var(--pane-border); border-radius: var(--pane-radius); background: var(--pane-bg); }
@@ -85,7 +83,4 @@ main { overflow: hidden; }
 .machine-menu { position: absolute; z-index: 2; top: 31px; left: 98px; width: 310px; border: 1px solid var(--pane-border);
   background: var(--popover); font: 13px/1.4 "README Mono", monospace; }
 .work-body > .move-toast { position: absolute; z-index: 2; right: 16px; bottom: 114px; }
-.notice-panel { min-width: 0; min-height: 0; overflow: hidden; padding: var(--geo-panelPadding); border: 1px solid var(--pane-border); background: var(--pane-bg); }
-.notice-panel > div { height: 100%; }
-.notice-panel svg { display: block; width: 100%; height: 100%; }
 .rail { border-left: 1px solid var(--pane-border); }

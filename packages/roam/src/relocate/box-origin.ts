@@ -47,8 +47,8 @@ async function sessionHeaders(id: SessionId, options: Pick<RelocateAdapterOption
   const safeDirectory = (path: string) => {
     const info = lstatSync(path);
     if (!info.isDirectory() || info.isSymbolicLink() || realpathSync(path) !== path ||
-        typeof process.getuid === "function" && info.uid !== process.getuid() || (info.mode & 0o022) !== 0)
-      throw conflict("The Pi session directory cannot be checked safely.");
+        typeof process.getuid === "function" && info.uid !== process.getuid() || (info.mode & 0o002) !== 0)
+      throw conflict(`The Pi session directory ${path} cannot be checked safely.`);
   };
   safeDirectory(agent);
   try { safeDirectory(sessions); }
@@ -58,7 +58,7 @@ async function sessionHeaders(id: SessionId, options: Pick<RelocateAdapterOption
     const directory = directories.pop()!;
     safeDirectory(directory);
     for (const entry of await readdir(directory, { withFileTypes: true })) {
-      if (++visited > 10_000 || entry.isSymbolicLink()) throw conflict("The Pi session directory cannot be checked safely.");
+      if (++visited > 10_000 || entry.isSymbolicLink()) throw conflict(`The Pi session directory ${directory} cannot be checked safely.`);
       const file = join(directory, entry.name);
       if (entry.isDirectory()) { directories.push(file); continue; }
       if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;

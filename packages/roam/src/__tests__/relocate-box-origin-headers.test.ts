@@ -1,15 +1,17 @@
-import { mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { expect, it } from "vitest";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { OTHER } from "./relocate-converted-fixture";
 import { boxBorn, HUB } from "./relocate-box-origin-linked-fixture";
 
-it("moves a box-born session while another box has an unrelated file without a header", async () => {
-  const { f, id } = await boxBorn({});
+it("moves a box-born session between group-writable session folders, one with a file without a header", async () => {
+  const { f, id, file } = await boxBorn({});
   const directory = join(f.f.root, OTHER, "agent", "sessions", "other-project");
   mkdirSync(directory, { recursive: true });
   writeFileSync(join(directory, "2026-01-01_x.jsonl"), "");
+  // Pi creates its session folders with the user's umask, which is 0002 on many Linux systems.
+  chmodSync(directory, 0o775); chmodSync(dirname(file), 0o775);
   const result = await f.hub.services.relocate({ sessionId: id, destinationMachine: HUB });
   expect(result, JSON.stringify(result)).toMatchObject({ ok: true });
 }, 90_000);

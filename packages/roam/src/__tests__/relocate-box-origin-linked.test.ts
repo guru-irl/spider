@@ -35,3 +35,16 @@ it("takes no rows from a box for a store that box was never joined to", async ()
   expect(f.stops).toEqual([]); expect(f.owners.get(id)?.map(owner => owner.machine)).toEqual([BOX]);
   expect(sessionData(work.raw.name, id)).toEqual(before);
 }, 90_000);
+
+it("takes no global rows from a box whose stream is not the recorded one", async () => {
+  const { f, id } = await boxBorn();
+  f.dataCalls.length = 0;
+  f.onReply((kind, value) => {
+    const inventory = (value as { value?: { outcome?: { value?: { storeKey?: string; stream?: string } } } }).value?.outcome?.value;
+    if (kind === "data" && inventory?.storeKey === "global" && inventory.stream) inventory.stream = "99999999-9999-4999-8999-999999999999";
+  });
+  const result = await f.hub.services.relocate({ sessionId: id, destinationMachine: HUB });
+  expect(result).toMatchObject({ ok: false, step: "check", refusal: { code: "home-unavailable" } });
+  expect(f.dataCalls.filter(call => call.kind === "export")).toEqual([]);
+  expect(f.stops).toEqual([]);
+}, 90_000);

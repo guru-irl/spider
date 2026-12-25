@@ -1254,7 +1254,8 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       await trackScopedSync(queueSync(globalDb, async () => {
         const results: Outcome<ApplyReceipt>[] = [];
         const publication = { kind: "global" } as const;
-        await pull(peer, "global", results, publication);
+        const holder = upgradePlan(globalDb)?.holders.find(row => row.machine === peer.machineId && row.key === "global");
+        await pull(peer, "global", results, publication, holder);
         await push(peer, "global", results, () => {}, publication);
       }, { machineId: peer.machineId }));
     },

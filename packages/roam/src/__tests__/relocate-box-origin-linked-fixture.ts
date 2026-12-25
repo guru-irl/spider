@@ -30,11 +30,15 @@ export async function boxBorn(options: { filenameId?: string; stopped?: boolean;
   f.owners.set(id, options.stopped ? [] : [{ machine: BOX, pid, cwd: project, file, epoch: 1 }]);
   const inspect = idLock.inspectIdLock;
   vi.spyOn(idLock, "inspectIdLock").mockImplementation(async (root, session) => {
-    if (root === join(box.options.root, "herdr") && session === id) return f.owners.get(id)?.some(owner => owner.machine === BOX)
-      ? { identity: { pid, startIdentity }, bootId, pendingOperationId: null, pendingFile: null, pendingCoreId: null, operationId: null } : null;
+    if (session === id && (root === join(box.options.root, "herdr") || root === join(f.hub.options.root, "herdr"))) {
+      const machine = root === join(box.options.root, "herdr") ? BOX : HUB;
+      const owner = f.owners.get(id)?.find(row => row.machine === machine);
+      return owner ? { identity: { pid: owner.pid, startIdentity }, bootId, pendingOperationId: null,
+        pendingFile: null, pendingCoreId: null, operationId: null } : null;
+    }
     return inspect(root, session);
   });
-  vi.spyOn(local, "probeLocalProcess").mockImplementation(async p => p === process.pid || p === pid && f.owners.get(id)?.some(owner => owner.machine === BOX)
+  vi.spyOn(local, "probeLocalProcess").mockImplementation(async p => p === process.pid || f.owners.get(id)?.some(owner => owner.pid === p)
     ? { kind: "live", startIdentity, pi: true } : { kind: "absent" });
   const before = sessionData(work.raw.name, id);
   return { f, id, box, project, work, file, pid, startIdentity, bootId, before };

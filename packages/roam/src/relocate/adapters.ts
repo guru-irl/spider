@@ -23,7 +23,7 @@ import { assertMoveBinding, isPlanned, isUnprovedSeed, nativeSeedProject, readPl
 import { readSeedConflict, unresolvedDependencies } from "@spider/db-core/roam/upgrade-readback";
 import { admittedSessions, admitSession, assertPeerFiltersSessions, isJoinedPair, joinUnplannedStore } from "../unplanned-join";
 import { writeSessionStart } from "@spider/db-core/roam/session-start";
-import { assertPeerAdmitted } from "../ledger-upgrade-sync";
+import { assertPeerAdmitted, upgradePlan } from "../ledger-upgrade-sync";
 import type { MachineId, StoreKey } from "@spider/db-core/roam/types";
 import { resolveParticipantPi } from "../launcher";
 import { pullArtifact, retryMoveArtifact, stageArtifact, transferArtifact } from "../artifacts";
@@ -419,6 +419,10 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
   async function pullSavedWork(machineId: string, stores: readonly StoreKey[], handle?: Peer): Promise<V0Result<void>> {
     try {
       if (!handle || !options.sync.syncGlobal || !options.sync.syncMoveCuts) throw new Error("Source synchronization is unavailable");
+      // The box names its stores itself. Take rows only for the ones it was joined to, as every round does.
+      const plan = upgradePlan(options.globalDb);
+      for (const key of stores) if (plan && !isPlanned(plan, machineId, key) &&
+          !isJoinedPair(options.globalDb, machineId, key, verifyStoreLink(options.globalDb, key).streamId)) throw new Error("The box was never joined to this store");
       await options.sync.syncGlobal(handle);
       const cuts = [];
       for (const key of stores) {
@@ -430,7 +434,8 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
         const outcome = object(reply.value.outcome), inventory = object(outcome.value);
         if (outcome.code !== 0 || outcome.operationId !== id || inventory.machineId !== machineId ||
             inventory.storeKey !== key || !isMachineId(inventory.stream) || inventory.roamable !== true ||
-            typeof inventory.through !== "number" || !Number.isSafeInteger(inventory.through) || inventory.through < 0)
+            typeof inventory.through !== "number" || !Number.isSafeInteger(inventory.through) || inventory.through < 0 ||
+            plan?.holders.some(holder => holder.machine === machineId && holder.key === key && holder.stream !== inventory.stream))
           throw new Error("Source inventory identity changed");
         cuts.push({ key, sender: machineId, streamId: inventory.stream, through: inventory.through });
       }

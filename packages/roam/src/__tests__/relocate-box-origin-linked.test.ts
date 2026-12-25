@@ -1,4 +1,5 @@
 import { expect, it, vi } from "vitest";
+import * as upgradeState from "@spider/db-core/roam/upgrade-state";
 import { boxBorn, BOX, HUB, WORK_KEY, sessionData } from "./relocate-box-origin-linked-fixture";
 
 it("moves a linked box-born session using the header ID", async () => {
@@ -21,4 +22,16 @@ it("moves a session that registered after the running synchronization had listed
   const result = await f.hub.services.relocate({ sessionId: id, destinationMachine: HUB });
   expect(result, JSON.stringify(result)).toMatchObject({ ok: true, value: { home: { machineId: HUB, state: "running" } } });
   expect(sessionData(f.hub.options.ledger!.open(WORK_KEY).raw.name, id)).toEqual(before);
+}, 90_000);
+
+it("takes no rows from a box for a store that box was never joined to", async () => {
+  const { f, id, work, before } = await boxBorn();
+  const planned = upgradeState.isPlanned;
+  vi.spyOn(upgradeState, "isPlanned").mockImplementation((plan, machine, key) => !(machine === BOX && key === WORK_KEY) && planned(plan, machine, key));
+  f.dataCalls.length = 0;
+  const result = await f.hub.services.relocate({ sessionId: id, destinationMachine: HUB });
+  expect(result).toMatchObject({ ok: false, step: "check", refusal: { code: "home-unavailable" } });
+  expect(f.dataCalls.filter(call => call.key === WORK_KEY && call.kind === "export")).toEqual([]);
+  expect(f.stops).toEqual([]); expect(f.owners.get(id)?.map(owner => owner.machine)).toEqual([BOX]);
+  expect(sessionData(work.raw.name, id)).toEqual(before);
 }, 90_000);

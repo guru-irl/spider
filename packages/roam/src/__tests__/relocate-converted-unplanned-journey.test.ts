@@ -42,11 +42,17 @@ it.each([OLD, LOCAL])("recovers %s after its box is lost and moves it again", as
   const forced = await f.hub.services.setHome({ sessionId: id, destinationMachine: HUB, force: true,
     confirmation: `reassign ${id} to ${HUB}; source will not run` });
   expect(forced, JSON.stringify(forced)).toMatchObject({ ok: true, value: { machineId: HUB, state: "running" } });
-  expect(f.owners.get(id)?.map(owner => owner.machine)).toEqual([HUB]);
   if (!forced.ok) throw new Error("Force failed");
+  const resumed = await f.hub.services.relocate({ sessionId: id, destinationMachine: HUB });
+  expect(resumed, JSON.stringify(resumed)).toMatchObject({ ok: true, value: { home: { machineId: HUB, state: "running" } } });
+  expect(f.owners.get(id)?.map(owner => owner.machine)).toEqual([HUB]);
   const local = f.hub.options.ledger!.open(key);
   expect(() => assertLedgerArrival(f.hub.options.globalDb, local, HUB, forced.value)).not.toThrow();
   const again = await f.hub.services.relocate({ sessionId: id, destinationMachine: OTHER });
   expect(again, JSON.stringify(again)).toMatchObject({ ok: true, value: { home: { machineId: OTHER, state: "running" } } });
   expect(f.owners.get(id)?.map(owner => owner.machine)).toEqual([OTHER]);
+  if (!again.ok) throw new Error("Later move failed");
+  const receiver = f.runtimes.get(OTHER)!;
+  const destination = receiver.options.ledger!.open(key);
+  expect(() => assertLedgerArrival(receiver.options.globalDb, destination, HUB, again.value.home)).not.toThrow();
 }, 90_000);

@@ -71,6 +71,8 @@ it("moves a sibling through an old pair after another agent was forced away", as
   const forced = await f.hub.services.setHome({ sessionId: LOCAL, destinationMachine: HUB, force: true,
     confirmation: `reassign ${LOCAL} to ${HUB}; source will not run` });
   expect(forced, JSON.stringify(forced)).toMatchObject({ ok: true, value: { machineId: HUB, state: "running" } });
+  const resumed = await f.hub.services.relocate({ sessionId: LOCAL, destinationMachine: HUB });
+  expect(resumed, JSON.stringify(resumed)).toMatchObject({ ok: true, value: { home: { machineId: HUB, state: "running" } } });
   f.offline.delete(OTHER);
   const pairKey = JSON.stringify([OTHER, key]);
   writeLocal(f.hub.options.globalDb, "unplanned-pair", pairKey, { stream });

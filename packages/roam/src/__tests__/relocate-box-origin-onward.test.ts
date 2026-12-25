@@ -29,8 +29,10 @@ it("recovers a box-born session when its later destination is lost", async () =>
   const forced = await f.hub.services.setHome({ sessionId: id, destinationMachine: HUB, force: true,
     confirmation: `reassign ${id} to ${HUB}; source will not run` });
   expect(forced, JSON.stringify(forced)).toMatchObject({ ok: true, value: { machineId: HUB, state: "running" } });
-  expect(f.owners.get(id)?.map(owner => owner.machine)).toEqual([HUB]);
   if (!forced.ok) throw new Error("Force failed");
+  const resumed = await f.hub.services.relocate({ sessionId: id, destinationMachine: HUB });
+  expect(resumed, JSON.stringify(resumed)).toMatchObject({ ok: true, value: { home: { machineId: HUB, state: "running" } } });
+  expect(f.owners.get(id)?.map(owner => owner.machine)).toEqual([HUB]);
   expect(() => assertLedgerArrival(f.hub.options.globalDb, f.hub.options.ledger!.open(WORK_KEY), HUB, forced.value)).not.toThrow();
   const again = await f.hub.services.relocate({ sessionId: id, destinationMachine: BOX });
   expect(again, JSON.stringify(again)).toMatchObject({ ok: true, value: { home: { machineId: BOX, state: "running" } } });

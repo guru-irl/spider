@@ -197,6 +197,26 @@ function admitted(mode: "native" | "homed" | "seeded" | "zero" = "homed") {
   return { db, local, key, remote, move, home, gate, access, release, value, plan, journal, original, link };
 }
 
+it("moves without consulting a third holder's receipt", async () => {
+  const f = admitted(), third = "33333333-3333-4333-8333-333333333333";
+  const original = readAck(f.db, f.key, box)!;
+  const originalPin = f.plan.holders.find(pin => pin.key === f.key && pin.machine === box)!;
+  const thirdPin = { ...originalPin, machine: third, stream: "44444444-4444-4444-8444-444444444444", instance: digest("9") };
+  f.plan.holders.push(thirdPin);
+  store(f.db, ["plan"], { version: 1, value: f.plan });
+  const thirdAck: StoreAck = { ...original, receiver: { kind: "present", instance: thirdPin.instance,
+    store: { machineId: third, storeKey: f.key, stream: thirdPin.stream } } };
+  f.db.raw.transaction(() => saveAck(f.db, thirdAck)).immediate();
+  const receipts = [hub, box, third].map(machine => {
+    const ack = readAck(f.db, f.key, machine)!;
+    return { receiver: ack.receiver, cuts: ack.cuts, entry: ack.entries.find(entry => entry.root === sessionId) };
+  });
+  store(f.db, ["release", f.key, sessionId], { version: 1, value: { ...f.release, receipts: evidenceDigest(receipts) } });
+  expect(await f.gate(f.move, f.home, "mark")).toEqual(ok(undefined));
+  remove(f.db, "ack", f.key, third);
+  expect(await f.gate(f.move, f.home, "mark")).toEqual(ok(undefined));
+});
+
 it("holds a local conflict after a verified receipt at both mark and launch", async () => {
   const { db, move, home, gate, local, value, release } = admitted();
   const arrive = () => assertLedgerArrival(db, local.db, hub, home);
@@ -235,11 +255,14 @@ describe("hub Ledger readback", () => {
     expect(open).not.toHaveBeenCalled();
   });
 
-  it("requires the distinct hub and destination receipts even for zero", async () => {
-    const { move, home, gate, db, key } = admitted();
+  it("checks the receiver's own root proof instead of its hub receipt", async () => {
+    const { move, home, gate, db, key, remote, local } = admitted();
     expect(await gate(move, home, "enter")).toEqual(ok(undefined));
+    expect(moveRows(remote.worktree.db, key, sessionId)).toEqual(moveRows(local.db, key, sessionId));
     remove(db, "ack", key, box);
-    expect(await gate(move, home, "enter")).toMatchObject({ ok: false, refusal: { code: "home-unavailable", nextStep: expect.stringContaining("spider roam doctor") } });
+    expect(await gate(move, home, "enter")).toEqual(ok(undefined));
+    remove(remote.worktree.db, "ack", key, box);
+    expect(() => moveRows(remote.worktree.db, key, sessionId)).toThrow();
   });
   it("holds an unhomed roaming root rather than inferring authority from the local rows", async () => {
     const { move, db, gate } = admitted();
@@ -247,13 +270,13 @@ describe("hub Ledger readback", () => {
     expect(await gate(move, null, "enter")).toMatchObject({ ok: false });
   });
   it("requires a native enrollment and local self receipt before a first home", async () => {
-    const { move, home, gate, local, link, key, db } = admitted("native");
+    const { move, home, gate, local, link, key } = admitted("native");
     expect(await gate(move, home, "initialize")).toEqual(ok(undefined));
     expect(await gate(move, home, "mark")).toMatchObject({ ok: false });
     remove(local.db, "root", key, sessionId);
     expect(await gate(move, home, "initialize")).toMatchObject({ ok: false });
     store(local.db, ["root", key, sessionId], link);
-    remove(db, "ack", key, hub);
+    remove(local.db, "ack", key, hub);
     expect(await gate(move, home, "initialize")).toMatchObject({ ok: false });
   });
   it("uses the enrollment receipt, not the native conversion digest, before the first home", async () => {
@@ -281,17 +304,17 @@ describe("hub Ledger readback", () => {
 });
 
 it("will not initialize from a stale native receipt inside the home transaction", async () => {
-  const { db, gate, move, home, key } = admitted("native");
+  const { db, gate, move, home, key, local } = admitted("native");
   const options = { db, hubMachineId: hub, localMachineId: hub };
   const homes = createHomeStore(options);
-  const original = readAck(db, key, hub)!;
+  const original = readAck(local.db, key, hub)!;
   await withLedgerOperation(async () => {
     expect(await gate(move, home, "initialize")).toEqual(ok(undefined));
-    remove(db, "ack", key, hub);
+    remove(local.db, "ack", key, hub);
     await expect(homes.initialize(sessionId, hub)).rejects.toThrow();
     expect(await homes.read(sessionId)).toBeNull();
   });
-  db.raw.transaction(() => saveAck(db, original)).immediate();
+  local.db.raw.transaction(() => saveAck(local.db, original)).immediate();
   await expect(homes.initialize(sessionId, hub)).rejects.toThrow();
   await withLedgerOperation(async () => {
     expect(await gate(move, home, "initialize")).toEqual(ok(undefined));
@@ -330,12 +353,12 @@ describe("force cannot override the move gate", () => {
     expect(db.prepare("SELECT * FROM session_homes").all()).toEqual([]);
   });
   it("rechecks receipts at mark and on already applied returns", async () => {
-    const { db, move, home, key, gate } = admitted();
+    const { db, move, home, key, gate, local } = admitted();
     const homes = createHomeStore({ db, hubMachineId: hub, localMachineId: hub });
     const next: MovingHome = { ...home, state: "moving", epoch: 2, destination: box, moveId: "v0-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" as RelocateId };
     await withLedgerOperation(async () => {
       expect(await gate(move, home, "mark")).toEqual(ok(undefined));
-      remove(db, "ack", key, box);
+      remove(local.db, "ack", key, hub);
       await expect(homes.compareAndSwap(home, next)).rejects.toThrow();
       expect(await homes.read(sessionId)).toEqual(home);
     });
@@ -505,7 +528,7 @@ describe("arrival rechecks", () => {
       clock: { now: () => 10_000, later: () => () => {} }, readyMs: 1000,
       checkStart: async () => ok(placement(hub)), observe: async () => held, ownerFree: async () => true,
       locate: async () => ok(placement(hub)), publishHome: async () => ok(undefined), start,
-      activate: async () => { remove(f.db, "ack", f.key, hub); return ok(undefined); },
+      activate: async () => { remove(f.local.db, "ack", f.key, hub); return ok(undefined); },
       confirm: async () => ok({ terminal: "term" }) });
     try {
       await command(binding);
@@ -676,7 +699,7 @@ it("refuses an edit beyond the final source cut even with unchanged installation
   expect(await f.gate(f.move, moving, "commit")).toMatchObject({ ok: false });
   const final = f.local.db.prepare("SELECT max(seq) FROM roam_changes").pluck().get() as number;
   const sourceCut = { key: f.local.storeKey, sender: hub, streamId: f.value.home.stream, through: final };
-  f.access.movement = () => ({ source: f.home, destination: box, startedAt: moving.updatedAt, installed: true, capture: [sourceCut] });
+  f.access.movement = () => ({ source: f.home, destination: box, startedAt: moving.updatedAt, installed: true, compareRows: true, capture: [sourceCut] });
   expect(await f.gate(f.move, moving, "commit")).toEqual(ok(undefined));
 });
 
@@ -713,7 +736,7 @@ it("accepts a verified already applied mark but not a replaced receipt on replay
     expect(await homes.compareAndSwap(f.home, moving)).toMatchObject({ kind: "applied" });
     expect(await f.gate(f.move, moving, "resume")).toEqual(ok(undefined));
     expect(await homes.compareAndSwap(f.home, moving)).toMatchObject({ kind: "already-applied" });
-    remove(f.db, "ack", f.key, hub);
+    remove(f.local.db, "ack", f.key, hub);
     await expect(homes.compareAndSwap(f.home, moving)).rejects.toThrow();
     expect(f.db.prepare("SELECT tip FROM advances").pluck().all()).toEqual([2]);
     expect(readRelease(f.db, f.key, sessionId)).toEqual({ ...f.release, tip: { count: 2, sha256: expect.any(String) } });
@@ -764,7 +787,7 @@ it("allows a positively identified fresh store without consulting a migration pl
 });
 
 
-it.each(["another move", "Stop and Start"])("accepts the next box release after %s", async reason => {
+it.each(["another move", "Stop and Start"])("accepts box arrival without a new release after %s", async reason => {
   const { db, home, access, gate, remote, local, key } = admitted();
   const homes = createHomeStore({ db, hubMachineId: hub, localMachineId: hub });
   const transfer = async (from: RunningHome, destinationMachine: string, id: string): Promise<RunningHome> => {
@@ -773,7 +796,7 @@ it.each(["another move", "Stop and Start"])("accepts the next box release after 
       moveId: `v0-${id.repeat(8)}-aaaa-4aaa-8aaa-aaaaaaaaaaaa` as RelocateId, epoch: from.epoch + 1 };
     const arrived = { ...from, machineId: destinationMachine, epoch: from.epoch + 2, moveId: moving.moveId };
     const streamId = pin(from.machineId === hub ? local.db : remote.worktree.db).stream;
-    access.movement = () => ({ source: from, destination: destinationMachine, startedAt: moving.updatedAt, installed: true,
+    access.movement = () => ({ source: from, destination: destinationMachine, startedAt: moving.updatedAt, installed: true, compareRows: true,
       capture: [{ key, sender: from.machineId, streamId, through: 0 }] });
     await withLedgerOperation(async () => {
       expect(await gate(move, from, "mark")).toEqual(ok(undefined));
@@ -786,7 +809,8 @@ it.each(["another move", "Stop and Start"])("accepts the next box release after 
   const resume = async (arrival: RunningHome) => {
     const result = await gate({ sessionId, destinationMachine: box }, arrival, "resume");
     expect(result).toEqual(ok(undefined));
-    expect(readRelease(remote.worktree.db, key, sessionId)).toEqual(readRelease(db, key, sessionId));
+    await access.syncGlobal(access.peer(box));
+    expect(readRelease(remote.worktree.db, key, sessionId)).toBeUndefined();
     expect(() => assertLedgerArrival(remote.global.db, remote.worktree.db, hub, arrival)).not.toThrow();
   };
   const first = await transfer(home, box, "a");

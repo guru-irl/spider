@@ -443,7 +443,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
     for (;;) {
       remaining?.();
       const cursor = stores.cursor(key, peer.machineId, info.stream);
-      const pending = attempt(peer, "pull", key, cursor, holder ? info.through as number : exchange?.cut.through,
+      const pending = attempt(peer, "pull", key, cursor, exchange?.cut.through ?? (holder ? info.through as number : undefined),
         { ...(acceptRelayRefs && { relayRefs: "requested" }), ...(memoryReplayBefore !== undefined && { memoryReplayBefore }), ...(offer !== undefined && { bulkBytes: offer }) });
       if (!pending) break;
       if (pending.abandonBulk && !pending.exported) {
@@ -1297,7 +1297,8 @@ export function createSync(ports: SyncPorts): SyncAdapter {
         const results: Outcome<ApplyReceipt>[] = [];
         for (const cut of saved) {
           const exchange = { kind: "cut", cut, remaining, move } as const;
-          if (direction === "pull") await pull(enrolled, cut.key, results, exchange);
+          if (direction === "pull") await pull(enrolled, cut.key, results, exchange,
+            upgradePlan(globalDb)?.holders.find(row => row.machine === enrolled.machineId && row.key === cut.key));
           else await push(enrolled, cut.key, results, () => {}, exchange);
         }
         for (const cut of saved) {

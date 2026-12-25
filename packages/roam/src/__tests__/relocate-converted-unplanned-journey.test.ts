@@ -26,6 +26,15 @@ it("moves an old Mac agent in an unplanned folder out and back", async () => {
   expect(moveRows(source, key, LOCAL)).toEqual(moveRows(target, key, LOCAL));
   expect(source.prepare("SELECT goal FROM ledger_work WHERE session_id=? AND goal='Work in unplanned folder'").get(LOCAL)).toBeDefined();
   expect(held(f.nativeHub.projectFile)).toEqual(heldBefore);
-  expect(readFileSync(f.nativeHub.transcript, "utf8")).toBe(text);
+  const transcript = readFileSync(f.nativeHub.transcript, "utf8");
+  expect(transcript.startsWith(text)).toBe(true);
+  const suffix = transcript.slice(text.length);
+  expect(suffix.endsWith("\n")).toBe(true);
+  const notes = suffix.slice(0, -1).split("\n").map(line => JSON.parse(line));
+  expect(notes).toHaveLength(2);
+  expect(notes[0]).toMatchObject({ type: "custom_message", customType: "spider-roam-arrival", display: true,
+    parentId: "reply", details: { sessionId: LOCAL, epoch: out.value.home.epoch } });
+  expect(notes[1]).toMatchObject({ type: "custom_message", customType: "spider-roam-arrival", display: true,
+    parentId: notes[0].id, details: { sessionId: LOCAL, epoch: back.ok ? back.value.home.epoch : null } });
   expect(f.owners.get(LOCAL)?.map(owner => owner.machine)).toEqual([HUB]);
 }, 90_000);

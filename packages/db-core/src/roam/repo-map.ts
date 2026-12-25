@@ -26,6 +26,7 @@ import { enforcePrivateSqliteMode, reserveSqliteFile } from "./sqlite-file";
 import { canonicalScopedJson, scopedFileIdentity } from "./scoped-prefix";
 import { assertPlannedStore, assertStartupUpgradeSafe, assertStoreMayCreate, bindNewPrivateStore, readPendingUnplannedStore, readUpgrade, type PrivateUnplannedJoin } from "./upgrade-state";
 import type { Home, MachineId, Scope, StoreKey } from "./types";
+export { readBoxLanding, type BoxLanding } from "./box-landing";
 
 export interface BoxBirth {
   machine: string;

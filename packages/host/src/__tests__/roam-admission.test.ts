@@ -711,6 +711,17 @@ it('registers a new session on a later try after its home could not be read', as
   expect(f.gate.inspect()).toEqual({ kind: 'ordinary', home: null, blockers: [] }); expect(f.warnings).toEqual([]);
 });
 
+it('does not register a run without a terminal when it ends', async () => {
+  vi.stubEnv('PI_SUBAGENT_CHILD', '0');
+  const f = fixture(snapshot({ home: null, states: [], participating: false }));
+  let written = false, tries = 0;
+  Object.assign(f.ctx, { mode: 'print', hasUI: false });
+  Object.assign(f.ports, { captureVersion: () => written ? 'written' : 'no-session-file',
+    prepare: async () => { if (!written) return 'pending-file'; tries++; } });
+  await f.emit('session_start'); written = true; await f.emit('agent_end'); await f.gate.whenSettled();
+  expect(tries).toBe(0); expect(f.gate.inspect().kind).toBe('ordinary');
+});
+
 it('stops a new session whose home turns out to be on another machine', async () => {
   vi.stubEnv('PI_SUBAGENT_CHILD', '0');
   const f = fixture(snapshot({ home: null, states: [], participating: false }));

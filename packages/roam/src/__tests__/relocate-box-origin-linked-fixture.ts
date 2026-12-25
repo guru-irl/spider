@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { vi } from "vitest";
 import type { Db } from "@spider/db-core";
@@ -14,12 +14,19 @@ import type { SessionId } from "../relocate/types";
 export type BoxBornFixture = { f: Fixture; id: SessionId; box: Fixture["hub"]; project: string; work: Db; file: string;
   pid: number; startIdentity: string; bootId: string; before: ReturnType<typeof sessionData> };
 
-export async function boxBorn(options: { filenameId?: string; stopped?: boolean; liveHub?: boolean; subfolder?: boolean } = {}): Promise<BoxBornFixture> {
+export async function boxBorn(options: { filenameId?: string; stopped?: boolean; liveHub?: boolean; subfolder?: boolean; separate?: boolean } = {}): Promise<BoxBornFixture> {
   const f = await convertedFixture({ liveHub: options.liveHub });
   const id = "ac14a867-7941-4717-8111-f8cfbf092ce0" as SessionId;
   const box = f.runtimes.get(BOX)!;
   const root = f.f.sources.find(source => source.machine === BOX)!.projects[0].project;
-  const project = options.subfolder ? join(root, "packages") : root;
+  const project = options.separate ? `${root}-roam-f8e07abd` : options.subfolder ? join(root, "packages") : root;
+  if (options.separate) {
+    mkdirSync(project, { recursive: true });
+    const stat = lstatSync(project, { bigint: true });
+    box.options.globalDb.prepare(`INSERT INTO roam_folder_associations(path,dev,ino,git_common_dir,worktree_key,repo_key)
+      SELECT ?,?,?,git_common_dir,worktree_key,repo_key FROM roam_folder_associations WHERE path=?`)
+      .run(project, String(stat.dev), String(stat.ino), root);
+  }
   if (options.subfolder) {
     mkdirSync(project, { recursive: true });
     mkdirSync(join(f.f.sources.find(source => source.machine === HUB)!.projects[0].project, "packages"), { recursive: true });

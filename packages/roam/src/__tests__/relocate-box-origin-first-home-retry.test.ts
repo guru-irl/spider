@@ -14,7 +14,10 @@ it("retries after the first home is written but before the box is stopped", asyn
   expect(f.stops).toEqual([]); expect(f.launches).toEqual([]);
   expect(f.owners.get(id)?.map(owner => owner.machine)).toEqual([BOX]);
   const retry = await f.hub.services.relocate({ sessionId: id, destinationMachine: HUB });
-  expect(retry, JSON.stringify(retry)).toMatchObject({ ok: true, value: { home: { machineId: HUB, state: "running" } } });
+  const diagnostics = { retry, sourceHome: await f.runtimes.get(BOX)!.homes.read(id),
+    membership: work.prepare("SELECT * FROM roam_sessions WHERE session_id=?").get(id),
+    sourceJournal: !retry.ok && retry.moveId ? f.runtimes.get(BOX)!.options.journal.read(retry.moveId) : [] };
+  expect(retry, JSON.stringify(diagnostics)).toMatchObject({ ok: true, value: { home: { machineId: HUB, state: "running" } } });
   expect(f.owners.get(id)?.map(owner => owner.machine)).toEqual([HUB]);
   for (let round = 0; round < 2; round++) expect((await f.hub.sync.sync(BOX)).filter(row => row.code !== 0)).toEqual([]);
   expect(sessionData(f.hub.options.ledger!.open(WORK_KEY).raw.name, id)).toEqual(before);

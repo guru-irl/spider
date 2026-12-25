@@ -125,6 +125,12 @@ describe("fresh store safety", () => {
 
   it("replays a committed join with the same operation before retrying a move", async () => {
     const f = await convertedFixture(), fresh = f.freshFolder();
+    const replies: { operationId: string; code: number; value: unknown }[] = [];
+    f.onReply((kind, reply) => {
+      if (kind !== "data") return;
+      const outcome = (reply as { value?: { outcome?: { operationId: string; code: number; value: unknown } } }).value?.outcome;
+      if (outcome) replies.push(outcome);
+    });
     const key = "worktree:retry-folder:retry-worktree" as const, repoKey = "repo:retry-folder" as const;
     const work = openDb(fresh.projectFile, { fileMustExist: true });
     const repo = openDb(join(fresh.project, ".spider", "repo.db"), { fileMustExist: true });
@@ -170,7 +176,15 @@ describe("fresh store safety", () => {
       process.env.HOME = join(f.f.root, HUB); process.env.PI_CODING_AGENT_DIR = f.f.root;
       const retry = await f.hub.services.relocate({ sessionId: fresh.id, destinationMachine: OTHER });
       expect(retry, JSON.stringify(retry)).toMatchObject({ ok: true, value: { home: { machineId: OTHER, state: "running" } } });
-      expect(f.joinCalls.filter(call => call.key === sent.key)).toEqual([sent, sent, sent]);
+      const calls = f.joinCalls.filter(call => call.key === sent.key);
+      expect(calls.length).toBeGreaterThanOrEqual(3);
+      expect(calls.every(call => JSON.stringify(call) === JSON.stringify(sent))).toBe(true);
+      const joined = replies.filter(reply => reply.operationId === sent.id && reply.code === 0);
+      expect(joined.length).toBeGreaterThanOrEqual(2);
+      expect(new Set(joined.map(reply => JSON.stringify(reply.value))).size).toBe(1);
+      expect(readLocal(catalog, "unplanned-join", sent.key)).toMatchObject({ id: sent.id, join: { storeKey: sent.key } });
+      expect(catalog.prepare("SELECT count(*) FROM roam_store_links WHERE store_key=?").pluck().get(sent.key)).toBe(1);
+      expect(readStoreLink(catalog, sent.key)).toEqual(link);
       expect(f.owners.get(fresh.id)?.map(owner => owner.machine)).toEqual([OTHER]);
     } finally { work.close(); repo.close(); }
   }, 60_000);

@@ -36,12 +36,12 @@ function fixture() {
     console.log(JSON.stringify(process.argv[6] === '--v0' ? {ok:true,value:{version:1,outcome}} : outcome));`);
   const peer: Peer = { machineId, alias: "remote.fixture.invalid", node: process.execPath, pi: process.execPath,
     cli, core: "/fixture/hc", globalRoot: box };
-  let dropped = false, dropAfterCall = false, beforeCall: (() => void) | undefined;
+  let coreId = "remote-core", dropped = false, dropAfterCall = false, beforeCall: (() => void) | undefined;
   const commands: string[][] = [];
   vi.spyOn(liveness, "requireCoreAvailable").mockResolvedValue(undefined);
   vi.spyOn(hc, "invokeCli").mockImplementation(async (_binary, args) => {
     if (args[0] === "server") return { core: { id: "local-core" }, version: "0.1.16" };
-    if (args[0] === "machine") return { machines: dropped ? [] : [{ name: peer.alias, id: "remote-core", state: "connected" }] };
+    if (args[0] === "machine") return { machines: dropped ? [] : [{ name: peer.alias, id: coreId, state: "connected" }] };
     throw new Error("unexpected local command");
   });
   vi.spyOn(bytesClient, "invokeBytes").mockImplementation(async (_binary, args, _env, options) => {
@@ -77,12 +77,15 @@ function fixture() {
   };
   const requestBody = (stdin: Buffer) => raw.request!(peer, ["roam", "agent", "--v0"], { timeoutMs: 10_000, maxBytes: 4096, stdin });
   const legacyRequest = () => raw.request!(peer, ["roam", "agent", JSON.stringify(operation)], { timeoutMs: 10_000, maxBytes: 4096 });
-  return { request, requestBody, legacyRequest, raw, peer, identity, cli, marker, bodyFile, commands,
+  return { request, requestBody, legacyRequest, raw, changeCore: (id: string) => { coreId = id; }, peer, identity, cli, marker, bodyFile, commands,
     dropAfterCall: () => { dropAfterCall = true; }, beforeCall: (fn: () => void) => { beforeCall = fn; } };
 }
 
-it("runs one remote command with an older CLI and the unchanged request body", async () => {
+it("checks a new core on its own once, then runs one remote command per request", async () => {
   const f = fixture();
+  await f.request();
+  expect(f.commands.map(command => command[0])).toEqual(["cat", "/usr/bin/env"]);
+  f.commands.length = 0;
   const response = await f.request();
   expect(JSON.parse(response.toString())).toMatchObject({ code: 0, operationId: "op-1", value: { ok: true } });
   expect(f.commands).toHaveLength(1);
@@ -92,8 +95,27 @@ it("runs one remote command with an older CLI and the unchanged request body", a
   } });
 });
 
-it("keeps legacy agent requests working with one checked command", async () => {
+it.each([["first", 0], ["later", 1]] as const)("sends no body to a wrong machine behind a new core on the %s request", async (_name, before) => {
   const f = fixture();
+  for (let i = 0; i < before; i++) await f.request();
+  rmSync(f.marker, { force: true }); rmSync(f.bodyFile, { force: true }); f.commands.length = 0;
+  f.changeCore("replacement-core");
+  writeFileSync(f.identity, JSON.stringify({ machineId: otherId }));
+  await expect(f.request()).rejects.toMatchObject({ code: "machine-mismatch" });
+  expect(f.commands.map(command => command[0])).toEqual(["cat"]);
+  expect(existsSync(f.marker)).toBe(false);
+});
+
+it("continues in the same request when the right machine has a new core", async () => {
+  const f = fixture();
+  await f.request(); f.commands.length = 0;
+  f.changeCore("restarted-core");
+  expect(JSON.parse((await f.request()).toString())).toMatchObject({ code: 0 });
+  expect(f.commands.map(command => command[0])).toEqual(["cat", "/usr/bin/env"]);
+});
+
+it("keeps legacy agent requests working with one checked command", async () => {
+  const f = fixture(); await f.raw.resolve(f.peer); f.commands.length = 0;
   expect(JSON.parse((await f.legacyRequest()).toString())).toMatchObject({ code: 0, operationId: "op-1" });
   expect(f.commands).toHaveLength(1);
   expect(existsSync(f.marker)).toBe(true);
@@ -105,7 +127,7 @@ it.each([
   ["unreadable ID", "unreadable", "cli-exit"],
   ["missing file", "missing-file", "cli-exit"],
 ] as const)("refuses %s before starting the agent or using the body", async (_label, change, code) => {
-  const f = fixture();
+  const f = fixture(); await f.raw.resolve(f.peer); f.commands.length = 0;
   if (change === "wrong") writeFileSync(f.identity, JSON.stringify({ machineId: otherId }));
   if (change === "missing-id") writeFileSync(f.identity, "{}");
   if (change === "unreadable") chmodSync(f.identity, 0);
@@ -126,7 +148,7 @@ it("rejects an unenrolled identity without contacting the box", async () => {
 });
 
 it("refuses a replacement reached after the first route check", async () => {
-  const f = fixture();
+  const f = fixture(); await f.raw.resolve(f.peer); f.commands.length = 0;
   f.beforeCall(() => writeFileSync(f.identity, JSON.stringify({ machineId: otherId })));
   await expect(f.request()).rejects.toMatchObject({ code: "machine-mismatch" });
   expect(f.commands).toHaveLength(1);
@@ -135,7 +157,7 @@ it("refuses a replacement reached after the first route check", async () => {
 });
 
 it("refuses a large body with the identity error without starting the agent", async () => {
-  const f = fixture();
+  const f = fixture(); await f.raw.resolve(f.peer); f.commands.length = 0;
   writeFileSync(f.identity, JSON.stringify({ machineId: otherId }));
   await expect(f.requestBody(Buffer.alloc(1024 * 1024, 97))).rejects.toMatchObject({ code: "machine-mismatch" });
   expect(f.commands).toHaveLength(1);
@@ -158,7 +180,7 @@ it("uses the atomic request for sync data operations", async () => {
 });
 
 it("discards a reply when the box disappears before the post-call route check", async () => {
-  const f = fixture();
+  const f = fixture(); await f.raw.resolve(f.peer); f.commands.length = 0;
   f.dropAfterCall();
   await expect(f.request()).rejects.toMatchObject({ code: "machine-not-found" });
   expect(f.commands).toHaveLength(1);
@@ -183,7 +205,7 @@ it("stops other work with the machine after an identity refusal", async () => {
 });
 
 it("reports a missing identity as a failed command", async () => {
-  const f = fixture();
+  const f = fixture(); await f.raw.resolve(f.peer);
   rmSync(f.identity);
   await expect(f.requestBody(Buffer.from("{}"))).rejects.toMatchObject({ code: "cli-exit", details: { exitCode: 1 } });
 });

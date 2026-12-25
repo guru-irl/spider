@@ -1,4 +1,5 @@
 import { lstatSync, mkdirSync, realpathSync } from "node:fs";
+import { readdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -7,6 +8,7 @@ import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { containsPath, openLinkedStore, readFolderAssociation, verifyAssociatedFolder, verifyStoreLink } from "@spider/db-core/roam/store-links";
 import { claimIdLock, inspectIdLock, localBootId } from "@spider/herdr/sessions/id-lock";
 import { processStartIdentity } from "@spider/herdr/jobs/handoff";
+import { readSessionHeader } from "@spider/herdr/sessions/launcher";
 import { createSessionLeases } from "@spider/herdr/sessions/lease";
 import { loadHerdrConfig } from "../host-config";
 import { inspectSession } from "../session-file";
@@ -24,8 +26,44 @@ import type { PlacementV1, RelocateAdapterOptions, RunningHome, SessionId } from
 
 export type BoxOrigin = { placement: PlacementV1; folder: FolderIdentity; file: FolderIdentity; stopped: boolean;
   owner: { pid: number; startIdentity: string } };
+export const sameBoxPlacement = (actual: PlacementV1, selected: PlacementV1): boolean =>
+  isDeepStrictEqual({ ...actual, logicalPath: selected.logicalPath }, selected);
 const kind = "relocate-box-origin";
 const conflict = (message: string) => new MoveRefusal("source-binding-unproved", message);
+const sameOrigin = (a: BoxOrigin, b: BoxOrigin) => isDeepStrictEqual(a.placement, b.placement) &&
+  isDeepStrictEqual(a.folder, b.folder) && isDeepStrictEqual(a.file, b.file);
+
+/** Inspect bounded headers, including files whose names do not contain the ID. */
+async function sessionHeaders(id: SessionId, options: Pick<RelocateAdapterOptions, "root">): Promise<string[]> {
+  const agent = loadHerdrConfig(options.root).agentDirectory, sessions = join(agent, "sessions");
+  if (!isAbsolute(agent) || realpathSync(agent) !== agent ||
+      process.env.PI_CODING_AGENT_DIR !== undefined && process.env.PI_CODING_AGENT_DIR !== agent)
+    throw conflict("The Pi session directory cannot be verified.");
+  const safeDirectory = (path: string) => {
+    const info = lstatSync(path);
+    if (!info.isDirectory() || info.isSymbolicLink() || realpathSync(path) !== path ||
+        typeof process.getuid === "function" && info.uid !== process.getuid() || (info.mode & 0o022) !== 0)
+      throw conflict("The Pi session directory cannot be checked safely.");
+  };
+  safeDirectory(agent);
+  try { safeDirectory(sessions); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return []; throw error; }
+  const found: string[] = [], directories = [sessions]; let visited = 0;
+  while (directories.length) {
+    const directory = directories.pop()!;
+    safeDirectory(directory);
+    for (const entry of await readdir(directory, { withFileTypes: true })) {
+      if (++visited > 10_000 || entry.isSymbolicLink()) throw conflict("The Pi session directory cannot be checked safely.");
+      const file = join(directory, entry.name);
+      if (entry.isDirectory()) { directories.push(file); continue; }
+      if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
+      let header: Awaited<ReturnType<typeof readSessionHeader>>;
+      try { header = await readSessionHeader(file); } catch { throw conflict("A Pi transcript header cannot be checked safely."); }
+      if (String(header.id) === id) found.push(file);
+    }
+  }
+  return found;
+}
 
 export function parseBoxOrigin(value: unknown, id: SessionId, machine: string): BoxOrigin {
   const row = object(value), placement = parsePlacementV1(row.placement), folder = parseFolderIdentity(row.folder), file = parseFolderIdentity(row.file);
@@ -46,7 +84,8 @@ export async function inspectBoxOrigin(id: SessionId, options: Pick<RelocateAdap
   if (saved.ownCorrupt || saved.unattributable) throw conflict("The box's session origin record cannot be read safely.");
   if (!saved.own) {
     const location = globalDb.prepare("SELECT file,cwd FROM roam_locations WHERE session_id=?").get(id) as { file: string | null; cwd: string | null } | undefined;
-    if (lock || location?.file || location?.cwd) throw conflict("The box has an unverified local session owner or transcript.");
+    if (lock || location?.file || location?.cwd || (await sessionHeaders(id, options)).length)
+      throw conflict("The box has an unverified local session owner or transcript.");
     return null;
   }
   const origin = object(saved.value);
@@ -72,6 +111,8 @@ export async function inspectBoxOrigin(id: SessionId, options: Pick<RelocateAdap
     throw conflict("The box's transcript or working folder is not locally owned.");
   const transcript = await inspectSession(file, id, undefined, options.limits);
   if (transcript.cwd !== cwd) throw conflict("The transcript header names a different working folder.");
+  const headers = await sessionHeaders(id, options);
+  if (headers.length !== 1 || headers[0] !== file) throw conflict("The box has multiple or unverified transcripts for this session.");
   const project = resolveProjectReadOnlyIn(globalDb, cwd, id), keys = project.storeKeys;
   if (!keys || project.storage !== "private") throw conflict("The box folder does not have a linked private store pair.");
   const stores = parseMoveStores([keys.worktree, keys.repo]);
@@ -119,7 +160,8 @@ export function savedBoxOrigin(options: RelocateAdapterOptions, id: SessionId): 
 }
 export function saveBoxOrigin(options: RelocateAdapterOptions, candidate: BoxOrigin): void {
   const id = candidate.placement.sessionId, saved = savedBoxOrigin(options, id);
-  if (saved && !isDeepStrictEqual(saved, candidate)) throw conflict("The saved box origin changed.");
+  if (saved && !sameOrigin(saved, candidate) || readExactHome(options.globalDb, id).kind !== "absent")
+    throw conflict("The saved box origin changed.");
   writeLocal(options.globalDb, kind, id, candidate);
 }
 
@@ -127,7 +169,19 @@ type LandingOptions = Pick<RelocateAdapterOptions, "root" | "config" | "globalDb
 
 function inspectLandingBase(candidate: BoxOrigin, options: LandingOptions) {
   const source = candidate.placement, id = source.sessionId;
-  const cwd = join(homedir(), ...source.logicalPath!);
+  let cwd = join(homedir(), ...source.logicalPath!);
+  if (!lstatSync(cwd, { throwIfNoEntry: false })) {
+    const missing = cwd, components = source.logicalPath!;
+    const separate = components.findIndex(part => /^(?:.+-)?roam-[a-f0-9]{8}$/.test(part));
+    const rows = separate < 0 ? [] : options.globalDb.prepare(`SELECT path FROM roam_folder_associations
+      WHERE worktree_key=? AND repo_key=? ORDER BY path LIMIT 2`).all(...source.stores) as { path: string }[];
+    if (rows.length !== 1) throw new MoveRefusal("source-binding-unproved", `The hub folder ${missing} is missing and no unique linked folder can be selected.`,
+      "Restore the folder or resolve the hub's linked folder associations, then retry.");
+    const association = readFolderAssociation(options.globalDb, rows[0].path);
+    if (!association || association.path !== rows[0].path) throw conflict("The hub folder association changed.");
+    verifyAssociatedFolder(association);
+    cwd = join(association.path, ...components.slice(separate + 1));
+  }
   if (realpathSync(cwd) !== cwd) throw conflict("The home-relative hub folder is missing or changed.");
   const stat = lstatSync(cwd, { bigint: true });
   if (!stat.isDirectory() || stat.isSymbolicLink() || stat.ino === 0n) throw conflict("The home-relative hub folder is not a verified directory.");
@@ -179,13 +233,18 @@ export function parkBoxOrigin(candidate: BoxOrigin, options: RelocateAdapterOpti
   if (old !== undefined) {
     const record = object(old), previous = parseBoxOrigin(record.candidate, id, source.machineId);
     const parked = parsePlacementV1(record.parked);
-    if (!isDeepStrictEqual(previous, candidate) || parked.cwd !== cwd || parked.machineId !== options.config.machineId ||
+    if (!sameOrigin(previous, candidate) || parked.cwd !== cwd || parked.machineId !== options.config.machineId ||
         dirname(parked.file) !== directory || !isDeepStrictEqual(parked.stores, source.stores) ||
         lstatSync(parked.file, { throwIfNoEntry: false })) throw conflict("The saved first-home proof changed.");
     const dir = lstatSync(directory);
     if (!dir.isDirectory() || dir.isSymbolicLink() || realpathSync(directory) !== directory ||
         typeof process.getuid === "function" && dir.uid !== process.getuid() || (dir.mode & 0o077) !== 0)
       throw conflict("The hub's Pi session directory is not private.");
+    if (!isDeepStrictEqual(previous, candidate)) options.globalDb.raw.transaction(() => {
+      if (readExactHome(options.globalDb, id).kind !== "absent" || !isDeepStrictEqual(readLocal(options.globalDb, kind, id), old))
+        throw conflict("The hub session changed while its landing was prepared.");
+      writeLocal(options.globalDb, kind, id, { candidate, parked });
+    }).immediate();
     return parked;
   }
   if (readManagedPlacementValue(options.globalDb, id) !== undefined || readLocal(options.globalDb, nativeOriginRecord, id) !== undefined)
@@ -199,7 +258,7 @@ export function parkBoxOrigin(candidate: BoxOrigin, options: RelocateAdapterOpti
   const file = join(directory, `${stamp}_${id}.jsonl`);
   if (lstatSync(file, { throwIfNoEntry: false })) throw conflict("The hub's reserved transcript already exists.");
   const origin = { machineId: options.config.machineId, folder: { path: cwd, dev: String(stat.dev), ino: String(stat.ino) }, file };
-  const parked = parsePlacementV1({ ...source, machineId: options.config.machineId, cwd, file, nativeOrigin: origin });
+  const parked = parsePlacementV1({ ...source, machineId: options.config.machineId, logicalPath: nativeLogicalPath(cwd, homedir()), cwd, file, nativeOrigin: origin });
   contextStoreLinks(parked, options);
   options.globalDb.raw.transaction(() => {
     if (readExactHome(options.globalDb, id).kind !== "absent" || readLocal(options.globalDb, kind, id) !== undefined ||
@@ -213,7 +272,8 @@ export function parkBoxOrigin(candidate: BoxOrigin, options: RelocateAdapterOpti
 }
 
 export async function assertHubOriginFree(options: RelocateAdapterOptions, id: SessionId): Promise<void> {
-  if (await inspectIdLock(join(options.root, "herdr"), id)) throw new MacSessionOccupied(new Error("Hub ID lock occupied"));
+  if (await inspectIdLock(join(options.root, "herdr"), id) || (await sessionHeaders(id, options)).length)
+    throw new MacSessionOccupied(new Error("Hub session ID already present"));
 }
 
 /** Hold the hub's ID lock across the first-home write, including retries. */

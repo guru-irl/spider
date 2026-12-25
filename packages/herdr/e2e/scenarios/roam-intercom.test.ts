@@ -64,12 +64,12 @@ async function assertUnlinkedBoxSession(suite: Suite, hub: V0FixtureMachine, box
       }, limit, { reconcileMs: 250 });
     }
     expect(openDbReadOnly(join(cwd, '.spider', 'project.db'))).toBeUndefined();
-    const assertNotVisible = async () => {
+    const assertNotMovable = async () => {
       const move = await suite.invoke(process.execPath, [hub.cli, 'roam', 'relocate', id, 'mac', '--json'], hub.env);
       expect(move.exitCode, move.stderr).toBe(1);
-      expect(JSON.parse(move.stdout)).toMatchObject({ ok: false, refusal: { code: 'session-not-found' } });
+      expect(JSON.parse(move.stdout)).toMatchObject({ ok: false, step: 'check', home: null, refusal: { code: 'source-binding-unproved' } });
     };
-    await assertNotVisible();
+    await assertNotMovable();
     const notices = () => pi.records().filter(row => row.type === 'extension_ui_request' && row.method === 'notify' &&
       String(row.message).includes('participant-store-mapping-failed'));
     expect(notices().length).toBeLessThanOrEqual(1);
@@ -90,7 +90,7 @@ async function assertUnlinkedBoxSession(suite: Suite, hub: V0FixtureMachine, box
       expect(project.prepare('SELECT 1 FROM sessions WHERE id=?').get(id)).toBeDefined();
       expect(project.prepare('SELECT 1 FROM roam_sessions WHERE session_id=?').get(id)).toBeUndefined();
     } finally { project?.close(); catalog?.close(); }
-    await assertNotVisible();
+    await assertNotMovable();
   } finally { await pi.close(); }
 }
 

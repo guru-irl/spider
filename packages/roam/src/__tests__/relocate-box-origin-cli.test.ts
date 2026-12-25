@@ -12,11 +12,11 @@ it("asks the hub about an unknown full UUID and leaves a prefix unresolved", asy
     message: "No box claimed the session (box.invalid).", nextStep: "Check the box." } }));
   const services = { relocate, setHome: vi.fn(async () => { throw new Error("Unexpected set-home"); }) };
   const errors: string[] = [], io = { out: (_text: string) => {}, err: (text: string) => errors.push(text), confirmation: async () => null };
-  expect(await runV0Control({ kind: "relocate", session: id, machine: "mac" }, config, [], services, io,
+  expect(await runV0Control({ kind: "relocate", session: id, machine: "box.invalid" }, config, [], services, io,
     { hasNativeSession: async () => false })).toBe(1);
-  expect(relocate).toHaveBeenCalledExactlyOnceWith({ sessionId: id, destinationMachine: hub });
+  expect(relocate).toHaveBeenCalledExactlyOnceWith({ sessionId: id, destinationMachine: box });
   expect(errors.join("")).toContain("box.invalid");
   relocate.mockClear();
-  expect(await runV0Control({ kind: "relocate", session: "aaaaaaaa", machine: "mac" }, config, [], services, io)).toBe(1);
+  expect(await runV0Control({ kind: "relocate", session: "aaaaaaaa", machine: "box.invalid" }, config, [], services, io)).toBe(1);
   expect(relocate).not.toHaveBeenCalled();
 });

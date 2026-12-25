@@ -364,7 +364,7 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
         } catch { return refusal("home-unavailable", "The home or machine capabilities could not be checked safely.", "Run spider roam doctor, then retry the check."); }
       },
       async relocate(request) {
-        type Leg = { kind: "first"; expected: RelocateHome } | { kind: "second"; expected: RelocateHome; relay: RelayPlan };
+        type Leg = { kind: "first"; expected: RelocateHome | null } | { kind: "second"; expected: RelocateHome; relay: RelayPlan };
         const runLeg = async (legRequest: RelocateRequest, leg?: Leg) => {
           const outcome = await operations.relocate(legRequest, async (mark, progress) => {
             if (sessionBlocked(request.sessionId) || core.cutover?.globalBlockers.length)
@@ -381,7 +381,7 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
                 const home = await homes.read(id);
                 if (!readSource) {
                   readSource = true;
-                  if (leg && !sameManagedHome(home, leg.expected)) throw new Error("The relay home changed before the leg began");
+                  if (leg && (leg.expected ? !sameManagedHome(home, leg.expected) : home !== null)) throw new Error("The relay home changed before the leg began");
                   if (home) mark(home);
                 }
                 return home;
@@ -398,13 +398,15 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
               },
             };
             const check: typeof relocatePorts.check = async (input, source, id, verifyStopped) => {
-              if (leg && !sameManagedHome(source, leg.expected)) return refusal("home-conflict", "The relay source changed before its next leg.");
+              if (leg?.expected && !sameManagedHome(source, leg.expected)) return refusal("home-conflict", "The relay source changed before its next leg.");
               if (leg?.kind === "second") {
                 const supported = await adapters.relayDestination(request.destinationMachine);
                 if (!supported.ok) return supported;
               }
-              const checked = await relocatePorts.check(input, source, id, verifyStopped);
-              if (!checked.ok || !leg) return checked;
+              const firstDiscovery = leg?.kind === "first" && !leg.expected;
+              const boxRelay = firstDiscovery && source.machineId !== config.hubMachineId;
+              const checked = await relocatePorts.check(boxRelay ? { ...input, destinationMachine: config.hubMachineId } : input, source, id, verifyStopped);
+              if (!checked.ok || !leg || firstDiscovery && !boxRelay) return checked;
               if (checked.value.version !== 1) return refusal("legacy-record-unconverted", "This relay needs a context-only move.");
               const relay: RelayPlan = leg.kind === "first"
                 ? { via: config.hubMachineId, target: request.destinationMachine, first: id, leg: 1, resume: source.state === "running" }
@@ -465,12 +467,12 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
           saved = initial.moveId ? await adapters.ports.journal.load(initial.moveId).catch(() => null) : null;
           relay = saved?.plan.version === 1 ? saved.plan.relay : undefined;
         }
-        if (!initial) return runLeg(request);
-        const returning = relay?.target === request.destinationMachine &&
+        if (!initial && request.destinationMachine === config.hubMachineId) return runLeg(request);
+        const returning = !!initial && relay?.target === request.destinationMachine &&
           (relay.leg === 1 && (initial.state === "moving" && initial.destination === config.hubMachineId ||
             initial.state === "stopped" && initial.machineId === config.hubMachineId) ||
            relay.leg === 2 && initial.state === "stopped" && initial.machineId === config.hubMachineId && saved?.result?.disposition === "undone");
-        const newRelay = initial.state !== "moving" && initial.machineId !== config.hubMachineId &&
+        const newRelay = !initial || initial.state !== "moving" && initial.machineId !== config.hubMachineId &&
           request.destinationMachine !== config.hubMachineId && request.destinationMachine !== initial.machineId;
         if (!returning && !newRelay) {
           const result = await runLeg(request);
@@ -480,8 +482,9 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
         let first = relay;
         let landing = initial;
         if (newRelay || returning && relay?.leg === 1) {
-          const result = await runLeg(firstRequest, newRelay ? { kind: "first", expected: initial } : undefined);
+          const result = await runLeg(initial ? firstRequest : request, newRelay ? { kind: "first", expected: initial } : undefined);
           if (!result.ok) return withRecovery(result);
+          if (!initial && result.value.home.machineId === request.destinationMachine) return result;
           landing = result.value.home;
           if (landing.state !== "stopped" || landing.machineId !== config.hubMachineId || !landing.moveId)
             return { ...refusal("home-conflict", "The relay did not land as a stopped hub home."), step: "check" as const, home: landing, moveId: landing.moveId };

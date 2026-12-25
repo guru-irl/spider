@@ -109,6 +109,9 @@ export interface RelocateCheckResult {
   destinationMachine: MachineId;
   checked: readonly string[];
   notChecked: readonly string[];
+  folder?: string | null;
+  sourceState?: "running" | "not-running" | "unknown";
+  writers?: readonly string[];
 }
 export interface LegacyRelocatePlan {
   version?: undefined;
@@ -323,6 +326,7 @@ export interface RelocateAdapters {
 
 export type V0PublicControl =
   | { kind: "relocate"; session: string; machine: string; check?: true }
+  | { kind: "relocate"; session: string; machine?: undefined; check: true }
   | { kind: "set-home"; session: string; machine: string; force: true; confirmation: string | null };
 export interface V0ControlServices {
   relocate(request: RelocateRequest): Promise<RelocateOutcome>;

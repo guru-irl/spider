@@ -8,6 +8,7 @@ import { ARTIFACT_PEER_SLOT_BUSY } from "../artifacts";
 import { acceptsConversationArtifact, boxConversationPaused, receiveConversationFeed } from "../conversation-feed-receive";
 import { conversationArtifactJournal, isConversationArtifact, parseConversationFeedRequest, type ConversationFeedRequest } from "../conversation-feed-protocol";
 import { resolveParticipantPi } from "../launcher";
+import { handleReadOnlyAgent, type ReadOnlyAgentRequest } from "./check-local";
 import { createLocalRuntime, relocationStopTimeout, requestLocalStop } from "./local";
 import { readinessDeadline } from "./local-stop";
 import { decodeManagedHome, sameManagedHome } from "./home";
@@ -108,6 +109,7 @@ type ContextPlanRequest = { version: 1; hubMachineId: MachineId; plan: ContextRe
 export type RelocateAgentRequest =
   | {version:1;kind:"data";operation:Operation;move?:MoveTransportScope}
   | {version:1;kind:"hello"|"check-hello"}
+  | ReadOnlyAgentRequest
   | ConversationFeedRequest
   | {version:1;kind:"locate"|"home"|"owner";sessionId:SessionId}
   | {version:1;kind:"source";hubMachineId:MachineId;moveId:RelocateId;source:SettledHome;logicalPath?:LogicalPath;preparedTail?:1}
@@ -142,6 +144,30 @@ export function parseAgentRequest(input: unknown): RelocateAgentRequest {
     case "data":parseDataOperation(r.operation);if(r.move!==undefined)parseMoveScope(r.move);break;
     case "hello":break;
     case "check-hello":fields(r, "version", "kind");break;
+    case "check-source":
+      fields(r, "version", "kind", "hubMachineId", "sessionId", "home");
+      if (!isMachineId(r.hubMachineId)) throw new Error("Invalid check hub");
+      text(r.sessionId);
+      if (r.home !== null) {
+        const home = parseMoveHome(r.home);
+        if (home.state === "moving" || home.sessionId !== r.sessionId) throw new Error("Invalid check home");
+      }
+      break;
+    case "check-destination": {
+      fields(r, "version", "kind", "hubMachineId", "target", "pins");
+      if (!isMachineId(r.hubMachineId)) throw new Error("Invalid check hub");
+      const target = parseMoveTarget(r.target);
+      if (!Array.isArray(r.pins) || r.pins.length > 2) throw new Error("Invalid check pins");
+      const seen = new Set<string>();
+      for (const value of r.pins) {
+        const pin = object(value); fields(pin, "key", "instance", "stream");
+        if (typeof pin.key !== "string" || !target.stores.includes(pin.key as never) || seen.has(pin.key) ||
+            typeof pin.instance !== "string" || !/^[a-f0-9]{64}$/.test(pin.instance) ||
+            typeof pin.stream !== "string" || pin.stream.length > 255 || !pin.stream) throw new Error("Invalid check pin");
+        seen.add(pin.key);
+      }
+      break;
+    }
     case "conversation-feed":return parseConversationFeedRequest(input);
     case "locate":case "home":case "owner":text(r.sessionId);break;
     case "source":
@@ -267,6 +293,7 @@ export async function dispatchRelocateAgent(r: RelocateAgentRequest, options: Re
     switch(r.kind) {
       // The hello bulk cap is diagnostic. Sync negotiates from the store inventory and cursor.
       case "check-hello":return checkHello(options.config);
+      case "check-source":case "check-destination":return await handleReadOnlyAgent(r, options);
       case "hello":return {ok:true,value:{version:1,machineId:options.config.machineId,pi:!!resolveParticipantPi(),spider:true,sessionStopVersion:1,contextOnlyMove:1,relayMove:1,projectConfigCheck:2,startupRows:1,startupRowPages:1,bulkStoreV1:options.limits.bulkMaxBytes,preparedTail:1,
         ...(options.config.role === "box" && options.config.enabled && { conversationFeedV1: 1 })}};
       case "conversation-feed":
@@ -457,9 +484,9 @@ export async function dispatchRelocateAgent(r: RelocateAgentRequest, options: Re
   } finally { stopTime?.close(); }
 }
 export function checkHello(config: RoamConfig): V0Result<{ version: 1; machineId: MachineId; enabled: boolean; pi: boolean;
-  spider: true; checkReadOnly: 1; contextOnlyMove: 1; relayMove: 1 }> {
+  spider: true; checkReadOnly: 1; checkDetails: 1; contextOnlyMove: 1; relayMove: 1 }> {
   return { ok: true as const, value: { version: 1, machineId: config.machineId, enabled: config.enabled,
-    pi: !!resolveParticipantPi(), spider: true, checkReadOnly: 1, contextOnlyMove: 1, relayMove: 1 } };
+    pi: !!resolveParticipantPi(), spider: true, checkReadOnly: 1, checkDetails: 1, contextOnlyMove: 1, relayMove: 1 } };
 }
 export function guardV0PeerTransport(create: () => Transport, authorize: (peer: Peer) => void): Transport {
   let transport: Transport | undefined;

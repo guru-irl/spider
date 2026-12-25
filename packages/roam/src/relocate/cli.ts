@@ -193,7 +193,9 @@ const token = (value: string | undefined): value is string => typeof value === "
 export function parseV0Control(argv: readonly string[]): V0PublicControl | null {
   const args = argv.at(-1) === "--json" ? argv.slice(0, -1) : argv;
   const [group, kind, session, machine, force] = args;
-  if (group !== "roam" || !token(session) || !token(machine)) return null;
+  if (group !== "roam" || !token(session)) return null;
+  if (kind === "relocate" && args.length === 4 && machine === "--check") return { kind, session, check: true };
+  if (!token(machine)) return null;
   if (kind === "relocate" && args.length === 4) return { kind, session, machine };
   if (kind === "relocate" && args.length === 5 && force === "--check") return { kind, session, machine, check: true };
   if (kind === "set-home" && args.length === 5 && force === "--force") return { kind, session, machine, force: true, confirmation: null };
@@ -284,27 +286,47 @@ export async function runV0Control(control: V0PublicControl, config: RoamConfig,
     code: "source-binding-unproved", message: "The selected live session could not be verified.",
     nextStep: "Restore the session transcript and its folder, then retry.",
   });
+  const sessionId = resolved.sessionId as SessionId;
+  if (control.kind === "relocate" && control.check) {
+    if (!services.relocateCheck) return refuse({ code: "home-unavailable", message: "This hub does not support relocation checks.",
+      nextStep: "Update Spider on the hub, then retry --check." });
+    const selected = control.machine === undefined ? undefined : resolveControlMachine(control.machine, config);
+    if (control.machine !== undefined && !selected) return refuse({ code: "machine-not-found", message: "The destination does not identify exactly one machine.", nextStep: "Use mac or one configured machine ID or alias." });
+    const peers = dispatchPeers(config);
+    const targets = selected ? [selected] : [config.machineId, ...peers.map(peer => peer.machineId)];
+    const results = await Promise.all(targets.map(async machine => {
+      const label = machine === config.machineId ? "mac" : peers.find(peer => peer.machineId === machine)?.alias ?? machine;
+      if (machine !== config.machineId && options.isForgotten?.(machine)) return { machine, label, result: { ok: false as const, refusal: forgottenDestinationRefusal } };
+      if (machine !== config.machineId && !peers.some(peer => peer.machineId === machine)) return { machine, label, result: { ok: false as const, refusal: {
+        code: "machine-not-found" as const, message: "The destination is not available for dispatch.", nextStep: "Choose an eligible machine." } } };
+      try { return { machine, label, result: await services.relocateCheck!({ sessionId, destinationMachine: machine }) }; }
+      catch { return { machine, label, result: { ok: false as const, refusal: { code: "home-unavailable" as const,
+        message: "The hub could not perform the relocation check.", nextStep: "Update Spider on the hub or start its roaming service, then retry --check." } } }; }
+    }));
+    const code = results.some(({ result }) => !result.ok || !result.value.folder) ? 1 : 0;
+    if (options.json) io.out(`${JSON.stringify(control.machine === undefined ? { results, code } : results[0].result)}\n`);
+    else {
+      for (const { label, result } of results) {
+        if (!result.ok) io.out(`${clean(label)}: ${clean(result.refusal.message)} ${clean(result.refusal.nextStep)}\n`);
+        else {
+          const { folder, sourceMachine, sourceState, writers = [] } = result.value;
+          const source = sourceState ? `; source ${clean(sourceMachine ?? "unknown")} ${sourceState}` : "";
+          const wait = writers.map(item => `; wait for ${clean(item)}`).join("");
+          io.out(folder ? `can move to ${clean(label)}, folder ${clean(folder)}${source}${wait}\n`
+            : `${clean(label)}: folder cannot be determined without a move${source}${wait}\n`);
+        }
+      }
+      const unchecked = [...new Set(results.flatMap(({ result }) => result.ok ? result.value.notChecked : []))];
+      io.out(`Not checked: ${unchecked.length ? unchecked.map(clean).join(" ") : "future changes, transfers and final move admission."}\n`);
+    }
+    return code;
+  }
   const destinationMachine = resolveControlMachine(control.machine, config);
   if (!destinationMachine) return refuse({ code: "machine-not-found", message: "The destination does not identify exactly one machine.", nextStep: "Use mac or one configured machine ID or alias." });
-  const sessionId = resolved.sessionId as SessionId;
   try {
     if (destinationMachine !== config.machineId && options.isForgotten?.(destinationMachine)) return refuse(forgottenDestinationRefusal);
     if (destinationMachine !== config.machineId && !dispatchPeers(config).some(peer => peer.machineId === destinationMachine))
       return refuse({ code: "machine-not-found", message: "The destination is not available for dispatch.", nextStep: "Choose an eligible machine." });
-    if (control.kind === "relocate" && control.check) {
-      if (!services.relocateCheck) return refuse({ code: "home-unavailable", message: "This hub does not support relocation checks.",
-        nextStep: "Update Spider on the hub, then retry --check." });
-      const checked = await services.relocateCheck({ sessionId, destinationMachine });
-      if (!checked.ok) return refuse(checked.refusal);
-      if (options.json) io.out(`${JSON.stringify(checked)}\n`);
-      else {
-        io.out("Preliminary check only; the move may still be refused.\n");
-        io.out(`Checked:\n${checked.value.checked.map(item => `  - ${item}`).join("\n")}\n`);
-        io.out(`Not checked:\n${checked.value.notChecked.map(item => `  - ${item}`).join("\n")}\n`);
-        io.out("No move was started.\n");
-      }
-      return 0;
-    }
     if (control.kind === "relocate") return emit(await services.relocate({ sessionId, destinationMachine }));
     const cannotReplicate = setHomeReplicationRefusal(destinationMachine, config);
     if (cannotReplicate) return refuse(cannotReplicate);
@@ -313,8 +335,6 @@ export async function runV0Control(control: V0PublicControl, config: RoamConfig,
     if (confirmation !== phrase) return refuse({ code: "confirmation-required", message: "Home reassignment requires the exact typed confirmation.", nextStep: "Retry set-home --force interactively and type the requested phrase exactly." });
     return emit(await services.setHome({ sessionId, destinationMachine, force: true, confirmation }));
   } catch (error) {
-    if (control.kind === "relocate" && control.check) return refuse({ code: "home-unavailable",
-      message: "The hub could not perform the relocation check.", nextStep: "Update Spider on the hub or start its roaming service, then retry --check." });
     if (control.kind === "relocate" && error instanceof V0SessionCallError && error.submission === "unknown") {
       const refusal = { code: "outcome-unknown", message: "The relocation outcome is unknown.", nextStep: "Run spider roam doctor before retrying." };
       if (options.json) io.out(`${JSON.stringify({ ok: false, refusal })}\n`);

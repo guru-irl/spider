@@ -1,0 +1,110 @@
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { openDbReadOnly } from "@spider/db-core";
+import { openLinkedStore, readStoreLink, verifyStoreLink } from "@spider/db-core/roam/store-links";
+import { assertPlannedStore, assertStoreMayCreate, readUpgrade } from "@spider/db-core/roam/upgrade-state";
+import type { Pin } from "@spider/db-core/roam/upgrade-contracts";
+import type { MachineId } from "@spider/db-core/roam/types";
+import { bootIdChanged, inspectIdLock, localBootId } from "@spider/herdr/sessions/id-lock";
+import { boxSessionFile, contextStoreLinks, localContextPlacement } from "./context-placement";
+import { parseMoveStores, previewMoveFolder, type MoveStores, type MoveTargetRequest } from "./folder-registry";
+import { readManagedHome, sameManagedHome } from "./home";
+import { contextWriterBlockers, localWriterBlockers } from "./local-writers";
+import { probeLocalProcess } from "./local";
+import { MoveRefusal, type LogicalPath } from "./logical-path";
+import { readMovePolicy } from "./move-policy";
+import { inspectNativeMoveSource } from "./ordinary-source";
+import { refusal } from "./remote";
+import type { RelocateAdapterOptions, SessionId, SettledHome, V0RefusalCode, V0Result } from "./types";
+
+type ReadOptions = Pick<RelocateAdapterOptions, "root" | "config" | "globalDb" | "limits">;
+export type SourcePreview = { cwd: string; logicalPath: LogicalPath; stores: MoveStores | null;
+  verifiedHubProject?: LogicalPath; sourceState: "running" | "not-running" | "unknown"; writers: readonly string[] };
+export type DestinationPreviewRequest = { target: MoveTargetRequest; pins: readonly Pick<Pin, "key" | "instance" | "stream">[] };
+export type ReadOnlyAgentRequest =
+  | { version: 1; kind: "check-source"; hubMachineId: MachineId; sessionId: SessionId; home: SettledHome | null }
+  | { version: 1; kind: "check-destination"; hubMachineId: MachineId; target: MoveTargetRequest; pins: DestinationPreviewRequest["pins"] };
+
+export async function handleReadOnlyAgent(request: ReadOnlyAgentRequest, options: ReadOptions): Promise<V0Result<unknown>> {
+  if (options.config.role !== "box" || !options.config.enabled || request.hubMachineId !== options.config.hubMachineId)
+    return refusal("invalid-arguments", "Only the enrolled hub can check this enabled box.");
+  if (request.kind === "check-source") {
+    const result = await inspectCheckSource(request.sessionId, request.home, options);
+    return result.ok ? { ok: true, value: { version: 1, source: result.value } } : result;
+  }
+  const result = await inspectCheckDestination(request, options);
+  return result.ok ? { ok: true, value: { version: 1, ...result.value } } : result;
+}
+
+function checkRefusal(error: unknown, fallback: string): V0Result<never> {
+  return error instanceof MoveRefusal ? refusal(error.code as V0RefusalCode, error.message)
+    : refusal("home-unavailable", fallback, "Run spider roam doctor on the affected machine, then retry --check.");
+}
+
+/** Read only: absence of a lock is not by itself proof that no Pi is running. */
+async function sourceState(root: string, id: SessionId): Promise<SourcePreview["sourceState"]> {
+  const owner = await inspectIdLock(join(root, "herdr"), id);
+  if (!owner || owner.pendingOperationId) return "unknown";
+  const boot = await localBootId();
+  if (!boot || !owner.bootId || bootIdChanged(owner.bootId, boot)) return "unknown";
+  const process = await probeLocalProcess(owner.identity.pid);
+  if (process.kind === "absent") return "not-running";
+  return process.kind === "live" && process.pi && process.startIdentity === owner.identity.startIdentity ? "running" : "unknown";
+}
+
+export async function inspectCheckSource(id: SessionId, home: SettledHome | null, options: ReadOptions): Promise<V0Result<SourcePreview>> {
+  try {
+    if (home && (home.sessionId !== id || home.machineId !== options.config.machineId))
+      return refusal("home-conflict", "The source no longer matches the checked home.");
+    const observed = readManagedHome(options.globalDb, id);
+    if (observed && home && observed.epoch >= home.epoch && !sameManagedHome(observed, home))
+      return refusal("home-conflict", "The source has a newer or different home.", "Check spider roam status, then retry.");
+    const placement = localContextPlacement(id, options);
+    if (placement) {
+      if (!placement.logicalPath) return refusal("legacy-record-unconverted", "The source has no verified logical folder.");
+      contextStoreLinks(placement, options);
+      return { ok: true, value: { cwd: placement.cwd, logicalPath: placement.logicalPath, stores: placement.stores,
+        sourceState: await sourceState(options.root, id), writers: await contextWriterBlockers(placement, options) } };
+    }
+    const native = await inspectNativeMoveSource(id, options);
+    if (!native.ok) return native;
+    const { project, logicalPath, verifiedHubProject } = native.value;
+    const stores = project.storeKeys ? parseMoveStores([project.storeKeys.worktree, project.storeKeys.repo]) : null;
+    return { ok: true, value: { cwd: native.value.origin.folder.path, logicalPath, stores,
+      ...(verifiedHubProject && { verifiedHubProject }), sourceState: await sourceState(options.root, id),
+      writers: await localWriterBlockers(id, project.worktreeRoot, stores ?? [], options) } };
+  } catch (error) { return checkRefusal(error, "The source or its writers could not be inspected safely."); }
+}
+
+/** Use the real selection and local store admission checks, without a claim or join. */
+export async function inspectCheckDestination(request: DestinationPreviewRequest, options: ReadOptions): Promise<V0Result<{ folder: string }>> {
+  try {
+    if (options.config.role !== "box" || !options.config.enabled || request.target.sourceMachine !== options.config.hubMachineId)
+      return refusal("destination-not-provisioned", "The destination is not an enabled box for this hub.");
+    boxSessionFile(request.target.sessionId, options);
+    const { policy } = readMovePolicy(options.root, homedir());
+    const folder = await previewMoveFolder({ root: options.root, box: options.config.machineId, home: homedir(), request: request.target, policy });
+    for (const key of request.target.stores) {
+      const pin = request.pins.find(item => item.key === key);
+      const link = readStoreLink(options.globalDb, key);
+      if (!link) {
+        if (pin) throw new MoveRefusal("store-link-conflict", `The planned destination store ${key} is missing.`);
+        assertStoreMayCreate(options.globalDb, key, { hubSaysUnplanned: true });
+        continue;
+      }
+      if (link.storage !== "private") throw new MoveRefusal("store-link-conflict", `The destination store ${key} has a different locator.`);
+      verifyStoreLink(options.globalDb, key);
+      const db = openLinkedStore(options.globalDb, link, openDbReadOnly);
+      try {
+        assertPlannedStore(options.globalDb, key, db);
+        if (pin && (readUpgrade(db).instance !== pin.instance || link.streamId !== pin.stream))
+          throw new MoveRefusal("store-link-conflict", `The destination store ${key} has a different identity.`);
+      } finally { db.close(); }
+    }
+    return { ok: true, value: { folder } };
+  } catch (error) {
+    if (error instanceof MoveRefusal) return checkRefusal(error, "");
+    return refusal("store-link-conflict", "The destination store or folder identity could not be verified.",
+      "Run spider roam doctor on the destination and resolve the conflicting or unverified store, then retry --check.");
+  }
+}

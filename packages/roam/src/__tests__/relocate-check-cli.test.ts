@@ -19,6 +19,7 @@ const roots: string[] = [];
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 
 it("parses check explicitly and never accepts unknown trailing flags", () => {
+  expect(parseV0Control(["roam", "relocate", "session", "--check"])).toEqual({ kind: "relocate", session: "session", check: true });
   expect(parseV0Control(["roam", "relocate", "session", "box.invalid", "--check"])).toEqual({ kind: "relocate", session: "session", machine: "box.invalid", check: true });
   expect(parseV0Control(["roam", "relocate", "session", "box.invalid", "--check", "--json"])).toEqual({ kind: "relocate", session: "session", machine: "box.invalid", check: true });
   expect(parseV0Control(["roam", "relocate", "session", "box.invalid", "--check", "--force"])).toBeNull();
@@ -26,7 +27,7 @@ it("parses check explicitly and never accepts unknown trailing flags", () => {
 
 it("dispatches only the check and tells the user what remains unverified", async () => {
   const relocate = vi.fn(), check = vi.fn(async () => ({ ok: true as const, value: {
-    sessionId: "session", sourceMachine: hub, destinationMachine: box,
+    sessionId: "session", sourceMachine: hub, destinationMachine: box, folder: "/box/project",
     checked: ["Source and destination are reachable."], notChecked: ["Destination folder and store join."] } }));
   const services = { relocate, relocateCheck: check, setHome: vi.fn() } as unknown as V0PlacementControlServices;
   const out: string[] = [], err: string[] = [];
@@ -37,6 +38,25 @@ it("dispatches only the check and tells the user what remains unverified", async
   expect(relocate).not.toHaveBeenCalled();
   expect(out.join("")).toContain("Destination folder and store join.");
   expect(out.join("")).toMatch(/not checked/i);
+  expect(err).toEqual([]);
+});
+
+it("checks every configured machine, including a refusal, without starting a move", async () => {
+  const relocate = vi.fn();
+  const check = vi.fn(async ({ destinationMachine }: { destinationMachine: string }) => destinationMachine === hub
+    ? { ok: true as const, value: { sessionId: "session", sourceMachine: box, destinationMachine: hub,
+      folder: "/home/me/project", sourceState: "running", writers: ["subagent run worker"], checked: [], notChecked: ["Transfers."] } }
+    : { ok: false as const, refusal: { code: "destination-unreachable", message: "The box is offline.", nextStep: "Connect the box." } });
+  const services = { relocate, relocateCheck: check, setHome: vi.fn() } as unknown as V0PlacementControlServices;
+  const out: string[] = [], err: string[] = [];
+  const result = await runV0Control({ kind: "relocate", session: "session", check: true } as never, config,
+    [{ id: "session", name: null }], services, { out: text => out.push(text), err: text => err.push(text), confirmation: async () => null });
+  expect(result).toBe(1);
+  expect(check.mock.calls.map(([r]) => r.destinationMachine)).toEqual([hub, box]);
+  expect(relocate).not.toHaveBeenCalled();
+  expect(out.join("")).toMatch(/can move to mac, folder \/home\/me\/project.*running.*wait for subagent run worker/i);
+  expect(out.join("")).toMatch(/box\.invalid:.*offline.*Connect the box/i);
+  expect(out.join("")).toMatch(/not checked.*Transfers/i);
   expect(err).toEqual([]);
 });
 
@@ -53,7 +73,7 @@ it("looks up a session for check without opening a writable roaming core", async
   vi.stubEnv("SPIDER_GLOBAL_ROOT", root); vi.stubEnv("PI_CODING_AGENT_DIR", join(root, "agent"));
   const writable = vi.spyOn(runtime, "openLocalCore").mockImplementation(() => { throw new Error("writable core used"); });
   const services = { relocate: vi.fn(), setHome: vi.fn(), relocateCheck: vi.fn(async () => ({ ok: true as const,
-    value: { sessionId: "session", sourceMachine: hub, destinationMachine: box, checked: ["Home read."], notChecked: ["Folder not checked."] } })) } as unknown as V0PlacementControlServices;
+    value: { sessionId: "session", sourceMachine: hub, destinationMachine: box, folder: "/box/project", checked: ["Home read."], notChecked: ["Folder not checked."] } })) } as unknown as V0PlacementControlServices;
   const out: string[] = [], err: string[] = [];
   expect(await main(["roam", "relocate", "session", "box.invalid", "--check"],
     { out: text => out.push(text), err: text => err.push(text) }, { v0: { services } })).toBe(0);
@@ -108,7 +128,7 @@ it("sends a distinct operation to an old hub and never sends relocate", async ()
       config, [{ id: "session", name: null }], requestV0Services(root),
       { out: text => out.push(text), err: text => err.push(text), confirmation: async () => null });
     expect(result).toBe(1);
-    expect(err.join("")).toMatch(/update Spider on the hub/i);
+    expect(out.join("")).toMatch(/update Spider on the hub/i);
     expect(received).toEqual(Array(2).fill({ version: 1, kind: "relocate-check", request: { sessionId: "session", destinationMachine: box } }));
   } finally { await new Promise<void>(done => server.close(() => done())); }
 });

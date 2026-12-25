@@ -50,9 +50,15 @@ export async function recoveryCase(point: RecoveryPoint): Promise<void> {
   process.env.HOME = join(f.f.root, HUB); process.env.PI_CODING_AGENT_DIR = f.f.root;
   const first = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: OTHER });
   expect(fired, JSON.stringify(first)).toBe(true);
-  expect(first.ok, JSON.stringify(first)).toBe(false);
+  if (point === "start reply" && first.ok) {
+    expect(first.value.home).toMatchObject({ machineId: OTHER, state: "running" });
+  } else expect(first.ok, JSON.stringify(first)).toBe(false);
   expect((f.owners.get(OLD) ?? []).length).toBeLessThanOrEqual(1);
   if (!first.ok && first.home?.state === "stopped") expect(first.refusal.nextStep).toContain(`spider roam start ${OLD}`);
+  if (!first.ok && first.home?.state === "running" && first.moveId) {
+    const machine = first.home.machineId === HUB ? "mac" : first.home.machineId === BOX ? "box1.invalid" : "box2.invalid";
+    expect(first.refusal.nextStep).toContain(`spider roam relocate ${OLD} ${machine}`);
+  }
   if (!first.ok && first.home?.state === "moving") {
     expect(first.refusal.nextStep).toContain(`spider roam relocate ${OLD}`);
     if (first.home.machineId === HUB) expect(first.refusal.nextStep).toContain(`spider roam start ${OLD}`);
@@ -62,5 +68,6 @@ export async function recoveryCase(point: RecoveryPoint): Promise<void> {
   const retry = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: OTHER });
   expect(retry, JSON.stringify({ first, retry })).toMatchObject({ ok: true, value: { home: { machineId: OTHER, state: "running" } } });
   expect(f.owners.get(OLD)?.map(owner => owner.machine)).toEqual([OTHER]);
+  expect(f.launches.filter(item => item.id === OLD && item.machine === OTHER)).toHaveLength(1);
   expect(f.launches.filter(item => item.id === OLD && item.machine === HUB)).toEqual([]);
 }

@@ -436,6 +436,11 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
           const retry = `spider roam relocate ${request.sessionId} ${request.destinationMachine}`;
           if (home?.state === "stopped") return { ...result, refusal: { ...result.refusal,
             nextStep: `Retry ${retry}; or, after Stop is confirmed, run spider roam start ${request.sessionId}.` } };
+          if (home?.state === "running" && result.moveId) {
+            const machine = relocatePorts.relocateMachineTarget?.(home.machineId) ?? home.machineId;
+            return { ...result, refusal: { ...result.refusal,
+              nextStep: `Retry ${retry}; or run spider roam relocate ${request.sessionId} ${machine} to start or resume at the current home.` } };
+          }
           if (home?.state !== "moving") return result;
           const saved = await adapters.ports.journal.load(home.moveId).catch(() => null);
           if (!saved || saved.plan.source.sessionId !== request.sessionId || saved.plan.source.machineId !== home.machineId)
@@ -451,8 +456,7 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
         let relay = saved?.plan.version === 1 ? saved.plan.relay : undefined;
         if (initial && initial.state !== "moving" && relay?.target === request.destinationMachine && matchesRestored(saved, initial)) {
           const restored = await runLeg({ ...request, destinationMachine: initial.machineId });
-          if (!restored.ok) return { ...restored, refusal: { ...restored.refusal,
-            nextStep: `Retry spider roam relocate ${request.sessionId} ${request.destinationMachine} to finish restoring the source.` } };
+          if (!restored.ok) return withRecovery(restored);
           if (!sameManagedHome(restored.value.home, initial)) return { ...refusal("home-conflict", "The relay source changed while finishing its undo."),
             step: "check" as const, home: restored.value.home, moveId: restored.value.home.moveId };
           initial = restored.value.home;
@@ -466,7 +470,10 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
            relay.leg === 2 && initial.state === "stopped" && initial.machineId === config.hubMachineId && saved?.result?.disposition === "undone");
         const newRelay = initial.state !== "moving" && initial.machineId !== config.hubMachineId &&
           request.destinationMachine !== config.hubMachineId && request.destinationMachine !== initial.machineId;
-        if (!returning && !newRelay) return runLeg(request);
+        if (!returning && !newRelay) {
+          const result = await runLeg(request);
+          return !result.ok && relay?.target === request.destinationMachine ? withRecovery(result) : result;
+        }
         const firstRequest = { ...request, destinationMachine: config.hubMachineId };
         let first = relay;
         let landing = initial;

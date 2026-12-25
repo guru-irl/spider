@@ -359,6 +359,31 @@ it("treats an empty move checkpoint list as not ready", async () => {
   expect(readLocal(f.global.db, "sync-peer", BOX)).toBeUndefined();
 });
 
+it.each(["pull", "push"] as const)("renews the move cut budget when %s chunks are confirmed", async direction => {
+  const { f, remote, cuts } = cutFixture(direction);
+  f.config.limits.transferMs = 100;
+  let elapsed = 0, confirmed = 0;
+  vi.spyOn(performance, "now").mockImplementation(() => elapsed);
+  if (direction === "pull") {
+    const read = f.transport.read.bind(f.transport);
+    vi.spyOn(f.transport, "read").mockImplementation(async (...args) => {
+      const bytes = await read(...args); elapsed += 60; confirmed++; return bytes;
+    });
+  } else {
+    const exec = f.transport.exec.bind(f.transport);
+    vi.spyOn(f.transport, "exec").mockImplementation(async (...args) => {
+      const bytes = await exec(...args);
+      if (args[1][1] === "artifact" && JSON.parse(args[1][3]).action === "chunk") { elapsed += 60; confirmed++; }
+      return bytes;
+    });
+  }
+  expect(await service(f).syncMoveCuts(f.peers[0], direction, cuts)).toEqual(cuts);
+  expect(confirmed).toBeGreaterThan(1);
+  expect(elapsed).toBeGreaterThan(f.config.limits.transferMs);
+  const receiver = direction === "pull" ? f.stores : remote.stores;
+  for (const cut of cuts) expect(receiver.cursor(cut.key, cut.sender, cut.streamId)).toBeGreaterThanOrEqual(cut.through);
+}, 20_000);
+
 it("ends a move exchange when its shared transfer budget expires", async () => {
   const { f, cuts } = cutFixture("pull");
   f.config.limits.transferMs = 5;

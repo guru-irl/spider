@@ -70,7 +70,7 @@ export interface SyncAdapter extends SyncService {
   requestPeerSync(machineId: string): void;
 }
 type Remaining = () => number;
-type MoveExchange = { kind: "global" } | { kind: "cut"; cut: StoreCut; remaining: Remaining; move?: MoveSyncOptions };
+type MoveExchange = { kind: "global" } | { kind: "cut"; cut: StoreCut; remaining: Remaining; progress: () => void; move?: MoveSyncOptions };
 class SyncFailure extends Error {
   readonly code: 1 | 2 | 3;
   readonly operationId: string | null;
@@ -512,9 +512,10 @@ export function createSync(ports: SyncPorts): SyncAdapter {
         if (!("chunks" in exportManifest)) throw new SyncFailure(1, "Export manifest is unavailable");
         let file = journal.read(receiptId).find(row => row.action === "staged")?.result.file;
         if (typeof file !== "string") {
-          const limits = remaining ? { ...config.limits, transferMs: Math.min(config.limits.transferMs, remaining()) } : config.limits;
+          remaining?.();
+          const limits = config.limits;
           const transfer = (budget: Limits) => pullArtifact(peer, exportManifest,
-            { transport, journal, limits: budget, root: syncRoot(), operationId: `pull-${pending.id}`, movePriority });
+            { transport, journal, limits: budget, root: syncRoot(), operationId: `pull-${pending.id}`, movePriority, onProgress: exchange?.progress });
           const pulled = await timePhase("transport", () => movePriority ? retryMoveArtifact(transfer, limits, clock) : transfer(limits));
           if (bulk && pulled.reason === "Committed artifact is unavailable; reconcile its receipt" && !currentReceipt()) {
             abandonBulk(peer, "pull", pending); continue;
@@ -549,6 +550,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       if (saved.kind !== "done") record(receiptId, "done", { value: { ...receipt } });
       if (exchange && stores.cursor(key, peer.machineId, info.stream) < header.through)
         throw new SyncFailure(3, "Move receiver cursor read-back is below the receipt");
+      exchange?.progress();
       const timing = activeTiming.getStore();
       if (timing) timing.pulledChanges += header.count;
       results.push(outcome(0, "pulled", receiptId, receipt));
@@ -653,11 +655,12 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       }
       if (manifest.kind !== kind || manifest.sha256 !== batch.sha256 || manifest.byteLength !== batch.byteLength)
         throw new SyncFailure(1, "Local export changed during staging");
-      const limits = remaining ? { ...config.limits, transferMs: Math.min(config.limits.transferMs, remaining()) } : config.limits;
+      remaining?.();
+      const limits = config.limits;
       const wire = move ? { ...transport, exec: (peer: Peer, argv: readonly string[], options: import("./contracts").CallOptions) =>
         transport.exec(peer, argv, { ...options, move }) } : transport;
       const transfer = (budget: Limits) => transferArtifact(peer, manifest,
-        { transport: wire, journal, limits: budget, root, operationId: `send-${pending.id}`, movePriority });
+        { transport: wire, journal, limits: budget, root, operationId: `send-${pending.id}`, movePriority, onProgress: exchange?.progress });
       const sent = await timePhase("transport", () => movePriority ? retryMoveArtifact(transfer, limits, clock) : transfer(limits));
       if (sent.code !== 0) throw new SyncFailure(sent.code,
         transferFailure(sent.reason, "Artifact push is pending"), sent.operationId);
@@ -675,6 +678,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       notePairCursor(globalDb, peer.machineId, key, stream, batch.header.through);
       if (exchange && (await remoteCursor(peer, key, stream, remaining, move)).lastSeq < batch.header.through)
         throw new SyncFailure(3, "Move receiver cursor read-back is below the receipt");
+      exchange?.progress();
       const timing = activeTiming.getStore();
       if (timing) {
         timing.pushedChanges += batch.header.count;
@@ -1285,17 +1289,18 @@ export function createSync(ports: SyncPorts): SyncAdapter {
         return { key: cut.key, sender: cut.sender, streamId: cut.streamId, through: cut.through };
       });
       if (!Number.isSafeInteger(config.limits.transferMs) || config.limits.transferMs <= 0) throw new SyncFailure(2, "Invalid move transfer budget");
-      const deadline = performance.now() + config.limits.transferMs;
+      let deadline = performance.now() + config.limits.transferMs;
       const remaining = () => {
         const ms = Math.ceil(deadline - performance.now());
         if (!Number.isSafeInteger(ms) || ms <= 0) throw new SyncFailure(3, "Move transfer deadline expired");
         return ms;
       };
+      const progress = () => { remaining(); deadline = performance.now() + config.limits.transferMs; };
       const task = queueSync(globalDb, async () => {
         remaining(); assertNotRevoked(enrolled);
         const results: Outcome<ApplyReceipt>[] = [];
         for (const cut of saved) {
-          const exchange = { kind: "cut", cut, remaining, move } as const;
+          const exchange = { kind: "cut", cut, remaining, progress, move } as const;
           if (direction === "pull") await pull(enrolled, cut.key, results, exchange);
           else await push(enrolled, cut.key, results, () => {}, exchange);
         }

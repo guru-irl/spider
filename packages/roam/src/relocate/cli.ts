@@ -201,7 +201,7 @@ export function parseV0Control(argv: readonly string[]): V0PublicControl | null 
 
 export async function runV0Control(control: V0PublicControl, config: RoamConfig,
   catalog: readonly { id: string; name: string | null }[], services: V0PlacementControlServices,
-  io: V0CommandIO, options: { json?: boolean; isForgotten?: (machineId: string) => boolean; hasNativeSession?: (id: SessionId) => Promise<boolean>;
+  io: V0CommandIO, options: { json?: boolean; isForgotten?: (machineId: string) => boolean; hasNativeSession?: (id: SessionId) => Promise<boolean | "ambiguous">;
     liveSessions?: (selector: string) => Promise<readonly LiveSession[]> } = {}): Promise<number> {
   const emit = (result: V0Result<RelocateSuccess | StoppedRelocateSuccess | SettledHome>): number => {
     const nextStep = !config.intercom.enabled && result.ok && "disposition" in result.value && result.value.disposition === "already-home" &&
@@ -254,7 +254,8 @@ export async function runV0Control(control: V0PublicControl, config: RoamConfig,
   if ("reason" in resolved && !resolved.candidates.length && control.kind === "relocate" &&
       /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(control.session)) {
     try {
-      await options.hasNativeSession?.(control.session as SessionId);
+      if (await options.hasNativeSession?.(control.session as SessionId) === "ambiguous")
+        return refuse({ code: "ambiguous-session", message: "More than one local transcript claims this session.", nextStep: "Resolve the duplicate transcripts, then retry." });
       resolved = { sessionId: control.session };
     } catch { return refuse({ code: "home-unavailable", message: "The local session catalog could not be read safely.", nextStep: "Run spider roam doctor to check the local sessions, then retry." }); }
   }

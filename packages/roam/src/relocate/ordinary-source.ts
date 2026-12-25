@@ -6,6 +6,7 @@ import { SCHEMA_VERSION, getBinding, openForWrite, readRoamMachineRole, resolveP
 import { storeScope } from "@spider/db-core/roam/codec";
 import { ensureNativeStoreLinks } from "@spider/db-core/roam/repo-map";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
+import { matchesSavedInodeAtSamePath } from "@spider/db-core/roam/store-links";
 import { inspectSession, inspectSessionWithName } from "../session-file";
 import { processStartIdentity } from "@spider/herdr/jobs/handoff";
 import { bootIdChanged, inspectIdLock, listIdLockOwners, localBootId } from "@spider/herdr/sessions/id-lock";
@@ -270,15 +271,18 @@ export function bindNativeMoveSource(source: NativeMoveSource, home: SettledHome
     throw new MoveRefusal("home-conflict", "The native session's capture membership does not match its home.");
   return globalDb.raw.transaction(() => {
     const saved = readLocal<unknown>(globalDb, nativeOriginRecord, home.sessionId);
-    if (saved !== undefined && !isDeepStrictEqual(parseNativeOrigin(saved), origin))
+    // Keep the saved proof: macOS can number the same volume differently after a restart.
+    const proof = saved === undefined ? origin : parseNativeOrigin(saved);
+    if (proof.machineId !== origin.machineId || proof.file !== origin.file || proof.folder.path !== origin.folder.path ||
+        !matchesSavedInodeAtSamePath(proof.folder, origin.folder))
       throw new MoveRefusal("return-folder-missing", `The original folder ${origin.folder.path} on ${origin.machineId} no longer matches. No workspace files were changed.`);
-    verifyNativeReturn(origin);
+    verifyNativeReturn(proof);
     const current = resolveProjectReadOnlyIn(globalDb, origin.folder.path, home.sessionId);
     if (current.dbPath !== project.dbPath || current.repoDbPath !== project.repoDbPath || current.storage !== "native")
       throw new MoveRefusal("source-binding-unproved", "The source's project binding changed before linking.");
     const keys = ensureNativeStoreLinks(globalDb, current, home.machineId);
-    writeLocal(globalDb, nativeOriginRecord, home.sessionId, origin);
+    writeLocal(globalDb, nativeOriginRecord, home.sessionId, proof);
     return parsePlacementV1({ version: 1, sessionId: home.sessionId, machineId: home.machineId, historyMachine: home.machineId,
-      logicalPath, cwd: origin.folder.path, file: origin.file, stores: parseMoveStores([keys.worktree, keys.repo]), nativeOrigin: origin });
+      logicalPath, cwd: origin.folder.path, file: origin.file, stores: parseMoveStores([keys.worktree, keys.repo]), nativeOrigin: proof });
   }).immediate();
 }

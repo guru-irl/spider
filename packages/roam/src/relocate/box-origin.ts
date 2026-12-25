@@ -5,7 +5,7 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { openDbReadOnly, resolveProjectReadOnlyIn } from "@spider/db-core";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
-import { containsPath, openLinkedStore, readFolderAssociation, verifyAssociatedFolder, verifyStoreLink } from "@spider/db-core/roam/store-links";
+import { containsPath, matchesSavedInodeAtSamePath, openLinkedStore, readFolderAssociation, verifyAssociatedFolder, verifyStoreLink } from "@spider/db-core/roam/store-links";
 import { claimIdLock, inspectIdLock, localBootId } from "@spider/herdr/sessions/id-lock";
 import { processStartIdentity } from "@spider/herdr/jobs/handoff";
 import { readSessionHeader } from "@spider/herdr/sessions/launcher";
@@ -221,7 +221,7 @@ export function previewBoxOriginLanding(candidate: BoxOrigin, options: LandingOp
     const parked = parsePlacementV1(record.parked);
     const folder = parked.nativeOrigin?.folder;
     if (!sameOrigin(previous, candidate) || parked.cwd !== cwd || parked.machineId !== options.config.machineId ||
-        folder?.path !== cwd || folder.dev !== String(stat.dev) || folder.ino !== String(stat.ino) ||
+        folder?.path !== cwd || !matchesSavedInodeAtSamePath(folder, stat) ||
         dirname(parked.file) !== directory || !isDeepStrictEqual(parked.stores, candidate.placement.stores) ||
         lstatSync(parked.file, { throwIfNoEntry: false })) throw conflict("The saved first-home proof changed.");
   } else if (readManagedPlacementValue(options.globalDb, id) !== undefined || readLocal(options.globalDb, nativeOriginRecord, id) !== undefined)

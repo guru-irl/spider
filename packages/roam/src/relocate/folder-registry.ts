@@ -6,6 +6,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { hash, readPrivateJson, withProcessLock, writePrivateJson } from '@spider/herdr/sessions/registry';
 import { storeScope } from '@spider/db-core/roam/codec';
 import type { MachineId, StoreKey } from '@spider/db-core/roam/types';
+import { matchesSavedInodeAtSamePath } from '@spider/db-core/roam/store-links';
 import type { RelocateId, SessionId } from './types.js';
 import { foldName, MoveRefusal, parseLogicalPath, type FolderIdentity, type LogicalPath } from './logical-path.js';
 import { assertMovePolicy, compileNamePattern, policyMissing, withPolicyWrite, type MovePolicyV1, type OverrideMatch } from './move-policy.js';
@@ -298,7 +299,7 @@ export function verifyNativeReturn(origin: NativeOrigin): FolderIdentity {
   const folder = origin.folder;
   try {
     const st = lstatSync(folder.path, { bigint: true });
-    if (!isAbsolute(folder.path) || resolve(folder.path) !== folder.path || realpathSync(folder.path) !== folder.path || !st.isDirectory() || st.isSymbolicLink() || String(st.dev) !== folder.dev || String(st.ino) !== folder.ino || st.ino === 0n) throw new Error('changed folder');
+    if (!isAbsolute(folder.path) || resolve(folder.path) !== folder.path || realpathSync(folder.path) !== folder.path || !st.isDirectory() || st.isSymbolicLink() || !matchesSavedInodeAtSamePath(folder, st) || st.ino === 0n) throw new Error('changed folder');
     return { ...folder };
   } catch { throw refusal('return-folder-missing', `The original folder ${folder.path} on ${origin.machineId} is missing or no longer matches.`); }
 }

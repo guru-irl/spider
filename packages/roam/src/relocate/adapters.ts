@@ -554,7 +554,9 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
             const name = options.config.peers.find(p => p.machineId === found.value.placement.machineId)?.alias ?? found.value.placement.machineId;
             return refusal("home-unavailable", `This session is stopped on ${name}.`, `Start it on ${name} first, then retry the move.`);
           }
-          try { parkBoxOrigin(found.value, options); }
+          if (request.destinationMachine !== sourceMachine)
+            return refusal("home-conflict", "Move the session to its hub folder before assigning it to a box.", "Relocate the session to mac first.");
+          try { parkBoxOrigin(found.value, options);
           catch (error) { return moveFailure(error, refusal("source-binding-unproved", "The linked hub landing could not be verified.")); }
           const synced = await sync(found.value.placement.machineId, false, found.value.placement.stores);
           if (!synced.ok) return synced;

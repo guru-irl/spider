@@ -133,20 +133,30 @@ export function parkBoxOrigin(candidate: BoxOrigin, options: RelocateAdapterOpti
       project.storeKeys.repo !== source.stores[1]) throw conflict("The home-relative hub folder does not use the box's linked store pair.");
   for (const key of source.stores) if (verifyStoreLink(options.globalDb, key).storage !== "native")
     throw conflict("The hub does not have the linked native store pair.");
+  const agent = loadHerdrConfig(options.root).agentDirectory, sessions = join(agent, "sessions"), directory = join(sessions, "roaming");
+  if (!isAbsolute(agent) || realpathSync(agent) !== agent || realpathSync(sessions) !== sessions ||
+      process.env.PI_CODING_AGENT_DIR !== undefined && process.env.PI_CODING_AGENT_DIR !== agent)
+    throw conflict("The hub's Pi session directory cannot be verified.");
+  for (const path of [agent, sessions]) {
+    const info = lstatSync(path);
+    if (!info.isDirectory() || info.isSymbolicLink() || typeof process.getuid === "function" && info.uid !== process.getuid() || (info.mode & 0o022) !== 0)
+      throw conflict("The hub's Pi session directory is not safely owned.");
+  }
   const old = readLocal<unknown>(options.globalDb, kind, id);
   if (old !== undefined) {
     const record = object(old), previous = parseBoxOrigin(record.candidate, id, source.machineId);
     const parked = parsePlacementV1(record.parked);
     if (!isDeepStrictEqual(previous, candidate) || parked.cwd !== cwd || parked.machineId !== options.config.machineId ||
-        !isDeepStrictEqual(parked.stores, source.stores)) throw conflict("The saved first-home proof changed.");
+        dirname(parked.file) !== directory || !isDeepStrictEqual(parked.stores, source.stores) ||
+        lstatSync(parked.file, { throwIfNoEntry: false })) throw conflict("The saved first-home proof changed.");
+    const dir = lstatSync(directory);
+    if (!dir.isDirectory() || dir.isSymbolicLink() || realpathSync(directory) !== directory ||
+        typeof process.getuid === "function" && dir.uid !== process.getuid() || (dir.mode & 0o077) !== 0)
+      throw conflict("The hub's Pi session directory is not private.");
     return parked;
   }
   if (readManagedPlacementValue(options.globalDb, id) !== undefined || readLocal(options.globalDb, nativeOriginRecord, id) !== undefined)
     throw conflict("The hub already has a different saved session placement.");
-  const agent = loadHerdrConfig(options.root).agentDirectory, sessions = join(agent, "sessions"), directory = join(sessions, "roaming");
-  if (!isAbsolute(agent) || realpathSync(agent) !== agent || realpathSync(sessions) !== sessions ||
-      process.env.PI_CODING_AGENT_DIR !== undefined && process.env.PI_CODING_AGENT_DIR !== agent)
-    throw conflict("The hub's Pi session directory cannot be verified.");
   if (!lstatSync(directory, { throwIfNoEntry: false })) mkdirSync(directory, { mode: 0o700, recursive: false });
   const dir = lstatSync(directory);
   if (!dir.isDirectory() || dir.isSymbolicLink() || realpathSync(directory) !== directory ||

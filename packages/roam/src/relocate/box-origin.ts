@@ -26,6 +26,8 @@ export type BoxOrigin = { placement: PlacementV1; folder: FolderIdentity; file: 
   owner: { pid: number; startIdentity: string } };
 const kind = "relocate-box-origin";
 const conflict = (message: string) => new MoveRefusal("source-binding-unproved", message);
+const sameOrigin = (a: BoxOrigin, b: BoxOrigin) => isDeepStrictEqual(a.placement, b.placement) &&
+  isDeepStrictEqual(a.folder, b.folder) && isDeepStrictEqual(a.file, b.file);
 
 /** Inspect bounded headers, including files whose names do not contain the ID. */
 async function sessionHeaders(id: SessionId, options: RelocateAdapterOptions): Promise<string[]> {
@@ -157,7 +159,8 @@ export function savedBoxOrigin(options: RelocateAdapterOptions, id: SessionId): 
 }
 export function saveBoxOrigin(options: RelocateAdapterOptions, candidate: BoxOrigin): void {
   const id = candidate.placement.sessionId, saved = savedBoxOrigin(options, id);
-  if (saved && !isDeepStrictEqual(saved, candidate)) throw conflict("The saved box origin changed.");
+  if (saved && !sameOrigin(saved, candidate) || readExactHome(options.globalDb, id).kind !== "absent")
+    throw conflict("The saved box origin changed.");
   writeLocal(options.globalDb, kind, id, candidate);
 }
 
@@ -186,13 +189,18 @@ export function parkBoxOrigin(candidate: BoxOrigin, options: RelocateAdapterOpti
   if (old !== undefined) {
     const record = object(old), previous = parseBoxOrigin(record.candidate, id, source.machineId);
     const parked = parsePlacementV1(record.parked);
-    if (!isDeepStrictEqual(previous, candidate) || parked.cwd !== cwd || parked.machineId !== options.config.machineId ||
+    if (!sameOrigin(previous, candidate) || parked.cwd !== cwd || parked.machineId !== options.config.machineId ||
         dirname(parked.file) !== directory || !isDeepStrictEqual(parked.stores, source.stores) ||
         lstatSync(parked.file, { throwIfNoEntry: false })) throw conflict("The saved first-home proof changed.");
     const dir = lstatSync(directory);
     if (!dir.isDirectory() || dir.isSymbolicLink() || realpathSync(directory) !== directory ||
         typeof process.getuid === "function" && dir.uid !== process.getuid() || (dir.mode & 0o077) !== 0)
       throw conflict("The hub's Pi session directory is not private.");
+    if (!isDeepStrictEqual(previous, candidate)) options.globalDb.raw.transaction(() => {
+      if (readExactHome(options.globalDb, id).kind !== "absent" || !isDeepStrictEqual(readLocal(options.globalDb, kind, id), old))
+        throw conflict("The hub session changed while its landing was prepared.");
+      writeLocal(options.globalDb, kind, id, { candidate, parked });
+    }).immediate();
     return parked;
   }
   if (readManagedPlacementValue(options.globalDb, id) !== undefined || readLocal(options.globalDb, nativeOriginRecord, id) !== undefined)

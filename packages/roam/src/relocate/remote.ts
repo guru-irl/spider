@@ -503,9 +503,9 @@ export async function dispatchRelocateAgent(r: RelocateAgentRequest, options: Re
   } finally { stopTime?.close(); }
 }
 export function checkHello(config: RoamConfig): V0Result<{ version: 1; machineId: MachineId; enabled: boolean; pi: boolean;
-  spider: true; checkReadOnly: 1; checkDetails: 2; contextOnlyMove: 1; relayMove: 1; sessionFilterV1: 1; boxOrigin: 1 }> {
+  spider: true; checkReadOnly: 1; checkDetails: 3; contextOnlyMove: 1; relayMove: 1; sessionFilterV1: 1; boxOrigin: 1 }> {
   return { ok: true as const, value: { version: 1, machineId: config.machineId, enabled: config.enabled,
-    pi: !!resolveParticipantPi(), spider: true, checkReadOnly: 1, checkDetails: 2, contextOnlyMove: 1, relayMove: 1,
+    pi: !!resolveParticipantPi(), spider: true, checkReadOnly: 1, checkDetails: 3, contextOnlyMove: 1, relayMove: 1,
     sessionFilterV1: 1, boxOrigin: 1 } };
 }
 export function guardV0PeerTransport(create: () => Transport, authorize: (peer: Peer) => void): Transport {

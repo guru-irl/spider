@@ -2,7 +2,7 @@ import { readdirSync } from "node:fs";
 import { join } from "node:path";
 import type { Db } from "@spider/db-core";
 
-export function snapshotDatabase(db: Db) {
+export function snapshotDatabase(db: Db): { version: unknown; schema: unknown[]; tables: Record<string, string[]> } {
   const schema = db.prepare("SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name").all();
   const names = db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
     .all() as { name: string }[];

@@ -18,11 +18,11 @@ import { MoveRefusal, type LogicalPath } from "./logical-path";
 import { assertMovePolicy, readMovePolicy, type MovePolicyV1 } from "./move-policy";
 import { inspectNativeMoveSource } from "./ordinary-source";
 import { refusal } from "./remote";
-import type { RelocateAdapterOptions, SessionId, SettledHome, V0RefusalCode, V0Result } from "./types";
+import type { PlacementV1, RelocateAdapterOptions, SessionId, SettledHome, V0RefusalCode, V0Result } from "./types";
 
 type ReadOptions = Pick<RelocateAdapterOptions, "root" | "config" | "globalDb" | "limits">;
 export type SourcePreview = { cwd: string; logicalPath: LogicalPath; stores: MoveStores | null;
-  verifiedHubProject?: LogicalPath; sourceState: "running" | "not-running" | "unknown"; writers: readonly string[];
+  verifiedHubProject?: LogicalPath; placement?: PlacementV1; sourceState: "running" | "not-running" | "unknown"; writers: readonly string[];
   departureSpace: "ok" | "low" };
 export type DestinationPreviewRequest = { target: MoveTargetRequest; pins: readonly Pick<Pin, "key" | "instance" | "stream">[];
   unjoined: readonly MoveStores[number][] };
@@ -108,7 +108,7 @@ export async function inspectCheckSource(id: SessionId, home: SettledHome | null
     if (placement) {
       if (!placement.logicalPath) return refusal("legacy-record-unconverted", "The source has no verified logical folder.");
       contextStoreLinks(placement, options);
-      return { ok: true, value: { cwd: placement.cwd, logicalPath: placement.logicalPath, stores: placement.stores,
+      return { ok: true, value: { cwd: placement.cwd, logicalPath: placement.logicalPath, stores: placement.stores, placement,
         sourceState: await sourceState(options.root, id), departureSpace: departureSpace(options),
         writers: await contextWriterBlockers(placement, options) } };
     }

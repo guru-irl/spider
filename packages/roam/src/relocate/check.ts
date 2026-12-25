@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { isAbsolute } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { resolveProjectReadOnlyIn } from "@spider/db-core";
 import { readLocal } from "@spider/db-core/roam/local-state";
 import { readPlan } from "@spider/db-core/roam/upgrade-state";
 import { readStoreLink } from "@spider/db-core/roam/store-links";
@@ -13,9 +12,9 @@ import { resolveParticipantPi } from "../launcher";
 import { callV0, refusal } from "./remote";
 import { inspectCheckSource, type SourcePreview } from "./check-local";
 import { assertHubOriginFree, hubBoxOrigin, parseBoxOrigin, previewBoxOriginLanding, type BoxOrigin } from "./box-origin";
-import { parseMoveStores, verifyNativeReturn, type MoveTargetRequest } from "./folder-registry";
-import { parseNativeOrigin, object } from "./journal";
-import { nativeOriginRecord } from "./local-records";
+import { parseMoveStores, type MoveTargetRequest } from "./folder-registry";
+import { parsePlacementV1, object } from "./journal";
+import { contextStoreLinks, nativeReturnPlacement } from "./context-placement";
 import { MoveRefusal, parseLogicalPath } from "./logical-path";
 import { verifiedHubProjectPath } from "./ordinary-source";
 import type { RelocateAdapterOptions, RelocateCheckResult, RelocateId, SessionId, SettledHome, V0RefusalCode, V0Result } from "./types";
@@ -39,7 +38,7 @@ export async function checkParticipants(options: RelocateAdapterOptions, source:
           `The ${label} box does not support read-only relocation checks.`, `Update the ${label} box, then retry --check.`);
       }
       const value = reply.value;
-      if (value.machineId !== machineId || value.checkReadOnly !== 1 || value.checkDetails !== 2 || value.contextOnlyMove !== 1 ||
+      if (value.machineId !== machineId || value.checkReadOnly !== 1 || value.checkDetails !== 3 || value.contextOnlyMove !== 1 ||
           value.sessionFilterV1 !== 1 || value.boxOrigin !== 1 || value.spider !== true || value.pi !== true || typeof value.enabled !== "boolean")
         return refusal(isSource ? "source-upgrade-required" : "destination-upgrade-required",
           `The ${label} box cannot prove support for a read-only check.`, `Update the ${label} box, then retry --check.`);
@@ -67,7 +66,11 @@ function parseSourcePreview(value: unknown): SourcePreview {
       !["running", "not-running", "unknown"].includes(row.sourceState as string) || !["ok", "low"].includes(row.departureSpace as string) ||
       !Array.isArray(row.writers) || row.writers.length > 1000 || row.writers.some(item => typeof item !== "string" || item.length > 1024))
     throw new Error("Invalid source check reply");
-  return { cwd: row.cwd, logicalPath: parseLogicalPath(row.logicalPath), stores: row.stores === null ? null : parseMoveStores(row.stores),
+  const logicalPath = parseLogicalPath(row.logicalPath), stores = row.stores === null ? null : parseMoveStores(row.stores);
+  const placement = row.placement === undefined ? undefined : parsePlacementV1(row.placement);
+  if (placement && (placement.cwd !== row.cwd || !isDeepStrictEqual(placement.logicalPath, logicalPath) ||
+      !isDeepStrictEqual(placement.stores, stores))) throw new Error("Inconsistent source placement");
+  return { cwd: row.cwd, logicalPath, stores, ...(placement && { placement }),
     ...(row.verifiedHubProject === undefined ? {} : { verifiedHubProject: parseLogicalPath(row.verifiedHubProject) }),
     sourceState: row.sourceState as SourcePreview["sourceState"], departureSpace: row.departureSpace as SourcePreview["departureSpace"],
     writers: row.writers as string[] };
@@ -145,6 +148,8 @@ export async function inspectRelocation(options: RelocateAdapterOptions, id: Ses
     }
     if (!sourceResult.ok) return sourceResult;
     const detail = sourceResult.value;
+    if (detail.placement && (detail.placement.sessionId !== id || detail.placement.machineId !== source))
+      throw new Error("Source placement identity changed");
     if (source !== target && detail.departureSpace === "low") return refusal("source-space-low",
       "The source box has insufficient or unknown free space.", "Free at least 2 GiB on its roaming filesystem, then retry --check.");
     const unchecked = ["Store joins, synchronization, transfer size, install lock, Stop and Start."];
@@ -153,10 +158,13 @@ export async function inspectRelocation(options: RelocateAdapterOptions, id: Ses
     if (born) return { ok: true, value: { ...common, folder: previewBoxOriginLanding(born, options),
       checked: [...common.checked, "Linked hub landing and session directory."] } };
     if (target === source) return { ok: true, value: { ...common, folder: detail.cwd } };
-    const native = readLocal<unknown>(options.globalDb, nativeOriginRecord, id);
+    const landing = source === options.config.hubMachineId ? detail.placement : detail.placement && nativeReturnPlacement(detail.placement, options);
+    if (source !== options.config.hubMachineId && !landing)
+      return refusal("source-binding-unproved", "The source placement is missing, so the hub landing cannot be checked.");
     if (target === options.config.hubMachineId) {
-      if (native === undefined) return refusal("return-folder-missing", "The original Mac folder has no saved return proof.", "Restore the original folder proof, then retry --check.");
-      return { ok: true, value: { ...common, folder: verifyNativeReturn(parseNativeOrigin(native)).path } };
+      if (!landing) return refusal("return-folder-missing", "The original Mac placement has no saved return proof.", "Restore the original folder proof, then retry --check.");
+      return { ok: true, value: { ...common, folder: landing.cwd,
+        checked: [...common.checked, "Original hub folder and linked stores."] } };
     }
     if (!detail.stores) {
       const policy = await callV0(options.transport, await peer(target), { version: 1, kind: "check-policy",
@@ -168,12 +176,7 @@ export async function inspectRelocation(options: RelocateAdapterOptions, id: Ses
         checked: [...common.checked, "Approved destination policy and current parent space."],
         notChecked: [...unchecked, "The first move will assign store identities, so its folder cannot yet be predicted."] } };
     }
-    let verifiedHubProject = detail.verifiedHubProject;
-    if (source !== options.config.hubMachineId) {
-      if (native === undefined) return refusal("source-binding-unproved", "The hub has no original project proof for folder policy.");
-      const origin = parseNativeOrigin(native);
-      verifiedHubProject = verifiedHubProjectPath(resolveProjectReadOnlyIn(options.globalDb, origin.folder.path, id));
-    }
+    const verifiedHubProject = landing ? verifiedHubProjectPath(contextStoreLinks(landing, options).project) : detail.verifiedHubProject;
     const targetRequest: MoveTargetRequest = { moveId: `v0-${randomUUID()}` as RelocateId, sessionId: id,
       sourceMachine: options.config.hubMachineId, expectedEpoch: (home?.epoch ?? 1) + (source === options.config.hubMachineId ? 0 : 2),
       logicalPath: detail.logicalPath, stores: detail.stores, ...(verifiedHubProject && { verifiedHubProject }) };

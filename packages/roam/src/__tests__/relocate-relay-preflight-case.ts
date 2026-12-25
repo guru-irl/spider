@@ -5,7 +5,9 @@ import { OLD, OTHER, convertedFixture } from "./relocate-converted-fixture";
 
 type Fault = "offline destination" | "old source" | "old destination";
 export async function preflightCase(fault: Fault): Promise<void> {
-  const f = await convertedFixture({ liveHub: true, threeHolders: true });
+  // The target has no original-holder role here: this exercises relay
+  // preflight independently of the older three-holder verification gate.
+  const f = await convertedFixture({ liveHub: true });
   const moved = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: BOX });
   expect(moved, JSON.stringify(moved)).toMatchObject({ ok: true, value: { home: { machineId: BOX, state: "running" } } });
   const home = await f.hub.homes.read(OLD), stops = [...f.stops], launches = [...f.launches];

@@ -3,6 +3,7 @@ import { expect, it, vi } from "vitest";
 import { HUB, BOX } from "../../../db-core/src/__tests__/fixtures/upgrade-plan";
 import { OLD, OTHER, convertedFixture } from "./relocate-converted-fixture";
 import * as stopStore from "../relocate/session-stop-store";
+import { createStopWork } from "../relocate/local-stop-work";
 
 it("relays a stopped agent without launching it", async () => {
   const f = await convertedFixture({ liveHub: true, threeHolders: true });
@@ -16,6 +17,10 @@ it("relays a stopped agent without launching it", async () => {
   // The fixture uses synthetic owners, not a real Pi control socket. Supply
   // the same exit proof as the existing converted Start/Stop fixture.
   f.owners.delete(OLD);
+  // The pending synthetic Stop has not run the source's final freeze. Do that
+  // before supplying the exit confirmation the fixture cannot receive from Pi.
+  process.env.HOME = join(f.f.root, BOX); process.env.PI_CODING_AGENT_DIR = join(f.f.root, BOX, "agent");
+  await createStopWork(f.runtimes.get(BOX)!.options).freezeMembership(OLD, stop.homeEpoch!, async () => {});
   const projectStatus = stopStore.projectSessionStatus;
   vi.spyOn(stopStore, "projectSessionStatus").mockImplementation((...args) => {
     const result = projectStatus(...args);

@@ -115,10 +115,10 @@ it('uses the pane accents for existing reports, preferring an exact name in the 
   const s = mount([{ ...row, agent: 'peter parker' }, { ...row, id: 'r-2', agent: 'spiderman' }], false, [
     agent('peter parker', 'peter-home', 'peter-home:#bd93f9', 'b'),
     agent('Peter Parker', 'other', 'other:#ffffff'),
-    agent('peter parker', 'peter', 'peter:#82aaff'), spider,
+    agent('peter parker', 'peter', 'peter:#8be9fd'), spider,
   ]);
   await s.drain();
-  expect([s.pill('r-1').styles.bg[0], s.pill('r-2').styles.bg[0]]).toEqual(['#82aaff33', '#8b202033']);
+  expect([s.pill('r-1').styles.bg[0], s.pill('r-2').styles.bg[0]]).toEqual(['#8be9fd33', '#8b202033']);
 });
 
 it.each([undefined, 'owner:not-a-color', 'previous:#8b2020'])('uses the pane default for an absent, malformed or stale label (%s)', async accent => {
@@ -154,6 +154,26 @@ it('uses the saved local accent after the pane and terminal are gone', async () 
   expect(s.pill(row.id).styles.bg).toEqual(['#bd93f933']);
   agents.pop();
   expect(s.pill(row.id).styles.bg).toEqual(['#8b202033']);
+});
+
+it('uses the saved color after the pane switches to another session', async () => {
+  const switched = agent('new session', 'first-pane', 'session-b:#bd93f9');
+  switched.terminal.labels['spider.session'] = 'session-a';
+  const s = mount([{ ...row, sessionId: 'session-a', accent: '#8b2020' }], false, [switched]);
+  await s.drain();
+  expect(s.pill(row.id).styles.bg).toEqual(['#8b202033']);
+});
+
+it('uses the resumed session color when its old pane has switched sessions', async () => {
+  const switched = agent('new session', 'first-pane', 'session-b:#bd93f9');
+  switched.terminal.labels['spider.session'] = 'session-a';
+  const resumed = agent(row.agent, 'second-pane', 'session-a:#8b2020', 'b');
+  resumed.terminal.labels['spider.session'] = 'session-a';
+  const s = mount([{ ...row, sessionId: 'session-a', accent: '#8b2020' }], false, [switched, resumed]);
+  await s.drain();
+  expect(s.pill(row.id).styles.bg).toEqual(['#8b202033']);
+  resumed.terminal.labels['spider.session-accent'] = 'session-a:#50fa7b';
+  expect(s.pill(row.id).styles.bg).toEqual(['#50fa7b33']);
 });
 
 it('distinguishes empty and failed reads, keeps unread on open failure and lets the keyboard retry', async () => {

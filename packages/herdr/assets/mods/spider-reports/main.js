@@ -40,11 +40,9 @@ function reportAuthors(spaces) {
 }
 
 function reportAccent(row, { owners, placed }) {
-  const matches = row.sessionId ? owners.filter(({ labels }) => {
-    const id = labels?.['spider.session'];
-    // A native terminal can carry its session ID only in the accent label.
-    return id ? id === row.sessionId : sessionAccent({ labels, sessionId: row.sessionId }) !== undefined;
-  }) : placed.filter(pane => pane.name === row.agent);
+  const matches = row.sessionId
+    ? owners.filter(({ labels }) => sessionAccent({ labels, sessionId: row.sessionId }))
+    : placed.filter(pane => pane.name === row.agent);
   const preferred = matches.filter(match => row.sessionId ? match.state === 'live' : match.spaceId === row.spaceId);
   const colors = new Set();
   for (const { labels, state } of preferred.length ? preferred : matches) {
@@ -52,7 +50,7 @@ function reportAccent(row, { owners, placed }) {
     if (accent || state === 'live') colors.add(accent?.toLowerCase() ?? DEFAULT_SESSION_ACCENT);
   }
   if (colors.size === 1) return colors.values().next().value;
-  return (colors.size === 0 && row.accent) || DEFAULT_SESSION_ACCENT;
+  return row.accent || DEFAULT_SESSION_ACCENT;
 }
 
 function control(element, label, press) {

@@ -28,7 +28,7 @@ it("refuses a failed catch-up for a lagging receiver before stopping the source"
   });
   const before = await f.hub.homes.read(PARENT);
   const result = await f.hub.services.relocate({ sessionId: PARENT, destinationMachine: BOX });
-  expect(result, JSON.stringify(result)).toMatchObject({ ok: false, step: "check", refusal: { code: "sync-failed" } });
+  expect(result, JSON.stringify(result)).toMatchObject({ ok: false, step: "check", refusal: { code: "home-unavailable" } });
   expect(blockedImport).toBe(true);
   expect(await f.hub.homes.read(PARENT)).toEqual(before);
   expect(target.prepare("SELECT last_seq FROM roam_cursors WHERE peer_machine=? AND peer_stream=?").pluck().get(HUB, stream)).toBe(cursor);

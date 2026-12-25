@@ -38,7 +38,7 @@ it("exposes each birth only for its own exact hub grant and receipt", async () =
     const permission = { hub: HUB, generation: binding.generation, manifest, id, birth };
     global.raw.transaction(() => {
       recordHubUnplanned(global, key, { hub: HUB, instance: source.instance, stream: source.stream, file: source.file });
-      writeLocal(global, "unplanned-join", key, { id, join });
+      writeLocal(global, "unplanned-join", key, { id, join: { ...join, birth } });
       writeLocal(global, "box-birth-grant", key, permission);
     }).immediate();
     return permission;
@@ -49,6 +49,7 @@ it("exposes each birth only for its own exact hub grant and receipt", async () =
   expect(storePort.openStore(keys.worktree).db.raw.name).toBe(readBoxBirth(global, keys.worktree)!.file);
   expect(() => storePort.openStore(keys.repo)).toThrow();
   for (const altered of [
+    { ...permission, birth: { ...permission.birth, root: "another-root" } },
     { ...permission, birth: { ...permission.birth, nonce: "00000000-0000-4000-8000-000000000123" } },
     { ...permission, birth: { ...permission.birth, stream: "00000000-0000-4000-8000-000000000456" } },
   ]) {
@@ -57,6 +58,13 @@ it("exposes each birth only for its own exact hub grant and receipt", async () =
     expect(() => storePort.openStore(keys.worktree)).toThrow();
   }
   writeLocal(global, "box-birth-grant", keys.worktree, permission);
+  const receipt = readLocal<{ id: string; join: Record<string, unknown> }>(global, "unplanned-join", keys.worktree)!;
+  for (const altered of [undefined, { ...receipt, join: { ...receipt.join, birth: { ...permission.birth, root: "another-root" } } }]) {
+    writeLocal(global, "unplanned-join", keys.worktree, altered);
+    expect(listStoreKeys(global)).not.toContain(keys.worktree);
+    expect(() => storePort.openStore(keys.worktree)).toThrow();
+  }
+  writeLocal(global, "unplanned-join", keys.worktree, receipt);
   const file = join(dirname(global.raw.name), "roam", "config.json"), config = readFileSync(file, "utf8");
   try {
     writeFileSync(file, JSON.stringify({ ...JSON.parse(config), hubMachineId: "77777777-7777-4777-8777-777777777777" }));

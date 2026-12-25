@@ -1,5 +1,6 @@
 import { openDbReadOnly, type Db } from "@spider/db-core";
 import { dirname, join as joinPath } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { loadConfig } from "./config";
 import { isRoamUuid } from "@spider/db-core/roam/codec";
 import { readLocal } from "@spider/db-core/roam/local-state";
@@ -32,7 +33,7 @@ export function boxBirthAuthorization(globalDb: Db | undefined, config: Config |
   if (marker === undefined && grant === undefined && stamp === undefined && pending === undefined) return;
   if (!globalDb || marker === undefined || !grant || !validBirth(grant.birth)) throw new Error("Box birth permission is incomplete");
   const birth = readBoxBirth(globalDb, key);
-  const receipt = readLocal<{ id: string; join: Join }>(globalDb, "unplanned-join", key);
+  const receipt = readLocal<{ id: string; join: Join & { birth: Birth } }>(globalDb, "unplanned-join", key);
   const binding = readBinding(globalDb), proof = readUpgrade(globalDb), join = receipt?.join;
   const role = readLocal<{ version: number; role: string; machineId: string; hubMachineId: string }>(globalDb, "machine-role", "local");
   const configured = loadConfig(joinPath(dirname(globalDb.raw.name), "roam", "config.json"));
@@ -41,7 +42,8 @@ export function boxBirthAuthorization(globalDb: Db | undefined, config: Config |
       !configured.enabled || configured.role !== "box" || configured.machineId !== role.machineId || configured.hubMachineId !== role.hubMachineId ||
       config && (!config.enabled || config.role !== "box" || config.machineId !== role.machineId || config.hubMachineId !== role.hubMachineId) ||
       Object.keys(grant).sort().join() !== "birth,generation,hub,id,manifest" ||
-      Object.keys(join).sort().join() !== "generation,instance,manifest,sourceMachine,storeKey,stream,through" ||
+      Object.keys(join).sort().join() !== "birth,generation,instance,manifest,sourceMachine,storeKey,stream,through" ||
+      !isDeepStrictEqual(join.birth, grant.birth) ||
       grant.hub !== binding.hub || grant.generation !== binding.generation || grant.manifest !== proof.manifest ||
       grant.id !== receipt.id || typeof grant.id !== "string" || !/^v0-[A-Za-z0-9._-]{1,120}$/.test(grant.id) ||
       grant.birth.stream !== birth.stream || grant.birth.instance !== birth.instance || grant.birth.nonce !== birth.nonce ||

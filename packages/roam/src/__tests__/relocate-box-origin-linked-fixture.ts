@@ -1,16 +1,20 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { vi } from "vitest";
+import type { Db } from "@spider/db-core";
 import { writeLocal } from "@spider/db-core/roam/local-state";
 import { commitChange } from "@spider/ledger";
 import { seedNewParticipant } from "../session-control";
 import { BOX, HUB, WORK_KEY } from "../../../db-core/src/__tests__/fixtures/upgrade-plan";
-import { body, convertedFixture, sessionData } from "./relocate-converted-fixture";
+import { body, convertedFixture, sessionData, type Fixture } from "./relocate-converted-fixture";
 import * as local from "../relocate/local";
 import * as idLock from "@spider/herdr/sessions/id-lock";
 import type { SessionId } from "../relocate/types";
 
-export async function boxBorn(options: { filenameId?: string; stopped?: boolean; liveHub?: boolean } = {}) {
+export type BoxBornFixture = { f: Fixture; id: SessionId; box: Fixture["hub"]; project: string; work: Db; file: string;
+  pid: number; startIdentity: string; bootId: string; before: ReturnType<typeof sessionData> };
+
+export async function boxBorn(options: { filenameId?: string; stopped?: boolean; liveHub?: boolean } = {}): Promise<BoxBornFixture> {
   const f = await convertedFixture({ liveHub: options.liveHub });
   const id = "ac14a867-7941-4717-8111-f8cfbf092ce0" as SessionId;
   const box = f.runtimes.get(BOX)!;

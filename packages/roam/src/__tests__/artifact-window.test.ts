@@ -438,3 +438,27 @@ it("reports a failed peer command correctly when other pull chunks finish", asyn
     expect(await task).toMatchObject({ code: 1, reason: "Peer command failed (exit 124)" });
   } finally { for (const release of gates) release(false); await task; }
 });
+
+
+it("does not revive an expired pull budget when a chunk arrives late", async () => {
+  const root = mkdtempSync(join(dirname(scratchDbPath("artifact-late")), "late-")); roots.push(root);
+  const source = join(root, "source"), peerRoot = join(root, "peer");
+  writeFileSync(source, "x");
+  const limits = { ...DEFAULT_LIMITS, transferMs: 150, fileMs: 1000, retryDelaysMs: [] };
+  const manifest = await stageArtifact(source, "session", limits, { root: join(peerRoot, "roam", "staging") });
+  const peer: Peer = { machineId: boxId, alias: "peer.invalid", node: "/node", pi: "/pi", cli: "/cli", core: "/core", globalRoot: peerRoot };
+  let now = 0;
+  vi.spyOn(performance, "now").mockImplementation(() => now);
+  const transport: Transport = {
+    bootstrapProbe: unexpectedBootstrapProbe,
+    async resolve(value) { return value; },
+    async read(_peer, file) { now = 151; return readFileSync(file); },
+    async exec() { throw new Error("unexpected exec"); },
+    async run() { throw new Error("unexpected run"); },
+    async write() { throw new Error("unexpected write"); },
+  };
+  try {
+    expect(await pullArtifact(peer, manifest, { transport, journal: openJournal(join(root, "journal.db")), limits,
+      root: join(root, "incoming"), movePriority: true })).toMatchObject({ code: 3, reason: "Artifact transfer deadline expired" });
+  } finally { vi.restoreAllMocks(); }
+});

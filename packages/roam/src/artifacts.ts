@@ -585,6 +585,7 @@ export async function transferArtifact(peer: Peer, manifest: ArtifactManifest, p
       privateOutgoingArtifact(ports.root, manifest.id);
       const bytes = readPrivate(sourceChunk(ports.root, manifest.id, chunk.index, chunk.sha256), chunk.rawLength);
       if (bytes.length !== chunk.rawLength || hash(bytes) !== chunk.sha256) throw new TransferRefused("Corrupt source artifact chunk", 1);
+      if (ports.movePriority) remaining();
       progress();
     }
     phase = "remote";
@@ -770,6 +771,9 @@ export async function pullArtifact(peer: Peer, manifest: ArtifactManifest, ports
     }
     let sliceDeadline = sliced ? Math.min(deadline, performance.now() + ports.limits.fileMs) : deadline;
     let received = 0;
+    const checkDeadline = () => {
+      if (ports.movePriority && performance.now() >= sliceDeadline) throw new TransferPending("Artifact transfer deadline expired");
+    };
     const window = ports.movePriority && manifest.kind === "session" ? 8 : 1;
     const receiving = store;
     const completed = await transferChunks(missing, window, async (index, stop, canRetry) => {
@@ -801,11 +805,13 @@ export async function pullArtifact(peer: Peer, manifest: ArtifactManifest, ports
         }
       }
       phase = "local";
+      checkDeadline();
       if (!Buffer.isBuffer(bytes) || bytes.length !== chunk.rawLength || hash(bytes) !== chunk.sha256) {
         throw new TransferRefused("Corrupt or incomplete peer artifact chunk", 1);
       }
       try { receiving.receive(manifest, index, bytes); }
       catch (error) { throw new TransferRefused(error instanceof Error ? error.message : "Artifact pull failed", 1); }
+      checkDeadline();
       received += chunk.rawLength;
       if (ports.movePriority) sliceDeadline = deadline = performance.now() + ports.limits.transferMs;
       try { ports.onProgress?.(); }

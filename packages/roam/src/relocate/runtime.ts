@@ -36,6 +36,7 @@ import { createStartCommand } from "./session-start";
 import { cacheWorkspaceConfigHold, createSessionStopStore, displacedByForce, hasStopProof, projectSessionStatus, readCachedSessionStatus } from "./session-stop-store";
 import type { SessionOutcome, SessionStatus, StartRequest, StopRequest } from "./session-stop-types";
 import { createRelocateAdapters } from "./adapters";
+import { initializeBoxOriginHome } from "./box-origin";
 import { checkParticipants } from "./check";
 import { checkHello, createV0SyncTransport, createV0ArtifactTransport, dispatchRelocateAgent, guardV0PeerTransport, isBoxDeparture, parseAgentRequest,
   refusal, type RelocateAgentRequest } from "./remote";
@@ -389,7 +390,11 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
                 }
                 return home;
               },
-              async initialize(id, source) { const home = await homes.initialize(id, source); mark(home); return home; },
+              async initialize(id, source) {
+                const home = await initializeBoxOriginHome(options, id, source, () => homes.initialize(id, source));
+                mark(home);
+                return home;
+              },
               async compareAndSwap(expected, next) {
                 const result = await homes.compareAndSwap(expected, next);
                 if (result.kind === "applied" && result.home.state === "moving") mark(result.home);

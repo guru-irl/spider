@@ -25,6 +25,7 @@ import { clearCheckoutConfigReview, isConfigReviewGeneration } from "./project-c
 import type { MoveTransportScope, StoreCut } from "../move-store-cuts";
 import { MoveRefusal, parseLogicalPath, type LogicalPath } from "./logical-path";
 import { admittedBoxPlan, assertBoxHub, authorizeContextDestination, checkMoveSpace, selectBoxDestination, selectBoxSource, withLocalMovePlacement } from "./context-placement";
+import { inspectBoxOrigin } from "./box-origin";
 import { observePreparedSource } from "./prepared-transcript";
 import type { MoveTargetRequest } from "./folder-registry";
 import { noteBoxDeparture } from "./box-departure";
@@ -110,6 +111,7 @@ export type RelocateAgentRequest =
   | {version:1;kind:"hello"|"check-hello"}
   | ConversationFeedRequest
   | {version:1;kind:"locate"|"home"|"owner";sessionId:SessionId}
+  | {version:1;kind:"origin-find";hubMachineId:MachineId;sessionId:SessionId}
   | {version:1;kind:"source";hubMachineId:MachineId;moveId:RelocateId;source:SettledHome;logicalPath?:LogicalPath;preparedTail?:1}
   | {version:1;kind:"destination";hubMachineId:MachineId;target:MoveTargetRequest}
   | (ContextPlanRequest & {kind:"stop"|"capture"})
@@ -144,6 +146,10 @@ export function parseAgentRequest(input: unknown): RelocateAgentRequest {
     case "check-hello":fields(r, "version", "kind");break;
     case "conversation-feed":return parseConversationFeedRequest(input);
     case "locate":case "home":case "owner":text(r.sessionId);break;
+    case "origin-find":
+      fields(r, "version", "kind", "hubMachineId", "sessionId");
+      if (!isMachineId(r.hubMachineId)) throw new Error("Invalid move hub");
+      text(r.sessionId); break;
     case "source":
       fields(r, "version", "kind", "hubMachineId", "moveId", "source", ...(Object.hasOwn(r, "logicalPath") ? ["logicalPath"] : []), ...(Object.hasOwn(r, "preparedTail") ? ["preparedTail"] : []));
       if (!isMachineId(r.hubMachineId) || parseMoveHome(r.source).state === "moving") throw new Error("Invalid source request");
@@ -251,7 +257,7 @@ export async function dispatchRelocateAgent(r: RelocateAgentRequest, options: Re
   priorityIssue?: DeparturePriorityIssue): Promise<V0Result<unknown>> {
   const id = "sessionId" in r ? r.sessionId : "plan" in r ? r.plan.source.sessionId
     : "source" in r ? r.source.sessionId : "home" in r ? r.home.sessionId : "target" in r ? r.target.sessionId : undefined;
-  const moveTraffic = "plan" in r || r.kind === "source" || r.kind === "destination" ||
+  const moveTraffic = "plan" in r || r.kind === "origin-find" || r.kind === "source" || r.kind === "destination" ||
     (r.kind === "data" || r.kind === "artifact") && r.move !== undefined;
   if (id && options.cutover?.sessionBlockers[id] || moveTraffic && options.cutover?.globalBlockers.length)
     return refusal("legacy-record-unconverted", "The saved roaming records must be settled or converted first.");
@@ -267,7 +273,7 @@ export async function dispatchRelocateAgent(r: RelocateAgentRequest, options: Re
     switch(r.kind) {
       // The hello bulk cap is diagnostic. Sync negotiates from the store inventory and cursor.
       case "check-hello":return checkHello(options.config);
-      case "hello":return {ok:true,value:{version:1,machineId:options.config.machineId,pi:!!resolveParticipantPi(),spider:true,sessionStopVersion:1,contextOnlyMove:1,relayMove:1,projectConfigCheck:2,startupRows:1,startupRowPages:1,bulkStoreV1:options.limits.bulkMaxBytes,preparedTail:1,sessionFilterV1:1,
+      case "hello":return {ok:true,value:{version:1,machineId:options.config.machineId,pi:!!resolveParticipantPi(),spider:true,sessionStopVersion:1,contextOnlyMove:1,relayMove:1,projectConfigCheck:2,startupRows:1,startupRowPages:1,bulkStoreV1:options.limits.bulkMaxBytes,preparedTail:1,sessionFilterV1:1,boxOrigin:1,
         ...(options.config.role === "box" && options.config.enabled && { conversationFeedV1: 1 })}};
       case "conversation-feed":
         if (options.config.role !== "box" || !enrolledSender(r.sourceMachine) || boxReplicationDisabled())
@@ -290,6 +296,9 @@ export async function dispatchRelocateAgent(r: RelocateAgentRequest, options: Re
         const queued = requestLocalStop(r.home, r.mode, options);
         return queued.ok ? { ok: true, value: { version: 1, pending: true } } : queued;
       }
+      case "origin-find":
+        assertBoxHub(r.hubMachineId, options);
+        return { ok: true, value: { version: 1, candidate: await inspectBoxOrigin(r.sessionId, options) } };
       case "home":return {ok:true,value:{version:1,home:await options.homes.read(r.sessionId)}};
       case "source":return await receive(async () => {
         assertBoxHub(r.hubMachineId, options);

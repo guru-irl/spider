@@ -119,7 +119,7 @@ function fixture(readyMs = 15_000) {
     bootId: async () => boot,
     fileLease: async checked => { fullCheckCount++; expect(checked).toBe(file); return lease; },
     inspect: async () => lock,
-    claimFree: async () => { lock = null; },
+    removeStaleLock: async () => { lock = null; },
     probe: async pid => { const p = processes.get(pid); return p ? { kind: "live", ...p } : { kind: "absent" }; },
     tree: async root => {
       fullCheckCount++;

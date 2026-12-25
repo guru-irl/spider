@@ -85,13 +85,16 @@ async function checkPrivateFile(handle: FileHandle): Promise<void> {
   }
 }
 
-async function readIdLockJson(file: string, inspect = checkPrivateFile): Promise<unknown | null> {
+async function readIdLockJson(file: string): Promise<unknown | null> {
   // Windows has no O_NOFOLLOW; Herdr and roaming do not run there.
   if (process.platform === 'win32') {
     try { await checkPrivate(file, false); }
     catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw error; }
   }
-  return readPrivateJson(file, inspect);
+  let opened = false;
+  const value = await readPrivateJson(file, handle => { opened = true; return checkPrivateFile(handle); });
+  if (opened && value === null) throw new HerdrError('invalid-session-id-lock', 'Session ID ownership record is invalid');
+  return value;
 }
 
 const operationIdValid = (value: unknown): value is string => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(value);
@@ -144,13 +147,8 @@ async function* idLockRecords(root: string): AsyncGenerator<IdLockRecord> {
   try { await checkPrivate(stateRoot, true); await checkPrivate(directory, true); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; throw error; }
   for (const file of await jsonFiles(directory)) {
-    // readPrivateJson returns null for both a missing file and JSON null.
-    let opened = false;
-    const value = await readIdLockJson(file, async handle => {
-      opened = true;
-      await checkPrivateFile(handle);
-    }) as { sessionId?: unknown } | null;
-    if (value === null && !opened) continue;
+    const value = await readIdLockJson(file) as { sessionId?: unknown } | null;
+    if (value === null) continue;
     if (!value || typeof value.sessionId !== 'string' || !value.sessionId || value.sessionId.includes('\0') || file !== join(directory, `${hash(value.sessionId)}.json`)) {
       throw new HerdrError('invalid-session-id-lock', 'Session ID ownership record is invalid');
     }
@@ -186,11 +184,7 @@ export async function cancelExitedIdLockHandoff(root: string, sessionId: string,
   const stateRoot = resolve(root), directory = join(stateRoot, 'id-locks'), file = join(directory, `${hash(sessionId)}.json`);
   const first = await inspectIdLock(stateRoot, sessionId);
   if (!first || first.pendingOperationId !== operationId) return false;
-  const lockRoot = join(stateRoot, 'locks');
-  await privateDirectory(lockRoot); await checkPrivate(lockRoot, true);
-  const key = `session-id:${sessionId}`, lockDirectory = join(lockRoot, hash(key));
-  await privateDirectory(lockDirectory); await checkPrivate(lockDirectory, true);
-  return withProcessLock(stateRoot, key, async () => {
+  return withIdLock(stateRoot, sessionId, async () => {
     const current = await inspectIdLock(stateRoot, sessionId);
     if (!current || current.pendingOperationId !== operationId || JSON.stringify(current) !== JSON.stringify(first)) return false;
     const boot = await input.bootId();
@@ -206,7 +200,31 @@ export async function cancelExitedIdLockHandoff(root: string, sessionId: string,
     await checkPrivate(directory, true); await checkPrivate(file, false);
     await unlink(file);
     return true;
-  }, { reclaimReusedOwner: true });
+  });
+}
+
+async function withIdLock<T>(stateRoot: string, sessionId: string, operation: () => Promise<T>): Promise<T> {
+  await checkPrivate(stateRoot, true);
+  const lockRoot = join(stateRoot, 'locks');
+  await privateDirectory(lockRoot); await checkPrivate(lockRoot, true);
+  const key = `session-id:${sessionId}`, lockDirectory = join(lockRoot, hash(key));
+  await privateDirectory(lockDirectory); await checkPrivate(lockDirectory, true);
+  return withProcessLock(stateRoot, key, operation, { reclaimReusedOwner: true });
+}
+
+/** Remove the current record only while its owner is proven gone. Never claims the session. */
+export async function removeStaleIdLock(root: string, sessionId: string,
+  probe: (pid: number) => Promise<ProcessProbe>, readBootId: () => Promise<string> = localBootId): Promise<void> {
+  const stateRoot = resolve(root), bootId = await readBootId().catch(() => '');
+  await withIdLock(stateRoot, sessionId, async () => {
+    const current = await inspectIdLock(stateRoot, sessionId);
+    if (!current) return;
+    if (current.pendingOperationId !== null) throw new HerdrError('session-id-owner', 'Session ID handoff is pending');
+    const exited = bootIdChanged(current.bootId, bootId) || await probe(current.identity.pid).then(owner =>
+      owner.kind === 'absent' || owner.kind === 'live' && owner.startIdentity !== current.identity.startIdentity);
+    if (!exited) throw new HerdrError('session-id-owner', 'Cannot prove the session ID owner absent');
+    await unlink(join(stateRoot, 'id-locks', `${hash(sessionId)}.json`));
+  });
 }
 
 export async function claimIdLock(root: string, sessionId: string, identity: ProcessIdentity, probe: (pid: number) => Promise<ProcessProbe>, options: { bootId?: () => Promise<string>; handoff?: IdLockHandoff; exclusive?: boolean; recoverPending?: string } = {}): Promise<IdLockHandle> {
@@ -215,25 +233,16 @@ export async function claimIdLock(root: string, sessionId: string, identity: Pro
   const bootId = await readBootId() || await readBootId();
   const stateRoot = resolve(root);
   await privateDirectory(stateRoot);
-  await checkPrivate(stateRoot, true);
   const directory = join(stateRoot, 'id-locks');
   const file = join(directory, `${hash(sessionId)}.json`);
-  const key = `session-id:${sessionId}`;
 
   async function locked<T>(operation: () => Promise<T>): Promise<T> {
-    await checkPrivate(stateRoot, true);
-    const lockRoot = join(stateRoot, 'locks');
-    await privateDirectory(lockRoot);
-    await checkPrivate(lockRoot, true);
-    const lockDirectory = join(lockRoot, hash(key));
-    await privateDirectory(lockDirectory);
-    await checkPrivate(lockDirectory, true);
-    return withProcessLock(stateRoot, key, async () => {
+    return withIdLock(stateRoot, sessionId, async () => {
       await checkPrivate(stateRoot, true);
       await privateDirectory(directory);
       await checkPrivate(directory, true);
       return operation();
-    }, { reclaimReusedOwner: true });
+    });
   }
   async function read(): Promise<IdLockRecord | null> {
     const value = await readIdLockJson(file);

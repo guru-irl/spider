@@ -56,7 +56,7 @@ function runWriterBlockers(db: Db, id: SessionId): string[] {
   const now = Date.now(), bootCutoff = currentBootCutoff(now);
   return rows.filter(row => runBlocksMove(row, now, bootCutoff)).map(row => row.status === "waiting"
     ? `subagent run ${safeName(row.id)} is waiting for a reply. Answer or stop it before moving.`
-    : row.pid ? `PID ${row.pid} (pi)` : `subagent run ${safeName(row.id)} (pi; no PID yet)`);
+    : row.pid ? `PID ${row.pid} (pi; this session)` : `subagent run ${safeName(row.id)} (pi; no PID yet)`);
 }
 
 export async function localWriterBlockers(id: SessionId, checkout: string, stores: readonly StoreKey[], options: RelocateAdapterOptions): Promise<readonly string[]> {

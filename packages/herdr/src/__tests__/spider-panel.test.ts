@@ -111,6 +111,25 @@ describe('Spider panel', () => {
       initView(panel,cx);await tasks[0];await panel.close();console.log(JSON.stringify(canceled));`);
     expect(output).toEqual([2500,2500,2500,2000,2500]);
   });
+  test('keeps watching the feeds after a read started by the watch is lost', async () => {
+    const output = await scene<{ beforeLoss: number; whileLost: number; recovered: number; afterEvent: number }>(`
+      let now=100000,calls=0,lose=false;Date.now=()=>now;const watches=[];
+      api.watchFolder=()=>new Promise(resolve=>watches.push(resolve));
+      const original=context.fetch;
+      context.fetch=(url,options)=>{if(url.endsWith('/close'))return original(url,options);calls++;return lose?new Promise(()=>{}):original(url,options);};
+      const flush=async()=>{for(let i=0;i<80;i++)await Promise.resolve();};
+      initView(panel,cx);for(let i=0;i<20&&watches.length<1;i++)await new Promise(resolve=>setImmediate(resolve));
+      for(let i=0;i<20&&!panel.feedLoad.ready();i++)await new Promise(resolve=>setImmediate(resolve));
+      const beforeLoss=calls;now+=1500;lose=true;watches.at(-1)();await flush();
+      const whileLost=calls;lose=false;now+=10001;timers.find(t=>t.n===2000).f(cx);await flush();
+      for(let i=0;i<20&&!panel.feedLoad.ready();i++)await new Promise(resolve=>setImmediate(resolve));
+      const recovered=calls;now+=1500;watches.at(-1)();await flush();
+      const afterEvent=calls;await panel.close();
+      console.log(JSON.stringify({beforeLoss,whileLost,recovered,afterEvent}));`);
+    expect(output.whileLost).toBe(output.beforeLoss + 1);
+    expect(output.recovered).toBe(output.whileLost + 1);
+    expect(output.afterEvent).toBe(output.recovered + 1);
+  });
   test('recovers the panel when a read and its timer are lost', async () => {
     const output = await scene<{ calls: number; whileNewPending: string[]; busy: boolean; final: string[]; shown: string[]; watching: boolean; commands: boolean }>(`
       let now=100000,calls=0,old,fresh; Date.now=()=>now;
@@ -119,9 +138,9 @@ describe('Spider panel', () => {
         return {ok:true,json:async()=>({version:1,entries:[{source:f.sessionId,stamp:name,updatedAt:now,ownerLive:true}],changes:[{source:f.sessionId,stamp:name,feed:f}],errors:[]})};};
       context.fetch=(url,options)=>url.endsWith('/close')?original(url,options):new Promise(resolve=>{if(++calls===1)old=resolve;else fresh=resolve;});
       const flush=async()=>{for(let i=0;i<80;i++)await Promise.resolve();};
-      initView(panel,cx);await flush();now+=20001;timers.find(t=>t.n===2000).f(cx);await flush();
+      initView(panel,cx);await flush();now+=10001;timers.find(t=>t.n===2000).f(cx);await flush();
       const afterTick=calls;old(response('Stale'));await flush();
-      const whileNewPending=panel.feeds.map(f=>f.owner.name),busy=Boolean(panel.reloading);
+      const whileNewPending=panel.feeds.map(f=>f.owner.name),busy=!panel.feedLoad.ready();
       fresh?.(response('Fresh'));await flush();
       const final=panel.feeds.map(f=>f.owner.name),shown=texts(panel.render(cx)),watching=panel.watching,hasCommands=Boolean(panel.refreshTask);await panel.close();
       console.log(JSON.stringify({calls:afterTick,whileNewPending,busy,final,shown,watching,commands:hasCommands}));`);

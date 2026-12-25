@@ -129,7 +129,7 @@ export default class Agents extends View {
         this.spiderMoveDisplays.tick();
         const elapsed = Date.now() - (this.spiderReloadAt ?? -Infinity);
         const interval = this.spiderMoveDisplays.hasLive() && window()?.visible !== false ? MOVE_REFRESH_MS : FEED_REFRESH_MS;
-        if ((!this.spiderFeedLoad || this.spiderFeedLoader?.ready()) && (elapsed < 0 || elapsed >= interval)) {
+        if ((this.spiderFeedLoader?.ready() ?? true) && (elapsed < 0 || elapsed >= interval)) {
           cx.spawn(() => this.reloadSpiderFeeds());
         } else void this.spiderRefreshPaneService();
         this.spiderWatchExits(root, cx);

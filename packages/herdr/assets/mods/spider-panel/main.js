@@ -106,7 +106,7 @@ export default class SpiderPanel extends View {
       void this.discoverPaneCore(cx);
       // Leave one clock tick of slack before the heartbeat refresh deadline.
       const refreshDue = Date.now() - this.reloadAt >= FEED_REFRESH_MS - PANEL_TICK_MS;
-      if ((this.pendingReload || refreshDue) && (!this.reloading || this.feedLoad.ready()) && Date.now() - this.reloadAt >= 1000) {
+      if ((this.pendingReload || refreshDue) && this.feedLoad.ready() && Date.now() - this.reloadAt >= 1000) {
         this.pendingReload = false;
         cx.spawn(async next => { if (this.watchFailed) this.startWatch(next); await this.initializeFeed(next); });
       }
@@ -154,7 +154,7 @@ export default class SpiderPanel extends View {
           await next; next.cancel?.(); if (this.watch === next) this.watch = null;
           if (this.closed) break;
           next = watchFolder(this.config.feedRoot + '/sessions'); this.watch = next; next.catch(() => {});
-          if (Date.now() - this.reloadAt >= 1000 && (!this.reloading || this.feedLoad.ready())) await this.reload(cx);
+          if (Date.now() - this.reloadAt >= 1000 && this.feedLoad.ready()) await this.reload(cx);
           else this.pendingReload = true;
         }
       } catch (error) { this.watchFailed = true; this.unavailable('Feed watch', error.message, cx); }
@@ -359,7 +359,7 @@ export default class SpiderPanel extends View {
   }
   async reloadFeeds(cx, current) {
     if (this.closed || !this.reader) return false;
-    this.reloading = true; this.pendingReload = false; this.reloadAt = Date.now(); let success = false;
+    this.pendingReload = false; this.reloadAt = Date.now(); let success = false;
     try {
       const snapshot = await this.reader.read(ownerReadOptions(panes(), herdr.terminals()));
       if (this.closed || !current()) return false;
@@ -378,7 +378,6 @@ export default class SpiderPanel extends View {
       this.notificationRead = 'failed'; this.liveOwners = new Set(); this.updateBadge();
       this.errors = [{ source: 'sessions', scope: 'sessions', message: String(error.message), updatedAt: Date.now() }, ...this.runtimeErrors()];
     }
-    finally { if (current()) this.reloading = false; }
     if (!this.closed && current()) cx.notify();
     return success;
   }

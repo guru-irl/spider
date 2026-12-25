@@ -228,20 +228,23 @@ export function applyFeedHeartbeat(feed, text) {
   } catch { return feed; }
 }
 
-// A host can lose both a promise and its timer. The next poll retires it.
-const lostFeedLoad = started => Date.now() - started > FEED_DISCONNECT_MS;
+// The app can lose both a promise and its timer. A read normally ends within one
+// refresh, so after two the next poll replaces it, before live rows look stale.
+const FEED_LOST_MS = 2 * FEED_REFRESH_MS;
 export function createFeedLoad(discard = () => {}) {
   let active = null;
-  const ready = () => !active || lostFeedLoad(active.started);
+  const ready = () => !active || Date.now() - active.started > FEED_LOST_MS;
   return {
     ready,
     run(work) {
       if (!ready()) return active.promise;
-      if (active) discard();
+      if (active) { active.lost(); discard(); }
       const load = active = { started: Date.now() };
+      // Callers of a replaced load continue without a result.
+      const lost = new Promise(resolve => { load.lost = resolve; });
       let result;
       try { result = work(() => active === load); } catch (error) { result = Promise.reject(error); }
-      load.promise = Promise.resolve(result).finally(() => {
+      load.promise = Promise.race([result, lost]).finally(() => {
         if (active === load) active = null;
       });
       return load.promise;
@@ -256,24 +259,17 @@ const FEED_ATTEMPT_MS = FEED_REFRESH_MS / 2;
 /** Hold one lease per mod copy and transfer only changed, validated feeds. */
 export function createFeedReader(config, ports) {
   let reader = createFeedLease(config, ports), closed = false;
-  const pending = new Set();
-  const reset = () => {
-    if (closed) return;
-    pending.clear();
-    void reader.close().catch(() => {});
-    reader = createFeedLease(config, ports);
-  };
   return {
-    read(options) {
-      if ([...pending].some(load => lostFeedLoad(load.started))) reset();
-      const load = { started: Date.now() };
-      pending.add(load);
-      return reader.read(options).finally(() => pending.delete(load));
-    },
+    read(options) { return reader.read(options); },
     contentTimes() { return reader.contentTimes(); },
     stamps() { return reader.stamps(); },
-    reset,
-    close() { closed = true; pending.clear(); return reader.close(); },
+    /** Leave everything a lost read still holds to the old lease. */
+    reset() {
+      if (closed) return;
+      void reader.close().catch(() => {});
+      reader = createFeedLease(config, ports);
+    },
+    close() { closed = true; return reader.close(); },
   };
 }
 

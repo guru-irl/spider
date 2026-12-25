@@ -5,7 +5,7 @@ import { expect, it, vi } from 'vitest';
 import { createUiModules } from './strict-mod-api.mjs';
 import { HerdrLabelContract } from '../contracts.js';
 import * as data from '../../assets/mods/spider-panel/data.js';
-import { createFeedLoad, createFeedReader, FEED_DISCONNECT_MS } from '../../assets/shared/feed.js';
+import { createFeedLoad, createFeedReader } from '../../assets/shared/feed.js';
 import emptyRunName from './fixtures/empty-run-name.json' with { type: 'json' };
 
 const entries = [
@@ -101,12 +101,12 @@ it('recovers rail counts when a read and its timer are lost', async ({ onTestFin
   onTestFinished(async () => { old?.(response(1)); fresh?.(response(2)); await rail.view.close(); clock.mockRestore(); });
   const flush = async () => { for (let i = 0; i < 40; i++) await Promise.resolve(); };
   await flush(); expect(requests).toBe(1);
-  clock.mockReturnValue(100_000 + FEED_DISCONNECT_MS + 1);
+  clock.mockReturnValue(110_001);
   rail.timers.find(timer => timer.ms === 5000)!.tick(); await flush();
   expect(requests).toBe(2);
   old(response(1)); await flush();
   expect(rail.count('decisions')).toBeUndefined();
-  expect(rail.view.reloading).toBe(true);
+  expect(rail.view.feedLoad.ready()).toBe(false);
   expect(closes).not.toContain(42002);
   fresh(response(2)); await flush();
   expect(rail.count('decisions')).toBe('2');

@@ -53,7 +53,7 @@ export type FeedMoves = Readonly<Record<string, MoveProgress>>;
 export interface FeedSnapshot { feeds: SessionFeed[]; errors: { source: string; message: string }[]; moves?: FeedMoves }
 export function createFeedLoad(discard?: () => void): {
   ready(): boolean;
-  run<T>(work: (current: () => boolean) => T | Promise<T>): Promise<T>;
+  run<T>(work: (current: () => boolean) => T | Promise<T>): Promise<T | undefined>;
   cancel(): void;
 };
 export function createFeedReader(config: { nodePath: string; cliPath: string; feedRoot: string }, ports: {

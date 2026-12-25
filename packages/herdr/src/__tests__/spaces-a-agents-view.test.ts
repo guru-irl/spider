@@ -2667,7 +2667,7 @@ it('recovers the Agents sidebar when a read and its timer are lost', async ({ on
   h.nativeTerminals.splice(0, h.nativeTerminals.length, terminal('t1', { 'spider.session': 'planner' }));
   await microtasks();
   expect(requests).toBe(1);
-  clock.mockReturnValue(100_000 + feed.FEED_DISCONNECT_MS + 1);
+  clock.mockReturnValue(110_001);
   h.timers.find(timer => timer.delay === 1000 && !timer.cancelled)!.callback(h.cx);
   await microtasks(); await microtasks();
   expect(requests).toBe(2);

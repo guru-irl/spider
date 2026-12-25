@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 import { afterEach, expect, onTestFinished, test, vi } from 'vitest';
-import { createFeedReader, FEED_DISCONNECT_MS } from '../../assets/shared/feed.js';
+import { createFeedReader } from '../../assets/shared/feed.js';
 
 const config = { nodePath: '/fixture/node', cliPath: '/fixture/cli.mjs', feedRoot: '/fixture/feeds' };
 const acknowledgement = { version: 1, port: 34567, pid: 1, token: 'a'.repeat(64) };
@@ -119,8 +119,6 @@ test('a late launch is used on the next read and another late launch is closed',
 });
 
 test.each(['launch', 'request'] as const)('replaces a lost %s even when its deadline timer never fires', async lost => {
-  const clock = vi.spyOn(Date, 'now').mockReturnValue(100_000);
-  onTestFinished(() => clock.mockRestore());
   let starts = 0, requests = 0;
   const closed: number[] = [];
   let finishLaunch!: (reply: { code: number; stdout: string; stderr: string }) => void;
@@ -145,7 +143,7 @@ test.each(['launch', 'request'] as const)('replaces a lost %s even when its dead
   const flush = async () => { for (let i = 0; i < 30; i++) await Promise.resolve(); };
   void reader.read().catch(() => {});
   await flush();
-  clock.mockReturnValue(100_000 + FEED_DISCONNECT_MS + 1);
+  reader.reset();
   const fresh = reader.read(); void fresh.catch(() => {});
   await flush();
   expect(starts).toBe(2);

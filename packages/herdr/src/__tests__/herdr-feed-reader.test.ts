@@ -6,7 +6,7 @@ import { join, resolve } from 'node:path';
 import { paths } from '@spider/db-core';
 import { runPanelScene } from './acceptance/i.js';
 import type { Owner, SessionFeed } from '../contracts.js';
-import { createFeedReader, FEED_DISCONNECT_MS } from '../../assets/shared/feed.js';
+import { createFeedReader } from '../../assets/shared/feed.js';
 import emptyRunName from './fixtures/empty-run-name.json' with { type: 'json' };
 import { createSnapshots } from '../feed/reader.js';
 import { indexPaneNavigation, sidebarActivity, sidebarActivitySources } from '../../assets/shared/navigation.js';
@@ -70,8 +70,6 @@ it('retries one failed feed read without disconnecting either row, but isolates 
   expect(status(twice)).toEqual({ planner: 'disconnected', worker: 'idle' });
 });
 it('keeps the newer cache and lease when a lost snapshot settles late', async ({ onTestFinished }) => {
-  const clock = vi.spyOn(Date, 'now').mockReturnValue(100_000);
-  onTestFinished(() => clock.mockRestore());
   let starts = 0, requests = 0, finishOld!: (response: any) => void;
   const closes: string[] = [];
   const response = (name: string, known: boolean, ownerLive = false) => {
@@ -92,7 +90,7 @@ it('keeps the newer cache and lease when a lost snapshot settles late', async ({
   onTestFinished(async () => { finishOld?.(response('Stale', false)); await reader.close(); });
   const flush = async () => { for (let i = 0; i < 30; i++) await Promise.resolve(); };
   void reader.read().catch(() => {}); await flush();
-  clock.mockReturnValue(100_000 + FEED_DISCONNECT_MS + 1);
+  reader.reset();
   const fresh = reader.read(); void fresh.catch(() => {}); await flush();
   expect(starts).toBe(2);
   expect((await fresh).feeds[0].owner.name).toBe('Fresh');
@@ -167,7 +165,7 @@ it('refreshes the panel after the first reader request hangs', async () => {
     await reached;
     timers.filter(timer=>!timer.cancelled).at(-1).f(cx);
     await tasks[0];
-    const result={loading:panel.reloading,sessions:panel.feeds.map(feed=>feed.sessionId)};
+    const result={loading:!panel.feedLoad.ready(),sessions:panel.feeds.map(feed=>feed.sessionId)};
     await panel.close();console.log(JSON.stringify(result));`, feed);
   expect(output).toEqual({ loading: false, sessions: ['planner'] });
 });

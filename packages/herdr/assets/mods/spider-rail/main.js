@@ -53,7 +53,7 @@ export default class SpiderRail extends View {
   }
   refresh(cx) {
     if (this.closed) return;
-    if (this.reader && (!this.reloading || this.feedLoad.ready())) cx.spawn(next => this.reload(next));
+    if (this.reader && this.feedLoad.ready()) cx.spawn(next => this.reload(next));
     for (const { id, badge } of this.entries) {
       if (typeof badge !== 'string' || this.readingBadges.has(id)) continue;
       this.readingBadges.add(id);
@@ -70,7 +70,6 @@ export default class SpiderRail extends View {
   reload(cx) {
     if (this.closed || !this.feedLoad) return;
     return this.feedLoad.run(async current => {
-      this.reloading = true;
       try {
         const snapshot = await this.reader.read(ownerReadOptions(panes(), terminals()));
         if (this.closed || !current()) return;
@@ -78,7 +77,7 @@ export default class SpiderRail extends View {
       } catch {
         if (this.closed || !current()) return;
         this.feeds = []; this.errors = []; this.liveOwners = new Set(); this.read = 'failed';
-      } finally { if (current()) this.reloading = false; }
+      }
       if (!this.closed && current()) cx.notify();
     });
   }

@@ -5,6 +5,8 @@ export interface Report {
   readonly id: string;
   readonly title: string;
   readonly agent: string;
+  readonly sessionId?: string;
+  readonly accent?: string;
   readonly spaceId: string | null;
   /** Unix epoch milliseconds. */
   readonly createdAt: number;

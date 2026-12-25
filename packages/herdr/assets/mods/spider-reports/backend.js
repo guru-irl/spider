@@ -10,12 +10,14 @@ function parseReports(stdout) {
   if (!Array.isArray(rows)) throw new Error('Invalid report list');
   const seen = new Set();
   return rows.map(row => {
-    const { id, title, agent, spaceId, createdAt, unread, app } = row;
+    const { id, title, agent, spaceId, createdAt, unread, app, sessionId, accent } = row;
     if (!validId(id) || seen.has(id) || !text(title) || !text(agent) || !(spaceId === null || text(spaceId))
       || !Number.isSafeInteger(createdAt) || !Number.isFinite(new Date(createdAt).getTime())
       || typeof unread !== 'boolean' || !(app === 'Zed' || app === 'Firefox')) throw new Error('Invalid report');
     seen.add(id);
-    return { id, title, agent, spaceId, createdAt, unread, app };
+    return { id, title, agent, spaceId, createdAt, unread, app,
+      ...(text(sessionId) && { sessionId }),
+      ...(typeof accent === 'string' && /^#[0-9a-f]{6}$/i.test(accent) && { accent }) };
   });
 }
 

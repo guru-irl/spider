@@ -4,11 +4,13 @@ import type { Clock } from "../contracts";
 import type { RelocateHome, RunningHome, SessionId, SessionOwner, SessionPlacement, SupervisorEntry } from "../relocate/types";
 import { createHomeSupervisor, type StopSupervisorPorts } from "../relocate/supervisor";
 import { arrivalNotes, contextRelocateFixture, destination, id as movedSession } from "./fixtures/stopped-relocate";
-import nodeFs, { readFileSync } from "node:fs";
+import nodeFs, { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { EventEmitter } from "node:events";
 import { syncBuiltinESMExports } from "node:module";
-import { basename, dirname } from "node:path";
-import { openDb } from "@spider/db-core";
+import { basename, dirname, join } from "node:path";
+import { openDb, paths } from "@spider/db-core";
+import { contextStoreLinks } from "../relocate/context-placement";
+import type { PlacementV1 } from "../relocate/types";
 import { createReplica } from "@spider/db-core/testutil";
 import { createHomeStore } from "../relocate/home";
 
@@ -36,6 +38,37 @@ function fixture() {
 }
 afterEach(() => vi.useRealTimers());
 describe("v0 home supervisor", () => {
+  it("restarts a context-bound home while its own detached job remains live", async () => {
+    const f = await contextRelocateFixture({ nativeEffects: true });
+    f.faultAtCommit("after");
+    const moved = await f.relocate();
+    expect(moved).toMatchObject({ ok: false, home: { machineId: destination, state: "running" } });
+    if (moved.ok || !moved.home || moved.home.state !== "running") throw new Error("Expected a committed running home");
+    expect(await f.runtime.adapters.ports.publishHome(moved.home, destination)).toMatchObject({ ok: true });
+    expect(f.launches).toEqual([]);
+    await f.onBox(async () => {
+      const entry = (await f.target.adapters.supervisor.entries()).find(row => row.sessionId === movedSession);
+      if (!entry?.placement || entry.placement.version !== 1) throw new Error("Missing context placement");
+      const { project } = contextStoreLinks(entry.placement as PlacementV1, f.target.options);
+      const dir = join(paths.scratch("project", project), "bg", "job-z");
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      writeFileSync(join(dir, "job.json"), JSON.stringify({ schema: 1, id: "job-z", cwd: entry.placement.cwd,
+        ownerSessionId: movedSession, childPid: process.pid, childStartIdentity: "context-fixture-process", argv: ["node"] }));
+      const bg = dirname(dir);
+      mkdirSync(join(bg, "damaged", "job.json"), { recursive: true });
+      mkdirSync(join(bg, "other"));
+      writeFileSync(join(bg, "other", "job.json"), JSON.stringify({ schema: 1, id: "other", cwd: entry.placement.cwd,
+        ownerSessionId: "another-session", argv: ["node"] }));
+      symlinkSync("missing", join(bg, "link"));
+      const reports: string[] = [];
+      expect(await f.target.adapters.supervisor.owner(movedSession)).toEqual({ kind: "free" });
+      const loop = createHomeSupervisor(f.target.adapters.supervisor, line => reports.push(line));
+      try { await loop.tick(); } finally { await loop.stop(); }
+      expect(reports).toEqual([]);
+    });
+    expect(f.launches).toEqual([destination]);
+  });
+
   it.each([false, true])("restarts the supervisor with a pending arrival (stopped=%s)", async stopped => {
     const f = await contextRelocateFixture({ stopped });
     f.faultAtCommit("after");

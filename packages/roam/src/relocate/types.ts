@@ -268,7 +268,7 @@ export interface SupervisorEntry {
   // lane 1: entry-I7
   placementRefusal?: V0Refusal;
 }
-export type SessionOwner = { kind: "free" } | { kind: "live"; pid: number; terminal: string | null } | { kind: "unknown" };
+export type SessionOwner = { kind: "free" } | { kind: "live"; pid: number; terminal: string | null } | { kind: "unknown"; blockers?: readonly string[] };
 export interface HomeSupervisorPorts extends Partial<ArrivalFinalizer> {
   machineId: MachineId;
   clock: Clock;

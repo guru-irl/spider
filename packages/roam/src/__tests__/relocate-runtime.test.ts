@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { execFileSync, spawn } from "node:child_process";
 import { EventEmitter, once } from "node:events";
-import nodeFs, { existsSync, lstatSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import nodeFs, { existsSync, lstatSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { dirname, delimiter } from "node:path";
 import * as bytesClient from "../../../herdr/src/client/bytes";
@@ -856,6 +856,34 @@ describe("v0 local runtime",()=>{
   f.options.homes.read = async () => moving;
   runs.db.prepare("UPDATE runs SET status='done' WHERE id='run-a'").run();
   expect(await local.stop(id, moving)).toEqual({ok: true, value: undefined});
+ });
+ it("starts locally with its live detached job but still refuses to move it away", async () => {
+  const f = runtimeFixture(), {moving, placement} = localCheckout(f);
+  const dir = join(f.options.root, ".spider", "scratch", "bg", "job-a");
+  mkdirSync(dir, {recursive: true});
+  vi.spyOn(localProcesses,"locklessPiInCheckout").mockResolvedValue([]);
+  vi.spyOn(handoff,"processStartIdentity").mockImplementation(pid => pid === 4242 ? "job-birth" : null);
+  writeFileSync(join(dir, "job.json"), JSON.stringify({schema: 1, id: "job-a", cwd: f.options.root, ownerSessionId: id,
+   argv: ["node", "fixture.cjs"], childPid: 4242, childStartIdentity: "job-birth"}));
+  const native = createLocalIO(f.options);
+  let guardError: unknown;
+  const local = createLocalRuntime(f.options, {...f.io, writerBlockers: native.writerBlockers, fileLease: async () => null,
+   async launch(request, beforeSpawn) { try { await beforeSpawn?.(); } catch (error) { guardError = error; throw error; } f.launches.push(request); return {terminal:"core:t"}; }});
+  expect(await local.stop(id, moving)).toMatchObject({ok:false, refusal:{code:"session-busy", message:expect.stringContaining("job-a")}});
+  const bg = dirname(dir);
+  mkdirSync(join(bg, "damaged", "job.json"), {recursive:true});
+  mkdirSync(join(bg, "other"));
+  writeFileSync(join(bg, "other", "job.json"), JSON.stringify({schema:1, id:"other", cwd:f.options.root, ownerSessionId:"other", argv:["node"]}));
+  symlinkSync("missing", join(bg, "link"));
+  f.options.homes.read = async () => f.home;
+  writeFileSync(placement.file, [
+   {type:"session", version:3, id, cwd:placement.cwd, timestamp:"2000-01-01T00:00:00Z"},
+   {type:"message", id:"entry", parentId:null, timestamp:"2000-01-01T00:00:00Z", message:{role:"user", content:[{type:"text",text:"fixture"}]}},
+  ].map(row => JSON.stringify(row)).join("\n") + "\n");
+  const result = await local.start(f.home, placement);
+  expect(guardError).toBeUndefined();
+  expect(result).toEqual({ok:true, value:{terminal:"core:t"}});
+  expect(f.launches).toHaveLength(1);
  });
  it("does not report a session stopped while a background exec may still be live", async () => {
   const f = runtimeFixture(), {moving} = localCheckout(f);

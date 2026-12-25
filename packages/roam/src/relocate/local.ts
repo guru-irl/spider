@@ -71,7 +71,7 @@ export interface LocalIO {
   cleanup?(sessionId: string, replacement: string, terminalPid: number): Promise<void>;
   tree(pid: number, stop?: StopTreeCheck): Promise<SessionProcessTree>;
   groupBlockers(groups: readonly number[]): Promise<readonly string[]>;
-  writerBlockers(sessionId: SessionId, placement?: SessionPlacement, requireCheckout?: boolean, exactSession?: "reserved-id"): Promise<readonly string[]>;
+  writerBlockers(sessionId: SessionId, placement?: SessionPlacement, requireCheckout?: boolean, exactSession?: "reserved-id", purpose?: "start"): Promise<readonly string[]>;
   signal(pid: number, signal: "SIGTERM" | "SIGKILL"): Promise<void>;
   shutdown(operation: Operation, timeoutMs?: number): Promise<ShutdownResult>;
   bootId?(): Promise<string>;
@@ -156,7 +156,7 @@ export function createLocalIO(options: RelocateAdapterOptions, shellInspection: 
   return {
     inspect:id=>inspectIdLock(lockRoot,id),probe:probeLocalProcess,
     tree:localProcessTree,groupBlockers:localGroupBlockers,
-    async writerBlockers(id, placement, requireCheckout, exactSession) {
+    async writerBlockers(id, placement, requireCheckout, exactSession, purpose) {
       const scope = { lockRoot, sessionId: id };
       async function piWriters(checkout: string, file: string | null | undefined): Promise<readonly string[]> {
         if (exactSession !== "reserved-id") return locklessPiInCheckout(checkout, scope);
@@ -169,12 +169,12 @@ export function createLocalIO(options: RelocateAdapterOptions, shellInspection: 
       }
       const saved = placement ? undefined : readManagedPlacementValue(options.globalDb, id);
       const known = placement ?? (saved === undefined ? undefined : parsePlacement(saved));
-      if (known?.version === 1) return [...await piWriters(known.cwd, known.file), ...await contextWriterBlockers(known, options)];
+      if (known?.version === 1) return [...await piWriters(known.cwd, known.file), ...await contextWriterBlockers(known, options, purpose)];
       const row = known ? undefined : options.globalDb.prepare("SELECT file,cwd,stores_json FROM roam_locations WHERE session_id=?").get(id) as {file:string|null;cwd:string|null;stores_json:string} | undefined;
       const cwd = known?.cwd ?? row?.cwd;
       if (!cwd && options.config.role === "hub") {
         const source = await discoverOrdinarySource(id,options);
-        if (source.ok) return [...await piWriters(source.value.root, source.value.placement.file), ...await localWriterBlockers(id,source.value.root,source.value.placement.stores,options)];
+        if (source.ok) return [...await piWriters(source.value.root, source.value.placement.file), ...await localWriterBlockers(id,source.value.root,source.value.placement.stores,options,purpose)];
         if (requireCheckout) throw new Error("The ordinary checkout could not be verified");
       }
       if (!cwd) {
@@ -188,7 +188,7 @@ export function createLocalIO(options: RelocateAdapterOptions, shellInspection: 
       const checkout = await realpath(root);
       if (!insideDirectory(checkout,await realpath(cwd))) throw new Error("The working directory is outside the checkout");
       const stores = known?.stores ?? (row ? parseLocationStores(JSON.parse(row.stores_json)) : []);
-      return [...await piWriters(checkout, known?.file ?? row?.file), ...await localWriterBlockers(id,checkout,stores,options)];
+      return [...await piWriters(checkout, known?.file ?? row?.file), ...await localWriterBlockers(id,checkout,stores,options,purpose)];
     },
     removeStaleLock: id => removeStaleIdLock(lockRoot, id, probeLocalProcess),
     async signal(pid, signal) { process.kill(pid,signal); },
@@ -671,7 +671,7 @@ export interface LocalRuntime extends SessionMachinePorts, ArrivalFinalizer {
   activate(home: RunningHome, placement: SessionPlacement, options?: { afterAuthoritativeSync: true }): Promise<V0Result<void>>;
   start(home: RunningHome, placement: SessionPlacement, options?: { waitForSessionRow: true }): Promise<V0Result<{terminal:string}>>;
   confirm(home: RunningHome, placement: SessionPlacement, exact?: true, admitted?: true): Promise<V0Result<{terminal:string}>>;
-  owner(id: SessionId, placement?: SessionPlacement): Promise<SessionOwner>;
+  owner(id: SessionId, placement?: SessionPlacement, purpose?: "start"): Promise<SessionOwner>;
   stop(id: SessionId, moving?: MovingHome | null, beforeOrdinaryCapture?: boolean, placement?: PlacementV1, contextStop?: ContextStop): Promise<V0Result<void>>;
   entries(): Promise<readonly SupervisorEntry[]>;
   enforceStopped(home: StoppedHome): Promise<StopObservation>;
@@ -789,14 +789,14 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
     } finally { time.close(); }
   }
   const stopped = createLocalStop(options, io, withSessionState);
-  async function inspectOwner(id: SessionId, placement?: SessionPlacement): Promise<{owner:SessionOwner;blockers?:readonly string[]}> {
+  async function inspectOwner(id: SessionId, placement?: SessionPlacement, purpose?: "start"): Promise<{owner:SessionOwner;blockers?:readonly string[]}> {
     try {
       const lock = await io.inspect(id), terminals = await io.terminals(id,undefined,true), live = terminals.filter(t=>t.state === "live");
       if (lock) {
         const p = await io.probe(lock.identity.pid);
         const rebooted = bootIdChanged(lock.bootId, await (io.bootId ? io.bootId() : localBootId()));
         if (!rebooted && p.kind !== "absent" && !(p.kind === "live" && p.startIdentity !== lock.identity.startIdentity)) {
-          if (p.kind !== "live" || !p.pi || !sameOwner(await io.inspect(id),lock)) return {owner:{kind:"unknown"}};
+          if (p.kind !== "live" || !p.pi || !sameOwner(await io.inspect(id),lock)) return {owner:{kind:"unknown", blockers:[`PID ${lock.identity.pid} (session ID lock could not be verified)`]}};
           let terminal = live.find(t=>t.pid === lock.identity.pid);
           if (!terminal) for (const candidate of live) {
             if (candidate.pid === null || candidate.kind && candidate.kind !== HERDR_KINDS.session) continue;
@@ -815,14 +815,17 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
         await io.removeStaleLock(id);
       }
       for (const terminal of live) {
-        if (await terminalMayOwnSession(id, terminal, io)) return {owner:{kind:"unknown"}};
+        if (await terminalMayOwnSession(id, terminal, io)) return {owner:{kind:"unknown",blockers:[terminalName(terminal)]}};
       }
-      const blockers = await io.writerBlockers(id,placement);
-      if (blockers.length) return {owner:{kind:"unknown"},blockers};
-      return {owner:await io.inspect(id) ? {kind:"unknown"} : {kind:"free"}};
-    } catch { return {owner:{kind:"unknown"}}; }
+      const blockers = await io.writerBlockers(id,placement,undefined,undefined,purpose);
+      if (blockers.length) return {owner:{kind:"unknown",blockers},blockers};
+      return {owner:await io.inspect(id) ? {kind:"unknown",blockers:["The session ID lock changed during inspection"]} : {kind:"free"}};
+    } catch { return {owner:{kind:"unknown",blockers:["The local lock, terminal or session writers could not be checked"]}}; }
   }
-  async function owner(id: SessionId, placement?: SessionPlacement): Promise<SessionOwner> { return (await inspectOwner(id,placement)).owner; }
+  async function owner(id: SessionId, placement?: SessionPlacement, purpose?: "start"): Promise<SessionOwner> {
+    const result = (await inspectOwner(id,placement,purpose)).owner;
+    return purpose !== "start" && result.kind === "unknown" ? {kind:"unknown"} : result;
+  }
   async function runnable(home: RunningHome, placement: SessionPlacement): Promise<boolean> {
     if (home.machineId !== options.config.machineId || home.sessionId !== placement.sessionId || placement.machineId !== home.machineId) return false;
     const observed = await options.homes.read(home.sessionId);
@@ -1031,7 +1034,7 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
         if (!await runnable(home,placement)) return placement.version === 1 ? changedLaunchHome()
           : refusal("start-pending","The local running home does not authorize launch.");
         if (timeExpired(time)) return launchTimedOut();
-        const {owner:current,blockers} = await inspectOwner(home.sessionId,placement);
+        const {owner:current,blockers} = await inspectOwner(home.sessionId,placement,"start");
         if (blockers) return busy(blockers, "relocate", placement.version === 1 ? "session" : "checkout");
         if (current.kind === "live") return current.terminal ? {ok:true,value:{terminal:current.terminal}} : refusal("start-pending","The running pi terminal cannot be located.");
         if (current.kind !== "free") return refusal("start-pending","A session owner or pending terminal is still present.");
@@ -1053,7 +1056,7 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
               throw new Error("The exact session file is still leased.");
           }
           await verifyLocalTranscript(placement, options);
-          if ((await inspectOwner(home.sessionId,placement)).owner.kind !== "free")
+          if ((await inspectOwner(home.sessionId,placement,"start")).owner.kind !== "free")
             throw new Error("The session owner changed before the native spawn.");
           if (!sameManagedHome(await options.homes.read(home.sessionId), home))
             throw new MoveRefusal("home-conflict", "The local home changed before the native spawn.");

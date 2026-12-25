@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdirSync, readFileSync, statSync, truncateSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createReplica } from "@spider/db-core/testutil";
 import { openDbAt, paths, registerProject, setGlobalDbPathForTests, writeRoamMachineRole } from "@spider/db-core";
@@ -13,7 +13,9 @@ import { bindNativeMoveSource, inspectNativeMoveSource, prepareNativeMoveSource 
 import { contextMovingHome, inspectContextSource } from "../relocate/context-placement";
 import { createHomeStore } from "../relocate/home";
 import { createRelocateAdapters } from "../relocate/adapters";
+import { createHomeSupervisor } from "../relocate/supervisor";
 import { inspectLocalSource } from "../relocate/local";
+import { inspectLocalBackgroundJobs } from "../relocate/local-writers";
 import { createV0Runtime } from "../relocate/runtime";
 import { relocate } from "../relocate/relocate";
 import { readAwayHomeFence } from "../relocate/away-home";
@@ -85,6 +87,95 @@ async function plan(f: ReturnType<typeof fixture>): Promise<{ plan: ContextReloc
   return { plan, moving: contextMovingHome(plan) };
 }
 describe("ordinary Mac source", () => {
+  it.each(["running", "starting"] as const)("restarts the local home with its own %s background job", async state => {
+    const f = fixture();
+    const ready = await inspectNativeMoveSource(sid, f.options);
+    if (!ready.ok) throw new Error(ready.refusal.message);
+    const home = await f.homes.initialize(sid, mac);
+    const placement = bindNativeMoveSource(ready.value, home, f.options);
+    const dir = join(f.cwd, ".spider", "scratch", "bg", "job-z");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "job.json"), JSON.stringify({ schema: 1, id: "job-z", cwd: f.cwd,
+      ownerSessionId: sid, ...(state === "running" ? { childPid: process.pid, childStartIdentity: identities.processStartIdentity(process.pid) } : {}), argv: ["node"] }));
+    expect((await inspectLocalBackgroundJobs(sid, f.cwd)).map(job => job.id)).toEqual(["job-z"]);
+    const launched: string[] = [];
+    const ports = { ...f.adapters.supervisor,
+      entries: async () => [{ sessionId: sid, home, placement }],
+      activate: async () => ({ ok: true as const, value: undefined }),
+      start: async () => { launched.push(sid); return { ok: true as const, value: { terminal: "fixture" } }; },
+    };
+    const supervisor = createHomeSupervisor(ports, () => {});
+    await supervisor.tick();
+    await supervisor.stop();
+    expect(launched).toEqual([sid]);
+  });
+
+  it("starts despite damaged, linked and unfinished unrelated job entries", async () => {
+    const f = fixture();
+    const ready = await inspectNativeMoveSource(sid, f.options);
+    if (!ready.ok) throw new Error(ready.refusal.message);
+    const home = await f.homes.initialize(sid, mac);
+    const placement = bindNativeMoveSource(ready.value, home, f.options);
+    const bg = join(f.cwd, ".spider", "scratch", "bg");
+    mkdirSync(join(bg, "damaged", "job.json"), { recursive: true });
+    mkdirSync(join(bg, "other"));
+    writeFileSync(join(bg, "other", "job.json"), JSON.stringify({ schema: 1, id: "other", cwd: f.cwd,
+      ownerSessionId: "another-session", argv: ["node"] }));
+    symlinkSync("missing", join(bg, "link"));
+    const launches: string[] = [];
+    const ports = { ...f.adapters.supervisor, entries: async () => [{ sessionId: sid, home, placement }],
+      activate: async () => ({ ok: true as const, value: undefined }),
+      start: async () => { launches.push(sid); return { ok: true as const, value: { terminal: "fixture" } }; },
+    };
+    const supervisor = createHomeSupervisor(ports, () => {});
+    await supervisor.tick(); await supervisor.stop();
+    expect(launches).toEqual([sid]);
+  });
+
+  it.each(["pending run", "live run"] as const)("keeps a local restart blocked by %s", async kind => {
+    const f = fixture();
+    const job = join(f.cwd, ".spider", "scratch", "bg", "job-z");
+    mkdirSync(job, { recursive: true });
+    writeFileSync(join(job, "job.json"), JSON.stringify({ schema: 1, id: "job-z", cwd: f.cwd, ownerSessionId: sid,
+      childPid: process.pid, childStartIdentity: identities.processStartIdentity(process.pid), argv: ["node"] }));
+    f.project.prepare("INSERT INTO runs (id,session_id,agent,status,pid,pid_start_time,started_at) VALUES ('run-z',?,'worker',?,?,?,?)")
+      .run(sid, kind === "pending run" ? "queued" : "running", kind === "pending run" ? null : process.pid,
+        kind === "pending run" ? null : identities.processStartIdentity(process.pid), Date.now());
+    expect(await f.adapters.supervisor.owner(sid)).toMatchObject({ kind: "unknown" });
+    const ready = await inspectNativeMoveSource(sid, f.options);
+    if (!ready.ok) throw new Error(ready.refusal.message);
+    const home = await f.homes.initialize(sid, mac);
+    const placement = bindNativeMoveSource(ready.value, home, f.options);
+    const reports: string[] = [], launches: string[] = [];
+    const ports = { ...f.adapters.supervisor,
+      entries: async () => [{ sessionId: sid, home, placement }],
+      report: (_id: SessionId | null, refusal: { message: string }) => { reports.push(refusal.message); },
+      start: async () => { launches.push(sid); return { ok: true as const, value: { terminal: "fixture" } }; },
+    };
+    const supervisor = createHomeSupervisor(ports, () => {});
+    await supervisor.tick(); await supervisor.stop();
+    expect(launches).toEqual([]);
+    expect(reports.join(" ")).toMatch(/run-z|PID/);
+  });
+
+  it("keeps a local restart blocked by a live terminal that could own it", async () => {
+    const f = fixture();
+    vi.mocked(hcApi.invokeCli).mockImplementation(async (_binary, args) => args[0] === "ls"
+      ? { terminals: [{ address: "pending-terminal", state: "live", pid: null, labels: { "spider.session": sid } }] }
+      : { address: "pending-terminal", state: "live", pid: null, labels: { "spider.session": sid }, argv: ["pi"] });
+    expect(await f.adapters.supervisor.owner(sid)).toMatchObject({ kind: "unknown", blockers: [expect.stringContaining("terminal pending-terminal")] });
+  });
+
+  it("keeps a local restart blocked by a lockless Pi in its checkout", async () => {
+    const f = fixture();
+    const child = spawn(process.execPath, ["-e", 'process.title="pi"; process.send("ready"); process.once("message", () => process.exit(0));'],
+      { cwd: f.cwd, stdio: ["ignore", "ignore", "ignore", "ipc"] });
+    const exited = once(child, "exit");
+    cleanups.push(async () => { if (child.connected) child.send("exit"); await exited; });
+    expect((await Promise.race([once(child, "message"), exited]))[0]).toBe("ready");
+    expect(await f.adapters.supervisor.owner(sid)).toMatchObject({ kind: "unknown", blockers: [expect.stringContaining(`PID ${child.pid}`)] });
+  });
+
   it("refuses an oversized native transcript before initializing or stopping anything", async () => {
     const f = fixture(), size = 1024 * 1024 * 1024 + 1;
     truncateSync(f.file, size);

@@ -8,7 +8,7 @@ import { createSessionLeases } from "@spider/herdr/sessions/lease";
 import { isAbsolute, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { birthlessTerminalEnd } from "../../../subagents/src/reaper";
-import type { Clock } from "../contracts";
+import type { Clock, Limits } from "../contracts";
 import { readManagedHome, sameManagedHome } from "./home";
 import { decodeStopMode, decodeStopProof, knownText, localRecordRows, readLocalRecord, readStopPlacement,
   recordBlocker, recordReadBlockers, safePid, sameProcess, writeLocalRecord,
@@ -125,6 +125,16 @@ function locateRecords(options: RelocateAdapterOptions, id: SessionId, displaced
     if (local) break;
   }
   return { file, cwd, local };
+}
+
+type TranscriptLimits = Pick<Limits, "controlMs" | "readyMs" | "importMs" | "directMs">;
+/** A call that reads a whole transcript. Large conversations need several minutes. */
+export function transcriptCallMs({ controlMs, readyMs, importMs, directMs }: TranscriptLimits): number {
+  return Math.max(controlMs + readyMs, Math.min(importMs, directMs));
+}
+/** The reading itself. It leaves room for the waits around it, so that the caller still gets the answer. */
+export function transcriptWorkMs(limits: TranscriptLimits): number {
+  return Math.max(limits.controlMs, transcriptCallMs(limits) - limits.controlMs - limits.readyMs);
 }
 
 export interface ReadinessDeadline {

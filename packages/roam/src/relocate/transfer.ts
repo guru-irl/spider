@@ -27,7 +27,7 @@ import { refusal } from "./remote";
 import { assertContextMoving, assertPinnedMoveLinks, authorizeContextSource, boxSessionFile, checkMoveSpace, contextArrivalHome, contextMovingHome, contextStoreLinks,
   moveMachineRole, withCommittedArrivalWrite, withLocalMovePlacement } from "./context-placement";
 import { MoveRefusal } from "./logical-path";
-import { readinessDeadline, type ReadinessDeadline } from "./local-stop";
+import { readinessDeadline, transcriptWorkMs, type ReadinessDeadline } from "./local-stop";
 import { assertParkedGeneration, assertParkedRoute, capturePreparedDelta, parkedGeneration, rebuildPreparedArtifact, recordParkedDeparture } from "./prepared-transcript";
 import type { PreparedCaptureV1 } from "./types";
 import { verifyStartupArrival } from "./startup-rows";
@@ -329,7 +329,7 @@ export async function finalizeContextArrival(plan: ContextRelocatePlan, installe
   const { placement, session, arrival } = installed;
   const input = arrivalNoteTarget(plan.moveId, installed);
   const bytes = BigInt(session.size + arrival.bytes);
-  const workTime = readinessDeadline(options.clock, Math.max(options.limits.controlMs, Math.min(options.limits.importMs, options.limits.directMs)));
+  const workTime = readinessDeadline(options.clock, transcriptWorkMs(options.limits));
   try { await withCommittedArrivalWrite(plan, home, options, bytes, async recheck => {
     let entered = false;
     try {

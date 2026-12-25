@@ -37,7 +37,7 @@ import { loadHerdrConfig } from "../host-config";
 import type { Operation, Clock } from "../contracts";
 import { createLocalExactHc, resolveParticipantPi } from "../launcher";
 import { decodeManagedHome, readManagedHome, sameManagedHome } from "./home";
-import { createLocalStop, isAuxiliaryTerminalKind, queueStopMode, readinessDeadline, terminalMayOwnSession, type ReadinessDeadline } from "./local-stop";
+import { createLocalStop, isAuxiliaryTerminalKind, queueStopMode, readinessDeadline, terminalMayOwnSession, transcriptWorkMs, type ReadinessDeadline } from "./local-stop";
 import { MoveRefusal } from "./logical-path";
 import { finalizeContextArrival, isBusyArrivalRead, readArrivalThrough, verifyInstalledArrivalStores } from "./transfer";
 import type { StopMode, StopObservation } from "./session-stop-types";
@@ -1098,8 +1098,7 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
           time?.close();
           const scanStarted = options.clock.now();
           await verifyLocalTranscript(placement, options);
-          const scanBudget = Math.max(options.limits.controlMs, Math.min(options.limits.importMs, options.limits.directMs));
-          if (options.clock.now() - scanStarted >= scanBudget) throw new MoveRefusal("start-pending", "The transcript check ran out of time.");
+          if (options.clock.now() - scanStarted >= transcriptWorkMs(options.limits)) throw new MoveRefusal("start-pending", "The transcript check ran out of time.");
           if (left !== undefined) resumedTime = readinessDeadline(options.clock, left);
           if ((await inspectOwner(home.sessionId,placement,"start")).owner.kind !== "free")
             throw new Error("The session owner changed before the native spawn.");

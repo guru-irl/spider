@@ -157,6 +157,30 @@ it("allows config acknowledgment to verify a stopped arrival transcript", async 
     .toBe(Math.max(controlMs, Math.min(importMs, directMs)));
 });
 
+it.each(["finalizeArrivalNote", "inspectSession"] as const)("answers before its caller gives up when %s takes too long", async step => {
+  const f = await contextRelocateFixture({ nativeEffects: true });
+  const { readyMs, importMs, directMs } = f.config.limits;
+  // The call may last this long in total, including the waiting before and after the scan.
+  const slow = Math.min(importMs, directMs) - readyMs;
+  let reached = false;
+  const delay = () => { if (!reached) { reached = true; f.advance(slow); } };
+  if (step === "finalizeArrivalNote") {
+    const finish = sessionFile.finalizeArrivalNote;
+    vi.spyOn(sessionFile, step).mockImplementation(async (...args) => { delay(); return finish(...args); });
+    expect(await f.relocate()).toMatchObject({ ok: false, refusal: { code: "start-pending" } });
+  } else {
+    const moved = await f.relocate();
+    if (!moved.ok || !("placement" in moved.value) || moved.value.home.state !== "running") throw new Error("Expected a running arrival");
+    const { home, placement } = moved.value;
+    f.exitOwner(receiver);
+    const inspect = sessionFile.inspectSession;
+    vi.spyOn(sessionFile, step).mockImplementation(async (...args) => { if (args[0] === f.boxTranscript) delay(); return inspect(...args); });
+    expect(await f.onBox(() => f.target.adapters.ports.start(home, placement))).toMatchObject({ ok: false, refusal: { code: "start-pending" } });
+    expect(f.launches).toEqual([receiver]);
+  }
+  expect(reached).toBe(true);
+});
+
 it("finishes a slow arrival note without consuming the readiness wait", async () => {
   const f = await contextRelocateFixture();
   const finish = sessionFile.finalizeArrivalNote;

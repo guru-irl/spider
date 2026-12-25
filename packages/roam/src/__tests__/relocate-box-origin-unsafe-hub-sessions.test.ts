@@ -8,7 +8,7 @@ it("does not prepare a landing inside a writable hub session directory", async (
   chmodSync(join(f.f.root, "sessions"), 0o777);
   const result = await f.hub.services.relocate({ sessionId: id, destinationMachine: HUB });
   expect(result).toMatchObject({ ok: false, step: "check", home: null,
-    refusal: { code: "source-binding-unproved" } });
+    refusal: { code: "session-busy", message: expect.stringMatching(/cannot be checked/i) } });
   expect(await f.hub.homes.read(id)).toBeNull();
   expect(f.owners.get(id)?.map(owner => owner.machine)).toEqual([BOX]);
   expect(f.stops).toEqual([]); expect(f.launches).toEqual([]);

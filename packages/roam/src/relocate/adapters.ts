@@ -441,9 +441,13 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
     } catch { return refusal("sync-failed", "The peer's global rows could not be synchronized."); }
   }
   const fence = (plan: ContextRelocatePlan): MoveSyncFence => ({ hubMachineId: options.config.hubMachineId, moveId: plan.moveId, movingEpoch: plan.source.epoch + 1 });
-  const contextRpc = (machine: string, kind: string, plan: ContextRelocatePlan, fields: Record<string, unknown> = {}, pinned?: Peer) =>
-    rpc(machine, { version: 1, kind, hubMachineId: options.config.hubMachineId, plan: wireContextPlan(plan), ...fields },
-      kind === "stop" || kind === "capture" ? options.limits.readyMs + options.limits.controlMs : options.limits.controlMs, pinned);
+  const contextRpc = (machine: string, kind: string, plan: ContextRelocatePlan, fields: Record<string, unknown> = {}, pinned?: Peer) => {
+    const control = options.limits.controlMs;
+    const transcript = Math.max(control, Math.min(options.limits.importMs, options.limits.directMs));
+    const timeout = kind === "capture" ? Math.max(options.limits.readyMs + control, transcript)
+      : kind === "stage-transcript" || kind === "install" ? transcript : kind === "stop" ? options.limits.readyMs + control : control;
+    return rpc(machine, { version: 1, kind, hubMachineId: options.config.hubMachineId, plan: wireContextPlan(plan), ...fields }, timeout, pinned);
+  };
   const stopUnreachable = () => refusal("source-unreachable", "The box v0 agent is unreachable.", "Restore contact with the box, then retry Stop.");
   const invalidStopReply = () => refusal("home-unavailable", "The v0 Stop reply could not be verified.", "Check roaming on the box, then retry Stop.");
   const sourceMachine = options.config.machineId;

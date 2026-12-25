@@ -123,6 +123,19 @@ it("gives a remote linked start the readiness wait on top of the control deadlin
   expect(f.calls.filter(call => call.input.kind === "start").map(call => call.timeoutMs)).toEqual([controlMs + readyMs]);
 });
 
+it("allows long transcript capture, staging, and install without weakening Stop's deadline", async () => {
+  const f = await contextRelocateFixture();
+  expect(await f.relocate()).toMatchObject({ ok: true });
+  expect(await f.relocate(origin)).toMatchObject({ ok: true });
+  const { controlMs, readyMs, importMs, directMs } = f.config.limits;
+  const transcriptMs = Math.max(controlMs, Math.min(importMs, directMs));
+  for (const kind of ["stage-transcript", "install"] as const)
+    expect(f.calls.filter(call => call.input.kind === kind).map(call => call.timeoutMs)).toEqual([transcriptMs]);
+  expect(f.calls.filter(call => call.input.kind === "capture").map(call => call.timeoutMs))
+    .toEqual([Math.max(readyMs + controlMs, transcriptMs)]);
+  expect(f.calls.filter(call => call.input.kind === "stop").map(call => call.timeoutMs)).toEqual([readyMs + controlMs]);
+});
+
 it("admits a finalized arrival through the current verified repo link", async () => {
   const f = await contextRelocateFixture();
   const moved = await f.relocate();

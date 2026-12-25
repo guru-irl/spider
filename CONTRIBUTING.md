@@ -57,6 +57,19 @@ npm run build
 - Code at the bundle's top level must not open a database or start optional model setup.
 - For changes to interactive rendering, follow [UI testing](docs/dev-ui-testing.md) and the [Output guidelines](docs/output-ui-guidelines.md).
 
+### Run compatibility tests
+
+Before `npm test` or an individual compatibility test, prepare both pinned schema 14 sources from local Git objects. Run these commands in Bash from the checkout root, then run tests in the same shell:
+
+```bash
+archives=$(GIT_NO_LAZY_FETCH=1 bash scripts/ci/roam-v14-source.sh --offline) || exit 1
+{ read -r ROAM_V14_SOURCE && read -r LEDGER_V14_SOURCE; } <<< "$archives" || exit 1
+export ROAM_V14_SOURCE LEDGER_V14_SOURCE ROAM_V14_REQUIRED=1
+[[ -d "$ROAM_V14_SOURCE" && -d "$LEDGER_V14_SOURCE" && "$ROAM_V14_SOURCE" != "$LEDGER_V14_SOURCE" ]] || exit 1
+```
+
+The offline command never fetches. If a pinned commit is missing, obtain its Git objects before rerunning the command. Each run creates clean archives under the checkout's ignored `.spider/scratch` directory.
+
 ### CI checks
 
 Build and test jobs use Node `26.4.0`. `ci.yml` runs for pull requests, pushes to main, and manual dispatches. It builds and typechecks each change, then runs the full root suite in five duration-balanced ARM shards, plus Chrome, Herdr acceptance, and the default headless stories. A pull request that changes only documentation skips the tests. The required `typecheck · test · build` check fails if a required job fails, is cancelled, or is skipped unexpectedly.

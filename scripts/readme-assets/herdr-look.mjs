@@ -16,7 +16,7 @@ export const modExport = (text, ports, expression) => new Function('ports',
   `const {${Object.keys(ports).join(',')}}=ports;${cleanModule(text)};return ${expression};`)(ports);
 
 const childExports = '{ indexAgentChildren, projectAgentChildren, filterTopLevelAgents, selectAgentChildren, agentRenderInputs, agentChildRows, agentModelInputKey, agentModelRowKey, agentModelOutputKey, agentModelChildStats, agentModelTreeStates }';
-const navigationExports = '{ projectNavigation, orderSpaceAgents, navigationAgents, indexPaneNavigation }';
+const navigationExports = '{ projectNavigation, orderSpaceAgents, navigationAgents, indexPaneNavigation, sidebarActivitySources, sidebarActivity, sidebarActivityChildren }';
 
 export async function loadSidebar({ source, ui }) {
   const [agents, spaces, childrenSource, navigationSource, progressSource, moveSource] = await Promise.all([

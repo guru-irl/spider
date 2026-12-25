@@ -6,6 +6,7 @@ import { Value } from 'typebox/value';
 import { describe, expect, it } from 'vitest';
 import { parseLedger } from '@spider/ledger';
 import { RunLedgerParams } from '../../../subagents/src/schemas';
+import { ROUTE_REFS } from '../../../subagents/src/worker-policy';
 
 const root = resolve(import.meta.dirname, '../../../..');
 const readme = readFileSync(join(root, 'README.md'), 'utf8');
@@ -107,8 +108,18 @@ describe('README contracts', () => {
       .map(([, alt, file]) => [file, alt.trim()]));
     expect(readme.trimStart()).toMatch(/^(?:# )?!\[[^\]]+\]\(docs\/assets\/readme\/banner\.png\)/);
     expect(images.get('banner.png')).toBe('SPIDER. Give pi a memory and a team.');
-    for (const file of ['banner.png', 'transcript.png', 'subagents.png', 'herdr.png', 'roaming.png', 'skills.png', 'decisions-status.png']) {
+    for (const file of ['banner.png', 'transcript.png', 'subagents.png', 'herdr.png', 'roaming.png', 'skills.png', 'ledger.png', 'ledger-links.png', 'status.png', 'decisions.png', 'routing.png', 'usage.png']) {
       expect(images.get(file), file).toBeTruthy();
+      const png = readFileSync(join(root, 'docs/assets/readme', file));
+      expect(png.subarray(0, 8).toString('hex'), file).toBe('89504e470d0a1a0a');
+    }
+  });
+
+  it('lists every automatic worker assignment in the routing table', () => {
+    const table = readme.split('### Route workers by task')[1]!.split('### Track commitments')[0]!;
+    for (const [slot, reference] of Object.entries(ROUTE_REFS)) {
+      const row = table.split('\n').find(line => line.toLowerCase().startsWith(`| ${slot}:`));
+      expect(row, slot).toContain('| `' + reference + '` |');
     }
   });
 
@@ -170,8 +181,6 @@ describe('README contracts', () => {
     for (const text of ['Option+Shift+D', 'Option+Shift+S', 'decisions.openKey', 'decisions.statusKey']) {
       expect(readme).toContain(text);
     }
-    const png = readFileSync(join(root, 'docs/assets/readme/decisions-status.png'));
-    expect(png.subarray(0, 8).toString('hex')).toBe('89504e470d0a1a0a');
   });
 
   it('renders the staged README rows as escaped terminal cells with their colors intact', () => {

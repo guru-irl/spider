@@ -3,7 +3,7 @@ import { beginPhase, SyncTimings, type PeerSyncTiming, type SyncTiming } from ".
 import { isPlanned, readUpgrade } from "@spider/db-core/roam/upgrade-state";
 import { assertDispatch, dispatchPeers } from "./peer-policy";
 import { admittedSessions, convertLegacyPair, isJoinedPair, notePairCursor, sessionFilterIdentity } from "./unplanned-join";
-import { assertPeerAdmitted, checkHub, checkReply, checkStep, checkDelivery, checkPrefixReady, GlobalProofFailures, HistoryRequired, proofFrameBytes, proveStore, sealedThrough, upgradePlan } from "./ledger-upgrade-sync";
+import { assertPeerAdmitted, checkHub, checkReply, checkStep, checkDelivery, checkPrefixReady, checkRecordedDelivery, GlobalProofFailures, HistoryRequired, proofFrameBytes, proveStore, sealedThrough, upgradePlan } from "./ledger-upgrade-sync";
 import type { Pin, Plan } from "@spider/db-core/roam/upgrade-contracts";
 import type { ExchangeSeed } from "./ledger-upgrade-contracts";
 import { listStoreKeys, parseUngathered, type UngatheredStore } from "./store-inventory";
@@ -431,7 +431,9 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       if (info.stream !== holder.stream || info.ledgerProofV1 !== true || typeof info.sealedThrough !== "number" ||
           typeof info.through !== "number" || !Number.isSafeInteger(info.through) || info.through < info.sealedThrough)
         throw new SyncFailure(1, "Ledger proof capability or stream mismatch");
-      checkDelivery((stores as StoreAdapter).openStore(key).db, { ...holder, through: info.sealedThrough });
+      const { db } = (stores as StoreAdapter).openStore(key);
+      checkDelivery(db, { ...holder, through: info.sealedThrough });
+      if (moveExchange) checkRecordedDelivery(db, holder);
     }
     let acceptRelayRefs = config.role === "hub" && !movePriority && info.relayRefsV1 === true;
     const memoryReplayAvailable = info.memoryReplayV1 === true;

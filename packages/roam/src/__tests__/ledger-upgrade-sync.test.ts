@@ -897,6 +897,24 @@ it("requires delivery receipts for a nonzero frozen prefix even when the cursor 
   expect(readRelease(globalDb, key, value.root)).toBeUndefined();
 });
 
+it.each([true, false])("a move pulls a store only with the receipts for the cut this hub recorded (receipts kept: %s)", async kept => {
+  const { f, db, project, key, receiver, sync } = fixture();
+  f.seed(BOX, "portable");
+  const service = sync();
+  expect((await service.sync()).filter(r => r.code)).toEqual([]);
+  const value = completion(receiver, "closed"); value.home.through = value.after = value.through = 2;
+  waiting(project, value);
+  // The expected result is saved later and is not part of the frozen roots.
+  project.prepare("UPDATE roam_ledger_upgrade SET proof=? WHERE k=?").run(
+    canonicalScopedJson({ version: 1, value: { ...readRoot(project, key, value.root), expected: value } }), canonicalScopedJson(["root", key, value.root]));
+  if (!kept) project.prepare("DELETE FROM roam_receipts WHERE peer_machine=?").run(BOX);
+  db.prepare("UPDATE sessions SET name='later' WHERE id='portable'").run();
+  // The box itself reports no sealed history. Only the hub's own record knows the cut.
+  const move = service.syncMoveCuts(f.peers[0], "pull", [{ key, sender: BOX, streamId: receiver.stream, through: 3 }]);
+  if (kept) await move; else await expect(move).rejects.toThrow("history-required");
+  expect(f.stores.cursor(key, BOX, receiver.stream)).toBe(kept ? 3 : 2);
+});
+
 it("refuses a missed downstream hub cut before zero clearance", async () => {
   const { db, project, globalDb, key, sender, sync } = fixture();
   const value = completion(sender, "closed"); value.home.through = value.after = value.through = 3;

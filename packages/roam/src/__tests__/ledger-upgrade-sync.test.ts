@@ -904,9 +904,6 @@ it.each([true, false])("a move pulls a store only with the receipts for the cut 
   expect((await service.sync()).filter(r => r.code)).toEqual([]);
   const value = completion(receiver, "closed"); value.home.through = value.after = value.through = 2;
   waiting(project, value);
-  // The expected result is saved later and is not part of the frozen roots.
-  project.prepare("UPDATE roam_ledger_upgrade SET proof=? WHERE k=?").run(
-    canonicalScopedJson({ version: 1, value: { ...readRoot(project, key, value.root), expected: value } }), canonicalScopedJson(["root", key, value.root]));
   if (!kept) project.prepare("DELETE FROM roam_receipts WHERE peer_machine=?").run(BOX);
   db.prepare("UPDATE sessions SET name='later' WHERE id='portable'").run();
   // The box itself reports no sealed history. Only the hub's own record knows the cut.

@@ -219,7 +219,7 @@ function roots(db: Db, key: StoreKey): string[] {
 export function checkRecordedDelivery(db: Db, holder: Pin): void {
   for (const root of roots(db, holder.key)) {
     const record = readRoot(db, holder.key, root);
-    if (record.kind === "waiting" && record.expected?.home.machine === holder.machine) checkDelivery(db, record.expected.home);
+    if (record.kind === "waiting" && record.origin.home.machine === holder.machine) checkDelivery(db, record.origin.home);
   }
 }
 function origin({ project, root, input, home, epoch, history }: Completion): Origin {

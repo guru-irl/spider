@@ -287,6 +287,11 @@ export function createLocalIO(options: RelocateAdapterOptions, shellInspection: 
       const remaining = Math.max(0, Math.floor(Math.min(options.limits.controlMs - (performance.now() - controlStarted),
         readinessRemaining ? readinessRemaining() - 500 : Infinity)));
       const carried = await carryPlacement(hc.placementLabels && ((sessionId, {signal}) => hc.placementLabels!(sessionId,signal)), home.sessionId, remaining, hc.placementFallback?.(home.sessionId));
+      if (!Object.keys(carried).length && home.epoch > 1) {
+        const id = digestIdentity(home.sessionId).slice(0, 32);
+        carried["herdr.space"] = `sp${id}`;
+        carried["herdr.tab"] = `tb${id}`;
+      }
       const request: PiSpawnRequest = {sessionId:home.sessionId as unknown as HerdrSessionId,sessionFile:placement.file,cwd:placement.cwd,environment:{agentDirectory:launchEnv.PI_CODING_AGENT_DIR!,extensionArguments:[]},argv:piLaunchArgv(pi,placement.file,launchEnv,launch),env:launchEnv,terminal:{background:true,noNotify:true,outliveParent:true,parent:null,labels:{...carried,"spider.kind":"session","spider.session":home.sessionId,"spider.machine":home.machineId,"spider.roam.epoch":String(home.epoch)}}};
       await beforeSpawn?.();
       const spawn = () => hc.run(request,{started(){},exited(){}});

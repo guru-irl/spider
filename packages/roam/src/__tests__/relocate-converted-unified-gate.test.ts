@@ -107,6 +107,23 @@ it("refuses a foreign unversioned run while preparing a released session", async
   expect(source.prepare("SELECT 1 FROM roam_versions WHERE entity='runs' AND row_key='foreign-unproved'").get()).toBeUndefined();
 }, 90_000);
 
+it("refuses a foreign row when resuming an incomplete first seed", async () => {
+  const f = await convertedFixture({ parentRunBeforeCut: true });
+  expect((await f.hub.sync.sync(BOX)).filter(row => row.code !== 0)).toEqual([]);
+  const source = f.hub.options.ledger!.open(WORK_KEY);
+  let seeded;
+  do { seeded = seedSession(source, PARENT, 1, WORK_KEY, 65536, f.hub.options.globalDb); } while (!seeded.complete && !seeded.retryable);
+  expect(seeded.complete).toBe(true);
+  source.prepare("UPDATE roam_seed_progress SET complete=0 WHERE session_id=? AND entity='ledger_work'").run(PARENT);
+  source.exec("UPDATE roam_meta SET capture_enabled=0");
+  try { source.prepare("INSERT INTO runs(id,session_id,agent,status,origin_machine) VALUES ('foreign-late',?,'worker','done',?)").run(PARENT, BOX); }
+  finally { source.exec("UPDATE roam_meta SET capture_enabled=1"); }
+  const moved = await f.hub.services.relocate({ sessionId: PARENT, destinationMachine: OTHER });
+  expect(moved, JSON.stringify(moved)).toMatchObject({ ok: false, step: "check" });
+  expect(f.stops).toEqual([]);
+  expect(source.prepare("SELECT 1 FROM roam_versions WHERE entity='runs' AND row_key='foreign-late'").get()).toBeUndefined();
+}, 90_000);
+
 it("refuses a missing root version after a released session was seeded", async () => {
   const f = await convertedFixture({ parentRunBeforeCut: true });
   expect((await f.hub.sync.sync(BOX)).filter(row => row.code !== 0)).toEqual([]);

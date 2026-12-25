@@ -14,7 +14,7 @@ const returning = ["returned", "undo-return", "revisit", "revisit-return", "late
 const betweenBoxes = mode === "boxMove";
 const moving = betweenBoxes || returning || mode === "moved" || mode === "mixed-runs" || mode === "mixed" || mode === "undone";
 const globalOnly = ["globalOnly", "globalOnlySynced", "globalOnlyMemory"].includes(mode);
-if (!moving && mode !== "probe" && mode !== "exchange" && mode !== "history" && mode !== "memory" && !globalOnly && mode !== "repoOnly") throw new Error(`Unknown fixture mode: ${mode}`);
+if (!moving && mode !== "probe" && mode !== "exchange" && mode !== "history" && mode !== "memory" && !globalOnly && mode !== "repoOnly" && mode !== "threeHolders") throw new Error(`Unknown fixture mode: ${mode}`);
 if (!caseRoot || !isAbsolute(caseRoot)) throw new Error("An absolute case root is required");
 if (mode === "probe") {
   const file = join(caseRoot, "probe.db");
@@ -75,7 +75,7 @@ if (mode === "probe") {
   }
 
   const kinds = moving ? ["first", "global"] : mode === "history" ? ["global", "chain"] :
-    mode === "repoOnly" ? ["first", "global", "repo"] : ["sealed", "first", "last", "empty", "global"];
+    mode === "repoOnly" || mode === "threeHolders" ? ["first", "global", "repo"] : ["sealed", "first", "last", "empty", "global"];
   for (const kind of kinds) {
     const scope = kind === "global" || kind === "chain" ? "global" : kind === "repo" ? "repo" : "worktree";
     const storeKey = scope === "global" ? "global" : scope === "repo" ? "repo:fixture-repo" : "worktree:fixture-repo:fixture-workspace";
@@ -103,13 +103,15 @@ if (mode === "probe") {
     try {
       source = make(hub);
       target = make(box);
-      if (mode === "repoOnly") {
+      if (mode === "repoOnly" || mode === "threeHolders") {
         extra = make(third);
         if (scope === "repo") {
-          extra.prepare("INSERT INTO memory(uuid,category,content,created_at) VALUES (?,'insight','Shared repo note',4)").run("d".repeat(32));
-          await send(extra, source, () => null);
-          await send(source, target, () => null);
-          assert.equal(target.prepare("SELECT content FROM memory").pluck().get(), "Shared repo note");
+          if (mode === "repoOnly") {
+            extra.prepare("INSERT INTO memory(uuid,category,content,created_at) VALUES (?,'insight','Shared repo note',4)").run("d".repeat(32));
+            await send(extra, source, () => null);
+            await send(source, target, () => null);
+            assert.equal(target.prepare("SELECT content FROM memory").pluck().get(), "Shared repo note");
+          }
           continue;
         }
       }
@@ -279,6 +281,10 @@ if (mode === "probe") {
       assert.equal(applyBatch(source, valid, options).applyMs, null);
       assert.equal(cursor(source, box, targetStream), expected);
       assert.equal(head(source), sourceHead);
+      if (mode === "threeHolders") {
+        await send(source, extra, options.sessionHome);
+        await send(extra, source, options.sessionHome);
+      }
       for (const entry of files.filter(file => file.mode === kind && file.machineId !== third)) entry.reverseBefore = reverseBefore;
       if ((mode === "memory" || globalOnly) && kind === "global") {
         const senderMachine = mode === "memory" ? box : "33333333-3333-4333-8333-333333333333";

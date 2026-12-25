@@ -48,7 +48,7 @@ export function nativeLedgerDigest(db: Db, binding: Binding): Sha {
 
 // Restoring a snapshot need not preserve insertion order. The review key groups
 // each decision with its resolution, and a correction cites an earlier version.
-const order: Partial<Record<LedgerEntity, string>> = {
+export const LEDGER_SEED_ORDER: Partial<Record<LedgerEntity, string>> = {
   ledger_work: "source.display_number",
   ledger_assignments: "source.ended_at IS NULL, source.step_id, source.generation",
   ledger_events: "source.owner_revision, source.id",
@@ -91,7 +91,7 @@ export function ledgerSeedPage(db: Db, owner: LedgerSeedOwner, limit: number, ma
       WHERE ${ledgerOwnerSql(ownership, "source", "project")} = ?
         AND ${ledgerOwnerSql(ownership, "source", "session_id")} = ?
         AND NOT EXISTS (SELECT 1 FROM roam_versions v WHERE v.entity = ? AND v.row_key = source.${key})
-      ORDER BY ${order[entity] ?? "source.rowid"} LIMIT ?`).safeIntegers().pluck()
+      ORDER BY ${LEDGER_SEED_ORDER[entity] ?? "source.rowid"} LIMIT ?`).safeIntegers().pluck()
       .all(owner.project, owner.sessionId, entity, maxRows - rows.length + 1);
     if (!ids.length) continue;
     const projection = columns.map(column => `'${column}', ${column}`).join(", ");

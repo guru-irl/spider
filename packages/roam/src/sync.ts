@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { beginPhase, SyncTimings, type PeerSyncTiming, type SyncTiming } from "./sync-timing";
 import { isPlanned, readUpgrade } from "@spider/db-core/roam/upgrade-state";
 import { assertDispatch, dispatchPeers } from "./peer-policy";
-import { isJoinedPair } from "./unplanned-join";
+import { admittedSessions, convertLegacyPair, isJoinedPair, notePairCursor, sessionFilterIdentity } from "./unplanned-join";
 import { assertPeerAdmitted, checkHub, checkReply, checkStep, checkDelivery, checkPrefixReady, GlobalProofFailures, HistoryRequired, proofFrameBytes, proveStore, sealedThrough, upgradePlan } from "./ledger-upgrade-sync";
 import type { Pin, Plan } from "@spider/db-core/roam/upgrade-contracts";
 import type { ExchangeSeed } from "./ledger-upgrade-contracts";
@@ -64,6 +64,7 @@ export interface SyncAdapter extends SyncService {
   syncBackground(machine?: string, reportTiming?: (timing: SyncTiming) => void): Promise<readonly SyncOutcome[]>;
   /** Exchange the saved streams until the receiving cursors cover their cuts. */
   syncMoveCuts(peer: Peer, direction: "pull" | "push", cuts: readonly StoreCut[], move?: MoveSyncOptions): Promise<readonly StoreCut[]>;
+  prepareJoinedSession(peer: Peer, key: StoreKey, stream: string): Promise<void>;
   syncGlobal(peer: Peer): Promise<void>;
   /** Schedule an enrolled peer now, or just after its current batch. */
   requestPeerSync(machineId: string): void;
@@ -308,6 +309,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
   async function remoteCursor(peer: Peer, key: StoreKey, stream: string, remaining?: Remaining, move?: MoveTransportScope) {
     const value = await remote(peer, "cursor", { storeKey: key, sourceMachine: config.machineId, stream }, undefined, remaining, move);
     if (typeof value.lastSeq !== "number" || !Number.isSafeInteger(value.lastSeq) || value.lastSeq < 0) throw new SyncFailure(1, "Invalid peer cursor");
+    notePairCursor(globalDb, peer.machineId, key, stream, value.lastSeq);
     return { lastSeq: value.lastSeq, bulkBytes: bulkBytes(value.bulkStoreV1), memoryReplay: value.memoryReplayV1 === true };
   }
   async function manifest(peer: Peer, value: JsonObject, pending: PendingBatch, bulk: BulkEncoding | undefined, remaining?: Remaining, move?: MoveTransportScope) {
@@ -343,7 +345,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
     }).immediate();
   }
   function attempt(peer: Peer, direction: "pull" | "push", key: StoreKey, after: number, through?: number,
-    capabilities?: Pick<PendingBatch, "relayRefs" | "bulkBytes" | "memoryReplayBefore">): PendingBatch | undefined {
+    capabilities?: Pick<PendingBatch, "relayRefs" | "bulkBytes" | "memoryReplayBefore" | "filterIdentity">): PendingBatch | undefined {
     const name = `${direction}:${key}`;
     return updatePeerState(peer, state => {
       if (state.pending[name]) return state.pending[name];
@@ -579,8 +581,14 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       const { lastSeq: cursor, bulkBytes: offer, memoryReplay } = await remoteCursor(peer, key, stream, remaining, move);
       checkPrefixReady(cursor, prefix);
       observe(key, stream, cursor);
-      const pending = attempt(peer, "push", key, cursor, holder ? through : exchange?.cut.through, checkBulk && offer !== undefined ? { bulkBytes: offer } : undefined);
+      const filterIdentity = config.role === "hub" ? sessionFilterIdentity(globalDb, peer.machineId, key, stream) : undefined;
+      const pending = attempt(peer, "push", key, cursor, holder ? through : exchange?.cut.through,
+        { ...(checkBulk && offer !== undefined && { bulkBytes: offer }), ...(filterIdentity && { filterIdentity }) });
       if (!pending) break;
+      if (pending.filterIdentity !== filterIdentity) {
+        if (pending.filterIdentity && !filterIdentity) throw new SyncFailure(1, "Joined store admission was lost");
+        discardPending(peer, pending, movePriority); complete(peer, "push", pending); continue;
+      }
       if (pending.abandonBulk) {
         discardPending(peer, pending, movePriority); complete(peer, "push", pending);
         checkBulk = false;
@@ -589,8 +597,10 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       if (cursor === pending.after && lostBulkOffer(pending, offer)) {
         abandonBulk(peer, "push", pending); continue;
       }
-      const batch = pending.batch ?? await (pending.bulkBytes === undefined
-        ? stores.export(key, pending.after, pending.targetBytes, pending.id)
+      const sessions = config.role === "hub" ? admittedSessions(globalDb, peer.machineId, key, stream) : null;
+      const batch = pending.batch ?? await (sessions !== null
+        ? stores.export(key, pending.after, pending.targetBytes, pending.id, pending.bulkBytes, sessions)
+        : pending.bulkBytes === undefined ? stores.export(key, pending.after, pending.targetBytes, pending.id)
         : stores.export(key, pending.after, pending.targetBytes, pending.id, pending.bulkBytes));
       if (!batch.bulk && pending.bulkBytes !== undefined) checkBulk = false;
       if (batch.header.senderMachine !== config.machineId || batch.header.storeKey !== key || batch.header.senderStream !== (pending.batch?.header.senderStream ?? stream) ||
@@ -618,6 +628,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
         break;
       }
       if (object(prior) && receiptMatches(prior, batch.header, batch.sha256)) {
+        notePairCursor(globalDb, peer.machineId, key, stream, batch.header.through);
         if (exchange && cursor < batch.header.through) throw new SyncFailure(3, "Move receiver cursor read-back is below the receipt");
         removeOutgoing(syncRoot(), pending.id, config, () => true);
         releaseJournalArtifact(journal, pending.id);
@@ -661,6 +672,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       }
       if (!receiptMatches(value, batch.header, manifest.sha256)) throw new SyncFailure(1, "Invalid peer apply receipt");
       const receipt = value as unknown as ApplyReceipt;
+      notePairCursor(globalDb, peer.machineId, key, stream, batch.header.through);
       if (exchange && (await remoteCursor(peer, key, stream, remaining, move)).lastSeq < batch.header.through)
         throw new SyncFailure(3, "Move receiver cursor read-back is below the receipt");
       const timing = activeTiming.getStore();
@@ -1245,6 +1257,18 @@ export function createSync(ports: SyncPorts): SyncAdapter {
         await pull(peer, "global", results, publication);
         await push(peer, "global", results, () => {}, publication);
       }, { machineId: peer.machineId }));
+    },
+    async prepareJoinedSession(peer, key, stream) {
+      if (!config.enabled || config.role !== "hub" || storeScope(key) === "global" || !isRoamUuid(stream))
+        throw new SyncFailure(1, "Joined store admission is unavailable");
+      const enrolled = dispatchPeers(config).find(candidate => candidate.machineId === peer.machineId);
+      if (!enrolled || !isDeepStrictEqual(enrolled, peer)) throw new SyncFailure(1, "Machine is not enrolled");
+      return trackScopedSync(queueSync(globalDb, async () => {
+        assertNotRevoked(enrolled);
+        if (!isJoinedPair(globalDb, enrolled.machineId, key, stream)) throw new SyncFailure(1, "Joined store is unavailable");
+        const pending = convertLegacyPair(globalDb, enrolled.machineId, key, stream);
+        if (pending) discardPending(enrolled, pending, true);
+      }, { machineId: enrolled.machineId }));
     },
     async syncMoveCuts(peer, direction, cuts, move) {
       if (!config.enabled || config.role !== "hub") throw new SyncFailure(1, "Hub synchronization is disabled");

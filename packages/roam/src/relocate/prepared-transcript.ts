@@ -12,8 +12,9 @@ import { MoveRefusal } from "./logical-path";
 import { sameManagedHome } from "./home";
 import type { ContextCapturedSession, ContextRelocatePlan, PreparedCaptureV1, PreparedRefV1, RelocateAdapterOptions, RelocateId, SettledHome } from "./types";
 
+/** macOS renumbers its volumes at restart, so a device number would make every parked transcript look changed. */
 function generation(stat: BigIntStats): string {
-  return createHash("sha256").update([stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":")).digest("hex");
+  return createHash("sha256").update([process.platform === "darwin" ? "" : stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":")).digest("hex");
 }
 
 export function parkedGeneration(file: string): string {

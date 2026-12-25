@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { lstatSync } from "node:fs";
 import { lstat, readdir, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { homedir } from "node:os";
@@ -6,7 +7,7 @@ import { SCHEMA_VERSION, getBinding, openForWrite, readRoamMachineRole, resolveP
 import { storeScope } from "@spider/db-core/roam/codec";
 import { ensureNativeStoreLinks } from "@spider/db-core/roam/repo-map";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
-import { matchesSavedInodeAtSamePath } from "@spider/db-core/roam/store-links";
+import { matchesSavedInodeAtSamePath, readFolderAssociation, verifyStoreLink } from "@spider/db-core/roam/store-links";
 import { inspectSession } from "../session-file";
 import { inspectLiveSession } from "./live-session";
 import { processStartIdentity } from "@spider/herdr/jobs/handoff";
@@ -186,6 +187,16 @@ async function nativeCandidate(id: SessionId, options: NativeInspectionOptions):
   }
 }
 
+const otherHistory = () => refusal("source-binding-unproved", "Another project may hold this session's saved work.",
+  "Restore the session's project binding and any unreadable project database, then retry.");
+
+/** A database that exists but can't be read may hold the session. */
+function savedElsewhere(id: SessionId, project: ProjectInfo, globalDb: NativeInspectionOptions["globalDb"]): boolean {
+  const files = globalDb.prepare("SELECT DISTINCT db_path FROM projects WHERE db_path<>?").pluck().all(project.dbPath) as string[];
+  return files.some(file => lstatSync(file, { throwIfNoEntry: false }) !== undefined &&
+    readAvailableProjectDb(file, db => db.prepare("SELECT 1 FROM sessions WHERE id=?").get(id) === undefined) !== true);
+}
+
 /** What a move may create or complete in the session's own folder, checked without writing. */
 async function preparableSource(id: SessionId, options: NativeInspectionOptions): Promise<V0Result<NativeCandidate>> {
   const candidate = await nativeCandidate(id, options);
@@ -193,10 +204,15 @@ async function preparableSource(id: SessionId, options: NativeInspectionOptions)
   const { project } = candidate.value, { globalDb, config } = options;
   try {
     if (!config.enabled) return bindingUnproved();
-    if (project.storeKeys) return candidate;
+    if (project.storeKeys) {
+      verifyStoreLink(globalDb, project.storeKeys.worktree);
+      verifyStoreLink(globalDb, project.storeKeys.repo);
+      return savedElsewhere(id, project, globalDb) ? otherHistory() : candidate;
+    }
     const registered = globalDb.prepare("SELECT db_path FROM projects WHERE project_key=?").pluck().get(project.projectKey);
     const binding = getBinding(globalDb, id);
     if (registered !== undefined && registered !== project.dbPath || binding && registered !== project.dbPath) return bindingUnproved();
+    let saved = false;
     for (const [file, scope] of [[project.dbPath, "worktree"], [project.repoDbPath, "repo"]] as const) {
       const present = await lstat(file).then(() => true, error => {
         if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
@@ -206,6 +222,7 @@ async function preparableSource(id: SessionId, options: NativeInspectionOptions)
       const valid = readAvailableProjectDb(file, db => {
         const meta = db.prepare("SELECT machine_id, store_key FROM roam_meta WHERE id=1").get() as { machine_id: string; store_key: string | null } | undefined;
         const session = scope === "worktree" ? db.prepare("SELECT origin_machine FROM sessions WHERE id=?").get(id) as { origin_machine: string } | undefined : undefined;
+        if (session) saved = true;
         return Number(db.pragma("user_version")) === SCHEMA_VERSION && meta?.machine_id === config.machineId &&
           (meta.store_key === null || storeScope(meta.store_key) === scope) && (!session || session.origin_machine === config.machineId) &&
           (registered !== undefined || scope !== "worktree" || meta.store_key === null);
@@ -214,16 +231,18 @@ async function preparableSource(id: SessionId, options: NativeInspectionOptions)
       if (scope === "worktree" && registered === undefined) return refusal("source-binding-unproved",
         "The source project database is not registered.", "Make a durable write in this session, such as indexing content, then retry relocation.");
     }
-    return candidate;
+    if (saved) return candidate;
+    // New stores must not stand in for a linked pair that disappeared, or for work saved elsewhere.
+    if (readFolderAssociation(globalDb, project.worktreeRoot)) return bindingUnproved();
+    return savedElsewhere(id, project, globalDb) ? otherHistory() : candidate;
   } catch { return bindingUnproved(); }
 }
 
-/** A relocation is a durable write, but never initializes linked or unproved sources. */
+/** A relocation is a durable write, but never initializes unproved sources. */
 export async function prepareNativeMoveSource(id: SessionId, options: RelocateAdapterOptions): Promise<V0Result<void>> {
   const candidate = await preparableSource(id, options);
   if (!candidate.ok) return candidate;
   const { project, name } = candidate.value;
-  if (project.storeKeys) return { ok: true, value: undefined };
   try {
     const db = openForWrite(project, "worktree", id, undefined, name);
     try {
@@ -239,7 +258,7 @@ export async function previewNativeMoveSource(id: SessionId, options: NativeInsp
   const native = await inspectNativeMoveSource(id, options);
   if (native.ok || native.refusal.code !== "source-binding-unproved") return native;
   const candidate = await preparableSource(id, options);
-  if (!candidate.ok || candidate.value.project.storeKeys) return native;
+  if (!candidate.ok) return candidate;
   const { project, origin, logicalPath } = candidate.value;
   return { ok: true, value: { project, origin, logicalPath, verifiedHubProject: verifiedHubProjectPath(project), member: undefined } };
 }

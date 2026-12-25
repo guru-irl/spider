@@ -200,8 +200,8 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
     if (found.length !== 1) return refusal("ambiguous-session", `More than one box claimed the session: ${found.map(row => row.name).join(", ")}.`);
     return { ok: true, value: found[0].candidate };
   }
-  async function initialSource(id: SessionId): Promise<V0Result<string>> {
-    if (!hub) return refusal("mac-required", "Only the hub can select the initial home.", "Run spider roam relocate on the Mac.");
+  /** The machine older records name for a session without a home row of its own. */
+  function recordedOwner(id: SessionId): V0Result<MachineId | undefined> {
     try {
       const legacy = options.globalDb.prepare("SELECT machine_id,move_id FROM session_homes WHERE session_id=?").get(id) as { machine_id: string; move_id: string | null } | undefined;
       if (legacy && !isMachineId(legacy.machine_id)) return refusal("home-conflict", "The legacy home has no verified owner.", "Keep the existing home and run spider roam doctor on the Mac.");
@@ -209,8 +209,15 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
       const location = options.globalDb.prepare("SELECT home_json FROM roam_locations WHERE session_id=?").get(id) as { home_json: string | null } | undefined;
       const known = legacy?.machine_id ?? (location?.home_json ? object(JSON.parse(location.home_json)).machineId : undefined);
       if (known !== undefined) return isMachineId(known) ? { ok: true, value: known } : refusal("home-conflict", "The source has no verified home owner.");
-      const box = hubBoxOrigin(options, id);
-      if (box) return { ok: true, value: box.placement.machineId };
+      return { ok: true, value: hubBoxOrigin(options, id)?.placement.machineId };
+    } catch { return refusal("home-unavailable", "The source catalog could not be read safely."); }
+  }
+  async function initialSource(id: SessionId): Promise<V0Result<string>> {
+    if (!hub) return refusal("mac-required", "Only the hub can select the initial home.", "Run spider roam relocate on the Mac.");
+    try {
+      const owner = recordedOwner(id);
+      if (!owner.ok) return owner;
+      if (owner.value !== undefined) return { ok: true, value: owner.value };
       const prepared = await prepareNativeMoveSource(id, options);
       if (!prepared.ok) return prepared;
       const native = await inspectNativeMoveSource(id, options);
@@ -632,6 +639,16 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
         let candidates = candidatesFor();
         if (!candidates.length) {
           if (!home) {
+            const owner = recordedOwner(root);
+            if (!owner.ok) return owner;
+            if (owner.value !== undefined && owner.value !== sourceMachine)
+              return refusal("home-conflict", "Another machine owns this session.", "Run spider roam doctor on the Mac.");
+            // An older or offline destination has to be noticed before stores are created.
+            const ready = await available(request.destinationMachine, false, false, true);
+            if (!ready.ok) return ready;
+            const target = dispatchPeers(options.config).find(candidate => candidate.machineId === request.destinationMachine);
+            if (!target) return refusal("destination-not-provisioned", "The destination is not an enrolled machine.");
+            await assertPeerFiltersSessions(target, options.transport, options.config);
             const prepared = await prepareNativeMoveSource(root, options);
             if (!prepared.ok) return prepared;
           }

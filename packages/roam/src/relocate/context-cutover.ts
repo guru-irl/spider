@@ -342,7 +342,7 @@ function parkLegacyNativeReturn(db: Db, root: string, config: RoamConfig, home: 
     // The local session row and both native files must still match. The local
     // membership epoch, unlike the parked transcript, belongs to the old home.
     const { stores, folder } = proveLegacyPlacement(root, db, config, null, native, pending);
-    if (!isDeepStrictEqual(folder, origin.nativeOrigin.folder)) return;
+    if (folder.path !== origin.nativeOrigin.folder.path || !matchesSavedInodeAtSamePath(origin.nativeOrigin.folder, folder)) return;
     for (const key of stores) if (linkLegacyCutoverStore(db, key, "hub", pending.get(key))?.storage !== "native")
       throw new Error("Missing native return store");
     const placement = parsePlacementV1({ version: 1, sessionId: native.sessionId, machineId: native.machineId, historyMachine: native.historyMachine,

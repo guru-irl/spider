@@ -130,7 +130,7 @@ async function convertedFixture(options: { orphanBeforeCut?: true | "deleted"; l
       await claimMoveFolder({ root: source.globalRoot, box: source.machine, home,
         request: { moveId: "v0-11111111-1111-4111-8111-111111111111" as RelocateId, sessionId: PARENT,
           sourceMachine: HUB, expectedEpoch: 1, logicalPath: ["workspaces", "project"], stores: [WORK_KEY, REPO] },
-        policy: { version: 1, approvedParents: [{ path: parent, dev: String(stat.dev), ino: String(stat.ino), namePattern: "[a-z-]+" }],
+        policy: { version: 1, approvedParents: [{ path: parent, dev: String(stat.dev), ino: String(stat.ino), namePattern: "[a-z0-9-]+" }],
           protectedEntries: [], overrides: [], requireOverride: [], freeBytesFloor: 0, blockedWindows: [] } });
       renameSync(join(old, ".spider"), join(project, ".spider"));
       rmdirSync(old);
@@ -363,7 +363,7 @@ ${options.orphanBeforeCut || options.parentRunBeforeCut ? `{
     if (source.machine !== HUB) {
       const parent = join(f.root, source.machine, "workspaces"), stat = lstatSync(parent, { bigint: true });
       const policy = JSON.stringify({ version: 1, approvedParents: [{ path: parent, dev: String(stat.dev), ino: String(stat.ino),
-        namePattern: "[a-z-]+" }], protectedEntries: [], overrides: [], requireOverride: [], freeBytesFloor: 0, blockedWindows: [] });
+        namePattern: "[a-z0-9-]+" }], protectedEntries: [], overrides: [], requireOverride: [], freeBytesFloor: 0, blockedWindows: [] });
       writeFileSync(join(source.globalRoot, "roam", "move-policy.json"), policy, { mode: 0o600 });
       writeFileSync(join(source.globalRoot, "roam", "move-policy.sha256"), createHash("sha256").update(policy).digest("hex") + "\n", { mode: 0o600 });
     }

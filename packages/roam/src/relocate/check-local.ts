@@ -29,7 +29,7 @@ export type DestinationPreviewRequest = { target: MoveTargetRequest; pins: reado
 export type ReadOnlyAgentRequest =
   | { version: 1; kind: "check-source"; hubMachineId: MachineId; sessionId: SessionId; home: SettledHome | null }
   | { version: 1; kind: "check-policy"; hubMachineId: MachineId; sessionId: SessionId; logicalPath: LogicalPath }
-  | { version: 1; kind: "check-origin"; hubMachineId: MachineId; sessionId: SessionId }
+  | { version: 1; kind: "check-origin"; hubMachineId: MachineId; sessionId: SessionId; boxFoldersV1?: 1 }
   | ({ version: 1; kind: "check-destination"; hubMachineId: MachineId } & DestinationPreviewRequest);
 
 export async function handleReadOnlyAgent(request: ReadOnlyAgentRequest, options: ReadOptions): Promise<V0Result<unknown>> {
@@ -49,6 +49,8 @@ export async function handleReadOnlyAgent(request: ReadOnlyAgentRequest, options
     try {
       const candidate = await inspectBoxOrigin(request.sessionId, options);
       if (!candidate) return { ok: true, value: { version: 1, candidate: null } };
+      if (candidate.birth && request.boxFoldersV1 !== 1)
+        return refusal("home-unavailable", "Update Spider on the Mac, then retry this move.");
       const placement = candidate.placement;
       return { ok: true, value: { version: 1, candidate, source: { cwd: placement.cwd, logicalPath: placement.logicalPath,
         stores: placement.stores, sourceState: await sourceState(options.root, request.sessionId), departureSpace: departureSpace(options),

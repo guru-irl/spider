@@ -185,15 +185,22 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
         const handle = await peer(configured.machineId);
         const hello = await rpc(configured.machineId, { version: 1, kind: "hello" }, options.limits.controlMs, handle);
         if (!hello.ok || hello.value.machineId !== configured.machineId) return refusal("source-unreachable", `Could not verify ${name}.`);
-        if (hello.value.boxOrigin !== 1) return refusal("source-upgrade-required", `${name} has to be updated first.`);
-        const result = await rpc(configured.machineId, { version: 1, kind: "origin-find", hubMachineId: options.config.hubMachineId, sessionId: id },
+        if (hello.value.boxOrigin !== 1 || hello.value.boxFoldersV1 === 1 &&
+            (hello.value.sessionFilterV1 !== 1 || hello.value.contextOnlyMove !== 1))
+          return refusal("source-upgrade-required", `${name} has to be updated first.`);
+        const result = await rpc(configured.machineId, { version: 1, kind: "origin-find", hubMachineId: options.config.hubMachineId, sessionId: id,
+          ...(hello.value.boxFoldersV1 === 1 && { boxFoldersV1: 1 }) },
           options.limits.controlMs, handle);
         if (!result.ok) return result.refusal.code === "replication-disabled"
           ? refusal("replication-disabled", `Roaming is disabled on ${name}. Enable it there or forget the box, then retry.`)
           : refusal(result.refusal.code, `${name}: ${result.refusal.message}`, result.refusal.nextStep);
         if (!dispatchPeers(options.config).some(current => sameIntercomRoute(current, handle)))
           return refusal("source-unreachable", `${name} changed while the session was being checked.`);
-        if (result.value.candidate !== null) found.push({ name, candidate: parseBoxOrigin(result.value.candidate, id, configured.machineId) });
+        if (result.value.candidate !== null) {
+          const candidate = parseBoxOrigin(result.value.candidate, id, configured.machineId);
+          if (candidate.birth && hello.value.boxFoldersV1 !== 1) throw new Error("Unnegotiated box birth");
+          found.push({ name, candidate });
+        }
       } catch { return refusal("source-unreachable", `Could not reach or verify ${name}.`, `Restore ${name} and retry relocation.`); }
     }
     if (!found.length) return refusal("session-not-found", `No box claimed the session (${peers.map(p => p.alias || p.machineId).join(", ") || "no boxes configured"}).`);
@@ -217,7 +224,7 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
       return native.ok ? { ok: true, value: options.config.machineId } : native;
     } catch { return refusal("home-unavailable", "The source catalog could not be read safely."); }
   }
-  async function available(machineId:string,source:boolean,requireStopControl = false, move = false):Promise<V0Result<{ startupRows?: ContextRelocatePlan["startupRows"]; preparedTail?: 1; relayMove?: 1; boxOrigin?: 1; peer?: Peer }>> {
+  async function available(machineId:string,source:boolean,requireStopControl = false, move = false):Promise<V0Result<{ startupRows?: ContextRelocatePlan["startupRows"]; preparedTail?: 1; relayMove?: 1; boxOrigin?: 1; boxFoldersV1?: 1; sessionFilterV1?: 1; peer?: Peer }>> {
     if(machineId===options.config.machineId)return resolveParticipantPi()?{ok:true,value:{}}:refusal("destination-not-provisioned","The local pi executable is unavailable.","Install pi and spider before retrying.");
     try {
       const handle = await peer(machineId);
@@ -236,7 +243,9 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
         ...(reply.value.startupRows === 1 && { startupRows: reply.value.startupRowPages === 1 ? 2 as const : 1 as const }),
         ...(reply.value.preparedTail === 1 && { preparedTail: 1 as const }),
         ...(reply.value.relayMove === 1 && { relayMove: 1 as const }),
-        ...(reply.value.boxOrigin === 1 && { boxOrigin: 1 as const }) } };
+        ...(reply.value.boxOrigin === 1 && { boxOrigin: 1 as const }),
+        ...(reply.value.boxFoldersV1 === 1 && { boxFoldersV1: 1 as const }),
+        ...(reply.value.sessionFilterV1 === 1 && { sessionFilterV1: 1 as const }) } };
     }catch{return refusal(source?"source-unreachable":"destination-unreachable",`The ${source?"source":"destination"} v0 agent is unreachable.`);}
   }
   const cannotMoveLegacy = () => refusal("legacy-record-unconverted", "The saved relocation must be settled or converted before moving context.",
@@ -584,14 +593,27 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
       if (!home) {
         const native = await inspectNativeMoveSource(request.sessionId, options);
         if (!native.ok && native.refusal.code === "session-not-found") {
-          try { await removeStaleIdLock(join(options.root, "herdr"), request.sessionId, probeLocalProcess); await assertHubOriginFree(options, request.sessionId); }
-          catch { return refusal("session-busy", "The session ID is occupied or cannot be checked on the Mac.", "Close the Mac owner, then retry the move."); }
           const found = await findBoxOrigin(request.sessionId);
           if (!found.ok) return found;
           if (found.value.stopped) {
             const name = options.config.peers.find(p => p.machineId === found.value.placement.machineId)?.alias ?? found.value.placement.machineId;
             return refusal("home-unavailable", `This session is stopped on ${name}.`, `Start it on ${name} first, then retry the move.`);
           }
+          if (found.value.birth) {
+            const source = await available(found.value.placement.machineId, true, false, true);
+            if (!source.ok) return source;
+            if (source.value.boxFoldersV1 !== 1 || source.value.boxOrigin !== 1 || source.value.sessionFilterV1 !== 1 ||
+                request.destinationMachine !== sourceMachine && source.value.relayMove !== 1)
+              return refusal("source-upgrade-required", "The source box has to be updated before moving a new folder.");
+            if (request.destinationMachine !== sourceMachine) {
+              const target = await available(request.destinationMachine, false, false, true);
+              if (!target.ok) return target;
+              if (target.value.boxFoldersV1 !== 1 || target.value.boxOrigin !== 1 || target.value.sessionFilterV1 !== 1 || target.value.relayMove !== 1)
+                return refusal("destination-upgrade-required", "The destination box has to be updated before moving a new folder.");
+            }
+          }
+          try { await removeStaleIdLock(join(options.root, "herdr"), request.sessionId, probeLocalProcess); await assertHubOriginFree(options, request.sessionId); }
+          catch { return refusal("session-busy", "The session ID is occupied or cannot be checked on the Mac.", "Close the Mac owner, then retry the move."); }
           try { parkBoxOrigin(found.value, options); }
           catch (error) { return moveFailure(error, refusal("source-binding-unproved", "The linked hub landing could not be verified.")); }
           const synced = await sync(found.value.placement.machineId, false, found.value.placement.stores);

@@ -100,7 +100,7 @@ export type RelocateAgentRequest =
   | ReadOnlyAgentRequest
   | ConversationFeedRequest
   | {version:1;kind:"locate"|"home"|"owner";sessionId:SessionId}
-  | {version:1;kind:"origin-find";hubMachineId:MachineId;sessionId:SessionId}
+  | {version:1;kind:"origin-find";hubMachineId:MachineId;sessionId:SessionId;boxFoldersV1?:1}
   | {version:1;kind:"source";hubMachineId:MachineId;moveId:RelocateId;source:SettledHome;logicalPath?:LogicalPath;preparedTail?:1}
   | {version:1;kind:"destination";hubMachineId:MachineId;target:MoveTargetRequest}
   | (ContextPlanRequest & {kind:"stop"|"capture"})
@@ -143,8 +143,8 @@ export function parseAgentRequest(input: unknown): RelocateAgentRequest {
       }
       break;
     case "check-origin":
-      fields(r, "version", "kind", "hubMachineId", "sessionId");
-      if (!isMachineId(r.hubMachineId)) throw new Error("Invalid check hub");
+      fields(r, "version", "kind", "hubMachineId", "sessionId", ...(Object.hasOwn(r, "boxFoldersV1") ? ["boxFoldersV1"] : []));
+      if (!isMachineId(r.hubMachineId) || Object.hasOwn(r, "boxFoldersV1") && r.boxFoldersV1 !== 1) throw new Error("Invalid check hub or capability");
       text(r.sessionId); break;
     case "check-policy":
       fields(r, "version", "kind", "hubMachineId", "sessionId", "logicalPath");
@@ -170,8 +170,8 @@ export function parseAgentRequest(input: unknown): RelocateAgentRequest {
     case "conversation-feed":return parseConversationFeedRequest(input);
     case "locate":case "home":case "owner":text(r.sessionId);break;
     case "origin-find":
-      fields(r, "version", "kind", "hubMachineId", "sessionId");
-      if (!isMachineId(r.hubMachineId)) throw new Error("Invalid move hub");
+      fields(r, "version", "kind", "hubMachineId", "sessionId", ...(Object.hasOwn(r, "boxFoldersV1") ? ["boxFoldersV1"] : []));
+      if (!isMachineId(r.hubMachineId) || Object.hasOwn(r, "boxFoldersV1") && r.boxFoldersV1 !== 1) throw new Error("Invalid move hub or capability");
       text(r.sessionId); break;
     case "source":
       fields(r, "version", "kind", "hubMachineId", "moveId", "source", ...(Object.hasOwn(r, "logicalPath") ? ["logicalPath"] : []), ...(Object.hasOwn(r, "preparedTail") ? ["preparedTail"] : []));
@@ -297,7 +297,7 @@ export async function dispatchRelocateAgent(r: RelocateAgentRequest, options: Re
       // The hello bulk cap is diagnostic. Sync negotiates from the store inventory and cursor.
       case "check-hello":return checkHello(options.config);
       case "check-source":case "check-origin":case "check-policy":case "check-destination":return await handleReadOnlyAgent(r, options);
-      case "hello":return {ok:true,value:{version:1,machineId:options.config.machineId,pi:!!resolveParticipantPi(),spider:true,sessionStopVersion:1,contextOnlyMove:1,relayMove:1,projectConfigCheck:2,startupRows:1,startupRowPages:1,bulkStoreV1:options.limits.bulkMaxBytes,preparedTail:1,sessionFilterV1:1,boxOrigin:1,
+      case "hello":return {ok:true,value:{version:1,machineId:options.config.machineId,pi:!!resolveParticipantPi(),spider:true,sessionStopVersion:1,contextOnlyMove:1,relayMove:1,projectConfigCheck:2,startupRows:1,startupRowPages:1,bulkStoreV1:options.limits.bulkMaxBytes,preparedTail:1,sessionFilterV1:1,boxOrigin:1,boxFoldersV1:1,
         ...(options.config.role === "box" && options.config.enabled && { conversationFeedV1: 1 })}};
       case "conversation-feed":
         if (options.config.role !== "box" || !enrolledSender(r.sourceMachine) || boxReplicationDisabled())
@@ -320,11 +320,15 @@ export async function dispatchRelocateAgent(r: RelocateAgentRequest, options: Re
         const queued = requestLocalStop(r.home, r.mode, options);
         return queued.ok ? { ok: true, value: { version: 1, pending: true } } : queued;
       }
-      case "origin-find":
+      case "origin-find": {
         if (options.config.role === "box" && r.hubMachineId === options.config.hubMachineId && boxReplicationDisabled())
           return refusal("replication-disabled", "Roaming is disabled on this box.");
         assertBoxHub(r.hubMachineId, options);
-        return { ok: true, value: { version: 1, candidate: await inspectBoxOrigin(r.sessionId, options) } };
+        const candidate = await inspectBoxOrigin(r.sessionId, options);
+        if (candidate?.birth && r.boxFoldersV1 !== 1)
+          return refusal("home-unavailable", "Update Spider on the Mac, then retry this move.");
+        return { ok: true, value: { version: 1, candidate } };
+      }
       case "home":return {ok:true,value:{version:1,home:await options.homes.read(r.sessionId)}};
       case "source":return await receive(async () => {
         assertBoxHub(r.hubMachineId, options);
@@ -492,10 +496,10 @@ export async function dispatchRelocateAgent(r: RelocateAgentRequest, options: Re
   } finally { stopTime?.close(); }
 }
 export function checkHello(config: RoamConfig): V0Result<{ version: 1; machineId: MachineId; enabled: boolean; pi: boolean;
-  spider: true; checkReadOnly: 1; checkDetails: 3; contextOnlyMove: 1; relayMove: 1; sessionFilterV1: 1; boxOrigin: 1 }> {
+  spider: true; checkReadOnly: 1; checkDetails: 3; contextOnlyMove: 1; relayMove: 1; sessionFilterV1: 1; boxOrigin: 1; boxFoldersV1: 1 }> {
   return { ok: true as const, value: { version: 1, machineId: config.machineId, enabled: config.enabled,
     pi: !!resolveParticipantPi(), spider: true, checkReadOnly: 1, checkDetails: 3, contextOnlyMove: 1, relayMove: 1,
-    sessionFilterV1: 1, boxOrigin: 1 } };
+    sessionFilterV1: 1, boxOrigin: 1, boxFoldersV1: 1 } };
 }
 export function guardV0PeerTransport(create: () => Transport, authorize: (peer: Peer) => void): Transport {
   let transport: Transport | undefined;

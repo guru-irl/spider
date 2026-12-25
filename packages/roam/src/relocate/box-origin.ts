@@ -5,33 +5,36 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { openDbReadOnly, resolveProjectReadOnlyIn } from "@spider/db-core";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
+import { isRoamUuid } from "@spider/db-core/roam/codec";
 import { containsPath, matchesSavedInodeAtSamePath, openLinkedStore, readFolderAssociation, verifyAssociatedFolder, verifyStoreLink } from "@spider/db-core/roam/store-links";
 import { claimIdLock, inspectIdLock, localBootId } from "@spider/herdr/sessions/id-lock";
 import { processStartIdentity } from "@spider/herdr/jobs/handoff";
 import { readSessionHeader } from "@spider/herdr/sessions/launcher";
 import { createSessionLeases } from "@spider/herdr/sessions/lease";
 import { loadHerdrConfig } from "../host-config";
+import type { BirthGrant } from "../unplanned-join";
 import { contextStoreLinks } from "./context-placement";
+import { planBoxLanding } from "./box-landing";
 import { parseMoveStores } from "./folder-registry";
 import { readExactHome } from "./home";
 import { MacSessionOccupied } from "./home-refusals";
-import { object, parseFolderIdentity, parsePlacementV1 } from "./journal";
+import { fields, object, parseFolderIdentity, parsePlacementV1 } from "./journal";
 import { probeLocalProcess } from "./local";
 import { locklessPiInCheckout } from "./local-process";
 import { contextWriterBlockers } from "./local-writers";
 import { nativeOriginRecord, readLocalRecord, readManagedPlacementValue, writeLocalRecord } from "./local-records";
 import { inspectLiveSession } from "./live-session";
-import { MoveRefusal, nativeLogicalPath, type FolderIdentity } from "./logical-path";
+import { MoveRefusal, nativeLogicalPath, parseLogicalPath, type FolderIdentity, type LogicalPath } from "./logical-path";
 import type { PlacementV1, RelocateAdapterOptions, RunningHome, SessionId } from "./types";
 
 export type BoxOrigin = { placement: PlacementV1; folder: FolderIdentity; file: FolderIdentity; stopped: boolean;
-  owner: { pid: number; startIdentity: string } };
+  owner: { pid: number; startIdentity: string }; birth?: { project: LogicalPath; worktree: BirthGrant; repo?: BirthGrant } };
 export const sameBoxPlacement = (actual: PlacementV1, selected: PlacementV1): boolean =>
   isDeepStrictEqual({ ...actual, logicalPath: selected.logicalPath }, selected);
 const kind = "relocate-box-origin";
 const conflict = (message: string) => new MoveRefusal("source-binding-unproved", message);
 export const sameOrigin = (a: BoxOrigin, b: BoxOrigin): boolean => isDeepStrictEqual(a.placement, b.placement) &&
-  isDeepStrictEqual(a.folder, b.folder) && isDeepStrictEqual(a.file, b.file);
+  isDeepStrictEqual(a.folder, b.folder) && isDeepStrictEqual(a.file, b.file) && isDeepStrictEqual(a.birth, b.birth);
 
 function readStart(file: string): Buffer {
   const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW), start = Buffer.alloc(65_536);
@@ -77,11 +80,30 @@ async function sessionHeaders(id: SessionId, options: Pick<RelocateAdapterOption
 export function parseBoxOrigin(value: unknown, id: SessionId, machine: string): BoxOrigin {
   const row = object(value), placement = parsePlacementV1(row.placement), folder = parseFolderIdentity(row.folder), file = parseFolderIdentity(row.file);
   const owner = object(row.owner);
-  if (Object.keys(row).length !== 5 || Object.keys(owner).length !== 2 || typeof row.stopped !== "boolean" ||
+  fields(row, "placement", "folder", "file", "stopped", "owner", ...(Object.hasOwn(row, "birth") ? ["birth"] : []));
+  if (Object.keys(owner).length !== 2 || typeof row.stopped !== "boolean" ||
       !Number.isSafeInteger(owner.pid) || (owner.pid as number) <= 1 || typeof owner.startIdentity !== "string" || !owner.startIdentity ||
       placement.sessionId !== id || placement.machineId !== machine || placement.historyMachine !== machine ||
       placement.nativeOrigin !== null || !placement.logicalPath || placement.cwd !== folder.path || placement.file !== file.path)
     throw conflict("The box returned an invalid session origin.");
+  if (Object.hasOwn(row, "birth")) {
+    const birth = object(row.birth);
+    fields(birth, "project", "worktree", ...(Object.hasOwn(birth, "repo") ? ["repo"] : []));
+    const project = parseLogicalPath(birth.project), [worktreeKey, repoKey] = placement.stores;
+    const worktreeParts = worktreeKey.split(":"), repoParts = repoKey.split(":");
+    if (!project.every((part, index) => placement.logicalPath![index] === part) ||
+        worktreeParts.length !== 3 || repoParts.length !== 2 || !isRoamUuid(worktreeParts[1]) ||
+        !isRoamUuid(worktreeParts[2]) || worktreeParts[1] !== repoParts[1])
+      throw conflict("The box returned an invalid session origin.");
+    const grant = (value: unknown) => {
+      const proof = fields(value, "root", "stream", "instance", "nonce");
+      if (proof.root !== id || !isRoamUuid(proof.stream) || !isRoamUuid(proof.nonce) ||
+          typeof proof.instance !== "string" || !/^[a-f0-9]{64}$/.test(proof.instance))
+        throw conflict("The box returned an invalid session origin.");
+    };
+    grant(birth.worktree);
+    if (Object.hasOwn(birth, "repo")) grant(birth.repo);
+  }
   return value as BoxOrigin;
 }
 
@@ -93,7 +115,23 @@ export async function inspectBoxOrigin(id: SessionId, options: Pick<RelocateAdap
   if (saved.ownCorrupt || saved.unattributable) throw conflict("The box's session origin record cannot be read safely.");
   if (!saved.own) {
     const location = globalDb.prepare("SELECT file,cwd FROM roam_locations WHERE session_id=?").get(id) as { file: string | null; cwd: string | null } | undefined;
-    if (lock || location?.file || location?.cwd || (await sessionHeaders(id, options)).length)
+    const headers = await sessionHeaders(id, options);
+    if (headers.length === 1) {
+      try {
+        const header = await readSessionHeader(headers[0]);
+        if ((!location?.file || location.file === headers[0]) && (!location?.cwd || location.cwd === header.cwd) &&
+            realpathSync(header.cwd) === header.cwd) {
+          const project = resolveProjectReadOnlyIn(globalDb, header.cwd, id);
+          if (project.storage === "native" && [project.dbPath, project.repoDbPath].some(file =>
+            ["", "-wal", "-shm", "-journal"].some(suffix => lstatSync(file + suffix, { throwIfNoEntry: false })?.isFile())))
+            throw conflict("This folder already has local Spider data. Keep this session here, or start a new Pi in a fresh folder.");
+        }
+      } catch (error) {
+        if (error instanceof MoveRefusal) throw error;
+        // Missing or unverified evidence cannot establish a native origin.
+      }
+    }
+    if (lock || location?.file || location?.cwd || headers.length)
       throw conflict("The box has an unverified local session owner or transcript.");
     return null;
   }
@@ -174,7 +212,7 @@ export function saveBoxOrigin(options: RelocateAdapterOptions, candidate: BoxOri
   writeLocal(options.globalDb, kind, id, candidate);
 }
 
-type LandingOptions = Pick<RelocateAdapterOptions, "root" | "config" | "globalDb">;
+export type LandingOptions = Pick<RelocateAdapterOptions, "root" | "config" | "globalDb">;
 
 function inspectLandingBase(candidate: BoxOrigin, options: LandingOptions) {
   const source = candidate.placement, id = source.sessionId;
@@ -199,6 +237,10 @@ function inspectLandingBase(candidate: BoxOrigin, options: LandingOptions) {
       project.storeKeys.repo !== source.stores[1]) throw conflict("The home-relative hub folder does not use the box's linked store pair.");
   for (const key of source.stores) if (verifyStoreLink(options.globalDb, key).storage !== "native")
     throw conflict("The hub does not have the linked native store pair.");
+  return { cwd, stat, directory: landingSessionDirectory(options) };
+}
+
+function landingSessionDirectory(options: LandingOptions): string {
   const agent = loadHerdrConfig(options.root).agentDirectory, sessions = join(agent, "sessions"), directory = join(sessions, "roaming");
   if (!isAbsolute(agent) || realpathSync(agent) !== agent || realpathSync(sessions) !== sessions ||
       process.env.PI_CODING_AGENT_DIR !== undefined && process.env.PI_CODING_AGENT_DIR !== agent)
@@ -208,11 +250,21 @@ function inspectLandingBase(candidate: BoxOrigin, options: LandingOptions) {
     if (!info.isDirectory() || info.isSymbolicLink() || typeof process.getuid === "function" && info.uid !== process.getuid() || (info.mode & 0o022) !== 0)
       throw conflict("The hub's Pi session directory is not safely owned.");
   }
-  return { cwd, stat, directory };
+  return directory;
 }
 
 /** Inspect a first landing without creating its transcript directory or saving an origin. */
 export function previewBoxOriginLanding(candidate: BoxOrigin, options: LandingOptions): string {
+  if (candidate.birth) {
+    const { cwd } = planBoxLanding(candidate, options), directory = landingSessionDirectory(options), id = candidate.placement.sessionId;
+    if (readLocal(options.globalDb, kind, id) !== undefined || readManagedPlacementValue(options.globalDb, id) !== undefined ||
+        readLocal(options.globalDb, nativeOriginRecord, id) !== undefined) throw conflict("The hub already has a different saved session placement.");
+    const dir = lstatSync(directory, { throwIfNoEntry: false });
+    if (dir && (!dir.isDirectory() || dir.isSymbolicLink() || realpathSync(directory) !== directory ||
+        typeof process.getuid === "function" && dir.uid !== process.getuid() || (dir.mode & 0o077) !== 0))
+      throw conflict("The hub's Pi session directory is not private.");
+    return cwd;
+  }
   const { cwd, stat, directory } = inspectLandingBase(candidate, options);
   const id = candidate.placement.sessionId;
   const old = readLocal<unknown>(options.globalDb, kind, id);

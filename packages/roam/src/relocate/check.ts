@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
-import { isAbsolute } from "node:path";
+import { isAbsolute, relative, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { readLocal } from "@spider/db-core/roam/local-state";
 import { readPlan } from "@spider/db-core/roam/upgrade-state";
@@ -14,6 +14,7 @@ import { refusal } from "./remote";
 import { callV0 } from "./peer-call";
 import { inspectCheckSource, type SourcePreview } from "./check-local";
 import { assertHubOriginFree, hubBoxOrigin, parseBoxOrigin, previewBoxOriginLanding, sameOrigin, type BoxOrigin } from "./box-origin";
+import { planBoxLanding } from "./box-landing";
 import { parseMoveStores, type MoveTargetRequest } from "./folder-registry";
 import { parsePlacementV1, object } from "./journal";
 import { contextStoreLinks, nativeReturnPlacement } from "./context-placement";
@@ -22,9 +23,10 @@ import { verifiedHubProjectPath } from "./ordinary-source";
 import type { RelocateAdapterOptions, RelocateCheckResult, RelocateId, SessionId, SettledHome, V0RefusalCode, V0Result } from "./types";
 
 /** Probe only identity and capabilities; never prepare a destination or join a store. */
-export async function checkParticipants(options: RelocateAdapterOptions, source: MachineId | null, target: MachineId): Promise<V0Result<void>> {
-  async function probe(machineId: MachineId, isSource: boolean): Promise<V0Result<{ relay: boolean }>> {
-    if (machineId === options.config.machineId) return resolveParticipantPi() ? { ok: true, value: { relay: true } }
+export async function checkParticipants(options: RelocateAdapterOptions, source: MachineId | null, target: MachineId,
+  requireBoxFolders = false): Promise<V0Result<{ destination: { relay: boolean; boxFolders: boolean }; source: { relay: boolean; boxFolders: boolean } | null }>> {
+  async function probe(machineId: MachineId, isSource: boolean): Promise<V0Result<{ relay: boolean; boxFolders: boolean }>> {
+    if (machineId === options.config.machineId) return resolveParticipantPi() ? { ok: true, value: { relay: true, boxFolders: true } }
       : refusal("destination-not-provisioned", "The local pi executable is unavailable.");
     const label = isSource ? "source" : "destination";
     try {
@@ -46,7 +48,10 @@ export async function checkParticipants(options: RelocateAdapterOptions, source:
           `The ${label} box cannot prove support for a read-only check.`, `Update the ${label} box, then retry --check.`);
       if (!value.enabled) return refusal("replication-disabled", `Roaming is disabled on the ${label} box.`,
         `Enable roaming on the ${label} box, then retry --check.`);
-      return { ok: true, value: { relay: value.relayMove === 1 } };
+      if (requireBoxFolders && value.boxFoldersV1 !== 1)
+        return refusal(isSource ? "source-upgrade-required" : "destination-upgrade-required",
+          `The ${label} box has to be updated before moving a new folder.`, `Update the ${label} box, then retry --check.`);
+      return { ok: true, value: { relay: value.relayMove === 1, boxFolders: value.boxFoldersV1 === 1 } };
     } catch { return refusal(isSource ? "source-unreachable" : "destination-unreachable", `The ${label} box is unreachable.`); }
   }
   const destination = await probe(target, false);
@@ -59,7 +64,7 @@ export async function checkParticipants(options: RelocateAdapterOptions, source:
     if (!destination.value.relay)
       return refusal("destination-upgrade-required", "The destination box does not support relay moves.", "Upgrade the destination box, then retry relocation.");
   }
-  return { ok: true, value: undefined };
+  return { ok: true, value: { destination: destination.value, source: origin?.ok ? origin.value : null } };
 }
 
 function parseSourcePreview(value: unknown): SourcePreview {
@@ -118,11 +123,12 @@ export async function inspectRelocation(options: RelocateAdapterOptions, id: Ses
             const supported = await checkParticipants(options, null, configured.machineId);
             if (!supported.ok) return supported;
             const result = await callV0(options.transport, await peer(configured.machineId), { version: 1, kind: "check-origin",
-              hubMachineId: options.config.hubMachineId, sessionId: id },
+              hubMachineId: options.config.hubMachineId, sessionId: id, ...(supported.value.destination.boxFolders && { boxFoldersV1: 1 }) },
               { controlMs: options.limits.controlMs, replyBytes: options.limits.replyBytes });
             if (!result.ok) return result;
             if (result.value.candidate !== null) {
               const candidate = parseBoxOrigin(result.value.candidate, id, configured.machineId), detail = parseSourcePreview(result.value.source);
+              if (candidate.birth && !supported.value.destination.boxFolders) throw new Error("Unnegotiated box birth");
               if (candidate.placement.cwd !== detail.cwd || !isDeepStrictEqual(candidate.placement.logicalPath, detail.logicalPath) ||
                   !isDeepStrictEqual(candidate.placement.stores, detail.stores)) throw new Error("Inconsistent box-origin preview");
               found.push({ candidate, detail });
@@ -136,7 +142,7 @@ export async function inspectRelocation(options: RelocateAdapterOptions, id: Ses
         }
       }
     }
-    const participants = await checkParticipants(options, source, target);
+    const participants = await checkParticipants(options, source, target, !!born?.birth);
     if (!participants.ok) return participants;
     let sourceResult: V0Result<SourcePreview>;
     if (preview) sourceResult = { ok: true, value: preview };
@@ -158,9 +164,10 @@ export async function inspectRelocation(options: RelocateAdapterOptions, id: Ses
       sourceState: detail.sourceState, writers: detail.writers, checked: ["Source and destination capabilities and source writers."], notChecked: unchecked };
     if (target === source) return { ok: true, value: { ...common, folder: detail.cwd } };
     const hubFolder = born && previewBoxOriginLanding(born, options);
-    if (hubFolder) common.checked.push("Linked hub landing and session directory.");
+    if (hubFolder) common.checked.push(born?.birth ? "Proposed hub landing and session directory." : "Linked hub landing and session directory.");
     if (hubFolder && target === options.config.hubMachineId) return { ok: true, value: { ...common, folder: hubFolder } };
-    const landing = born && hubFolder ? { ...born.placement, machineId: options.config.hubMachineId, cwd: hubFolder, logicalPath: nativeLogicalPath(hubFolder, homedir()) }
+    const landing = born && hubFolder ? { ...born.placement, machineId: options.config.hubMachineId, cwd: hubFolder,
+      logicalPath: born.birth ? parseLogicalPath(relative(homedir(), hubFolder).split(sep)) : nativeLogicalPath(hubFolder, homedir()) }
       : source === options.config.hubMachineId ? detail.placement : detail.placement && nativeReturnPlacement(detail.placement, options);
     if (source !== options.config.hubMachineId && !landing)
       return refusal("source-binding-unproved", "The source placement is missing, so the hub landing cannot be checked.");
@@ -179,7 +186,8 @@ export async function inspectRelocation(options: RelocateAdapterOptions, id: Ses
         checked: [...common.checked, "Approved destination policy and current parent space."],
         notChecked: [...unchecked, "The first move will assign store identities, so its folder cannot yet be predicted."] } };
     }
-    const verifiedHubProject = landing ? verifiedHubProjectPath(contextStoreLinks(landing, options).project) : detail.verifiedHubProject;
+    const verifiedHubProject = born?.birth ? parseLogicalPath(relative(homedir(), planBoxLanding(born, options).root).split(sep))
+      : landing ? verifiedHubProjectPath(contextStoreLinks(landing, options).project) : detail.verifiedHubProject;
     const targetRequest: MoveTargetRequest = { moveId: `v0-${randomUUID()}` as RelocateId, sessionId: id,
       sourceMachine: options.config.hubMachineId, expectedEpoch: (home?.epoch ?? 1) + (source === options.config.hubMachineId ? 0 : 2),
       // The hub sends the folder it lands in, which can have another name than the box's own.

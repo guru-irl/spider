@@ -256,10 +256,11 @@ it.each(["push", "pull"] as const)("%s retains its peer lease until every timed-
 });
 
 
-it.each(["push", "pull"] as const)("%s retries a failed chunk without starting new ones and resumes", async direction => {
+it.each([["push", "abcdefgh"], ["pull", "abcdefgh"], ["push", "abcdefghijklmnop"], ["pull", "abcdefghijklmnop"]] as const)(
+  "%s retries a failed chunk and reconciles a %s window", async (direction, text) => {
   const root = mkdtempSync(join(dirname(scratchDbPath("artifact-retry")), "retry-")); roots.push(root);
   const source = join(root, "source"), peerRoot = join(root, "peer");
-  const bytes = Buffer.from("abcdefghijklmnop"); writeFileSync(source, bytes);
+  const bytes = Buffer.from(text); writeFileSync(source, bytes);
   const limits = { ...DEFAULT_LIMITS, chunkBytes: 1, retryDelaysMs: [0] };
   const outgoing = direction === "push" ? join(root, "outgoing") : join(peerRoot, "roam", "staging");
   const manifest = await stageArtifact(source, "session", limits, { root: outgoing });
@@ -267,13 +268,14 @@ it.each(["push", "pull"] as const)("%s retries a failed chunk without starting n
   const store = openStaging(join(peerRoot, "roam", "staging"), hubId, limits);
   const journal = openJournal(join(root, "remote-journal.db"));
   const indexes: number[] = [], gates: (() => void)[] = [];
-  let first = true, gated = true;
+  let first = true, gated = true, inventories = 0;
   const gate = () => gated ? new Promise<void>(resolve => gates.push(resolve)) : Promise.resolve();
   const transport: Transport = {
     bootstrapProbe: unexpectedBootstrapProbe,
     async resolve(value) { return value; },
     async exec(_peer, argv, options: CallOptions) {
       const request = JSON.parse(argv[argv.length - 1]) as { action: string; index: number };
+      if (request.action === "missing") inventories++;
       if (request.action === "chunk") {
         indexes.push(request.index); await gate();
         if (request.index === 0 && first) { first = false; throw new Error("connection lost"); }
@@ -300,15 +302,86 @@ it.each(["push", "pull"] as const)("%s retries a failed chunk without starting n
     gated = false;
     for (const release of gates) release();
     await vi.advanceTimersByTimeAsync(1);
-    expect((await transfer).code).toBe(3);
-    expect(indexes).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 0]);
-    const result = await run();
+    const result = await transfer;
     expect(result.code).toBe(0);
     expect(readFileSync(result.value!.file)).toEqual(bytes);
-    expect(indexes.slice(9)).toEqual([8, 9, 10, 11, 12, 13, 14, 15]);
+    expect(indexes.slice(0, 9)).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 0]);
+    expect(indexes.slice(9)).toEqual(text.length === 8 ? [] : [8, 9, 10, 11, 12, 13, 14, 15]);
+    if (direction === "push") expect(inventories).toBe(2);
   } finally { gated = false; for (const release of gates) release(); await transfer; store.close(); }
 });
 
+
+it("stops when a receiver forgets every acknowledged chunk", async () => {
+  const root = mkdtempSync(join(dirname(scratchDbPath("artifact-forget")), "forget-")); roots.push(root);
+  const source = join(root, "source"), peerRoot = join(root, "peer"), outgoing = join(root, "outgoing");
+  writeFileSync(source, "abcdefghijklmnop");
+  const limits = { ...DEFAULT_LIMITS, chunkBytes: 1, retryDelaysMs: [0] };
+  const manifest = await stageArtifact(source, "session", limits, { root: outgoing });
+  const peer: Peer = { machineId: boxId, alias: "peer.invalid", node: "/node", pi: "/pi", cli: "/cli", core: "/core", globalRoot: peerRoot };
+  const store = openStaging(join(peerRoot, "roam", "staging"), hubId, limits);
+  const journal = openJournal(join(root, "remote-journal.db"));
+  let inventories = 0, lost = false;
+  const transport: Transport = {
+    bootstrapProbe: unexpectedBootstrapProbe,
+    async resolve(value) { return value; },
+    async exec(_peer, argv, options) {
+      const request = JSON.parse(argv[argv.length - 1]) as { action: string; index: number };
+      if (request.action === "missing") {
+        if (++inventories > 2) throw new Error("extra inventory");
+        return Buffer.from(JSON.stringify({ code: 0, reason: "chunk inventory", state: "pending",
+          missing: manifest.chunks.map(chunk => chunk.index), next: null }));
+      }
+      const reply = await handleArtifactRequest(request, options.stdin, { store, journal, machineId: boxId, limits });
+      if (request.action === "chunk" && request.index === 0 && !lost) { lost = true; throw new Error("lost reply"); }
+      return reply;
+    },
+    async read() { throw new Error("unexpected read"); },
+    async run() { throw new Error("unexpected run"); },
+    async write() { throw new Error("unexpected write"); },
+  };
+  try {
+    const result = await transferArtifact(peer, manifest, { transport, journal: openJournal(join(root, "local-journal.db")),
+      limits, root: outgoing, movePriority: true });
+    expect(result).toMatchObject({ code: 3, reason: "Artifact chunks need reconciliation" });
+    expect(inventories).toBe(2);
+  } finally { store.close(); }
+});
+
+it.each(["push", "pull"] as const)("%s stops when a chunk never arrives", async direction => {
+  const root = mkdtempSync(join(dirname(scratchDbPath("artifact-never")), "never-")); roots.push(root);
+  const source = join(root, "source"), peerRoot = join(root, "peer");
+  writeFileSync(source, "abcdefghijklmnop");
+  const limits = { ...DEFAULT_LIMITS, chunkBytes: 1, retryDelaysMs: [0] };
+  const outgoing = direction === "push" ? join(root, "outgoing") : join(peerRoot, "roam", "staging");
+  const manifest = await stageArtifact(source, "session", limits, { root: outgoing });
+  const peer: Peer = { machineId: boxId, alias: "peer.invalid", node: "/node", pi: "/pi", cli: "/cli", core: "/core", globalRoot: peerRoot };
+  const store = openStaging(join(peerRoot, "roam", "staging"), hubId, limits);
+  const journal = openJournal(join(root, "remote-journal.db"));
+  let failures = 0;
+  const transport: Transport = {
+    bootstrapProbe: unexpectedBootstrapProbe,
+    async resolve(value) { return value; },
+    async exec(_peer, argv, options) {
+      const request = JSON.parse(argv[argv.length - 1]) as { action: string; index: number };
+      if (request.action === "chunk" && request.index === 0) { failures++; throw new Error("connection lost"); }
+      return handleArtifactRequest(request, options.stdin, { store, journal, machineId: boxId, limits });
+    },
+    async read(_peer, file) {
+      if (file.slice(file.lastIndexOf("/") + 1).startsWith("0-")) { failures++; throw new Error("connection lost"); }
+      return readFileSync(file);
+    },
+    async run() { throw new Error("unexpected run"); },
+    async write() { throw new Error("unexpected write"); },
+  };
+  const ports = { transport, journal: openJournal(join(root, "local-journal.db")), limits,
+    root: direction === "push" ? outgoing : join(root, "incoming"), movePriority: true };
+  try {
+    const result = await (direction === "push" ? transferArtifact(peer, manifest, ports) : pullArtifact(peer, manifest, ports));
+    expect(result.code).toBe(3);
+    expect(failures).toBe(2);
+  } finally { store.close(); }
+});
 
 it.each(["push", "pull"] as const)("%s move continues past the total budget while chunks are confirmed", async direction => {
   const root = mkdtempSync(join(dirname(scratchDbPath("artifact-progress")), "progress-")); roots.push(root);
@@ -358,6 +431,7 @@ it("waiting for a move peer slot does not consume the chunk inactivity budget", 
   try {
     const result = await retryMoveArtifact(async attempt => {
       seen.push(attempt.transferMs);
+      if (seen.length === 1) now += 1_000; // A long attempt made progress before the slot became busy.
       return { code: seen.length === 1 ? 3 : 0, reason: seen.length === 1 ? ARTIFACT_PEER_SLOT_BUSY : "complete",
         operationId: "retry", home: null, epoch: null, repairCommand: null, value: seen.length === 1 ? null : { file: "/done" } };
     }, limits, { now: () => now, later(ms, callback) { now += ms; callback(); return () => {}; } });

@@ -231,18 +231,15 @@ export const BULK_SLICE_PENDING = "Bulk artifact has more chunks to transfer";
 /** Retry only a refused peer slot, never a transfer whose delivery is uncertain. */
 export async function retryMoveArtifact(run: (limits: Limits) => Promise<Outcome<{ file: string }>>, limits: Limits,
   clock: Clock): Promise<Outcome<{ file: string }>> {
-  const deadline = performance.now() + limits.transferMs;
   const delays = limits.retryDelaysMs.length ? limits.retryDelaysMs : DEFAULT_LIMITS.retryDelaysMs;
   let result = await run(limits);
   let waited = 0;
   for (let attempt = 0; result.code === 3 && result.reason === ARTIFACT_PEER_SLOT_BUSY; attempt++) {
-    const remaining = Math.min(limits.fileMs - waited, Math.floor(deadline - performance.now()));
+    const remaining = limits.fileMs - waited;
     if (remaining <= 0) break;
     const delay = Math.min(remaining, 0x7fff_ffff, Math.max(1, delays[Math.min(attempt, delays.length - 1)]));
     await new Promise<void>(resolve => clock.later(delay, resolve));
     waited += delay;
-    const left = Math.floor(deadline - performance.now());
-    if (left < 1) break;
     result = await run(limits);
   }
   return result;
@@ -487,7 +484,13 @@ async function transferChunks(indexes: readonly number[], concurrency: number,
   }
   await Promise.all(Array.from({ length: Math.min(concurrency, indexes.length) }, () => worker()));
   if (failed) throw failure;
-  return next === indexes.length;
+  return !stopped && next === indexes.length;
+}
+
+// A fresh inventory must strictly shrink, or an unreliable receiver could loop forever.
+function inventoryAdvanced(previous: readonly number[], current: readonly number[]): boolean {
+  const old = new Set(previous);
+  return current.length < previous.length && current.every(index => old.has(index));
 }
 
 function releaseTransfer(inFlight: ReturnType<typeof inFlightCalls>, peer: (() => void) | null,
@@ -636,6 +639,7 @@ export async function transferArtifact(peer: Peer, manifest: ArtifactManifest, p
       try { ports.journal.record(id, "bulk-chunks", { next }); }
       catch { throw new TransferPending("Bulk chunk progress is pending reconciliation"); }
     };
+    let previousMissing: number[] | undefined;
     for (let from = savedPrefix ?? 0; from < manifest.chunks.length;) {
       reply = await send("missing", { from, count });
       result = finish(reply);
@@ -645,6 +649,8 @@ export async function transferArtifact(peer: Peer, manifest: ArtifactManifest, p
           new Set(reply.missing).size !== reply.missing.length || reply.missing.some(index => !Number.isSafeInteger(index) || index < from || index >= end)) {
         throw new TransferPending("Invalid chunk inventory reply");
       }
+      if (previousMissing && !inventoryAdvanced(previousMissing, reply.missing))
+        throw new TransferPending("Artifact chunks need reconciliation");
       const window = ports.movePriority && manifest.kind === "session" ? 8 : 1;
       const completed = await transferChunks(reply.missing, window, async (index, stop, canRetry) => {
         const chunk = manifest.chunks[index];
@@ -677,7 +683,8 @@ export async function transferArtifact(peer: Peer, manifest: ArtifactManifest, p
         if (result) stop();
       });
       if (result) return result;
-      if (!completed) throw new TransferPending("Artifact chunks need reconciliation");
+      if (!completed) { previousMissing = reply.missing; continue; }
+      previousMissing = undefined;
       from = end;
       if (bulk) rememberPrefix(from);
     }
@@ -764,7 +771,7 @@ export async function pullArtifact(peer: Peer, manifest: ArtifactManifest, ports
     phase = "local";
     store = openStaging(ports.root, peer.machineId, storedManifestLimits(manifest, ports.limits));
     store.declare(manifest, id);
-    const missing = store.missing(manifest);
+    let missing = store.missing(manifest);
     if (bulk && missing.length) {
       releaseLease = takePeer(ports.root, peer.machineId, ports);
       if (!releaseLease) return outcome(3, ARTIFACT_PEER_SLOT_BUSY, id);
@@ -776,48 +783,53 @@ export async function pullArtifact(peer: Peer, manifest: ArtifactManifest, ports
     };
     const window = ports.movePriority && manifest.kind === "session" ? 8 : 1;
     const receiving = store;
-    const completed = await transferChunks(missing, window, async (index, stop, canRetry) => {
-      const chunk = manifest.chunks[index];
-      if (sliced && received && received + chunk.rawLength > ports.limits.hardBatchBytes) throw new TransferPending(BULK_SLICE_PENDING);
-      const remoteFile = sourceChunk(join(resolved.globalRoot, "roam", "staging"), manifest.id, index, chunk.sha256);
-      let bytes: Buffer | undefined, retryOwner = window === 1;
-      for (let attempt = 0; attempt <= ports.limits.retryDelaysMs.length; attempt++) {
-        if (attempt && !canRetry()) throw new TransferPending("Artifact chunks need reconciliation");
-        const remaining = Math.floor(sliceDeadline - performance.now());
-        if (remaining <= 0) throw new TransferPending(sliced && received ? BULK_SLICE_PENDING : "Artifact transfer deadline expired");
-        phase = "remote";
-        const call = inFlight.track(Promise.resolve().then(() => ports.transport.read(resolved, remoteFile,
-          { timeoutMs: Math.min(remaining, ports.limits.fileMs), maxBytes: chunk.rawLength })));
-        try {
-          bytes = await bounded(call, Math.min(remaining, ports.limits.fileMs));
-          break;
-        } catch (error) {
-          if (window > 1 && !retryOwner) retryOwner = stop();
-          const peerFailure = peerFailureReason(error);
-          if (peerFailure) throw new TransferRefused(peerFailure, 1);
-          if (!retryOwner || sliced || inFlight.has(call) || attempt === ports.limits.retryDelaysMs.length) {
-            if (error instanceof TransferPending || error instanceof TransferRefused) throw error;
-            throw new TransferPending(error instanceof Error ? error.message : "Artifact pull failed");
+    for (;;) {
+      const completed = await transferChunks(missing, window, async (index, stop, canRetry) => {
+        const chunk = manifest.chunks[index];
+        if (sliced && received && received + chunk.rawLength > ports.limits.hardBatchBytes) throw new TransferPending(BULK_SLICE_PENDING);
+        const remoteFile = sourceChunk(join(resolved.globalRoot, "roam", "staging"), manifest.id, index, chunk.sha256);
+        let bytes: Buffer | undefined, retryOwner = window === 1;
+        for (let attempt = 0; attempt <= ports.limits.retryDelaysMs.length; attempt++) {
+          if (attempt && !canRetry()) throw new TransferPending("Artifact chunks need reconciliation");
+          const remaining = Math.floor(sliceDeadline - performance.now());
+          if (remaining <= 0) throw new TransferPending(sliced && received ? BULK_SLICE_PENDING : "Artifact transfer deadline expired");
+          phase = "remote";
+          const call = inFlight.track(Promise.resolve().then(() => ports.transport.read(resolved, remoteFile,
+            { timeoutMs: Math.min(remaining, ports.limits.fileMs), maxBytes: chunk.rawLength })));
+          try {
+            bytes = await bounded(call, Math.min(remaining, ports.limits.fileMs));
+            break;
+          } catch (error) {
+            if (window > 1 && !retryOwner) retryOwner = stop();
+            const peerFailure = peerFailureReason(error);
+            if (peerFailure) throw new TransferRefused(peerFailure, 1);
+            if (!retryOwner || sliced || inFlight.has(call) || attempt === ports.limits.retryDelaysMs.length) {
+              if (error instanceof TransferPending || error instanceof TransferRefused) throw error;
+              throw new TransferPending(error instanceof Error ? error.message : "Artifact pull failed");
+            }
+            const delay = ports.limits.retryDelaysMs[attempt];
+            if (deadline - performance.now() <= delay) throw new TransferPending("Artifact transfer deadline expired");
+            await bounded(new Promise<void>(resolve => setTimeout(resolve, delay)), deadline - performance.now());
           }
-          const delay = ports.limits.retryDelaysMs[attempt];
-          if (deadline - performance.now() <= delay) throw new TransferPending("Artifact transfer deadline expired");
-          await bounded(new Promise<void>(resolve => setTimeout(resolve, delay)), deadline - performance.now());
         }
-      }
-      phase = "local";
-      checkDeadline();
-      if (!Buffer.isBuffer(bytes) || bytes.length !== chunk.rawLength || hash(bytes) !== chunk.sha256) {
-        throw new TransferRefused("Corrupt or incomplete peer artifact chunk", 1);
-      }
-      try { receiving.receive(manifest, index, bytes); }
-      catch (error) { throw new TransferRefused(error instanceof Error ? error.message : "Artifact pull failed", 1); }
-      checkDeadline();
-      received += chunk.rawLength;
-      if (ports.movePriority) sliceDeadline = deadline = performance.now() + ports.limits.transferMs;
-      try { ports.onProgress?.(); }
-      catch (error) { throw new TransferPending(error instanceof Error ? error.message : "Artifact pull failed"); }
-    });
-    if (!completed) throw new TransferPending("Artifact chunks need reconciliation");
+        phase = "local";
+        checkDeadline();
+        if (!Buffer.isBuffer(bytes) || bytes.length !== chunk.rawLength || hash(bytes) !== chunk.sha256) {
+          throw new TransferRefused("Corrupt or incomplete peer artifact chunk", 1);
+        }
+        try { receiving.receive(manifest, index, bytes); }
+        catch (error) { throw new TransferRefused(error instanceof Error ? error.message : "Artifact pull failed", 1); }
+        checkDeadline();
+        received += chunk.rawLength;
+        if (ports.movePriority) sliceDeadline = deadline = performance.now() + ports.limits.transferMs;
+        try { ports.onProgress?.(); }
+        catch (error) { throw new TransferPending(error instanceof Error ? error.message : "Artifact pull failed"); }
+      });
+      if (completed) break;
+      const nextMissing = receiving.missing(manifest);
+      if (!inventoryAdvanced(missing, nextMissing)) throw new TransferPending("Artifact chunks need reconciliation");
+      missing = nextMissing;
+    }
     if (bulk && releaseLease) { releaseLease(); releaseLease = null; }
     const file = bulk ? await store.assembleBulk(manifest) : store.assemble(manifest);
     if (file !== expectedFile) throw new Error("Unexpected reconstructed artifact path");

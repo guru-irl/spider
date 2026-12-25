@@ -6,6 +6,7 @@ import { isRoamUuid, storeScope } from "@spider/db-core/roam/codec";
 import { catalogPath, openRoamPathReadOnly, openRoamStoreReadOnly, pendingSnapshots, roamStorePath, type ReadStoreOptions, type RoamCatalogSource } from "@spider/db-core/roam/reads";
 import { listStoreLinks, StoreProofError } from "@spider/db-core/roam/store-links";
 import { readPendingUnplannedStore } from "@spider/db-core/roam/upgrade-state";
+import { localEntries, readLocal } from "@spider/db-core/roam/local-state";
 import type { StoreKey } from "@spider/db-core/roam/types";
 import type { Diagnostic } from "./contracts";
 
@@ -109,7 +110,8 @@ function keyAt(file: string, machine: string, open: (file: string) => Db | undef
     storeScope(row.store_key);
     if (replica && basename(file) === `${createHash("sha256").update(row.store_key).digest("hex")}.db`) {
       const db = open(file);
-      try { if (db && readPendingUnplannedStore(db, row.store_key)) return null; }
+      try { if (db && (readPendingUnplannedStore(db, row.store_key) || readLocal(db, "box-birth", row.store_key) !== undefined ||
+          readLocal(db, "box-birth-pending", row.store_key) !== undefined)) return null; }
       finally { db?.close(); }
     }
     return row.store_key;
@@ -129,14 +131,26 @@ export function listStoreKeys(source: RoamCatalogSource, options: InventoryOptio
   const linkedPaths = new Set(links.map(link => link.file));
   const claimed = new Set(links.map(link => link.key));
   const blocked = pendingSnapshots(source).map(snapshot => snapshot.key);
+  // The committed birth or its reservation hides the key before any store
+  // open. A local creation receipt is not a hub replication grant.
+  if ("raw" in source) {
+    for (const row of localEntries(source, "box-birth")) blocked.push(row.key as StoreKey);
+    for (const row of localEntries<{ keys?: { repo?: StoreKey; worktree?: StoreKey }; reusedRepo?: boolean }>(source, "box-folder-create")) {
+      if (row.value?.keys?.worktree) blocked.push(row.value.keys.worktree);
+      if (row.value?.keys?.repo && !row.value.reusedRepo) blocked.push(row.value.keys.repo);
+    }
+  }
   for (const key of blocked) claimed.add(key);
   const pendingFiles = new Set(blocked.map(key => `${createHash("sha256").update(key).digest("hex")}.db`));
   for (const link of links) {
+    if (blocked.includes(link.key)) continue;
     try {
       const db = openRoamStoreReadOnly(source, link.key, options);
       if (!db) throw new StoreProofError("Missing linked store");
+      // A detached catalog cannot establish permission for a stamped birth.
+      const localOnly = readLocal(db, "box-birth", link.key) !== undefined || readLocal(db, "box-birth-pending", link.key) !== undefined;
       db.close();
-      keys.add(link.key);
+      if (!localOnly) keys.add(link.key);
     } catch (error) {
       let reason = error;
       if (error instanceof StoreProofError) {

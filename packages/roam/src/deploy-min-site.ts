@@ -12,7 +12,7 @@ import { backupStores, collectStores, convertStores, restoreStores } from './dep
 import { convertUsage, restoreUsage, stopUsageDashboard } from './deploy-min-usage';
 import { once, type Step } from './deploy-min';
 import type { Part } from './deploy-min-facts';
-import { requestV0Services, type V0SyncOutcome } from './relocate/service';
+import { requestV0Services, V0ControlTimeoutError, type V0SyncOutcome } from './relocate/service';
 import { safeControlOutcome } from './commands';
 import { isPeerFailureReason, recoveryRefusalCode } from './peer-errors';
 import { fixedSyncReasons, globalChanged, globalIncomplete, holderUnavailable } from './sync-reason';
@@ -247,6 +247,68 @@ function linkDropped(result: V0SyncOutcome): boolean {
     failed.every(row => linkFailure.test(row.reason) || heldBack.includes(withoutStore(row.reason)));
 }
 
+const EARLY_SYNC_PREFIX = 'sync round=early', EARLY_SYNC_MS = 5 * 60_000;
+
+function logSyncResult(prefix: string, started: number, result: V0SyncOutcome | undefined, timedOut = false) {
+  const end = Date.now(), timing = result?.timing;
+  for (const peer of timing?.peers ?? []) {
+    console.log(`${prefix} peer=${peer.machineId} start=${iso(peer.start)} end=${iso(peer.end)} ` +
+      `queue=${phase(peer.queue)} transport=${phase(peer.transport)} apply=${phase(peer.apply)} ` +
+      `pulledChanges=${peer.pulledChanges} pushedChanges=${peer.pushedChanges} remoteApplyMs=${Math.round(peer.remoteApplyMs)}`);
+  }
+  for (const peer of parseSyncTiming(timing)?.skipped ?? []) {
+    console.log(`${prefix} peer=${peer.machineId} skipped=${peer.stores.map(store => `${store.key} (${store.reason})`).join(', ')}`);
+  }
+  const status = timedOut ? 'over-five-minutes' : !result ? 'unavailable' : result.code ? 'failed' : 'ok';
+  const summary = timing ? timing.peers.reduce((sum, peer) => ({
+    queueMs: sum.queueMs + (peer.queue?.ms ?? 0), transportMs: sum.transportMs + (peer.transport?.ms ?? 0),
+    applyMs: sum.applyMs + (peer.apply?.ms ?? 0), remoteApplyMs: sum.remoteApplyMs + peer.remoteApplyMs,
+    pulledChanges: sum.pulledChanges + peer.pulledChanges, pushedChanges: sum.pushedChanges + peer.pushedChanges,
+  }), { queueMs: 0, transportMs: 0, applyMs: 0, remoteApplyMs: 0, pulledChanges: 0, pushedChanges: 0 }) : undefined;
+  console.log(`${prefix} end=${iso(end)} elapsedMs=${Math.round(performance.now() - started)} status=${status} ` +
+    (timing && summary ? `peers=${timing.peers.length} omitted=${timing.omitted} ` +
+      Object.entries(summary).map(([key, value]) => `${key}=${Math.round(value)}`).join(' ') : 'peerTiming=unavailable'));
+  if (result?.code) {
+    const safe = safeControlOutcome(result);
+    const value = safe.value as { outcomes?: Array<{ code: number; reason: string; operationId: string; operationKind?: string; causeCode?: string }> } | null;
+    const outcomes = (value?.outcomes ?? []).filter(row => row.code !== 0);
+    const refusal = prefix === EARLY_SYNC_PREFIX && result.value === null
+      ? recoveryRefusalCode(safe.reason) ?? fixedSyncReasons.find(reason => reason === safe.reason) ??
+        (safe.reason === 'mac-hub-required' ? safe.reason : undefined)
+      : undefined;
+    const failure = refusal ?? outcomes.find(row => row.code === 1 && isPeerFailureReason(row.reason))?.reason;
+    const causes = [...new Set(outcomes.flatMap(row => row.causeCode ? [row.causeCode] : []))].slice(0, 16);
+    // The CLI also accepts arbitrary token-shaped reasons and path-like IDs.
+    const operations = [...new Set(outcomes.map(row => {
+      const known = withoutStore(row.reason);
+      const reason = recoveryRefusalCode(known) ?? fixedSyncReasons.find(reason => reason === known) ??
+        (isPeerFailureReason(known) ? known : `code=${row.code}`);
+      const id = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/.test(row.operationId) ? ` (${row.operationId})` : '';
+      return `${row.operationKind ? `${row.operationKind}: ` : ''}${reason}${row.causeCode ? ` [${row.causeCode}]` : ''}${id}`;
+    }))].slice(0, 16);
+    console.log(`${prefix} Synchronization needs attention code=${safe.code}${failure ? `. ${failure}` : ''}${causes.length ? `. Causes: ${causes.join(', ')}` : ''}${operations.length ? `. Operations: ${operations.join(', ')}` : ''}`);
+  }
+  return status;
+}
+
+async function warmSync(root: string): Promise<void> {
+  const deadline = performance.now() + EARLY_SYNC_MS;
+  // The client deadline closes its socket without cancelling the hub's round.
+  let remaining = EARLY_SYNC_MS;
+  for (let attempt = 1; ; attempt++) {
+    const started = performance.now();
+    console.log(`${EARLY_SYNC_PREFIX} start=${iso(Date.now())}`);
+    let result: V0SyncOutcome | undefined, timedOut = false;
+    try { result = await requestV0Services(root, remaining).sync({}); }
+    catch (error) { timedOut = error instanceof V0ControlTimeoutError; }
+    logSyncResult(EARLY_SYNC_PREFIX, started, result, timedOut);
+    if (attempt === 2 || !result?.code || !linkDropped(result)) return;
+    remaining = Math.floor(deadline - performance.now());
+    if (remaining <= 0) return;
+    console.log(`${EARLY_SYNC_PREFIX} incomplete; retry 1 of 1`);
+  }
+}
+
 async function syncDeploy(site: Site): Promise<void> {
   const { root, syncAfter, syncPeers } = site;
   // Use the staged deploy's client with the already-installed hub. The same
@@ -258,40 +320,7 @@ async function syncDeploy(site: Site): Promise<void> {
     let result: V0SyncOutcome | undefined;
     try { result = await hub.sync({}); }
     catch { /* Do not leak socket paths, environment or raw errors into deploy.log. */ }
-    const end = Date.now(), timing = result?.timing;
-    for (const peer of timing?.peers ?? []) {
-      console.log(`${prefix} peer=${peer.machineId} start=${iso(peer.start)} end=${iso(peer.end)} ` +
-        `queue=${phase(peer.queue)} transport=${phase(peer.transport)} apply=${phase(peer.apply)} ` +
-        `pulledChanges=${peer.pulledChanges} pushedChanges=${peer.pushedChanges} remoteApplyMs=${Math.round(peer.remoteApplyMs)}`);
-    }
-    for (const peer of parseSyncTiming(timing)?.skipped ?? []) {
-      console.log(`${prefix} peer=${peer.machineId} skipped=${peer.stores.map(store => `${store.key} (${store.reason})`).join(', ')}`);
-    }
-    const status = !result ? 'unavailable' : result.code ? 'failed' : 'ok';
-    const summary = timing ? timing.peers.reduce((sum, peer) => ({
-      queueMs: sum.queueMs + (peer.queue?.ms ?? 0), transportMs: sum.transportMs + (peer.transport?.ms ?? 0),
-      applyMs: sum.applyMs + (peer.apply?.ms ?? 0), remoteApplyMs: sum.remoteApplyMs + peer.remoteApplyMs,
-      pulledChanges: sum.pulledChanges + peer.pulledChanges, pushedChanges: sum.pushedChanges + peer.pushedChanges,
-    }), { queueMs: 0, transportMs: 0, applyMs: 0, remoteApplyMs: 0, pulledChanges: 0, pushedChanges: 0 }) : undefined;
-    console.log(`${prefix} end=${iso(end)} elapsedMs=${Math.round(performance.now() - started)} status=${status} ` +
-      (timing && summary ? `peers=${timing.peers.length} omitted=${timing.omitted} ` +
-        Object.entries(summary).map(([key, value]) => `${key}=${Math.round(value)}`).join(' ') : 'peerTiming=unavailable'));
-    if (result?.code) {
-      const safe = safeControlOutcome(result);
-      const value = safe.value as { outcomes?: Array<{ code: number; reason: string; operationId: string; operationKind?: string; causeCode?: string }> } | null;
-      const outcomes = (value?.outcomes ?? []).filter(row => row.code !== 0);
-      const failure = outcomes.map(row => row.code === 1 && isPeerFailureReason(row.reason) ? row.reason : null).find(Boolean);
-      const causes = [...new Set(outcomes.flatMap(row => row.causeCode ? [row.causeCode] : []))].slice(0, 16);
-      // The CLI also accepts arbitrary token-shaped reasons and path-like IDs.
-      const operations = [...new Set(outcomes.map(row => {
-        const known = withoutStore(row.reason);
-        const reason = recoveryRefusalCode(known) ?? fixedSyncReasons.find(reason => reason === known) ??
-          (isPeerFailureReason(known) ? known : `code=${row.code}`);
-        const id = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/.test(row.operationId) ? ` (${row.operationId})` : '';
-        return `${row.operationKind ? `${row.operationKind}: ` : ''}${reason}${row.causeCode ? ` [${row.causeCode}]` : ''}${id}`;
-      }))].slice(0, 16);
-      console.log(`${prefix} Synchronization needs attention code=${safe.code}${failure ? `. ${failure}` : ''}${causes.length ? `. Causes: ${causes.join(', ')}` : ''}${operations.length ? `. Operations: ${operations.join(', ')}` : ''}`);
-    }
+    const status = logSyncResult(prefix, started, result);
     if (result?.code && linkDropped(result) && dropped < LINK_RETRIES) {
       console.log(`${prefix} incomplete; retry ${++dropped} of ${LINK_RETRIES}`);
       await new Promise(done => setTimeout(done, LINK_PAUSE_MS));
@@ -300,7 +329,7 @@ async function syncDeploy(site: Site): Promise<void> {
     if (status !== 'ok') throw Error(status === 'failed' ? 'Synchronization needs attention' : 'The roaming hub is unavailable');
     // A joined first round counts only if every peer's hub timestamp is after
     // all stop calls completed. Missing or ambiguous evidence keeps the old rule.
-    const proof = parseSyncTiming(timing), expected = new Set(syncPeers);
+    const proof = parseSyncTiming(result?.timing), expected = new Set(syncPeers);
     const postStop = syncAfter !== undefined && expected.size > 0 && proof?.omitted === 0 && !proof.skipped &&
       proof.peers.length === expected.size && new Set(proof.peers.map(peer => peer.machineId)).size === expected.size &&
       proof.peers.every(peer => expected.has(peer.machineId) && peer.start > syncAfter);
@@ -317,12 +346,7 @@ async function runStep(site: Site, step: Step): Promise<void> {
   const read = <T>(name: string): T => decode<T>(readFileSync(join(dir, name)));
   const output = (name: string, value: unknown) => writeFileSync(join(dir, name), encode(value));
   switch (step) {
-    case 'warm-sync': {
-      // The client deadline closes its socket without cancelling the hub's round.
-      const result = await requestV0Services(root, 5 * 60_000).sync({});
-      if (result.code) throw Error('Pre-stop sync failed');
-      return;
-    }
+    case 'warm-sync': return warmSync(root);
     case 'stop': await launch.stop(); await waitForSupervisors(site); return stopUsageDashboard(site);
     case 'sync': return syncDeploy(site);
     case 'quiet': return launch.quiet();

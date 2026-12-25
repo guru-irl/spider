@@ -59,6 +59,10 @@ export interface V0SessionControlServices {
   start(request: StartRequest): Promise<SessionOutcome>;
   sessionStatus(request: { sessionId: SessionId }): Promise<SessionStatus>;
 }
+export class V0ControlTimeoutError extends Error {
+  constructor() { super("V0 control timed out"); }
+}
+
 export class V0SessionCallError extends Error {
   constructor(readonly submission: "not-sent" | "unknown", cause: unknown) {
     super(submission === "not-sent" ? "V0 session request was not sent" : "V0 session request outcome is unknown", { cause });
@@ -353,7 +357,7 @@ export function requestV0Services(root: string, syncTimeoutMs: number = CONTROL_
       const socket = createConnection(path); let bytes = Buffer.alloc(0), finished = false;
       const finish = () => { finished = true; clearTimeout(deadline); };
       const fail = (error: unknown) => { if (!finished) { finish(); socket.destroy(); reject(error); } };
-      const timeout = () => fail(new Error("V0 control timed out"));
+      const timeout = () => fail(new V0ControlTimeoutError());
       const deadline = request.kind === "sync" ? setTimeout(timeout, syncTimeoutMs) : undefined;
       if (request.kind !== "sync") socket.setTimeout(CONTROL_TIMEOUT, timeout);
       socket.once("error", fail); socket.once("connect", () => {

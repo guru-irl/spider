@@ -6,8 +6,9 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { assertTestDbPath, openDb, openDbReadOnly, type Db } from "../db";
 import { migrate, SCHEMA_VERSION } from "../migrate";
-import { gitCommonDir } from "../native-paths";
-import { readLocalRoamMachineRole, type ProjectInfo } from "../registry";
+import { discoverGitForCreation, gitCommonDir } from "../native-paths";
+import { readLocalRoamMachineRole, resolveProjectReadOnlyIn, type ProjectInfo } from "../registry";
+import { getBinding } from "../bindings";
 import { mappingRedirect, openRoamPathReadOnly, openRoamStoreReadOnly, pendingSnapshotMessage, roamStorePath, type RoamCatalogSource } from "./reads";
 import { localEntries, readLocal, writeLocal } from "./local-state";
 import { commandEnv } from "../command-env";
@@ -21,11 +22,12 @@ import { createExportPolicy } from "./event-policy";
 import { exportBatch } from "./export";
 import { canonicalOrigin, repoIdentity } from "./identity";
 import { readRoamMachineRole } from "./machine-role";
-import { associateFolder, isPrivateStorePath, linkVerifiedStore, matchesSavedInodeAtSamePath, openLinkedStore, readStoreLink, verifyAssociatedFolder, verifyStoreLink, withStoreLinkFence, type StoreLink } from "./store-links";
+import { associateFolder, findFolderAssociation, isPrivateStorePath, linkVerifiedStore, matchesSavedInodeAtSamePath, openLinkedStore, readLocalStorePlacement, readStoreLink, verifyAssociatedFolder, verifyStoreLink, withStoreLinkFence, type StoreLink } from "./store-links";
 import { enforcePrivateSqliteMode, reserveSqliteFile } from "./sqlite-file";
 import { canonicalScopedJson, scopedFileIdentity } from "./scoped-prefix";
-import { assertPlannedStore, assertStartupUpgradeSafe, assertStoreMayCreate, bindNewPrivateStore, readPendingUnplannedStore, readUpgrade, type PrivateUnplannedJoin } from "./upgrade-state";
+import { assertPlannedStore, assertReservedLocalKey, assertStartupUpgradeSafe, assertStoreMayCreate, assertUnusedLocalKey, bindNewPrivateStore, readPendingUnplannedStore, readUpgrade, type PrivateUnplannedJoin } from "./upgrade-state";
 import type { Home, MachineId, Scope, StoreKey } from "./types";
+import { readBoxLanding, type BoxLanding } from "./box-landing";
 export { readBoxLanding, type BoxLanding } from "./box-landing";
 
 export interface BoxBirth {
@@ -38,15 +40,271 @@ export interface BoxBirth {
 }
 
 export function readBoxBirth(db: Db, key: StoreKey): BoxBirth | undefined {
-  return readLocal<BoxBirth>(db, "box-birth", key);
+  const birth = readLocal<BoxBirth>(db, "box-birth", key);
+  if (birth === undefined) return;
+  if (!birth || typeof birth !== "object" || Object.keys(birth).sort().join(",") !== "file,instance,key,machine,nonce,stream" ||
+      birth.key !== key || storeScope(key) === "global" || birth.machine !== catalogMachineId(db) || !isRoamUuid(birth.machine) ||
+      !isRoamUuid(birth.stream) || !isRoamUuid(birth.nonce) || typeof birth.instance !== "string" || !/^[a-f0-9]{64}$/.test(birth.instance) ||
+      typeof birth.file !== "string" || !isAbsolute(birth.file)) throw new Error("Invalid box birth record");
+  const link = readStoreLink(db, key);
+  if (!link || link.storage !== "private" || link.file !== birth.file || link.machineId !== birth.machine || link.streamId !== birth.stream)
+    throw new Error("Box birth link changed");
+  const store = openLinkedStore(db, link, openDbReadOnly);
+  try {
+    const proof = readUpgrade(store);
+    if (proof.kind !== "fresh" || proof.scope !== storeScope(key) || proof.machine !== birth.machine || proof.stream !== birth.stream ||
+        proof.instance !== birth.instance || scopedFileIdentity(link.file).instance !== birth.instance ||
+        !isDeepStrictEqual(readLocal(store, "box-birth", key), birth)) throw new Error("Box birth stamp changed");
+  } finally { store.close(); }
+  return birth;
 }
 
-export function prepareBoxFolder(_db: Db, _cwd: string, _id: string, _machine: MachineId): ProjectInfo {
-  throw new Error("not implemented");
+type BoxCreate = {
+  folder: string; dev: string; ino: string; common?: string; commonDev?: string; commonIno?: string;
+  keys: { worktree: `worktree:${string}:${string}`; repo: `repo:${string}` }; nonce: string; machine: string;
+  reusedRepo: boolean;
+};
+
+function checkCreationFolder(intent: BoxCreate): void {
+  const folder = lstatSync(intent.folder, { bigint: true });
+  if (!folder.isDirectory() || folder.isSymbolicLink() || realpathSync(intent.folder) !== intent.folder ||
+      typeof process.getuid === "function" && folder.uid !== BigInt(process.getuid()) ||
+      !matchesSavedInodeAtSamePath(intent, folder)) throw new Error("Box folder changed during creation");
+  if (intent.common) {
+    const common = lstatSync(intent.common, { bigint: true });
+    if (!common.isDirectory() || common.isSymbolicLink() || realpathSync(intent.common) !== intent.common ||
+        typeof process.getuid === "function" && common.uid !== BigInt(process.getuid()) ||
+        !matchesSavedInodeAtSamePath({ dev: intent.commonDev!, ino: intent.commonIno! }, common))
+      throw new Error("Git common directory changed during creation");
+  }
+  for (const dir of [join(intent.folder, ".spider"), ...(intent.common ? [join(intent.common, "spider")] : [])]) {
+    const stat = lstatSync(dir, { throwIfNoEntry: false });
+    if (stat && (!stat.isDirectory() || stat.isSymbolicLink())) throw new Error("Unsafe native state directory");
+  }
+  const paths = [join(intent.folder, ".spider", "project.db"),
+    join(intent.common ? join(intent.common, "spider") : join(intent.folder, ".spider"), "repo.db")];
+  for (const file of paths) for (const suffix of ["", "-wal", "-shm", "-journal"])
+    if (exists(file + suffix)) throw new Error("This folder already has local Spider data");
 }
 
-export function publishFreshLink(_db: Db, _key: StoreKey, _file: string, _storage: StoreLink["storage"], _nonce: string): StoreLink {
-  throw new Error("not implemented");
+/** Create a pair locally; the reservation grants no permission to replicate. */
+export function prepareBoxFolder(db: Db, cwd: string, id: string, machine: MachineId): ProjectInfo {
+  const discovered = discoverGitForCreation(cwd), root = discovered.root;
+  if (catalogMachineId(db) !== machine || readRoamMachineRole(db, dirname(db.raw.name)) !== "box")
+    throw new Error("Box identity is unavailable");
+  const role = readLocal<{ role: string; machineId: string; hubMachineId: string }>(db, "machine-role", "local");
+  const meta = db.prepare("SELECT store_key,capture_enabled,importing FROM roam_meta WHERE id=1").get() as
+    { store_key: string | null; capture_enabled: number; importing: number };
+  if (!role || role.role !== "box" || role.machineId !== machine || !isRoamUuid(role.hubMachineId) || role.hubMachineId === machine ||
+      meta.store_key !== "global" || meta.capture_enabled !== 1 || meta.importing !== 0 || !validateRoamLayout(db, "global", "inspect").captureSafe)
+    throw new Error("Box capture is unavailable");
+  if (!id || getBinding(db, id) || readLocalStorePlacement(db, id) || db.prepare("SELECT 1 FROM session_homes WHERE session_id=?").get(id))
+    throw new Error("Session already has a binding or home");
+  const match = findFolderAssociation(db, root, discovered.common);
+  if (match && !match.fromCommon) return resolveProjectReadOnlyIn(db, cwd, id);
+  const nativeFiles = [join(root, ".spider", "project.db"),
+    join(discovered.common ? join(discovered.common, "spider") : join(root, ".spider"), "repo.db")];
+  const unsafeNativeDirectory = [join(root, ".spider"), ...(discovered.common ? [join(discovered.common, "spider")] : [])]
+    .some(dir => { const stat = lstatSync(dir, { throwIfNoEntry: false }); return stat && (!stat.isDirectory() || stat.isSymbolicLink()); });
+  if (unsafeNativeDirectory || nativeFiles.some(file => ["", "-wal", "-shm", "-journal"].some(suffix => exists(file + suffix))))
+    return { projectKey: root, realPath: realpathSync(cwd), cwd: realpathSync(cwd), worktreeRoot: root,
+      gitCommonDir: discovered.common, repoKey: discovered.common, dbPath: nativeFiles[0], repoDbPath: nativeFiles[1],
+      stateRoot: join(root, ".spider"), storage: "native" };
+  const intent = withStoreLinkFence(db, () => {
+    const current = findFolderAssociation(db, root, discovered.common);
+    if (current && !current.fromCommon) return undefined;
+    const previous = readLocal<BoxCreate>(db, "box-folder-create", root);
+    if (previous) {
+      if (previous.folder !== root || previous.common !== discovered.common || previous.machine !== machine || !isRoamUuid(previous.nonce))
+        throw new Error("Conflicting box folder reservation");
+      checkCreationFolder(previous);
+      return previous;
+    }
+    if (db.prepare("SELECT 1 FROM projects WHERE project_key=? OR real_path=? OR db_path=? LIMIT 1")
+      .get(root, root, join(root, ".spider", "project.db"))) throw new Error("Folder already has a project registration");
+    if (discovered.common) {
+      const pending = localEntries<BoxCreate>(db, "box-folder-create").filter(row => row.value?.common === discovered.common && row.key !== root);
+      if (pending.length > 1) throw new Error("Conflicting pending repository reservations");
+      if (pending[0]) finishBoxCreation(db, pending[0].value);
+    }
+    let repo: `repo:${string}` | undefined;
+    const sibling = findFolderAssociation(db, root, discovered.common);
+    if (sibling) {
+      if (!sibling.fromCommon || !discovered.common || sibling.folder.gitCommonDir && sibling.folder.gitCommonDir !== discovered.common)
+        throw new Error("Ambiguous folder association");
+      verifyAssociatedFolder(sibling.folder);
+      const siblingGit = discoverGitForCreation(sibling.folder.path);
+      if (siblingGit.root !== sibling.folder.path || siblingGit.common !== discovered.common)
+        throw new Error("Sibling Git common directory changed");
+      const work = verifyStoreLink(db, sibling.folder.worktreeKey), shared = verifyStoreLink(db, sibling.folder.repoKey);
+      if (work.storage !== "private" || shared.storage !== "private") throw new Error("Shared repository is not private");
+      repo = sibling.folder.repoKey;
+    }
+    const common = discovered.common && lstatSync(discovered.common, { bigint: true });
+    const repoKey: `repo:${string}` = repo ?? `repo:${randomUUID()}`;
+    const value: BoxCreate = { folder: root, ...fileIdentity(root), ...(common && { common: discovered.common,
+      commonDev: String(common.dev), commonIno: String(common.ino) }),
+      keys: { repo: repoKey, worktree: `worktree:${repoKey.slice(5)}:${randomUUID()}` },
+      nonce: randomUUID(), machine, reusedRepo: !!repo };
+    checkCreationFolder(value);
+    if (!repo) assertUnusedLocalKey(db, value.keys.repo);
+    assertUnusedLocalKey(db, value.keys.worktree);
+    writeLocal(db, "box-folder-create", root, value);
+    return value;
+  });
+  if (intent) withStoreLinkFence(db, () => finishBoxCreation(db, intent));
+  return resolveProjectReadOnlyIn(db, cwd, id);
+}
+
+function finishBoxCreation(db: Db, intent: BoxCreate): void {
+  const saved = readLocal<BoxCreate>(db, "box-folder-create", intent.folder);
+  if (intent.machine !== catalogMachineId(db) || !isRoamUuid(intent.nonce)) throw new Error("Box folder reservation changed");
+  if (saved === undefined) {
+    const found = findFolderAssociation(db, intent.folder, intent.common);
+    if (!found || found.fromCommon || found.folder.path !== intent.folder || found.folder.worktreeKey !== intent.keys.worktree ||
+        found.folder.repoKey !== intent.keys.repo || found.folder.gitCommonDir !== intent.common ||
+        !matchesSavedInodeAtSamePath(found.folder, { dev: intent.dev, ino: intent.ino })) throw new Error("Box folder reservation changed");
+    verifyAssociatedFolder(found.folder);
+    for (const key of [intent.keys.worktree, ...(!intent.reusedRepo ? [intent.keys.repo] : [])])
+      if (readBoxBirth(db, key)?.nonce !== intent.nonce) throw new Error("Box folder birth changed");
+    if (intent.reusedRepo) verifyStoreLink(db, intent.keys.repo);
+    return;
+  }
+  if (!isDeepStrictEqual(saved, intent)) throw new Error("Box folder reservation changed");
+  checkCreationFolder(intent);
+  const repo = intent.reusedRepo ? verifyStoreLink(db, intent.keys.repo)
+    : publishFreshLink(db, intent.keys.repo, replicaPath(db, intent.keys.repo), "private", intent.nonce);
+  if (repo.storage !== "private") throw new Error("Shared repository is not private");
+  const worktree = publishFreshLink(db, intent.keys.worktree, replicaPath(db, intent.keys.worktree), "private", intent.nonce);
+  checkCreationFolder(intent);
+  associateFolder(db, { path: intent.folder, dev: intent.dev, ino: intent.ino, gitCommonDir: intent.common,
+    worktreeKey: intent.keys.worktree, repoKey: intent.keys.repo });
+  for (const link of [worktree, ...(!intent.reusedRepo ? [repo] : [])]) {
+    const store = openLinkedStore(db, link, openDbReadOnly);
+    try {
+      const birth = readLocal<BoxBirth>(store, "box-birth", link.key);
+      if (!birth || birth.nonce !== intent.nonce || birth.file !== link.file || birth.machine !== intent.machine || birth.key !== link.key ||
+          birth.stream !== link.streamId || birth.instance !== scopedFileIdentity(link.file).instance) throw new Error("Invalid local birth stamp");
+      writeLocal(db, "box-birth", link.key, birth);
+    } finally { store.close(); }
+  }
+  writeLocal(db, "box-folder-create", intent.folder, undefined);
+}
+
+function nativeLanding(db: Db, key: StoreKey, file: string, nonce: string): BoxLanding {
+  assertNativePublisher(db);
+  const role = readLocal<{ role: string; machineId: string; hubMachineId: string }>(db, "machine-role", "local");
+  if (readRoamMachineRole(db, dirname(db.raw.name)) !== "hub" || !role || role.role !== "hub" ||
+      role.machineId !== catalogMachineId(db) || role.hubMachineId !== role.machineId) throw new Error("Native landing requires an enrolled hub");
+  const rows = localEntries<unknown>(db, "box-landing").map(row => readBoxLanding(db, row.key as StoreKey))
+    .filter((value): value is BoxLanding => !!value && value.nonce === nonce && value.stores.includes(key as never));
+  if (rows.length !== 1) throw new Error("Missing native landing reservation");
+  const value = rows[0];
+  if (!value.state || value.machine === role.machineId || file !== (key === value.stores[0] ? value.files.worktree : value.files.repo))
+    throw new Error("Invalid native landing reservation");
+  for (const pin of [value.folder, value.state]) {
+    const stat = lstatSync(pin.path, { bigint: true });
+    if (!stat.isDirectory() || stat.isSymbolicLink() || realpathSync(pin.path) !== pin.path || (stat.mode & 0o022n) !== 0n ||
+        typeof process.getuid === "function" && stat.uid !== BigInt(process.getuid()) ||
+        !matchesSavedInodeAtSamePath(pin, stat)) throw new Error("Native landing directory changed");
+  }
+  return value;
+}
+
+/** Publish only a store whose local creation is reserved by this catalog. */
+export function publishFreshLink(db: Db, key: StoreKey, file: string, storage: StoreLink["storage"], nonce: string): StoreLink {
+  return withStoreLinkFence(db, () => publishFreshLinkUnderFence(db, key, file, storage, nonce));
+}
+
+function publishFreshLinkUnderFence(db: Db, key: StoreKey, file: string, storage: StoreLink["storage"], nonce: string): StoreLink {
+  if (!isRoamUuid(nonce)) throw new Error("Unproved fresh store publication");
+  const scope = storeScope(key), machine = catalogMachineId(db);
+  if (scope === "global") throw new Error("Invalid fresh store scope");
+  let directory: string;
+  const marker = storage === "private" ? "box-birth-pending" : "native-birth-pending";
+  if (storage === "private") {
+    if (file !== replicaPath(db, key)) throw new Error("Invalid private store path");
+    const reservations = localEntries<BoxCreate>(db, "box-folder-create").filter(row => row.value?.nonce === nonce &&
+      (row.value.keys?.worktree === key || !row.value.reusedRepo && row.value.keys?.repo === key));
+    if (reservations.length !== 1 || reservations[0].value.machine !== machine) throw new Error("Missing box folder reservation");
+    directory = privateStoreDirectory(db);
+  } else {
+    const landing = nativeLanding(db, key, file, nonce);
+    directory = landing.state!.path;
+  }
+  const existing = readStoreLink(db, key);
+  if (existing) {
+    if (storage !== "native" || existing.storage !== storage || existing.file !== file) throw new Error("Fresh store already has a link");
+    const store = openLinkedStore(db, existing, openDbReadOnly);
+    try {
+      if (!isDeepStrictEqual(readLocal(store, marker, key), { machine, key, nonce })) throw new Error("Fresh store publication changed");
+    } finally { store.close(); }
+    return existing;
+  }
+  if (storage === "native") { assertStoreMayCreate(db, key); assertUnusedLocalKey(db, key); }
+  checkLegacyLocator(db, key, file);
+  if (!exists(file)) {
+    if (storage === "private") assertUnusedLocalKey(db, key);
+    for (const suffix of ["-wal", "-shm", "-journal"]) if (exists(file + suffix)) throw new Error("Unproved private store sidecar");
+    const temp = join(directory, `.store-${randomUUID()}.db`);
+    closeSync(openSync(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600));
+    try {
+      const store = openDb(temp, { fileMustExist: true, maxCoreSchemaVersion: SCHEMA_VERSION });
+      try {
+        migrate(store, scope, { machineId: machine, globalRoot: dirname(db.raw.name) });
+        store.raw.transaction(() => {
+          assignStoreKey(store, key);
+          writeLocal(store, "private-publication", key, scopedFileIdentity(temp));
+          writeLocal(store, marker, key, { machine, key, nonce });
+        }).immediate();
+        if (Number(store.pragma("wal_checkpoint(TRUNCATE)")) !== 0) throw new Error("Could not checkpoint private store");
+      } finally { store.close(); }
+      syncStorePath(temp); syncStorePath(directory, true);
+      linkSync(temp, file);
+    } finally { if (exists(temp)) unlinkSync(temp); }
+  }
+  checkExistingStore(file);
+  const before = safeCheckoutIdentity(file);
+  if (!before) throw new Error("Unsafe private store publication");
+  for (const suffix of ["-wal", "-shm", "-journal"]) {
+    const sidecar = lstatSync(file + suffix, { throwIfNoEntry: false });
+    if (sidecar && (!sidecar.isFile() || sidecar.isSymbolicLink() ||
+        typeof process.getuid === "function" && sidecar.uid !== process.getuid() || (sidecar.mode & 0o077) !== 0))
+      throw new Error("Unsafe private store sidecar");
+  }
+  const store = openDb(file, { fileMustExist: true, maxCoreSchemaVersion: SCHEMA_VERSION });
+  try {
+    const previous = readLocal<ReturnType<typeof scopedFileIdentity>>(store, "private-publication", key);
+    const pending = readLocal<{ machine: string; key: StoreKey; nonce: string }>(store, marker, key);
+    const proof = readUpgrade(store), current = scopedFileIdentity(file);
+    const metadata = store.prepare("SELECT machine_id,stream_id,store_key FROM roam_meta WHERE id=1").get() as
+      { machine_id: string; stream_id: string; store_key: string };
+    if (!previous || !isDeepStrictEqual(pending, { machine, key, nonce }) || proof.kind !== "fresh" || proof.machine !== machine ||
+        proof.scope !== scope || metadata.machine_id !== machine || metadata.store_key !== key || !isRoamUuid(metadata.stream_id) ||
+        previous.dev !== current.dev || previous.ino !== current.ino || previous.birthtimeNs !== current.birthtimeNs ||
+        dirname(previous.path) !== directory || !/^\.store-[0-9a-f-]+\.db$/.test(basename(previous.path)) ||
+        !sameFile(before, fileIdentity(file))) throw new Error("Unproved pending private publication");
+    if (storage === "private") assertReservedLocalKey(db, key, file);
+    const stat = lstatSync(file);
+    if (stat.nlink === 2) {
+      if (!exists(previous.path) || !isDeepStrictEqual(scopedFileIdentity(previous.path), previous)) throw new Error("Private publication link changed");
+      unlinkSync(previous.path);
+    } else if (stat.nlink !== 1) throw new Error("Unexpected private publication links");
+    store.raw.transaction(() => {
+      if (proof.instance === previous.instance) bindNewPrivateStore(store, previous);
+      else if (proof.instance !== current.instance) throw new Error("Private publication identity changed");
+      if (storage === "private") {
+        const birth: BoxBirth = { machine, key, stream: metadata.stream_id, instance: current.instance, file, nonce };
+        const stamped = readLocal<BoxBirth>(store, "box-birth", key);
+        if (stamped && !isDeepStrictEqual(stamped, birth)) throw new Error("Conflicting private store birth");
+        writeLocal(store, "box-birth", key, birth);
+      }
+    }).immediate();
+    if (Number(store.pragma("wal_checkpoint(TRUNCATE)")) !== 0) throw new Error("Could not checkpoint private store");
+  } finally { store.close(); }
+  syncStorePath(file); syncStorePath(directory, true);
+  if (storage === "native") nativeLanding(db, key, file, nonce);
+  return publishStore(db, file, key, storage, nativeStoreCandidate(file, scope, machine));
 }
 
 interface Intent { kind: string; identity: string; target_path: string; store_key: StoreKey; command_json: string | null; attempt_id?: string }

@@ -2,13 +2,14 @@ import { constants, existsSync } from "node:fs";
 import { lstat, open } from "node:fs/promises";
 import type { SessionHeader } from "@earendil-works/pi-coding-agent";
 import { dirname, join, resolve } from "node:path";
-import { SCHEMA_VERSION, openDb, paths, resolveProjectReadOnlyIn, type Db } from "@spider/db-core";
-import { NativeStoreFenceError, openLinkedStore, verifyStoreLink } from "@spider/db-core/roam/store-links";
+import { SCHEMA_VERSION, getBinding, openDb, paths, resolveProjectReadOnlyIn, type Db } from "@spider/db-core";
+import { NativeStoreFenceError, openLinkedStore, readLocalStorePlacement, verifyStoreLink } from "@spider/db-core/roam/store-links";
 import { createHcClient } from "@spider/herdr/client/hc";
 import { inspectIdLock } from "@spider/herdr/sessions/id-lock";
 import { loadHerdrConfig } from "@spider/roam/production-hub";
 import type { Home, HubOperationReadiness, Readiness, StoreKey } from "@spider/db-core/roam/types";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
+import { prepareBoxFolder } from "@spider/db-core/roam/repo-map";
 import { readSessionHeader } from "@spider/herdr/sessions/launcher";
 import type { Journal, RoamConfig, PlacementPort } from "@spider/roam/contracts";
 import { assertBoxEnrollment, participantCaptureInitialized, createRunningIntentAuthority, recordReadiness, seedNewParticipant, type BoxLocalOrigin, type RunningIntentAuthority } from "@spider/roam/session-control";
@@ -120,6 +121,7 @@ async function privatizeNativeSession(file: string): Promise<void> {
 export interface AdmissionRuntime {
   config: RoamConfig; db: Db; journal: Journal; authority: RunningIntentAuthority;
   stores(sessionId: string): Promise<readonly { db: Db; key: StoreKey }[]>;
+  prepareFolder?(sessionId: string, cwd: string): void;
   close(): void;
 }
 export function createParticipantAdmission(input: {
@@ -143,10 +145,14 @@ export function createParticipantAdmission(input: {
           let missing = false;
           try { await lstat(file); } catch (error) { missing = (error as NodeJS.ErrnoException).code === "ENOENT"; }
           if (missing && pendingHeader?.type === "session" && typeof pendingHeader.version === "number" &&
-              [1, 2, 3].includes(pendingHeader.version) && pendingHeader.id === sessionId && pendingHeader.cwd === cwd) return "pending-file";
+              [1, 2, 3].includes(pendingHeader.version) && pendingHeader.id === sessionId && pendingHeader.cwd === cwd) {
+            runtime.prepareFolder?.(sessionId, cwd);
+            return "pending-file";
+          }
           throw new MoveCompositionError("participant-header-invalid");
         }
         if (header.id !== sessionId || header.cwd !== cwd) throw new MoveCompositionError("participant-header-mismatch");
+        runtime.prepareFolder?.(sessionId, cwd);
         let stores: Awaited<ReturnType<AdmissionRuntime["stores"]>>;
         try { stores = await runtime.stores(sessionId); }
         catch (error) {
@@ -221,7 +227,7 @@ export function openAdmissionRuntime(root: string, stores: (db: Db, sessionId: s
   catch (error) { core.close(); throw error; }
 }
 
-export function productionParticipantAdmission(cwd: () => string | undefined): ParticipantAdmissionHooks {
+export function productionParticipantAdmission(cwd: () => string | undefined, mayPrepare: (sessionId: string) => boolean = () => true): ParticipantAdmissionHooks {
   return createParticipantAdmission({ cwd,
     async open() {
       const opened: Db[] = [];
@@ -237,7 +243,13 @@ export function productionParticipantAdmission(cwd: () => string | undefined): P
         return [{ db, key }];
       });
       if (!runtime) return null;
-      return { ...runtime, close() { try { for (const db of opened) db.close(); } finally { runtime.close(); } } };
+      return { ...runtime, prepareFolder(sessionId, folder) {
+        if (process.env.PI_SUBAGENT_CHILD === "1" || !mayPrepare(sessionId) ||
+            getBinding(runtime.db, sessionId) || readLocalStorePlacement(runtime.db, sessionId)) return;
+        try { if (resolveProjectReadOnlyIn(runtime.db, folder, sessionId).storage === "private") return; }
+        catch { return; } // Do not change admission for an unresolvable existing project.
+        prepareBoxFolder(runtime.db, folder, sessionId, runtime.config.machineId);
+      }, close() { try { for (const db of opened) db.close(); } finally { runtime.close(); } } };
     },
     async terminal(sessionId) {
       const root = resolve(paths.globalRoot), config = loadHerdrConfig(root), env = Object.freeze({ ...process.env });

@@ -963,6 +963,31 @@ export function assertStoreMayCreate(globalDb: Db, key: StoreKey, options?: { /*
           db.prepare("SELECT machine_id FROM roam_meta WHERE id=1").pluck().get() !== global.machine) throw new Error("Unproved pending receiver");
     } finally { db?.close(); }
   }
+  checkUnusedLocalKey(globalDb, key, options?.resume ? replica : undefined);
+}
+
+/** Check local key collisions without granting replication permission. */
+export function assertUnusedLocalKey(globalDb: Db, key: StoreKey): void {
+  assertKeyNotPlanned(globalDb, key);
+  checkUnusedLocalKey(globalDb, key);
+}
+
+/** Collision check after the caller has proved this exact reserved replica. */
+export function assertReservedLocalKey(globalDb: Db, key: StoreKey, file: string): void {
+  if (file !== roamReplicaPath(globalDb, key)) throw new Error("Reserved store path changed");
+  assertKeyNotPlanned(globalDb, key);
+  checkUnusedLocalKey(globalDb, key, file);
+}
+
+function assertKeyNotPlanned(globalDb: Db, key: StoreKey): void {
+  if (globalDb.prepare("SELECT 1 FROM roam_ledger_upgrade WHERE k='[\"plan\"]'").get() &&
+      readPlan(globalDb).holders.some(holder => holder.key === key)) throw new Error("Store key is already planned");
+}
+
+function checkUnusedLocalKey(globalDb: Db, key: StoreKey, resumedFile?: string): void {
+  const scope = storeScope(key);
+  if (scope === "global") throw new Error("Global store cannot be created here");
+  const replica = roamReplicaPath(globalDb, key);
   const split = key.lastIndexOf(":"), mapped = scope === "repo"
     ? globalDb.prepare("SELECT 1 FROM roam_repo_maps WHERE repo_key=?").get(key.slice(5))
     : globalDb.prepare("SELECT 1 FROM roam_workspace_maps WHERE repo_key=? AND workspace_id=?").get(key.slice(9, split), key.slice(split + 1));
@@ -972,7 +997,7 @@ export function assertStoreMayCreate(globalDb: Db, key: StoreKey, options?: { /*
       globalDb.prepare("SELECT 1 FROM roam_ledger_upgrade WHERE json_extract(k,'$[1]')=? LIMIT 1").get(key) ||
       localEntries<{ store_key?: string }>(globalDb, "mapping-intent").some(row => row.value?.store_key === key) ||
       localEntries<{ storeKey?: string }>(globalDb, "mapping-failure").some(row => row.value?.storeKey === key) ||
-      [replica, roamStorePath(globalDb, key)].some(file => !(options.resume && file === replica) && lstatSync(file, { throwIfNoEntry: false })))
+      [replica, roamStorePath(globalDb, key)].some(file => file !== resumedFile && lstatSync(file, { throwIfNoEntry: false })))
     throw new Error("Store already exists or has pending state");
   const projects = globalDb.prepare("SELECT project_key,db_path,git_common_dir FROM projects").all() as
     { project_key: string; db_path: string; git_common_dir: string | null }[];

@@ -1,22 +1,25 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, renameSync, readdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, readdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { bindSession, migrate, openDb, openDbAt, paths, setGlobalDbPathForTests, writeRoamMachineRole, type Db } from "@spider/db-core";
 import * as dbCore from "@spider/db-core";
 import * as nativePaths from "../../../db-core/src/native-paths";
-import { writeLocal } from "@spider/db-core/roam/local-state";
+import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { applyBatch } from "@spider/db-core/roam/apply";
 import { validateBatch } from "@spider/db-core/roam/codec";
 import { createReplicaEffects } from "@spider/db-core/roam/effects";
 import { exportBatch } from "@spider/db-core/roam/export";
 import { createRunningIntentAuthority, seedNewParticipant } from "@spider/roam/session-control";
-import { ensurePrivateStoreLink, mapWorkspace } from "@spider/db-core/roam/repo-map";
-import { associateFolder } from "@spider/db-core/roam/store-links";
+import { ensurePrivateStoreLink, mapWorkspace, publishFreshLink, readBoxLanding } from "@spider/db-core/roam/repo-map";
+import { associateFolder, listStoreLinks } from "@spider/db-core/roam/store-links";
 import { disabledIntercom } from "@spider/roam/contracts";
-import { productionParticipantAdmission } from "../roam/readiness";
+import { createParticipantAdmission, openAdmissionRuntime, productionParticipantAdmission } from "../roam/readiness";
+import { createStorePort } from "@spider/roam/stores";
+import { listStoreKeys } from "@spider/roam/store-inventory";
+import { readLocalIdentity } from "@spider/roam/runtime";
 import { enableMemoryCapture } from "@spider/db-core/roam/seed";
 import { assignInitialHome, casHome, sessionHome } from "@spider/roam/homes";
 import { createHostSessionFixture } from "./fixtures/pi-events";
@@ -75,6 +78,38 @@ function fixture({ git = true, machineId }: { git?: boolean; machineId?: string 
   return { globalRoot, cwd, bound, global, current, file, machine, identity, probe, ports, worktree, ctx };
 }
 
+it("publishes a fresh native landing only for the exact hub reservation", () => {
+  const f = fixture({ git: false }), rootDir = join(root, "reserved-landing"), stateDir = join(rootDir, ".spider");
+  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  writeRoamMachineRole(f.global, { version: 1, role: "hub", machineId: f.machine, hubMachineId: f.machine });
+  const repo = `repo:${randomUUID()}` as const, worktree = `worktree:${repo.slice(5)}:${randomUUID()}` as const, nonce = randomUUID();
+  const folder = statSync(rootDir, { bigint: true }), state = statSync(stateDir, { bigint: true });
+  const files = { repo: join(stateDir, "repo.db"), worktree: join(stateDir, "project.db") };
+  const reservation = { machine: "44444444-4444-4444-8444-444444444444", session: "landing-root", nonce,
+    stores: [worktree, repo], folder: { path: rootDir, dev: String(folder.dev), ino: String(folder.ino) },
+    state: { path: stateDir, dev: String(state.dev), ino: String(state.ino) }, files };
+  writeLocal(f.global, "box-landing", worktree, { ...reservation, state: null, files: { ...files, repo: null } });
+  expect(readBoxLanding(f.global, worktree)).toMatchObject({ state: null, files: { repo: null } });
+  expect(() => publishFreshLink(f.global, worktree, files.worktree, "native", nonce)).toThrow();
+  expect(() => publishFreshLink(f.global, repo, files.repo, "native", nonce)).toThrow();
+  writeLocal(f.global, "box-landing", worktree, reservation);
+  expect(readBoxLanding(f.global, worktree)).toEqual(reservation);
+  expect(() => publishFreshLink(f.global, worktree, files.worktree, "native", randomUUID())).toThrow();
+  expect(existsSync(files.worktree)).toBe(false);
+  const link = publishFreshLink(f.global, worktree, files.worktree, "native", nonce);
+  expect(link).toMatchObject({ key: worktree, file: files.worktree, storage: "native", machineId: f.machine });
+  expect(existsSync(files.worktree)).toBe(true);
+  expect(publishFreshLink(f.global, worktree, files.worktree, "native", nonce)).toEqual(link);
+  expect(existsSync(files.repo)).toBe(false);
+  writeRoamMachineRole(f.global, undefined);
+  expect(() => publishFreshLink(f.global, repo, files.repo, "native", nonce)).toThrow();
+  expect(existsSync(files.repo)).toBe(false);
+  writeRoamMachineRole(f.global, { version: 1, role: "box", machineId: f.machine,
+    hubMachineId: "44444444-4444-4444-8444-444444444444" });
+  expect(() => publishFreshLink(f.global, repo, files.repo, "native", nonce)).toThrow();
+  expect(existsSync(files.repo)).toBe(false);
+});
+
 it("directs Pi to Start when its local placement still needs conversion", async () => {
   vi.stubEnv("PI_SUBAGENT_CHILD", "0");
   const f = fixture({ git: false });
@@ -114,6 +149,10 @@ it("seeds and discovers a box session in the linked DB without writing to its ar
   const file = join(f.globalRoot, "linked.jsonl");
   writeFileSync(file, JSON.stringify({ type: "session", version: 3, id: "linked-participant", cwd }) + "\n");
   const admission = productionParticipantAdmission(() => cwd);
+  const discovery = vi.spyOn(nativePaths, "discoverGitForCreation").mockImplementation(() => { throw new Error("creation discovery unavailable"); });
+  const pending = { type: "session" as const, version: 3, id: "linked-participant", timestamp: "2026-01-01T00:00:00.000Z", cwd };
+  expect(await admission.prepare("linked-participant", join(f.globalRoot, "not-yet-persisted.jsonl"), pending)).toBe("pending-file");
+  discovery.mockRestore();
   await admission.prepare("linked-participant", file);
   expect(worktree.prepare("SELECT state,epoch FROM roam_sessions WHERE session_id='linked-participant'").get()).toEqual({ state: "active", epoch: 1 });
   // Discovery must see the real DB even without a replicated location that also names it.
@@ -121,6 +160,247 @@ it("seeds and discovers a box session in the linked DB without writing to its ar
   f.ports.setContext({ ...f.ctx, cwd });
   expect(await f.ports.load("linked-participant")).toMatchObject({ participating: true, captureSafe: true });
   expect(readdirSync(cwd)).toEqual([]);
+});
+
+it("prepares an unbound folder before the first write and seeds only after its transcript exists", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const f = fixture({ git: false }), cwd = join(root, "new-folder"), id = "new-local-session";
+  mkdirSync(cwd, { mode: 0o700 });
+  const hubMachineId = "44444444-4444-4444-8444-444444444444";
+  writeRoamMachineRole(f.global, { version: 1, role: "box", machineId: f.machine, hubMachineId });
+  writeFileSync(join(f.globalRoot, "roam", "config.json"), JSON.stringify({ enabled: true, role: "box", machineId: f.machine,
+    hubMachineId, peers: [], discoveryRoots: [], coreUnit: "fixture.service", intercom: disabledIntercom() }), { mode: 0o600 });
+  enableMemoryCapture(f.global, "global");
+  const file = join(f.globalRoot, "new-local-session.jsonl");
+  const header = { type: "session" as const, version: 3, id, timestamp: "2026-01-01T00:00:00.000Z", cwd };
+  const admission = productionParticipantAdmission(() => cwd);
+  expect(await admission.prepare(id, file, header)).toBe("pending-file");
+  const project = dbCore.resolveProject(cwd, { mode: "read-only" });
+  expect(project.storage).toBe("private");
+  expect(existsSync(join(cwd, ".spider", "project.db"))).toBe(false);
+  expect(readLocal(f.global, "participant-origin", id)).toBeUndefined();
+  const work = dbCore.openForWrite(project, "worktree", id);
+  try { work.prepare("INSERT INTO runs(id,session_id,agent,status) VALUES ('first-run',?,'worker','running')").run(id); }
+  finally { work.close(); }
+  writeFileSync(file, JSON.stringify(header) + "\n", { mode: 0o600 });
+  await admission.prepare(id, file);
+  const opened = dbCore.openProjectReadOnly(project)!;
+  try {
+    expect(opened.prepare("SELECT state,epoch FROM roam_sessions WHERE session_id=?").get(id)).toEqual({ state: "active", epoch: 1 });
+    expect(opened.prepare("SELECT id FROM runs WHERE session_id=?").pluck().all(id)).toEqual(["first-run"]);
+  } finally { opened.close(); }
+  expect(dbCore.resolveProject(cwd, { mode: "read-only" }).storeKeys).toEqual(project.storeKeys);
+  const replication = createStorePort(readLocalIdentity(f.globalRoot), f.global);
+  try {
+    const opened: string[] = [];
+    listStoreKeys(f.global, { open(path) { opened.push(path); return dbCore.openDbReadOnly(path); } });
+    expect(opened).not.toContain(project.dbPath);
+    expect(opened).not.toContain(project.repoDbPath);
+    const snapshot = { globalPath: f.global.raw.name, machine: f.machine, links: listStoreLinks(f.global),
+      projects: [], repos: [], worktrees: [], redirects: [] };
+    expect(listStoreKeys(snapshot)).not.toContain(project.storeKeys!.worktree);
+    expect(listStoreKeys(snapshot)).not.toContain(project.storeKeys!.repo);
+    expect(replication.list(hubMachineId)).not.toContain(project.storeKeys!.worktree);
+    expect(replication.list(hubMachineId)).not.toContain(project.storeKeys!.repo);
+    expect(() => replication.openStore(project.storeKeys!.worktree)).toThrow();
+    expect(() => replication.openStore(project.storeKeys!.repo)).toThrow();
+    const birth = readLocal(f.global, "box-birth", project.storeKeys!.worktree);
+    writeLocal(f.global, "box-birth", project.storeKeys!.worktree, undefined);
+    expect(replication.list(hubMachineId)).not.toContain(project.storeKeys!.worktree);
+    expect(() => replication.openStore(project.storeKeys!.worktree)).toThrow();
+    writeLocal(f.global, "box-birth", project.storeKeys!.worktree, birth);
+  } finally { replication.close(); }
+});
+
+it("prepares the private pair during interactive startup before a tool can write", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const f = fixture({ git: false }), cwd = join(root, "interactive-new"), id = "interactive-local";
+  mkdirSync(cwd, { mode: 0o700 });
+  const hubMachineId = "44444444-4444-4444-8444-444444444444";
+  writeRoamMachineRole(f.global, { version: 1, role: "box", machineId: f.machine, hubMachineId });
+  writeFileSync(join(f.globalRoot, "roam", "config.json"), JSON.stringify({ enabled: true, role: "box", machineId: f.machine,
+    hubMachineId, peers: [], discoveryRoots: [], coreUnit: "fixture.service", intercom: disabledIntercom() }), { mode: 0o600 });
+  enableMemoryCapture(f.global, "global");
+  const file = join(f.globalRoot, "interactive-local.jsonl");
+  const header = { type: "session" as const, version: 3, id, timestamp: "2026-01-01T00:00:00.000Z", cwd };
+  const host = createHostSessionFixture({ cwd, sessionId: id, sessionFile: file });
+  Object.assign(host.ctx.sessionManager, { getHeader: () => header });
+  // The terminal lookup is the external boundary. Verify the actual ID lock
+  // and run the production readiness handler against the real catalog.
+  f.ports.ready = createParticipantAdmission({ cwd: () => cwd,
+    open: async () => openAdmissionRuntime(f.globalRoot, async () => []),
+    async terminal(sessionId) {
+      const lock = await inspectIdLock(join(f.globalRoot, "herdr"), sessionId);
+      if (!lock?.identity.startIdentity) throw new Error("Missing fixture ID lock");
+      return { core: "fixture-core", terminal: "fixture-terminal", operationId: null,
+        owner: { pid: lock.identity.pid, startIdentity: lock.identity.startIdentity } };
+    } }).ready;
+  const gate = registerAdmission(host.pi as unknown as ExtensionAPI, f.ports);
+  try {
+    for (const hook of host.hooks.get("session_start") ?? []) await hook({ reason: "startup" }, host.ctx);
+    expect(gate.inspect().kind).toBe("ordinary");
+    const project = dbCore.resolveProject(cwd, { mode: "read-only" });
+    expect(project.storage).toBe("private");
+    expect(readLocal(f.global, "participant-origin", id)).toBeUndefined();
+    const work = dbCore.openForWrite(project, "worktree", id);
+    try { work.prepare("INSERT INTO runs(id,session_id,agent,status) VALUES ('before-header',?,'worker','running')").run(id); }
+    finally { work.close(); }
+    writeFileSync(file, JSON.stringify(header) + "\n", { mode: 0o600 });
+    await gate.refreshInitialHome();
+    expect(gate.inspect().kind).toBe("ordinary");
+    const read = dbCore.openProjectReadOnly(project)!;
+    try { expect(read.prepare("SELECT state,epoch FROM roam_sessions WHERE session_id=?").get(id)).toEqual({ state: "active", epoch: 1 }); }
+    finally { read.close(); }
+    expect(readLocal(f.global, "participant-origin", id)).toMatchObject({ kind: "box-local", machineId: f.machine, epoch: 1, file, cwd });
+    expect(readLocal(f.global, "participant-ready", id)).toMatchObject({ origin: "box-local", sessionId: id, epoch: 1 });
+  } finally { await gate.close(); }
+});
+
+it("does not prepare a folder for an unpinned noninteractive session", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const f = fixture({ git: false }), cwd = join(root, "noninteractive-new"), id = "noninteractive-local";
+  mkdirSync(cwd, { mode: 0o700 });
+  const hubMachineId = "44444444-4444-4444-8444-444444444444";
+  writeRoamMachineRole(f.global, { version: 1, role: "box", machineId: f.machine, hubMachineId });
+  writeFileSync(join(f.globalRoot, "roam", "config.json"), JSON.stringify({ enabled: true, role: "box", machineId: f.machine,
+    hubMachineId, peers: [], discoveryRoots: [], coreUnit: "fixture.service", intercom: disabledIntercom() }), { mode: 0o600 });
+  enableMemoryCapture(f.global, "global");
+  const file = join(f.globalRoot, "noninteractive.jsonl");
+  const header = { type: "session" as const, version: 3, id, timestamp: "2026-01-01T00:00:00.000Z", cwd };
+  const host = createHostSessionFixture({ cwd, sessionId: id, sessionFile: file, hasUI: false });
+  Object.assign(host.ctx.sessionManager, { getHeader: () => header });
+  const gate = registerAdmission(host.pi as unknown as ExtensionAPI, f.ports);
+  try {
+    for (const hook of host.hooks.get("session_start") ?? []) await hook({ reason: "startup" }, host.ctx);
+    expect(gate.inspect().kind).toBe("ordinary");
+    expect(dbCore.resolveProject(cwd, { mode: "read-only" }).storage).toBe("native");
+    expect(readdirSync(cwd)).toEqual([]);
+  } finally { await gate.close(); }
+});
+
+it.each(["hub", "child", "capture-off", "mismatch"] as const)("does not reserve a folder for %s", async mode => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", mode === "child" ? "1" : "0");
+  const f = fixture({ git: false }), cwd = join(root, `excluded-${mode}`), id = "excluded";
+  mkdirSync(cwd, { mode: 0o700 });
+  const hubMachineId = mode === "hub" ? f.machine : "44444444-4444-4444-8444-444444444444";
+  const role = mode === "hub" ? "hub" : "box";
+  writeRoamMachineRole(f.global, { version: 1, role, machineId: f.machine, hubMachineId });
+  writeFileSync(join(f.globalRoot, "roam", "config.json"), JSON.stringify({ enabled: true, role, machineId: f.machine,
+    hubMachineId, peers: [], discoveryRoots: [], coreUnit: "fixture.service", intercom: disabledIntercom() }), { mode: 0o600 });
+  if (mode !== "capture-off") enableMemoryCapture(f.global, "global");
+  const file = join(f.globalRoot, "excluded.jsonl");
+  const header = { type: "session" as const, version: 3, id: mode === "mismatch" ? "different" : id,
+    timestamp: "2026-01-01T00:00:00.000Z", cwd };
+  const before = listStoreLinks(f.global);
+  if (mode === "mismatch") await expect(productionParticipantAdmission(() => cwd).prepare(id, file, header)).rejects.toThrow();
+  else await productionParticipantAdmission(() => cwd).prepare(id, file, header);
+  expect(listStoreLinks(f.global)).toEqual(before);
+  expect(readLocal(f.global, "box-folder-create", cwd)).toBeUndefined();
+  expect(readdirSync(cwd)).toEqual([]);
+});
+
+it("finishes an interrupted folder reservation on the next interactive start", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const f = fixture({ git: false }), cwd = join(root, "retry-start"), id = "retry-start";
+  mkdirSync(cwd, { mode: 0o700 });
+  const hubMachineId = "44444444-4444-4444-8444-444444444444";
+  writeRoamMachineRole(f.global, { version: 1, role: "box", machineId: f.machine, hubMachineId });
+  writeFileSync(join(f.globalRoot, "roam", "config.json"), JSON.stringify({ enabled: true, role: "box", machineId: f.machine,
+    hubMachineId, peers: [], discoveryRoots: [], coreUnit: "fixture.service", intercom: disabledIntercom() }), { mode: 0o600 });
+  enableMemoryCapture(f.global, "global");
+  const stores = join(f.globalRoot, "roam", "stores"); mkdirSync(stores, { mode: 0o700 }); chmodSync(stores, 0o777);
+  const file = join(f.globalRoot, "retry-start.jsonl");
+  const header = { type: "session" as const, version: 3, id, timestamp: "2026-01-01T00:00:00.000Z", cwd };
+  const start = async () => {
+    const host = createHostSessionFixture({ cwd, sessionId: id, sessionFile: file });
+    Object.assign(host.ctx.sessionManager, { getHeader: () => header });
+    const gate = registerAdmission(host.pi as unknown as ExtensionAPI, f.ports);
+    for (const hook of host.hooks.get("session_start") ?? []) await hook({ reason: "startup" }, host.ctx);
+    return gate;
+  };
+  const first = await start();
+  try { expect(first.inspect().kind).toBe("ordinary"); }
+  finally { await first.close(); chmodSync(stores, 0o700); }
+  const pending = readLocal<{ keys: { worktree: string; repo: string } }>(f.global, "box-folder-create", cwd)!;
+  expect(pending).toBeDefined();
+  const second = await start();
+  try {
+    expect(second.inspect().kind).toBe("ordinary");
+    const project = dbCore.resolveProject(cwd, { mode: "read-only" });
+    expect(project.storage).toBe("private");
+    expect(project.storeKeys).toEqual(pending.keys);
+    expect(existsSync(join(cwd, ".spider", "project.db"))).toBe(false);
+  } finally { await second.close(); }
+});
+
+it("keeps an interactive session working natively after preparation fails", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const f = fixture({ git: false }), cwd = join(root, "prepare-failed"), id = "prepare-failed";
+  mkdirSync(cwd, { mode: 0o700 });
+  const hubMachineId = "44444444-4444-4444-8444-444444444444";
+  writeRoamMachineRole(f.global, { version: 1, role: "box", machineId: f.machine, hubMachineId });
+  writeFileSync(join(f.globalRoot, "roam", "config.json"), JSON.stringify({ enabled: true, role: "box", machineId: f.machine,
+    hubMachineId, peers: [], discoveryRoots: [], coreUnit: "fixture.service", intercom: disabledIntercom() }), { mode: 0o600 });
+  enableMemoryCapture(f.global, "global");
+  const stores = join(f.globalRoot, "roam", "stores"); mkdirSync(stores, { mode: 0o700 }); chmodSync(stores, 0o777);
+  const file = join(f.globalRoot, "prepare-failed.jsonl");
+  const header = { type: "session" as const, version: 3, id, timestamp: "2026-01-01T00:00:00.000Z", cwd };
+  const host = createHostSessionFixture({ cwd, sessionId: id, sessionFile: file });
+  Object.assign(host.ctx.sessionManager, { getHeader: () => header });
+  const gate = registerAdmission(host.pi as unknown as ExtensionAPI, f.ports);
+  try {
+    for (const hook of host.hooks.get("session_start") ?? []) await hook({ reason: "startup" }, host.ctx);
+    expect(gate.inspect().kind).toBe("ordinary");
+    const project = dbCore.resolveProject(cwd, { mode: "read-only" });
+    expect(project.storage).toBe("native");
+    const work = dbCore.openForWrite(project, "worktree", id);
+    try { work.prepare("INSERT INTO runs(id,session_id,agent,status) VALUES ('native-run',?,'worker','running')").run(id); }
+    finally { work.close(); }
+    chmodSync(stores, 0o700);
+    writeFileSync(file, JSON.stringify(header) + "\n", { mode: 0o600 });
+    await gate.refreshInitialHome();
+    expect(gate.inspect().kind).toBe("ordinary");
+    expect(dbCore.resolveProject(cwd, { mode: "read-only" }).storage).toBe("native");
+    const read = dbCore.openProjectReadOnly(project)!;
+    try { expect(read.prepare("SELECT id FROM runs WHERE session_id=?").pluck().all(id)).toEqual(["native-run"]); }
+    finally { read.close(); }
+    expect(readLocal(f.global, "participant-origin", id)).toBeUndefined();
+  } finally { chmodSync(stores, 0o700); await gate.close(); }
+});
+
+it.each(["project.db", "repo.db", "project.db-wal", "repo.db-shm"])("does not prepare a folder with native %s", async name => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const f = fixture({ git: false }), cwd = join(root, "native-existing"), id = "native-existing";
+  mkdirSync(join(cwd, ".spider"), { recursive: true, mode: 0o700 });
+  const native = join(cwd, ".spider", name), bytes = Buffer.from("leave this file unchanged");
+  writeFileSync(native, bytes);
+  const hubMachineId = "44444444-4444-4444-8444-444444444444";
+  writeRoamMachineRole(f.global, { version: 1, role: "box", machineId: f.machine, hubMachineId });
+  writeFileSync(join(f.globalRoot, "roam", "config.json"), JSON.stringify({ enabled: true, role: "box", machineId: f.machine,
+    hubMachineId, peers: [], discoveryRoots: [], coreUnit: "fixture.service", intercom: disabledIntercom() }), { mode: 0o600 });
+  enableMemoryCapture(f.global, "global");
+  const header = { type: "session" as const, version: 3, id, timestamp: "2026-01-01T00:00:00.000Z", cwd };
+  expect(await productionParticipantAdmission(() => cwd).prepare(id, join(f.globalRoot, "pending.jsonl"), header)).toBe("pending-file");
+  expect(readdirSync(join(cwd, ".spider"))).toEqual([name]);
+  expect(readFileSync(native)).toEqual(bytes);
+  expect(readLocal(f.global, "box-folder-create", cwd)).toBeUndefined();
+  expect(readLocal(f.global, "participant-origin", id)).toBeUndefined();
+});
+
+it("does not prepare a folder whose native state directory is a symlink", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const f = fixture({ git: false }), cwd = join(root, "native-symlink"), target = join(root, "unrelated-state"), id = "native-symlink";
+  mkdirSync(cwd, { mode: 0o700 }); mkdirSync(target, { mode: 0o700 }); symlinkSync(target, join(cwd, ".spider"));
+  const hubMachineId = "44444444-4444-4444-8444-444444444444";
+  writeRoamMachineRole(f.global, { version: 1, role: "box", machineId: f.machine, hubMachineId });
+  writeFileSync(join(f.globalRoot, "roam", "config.json"), JSON.stringify({ enabled: true, role: "box", machineId: f.machine,
+    hubMachineId, peers: [], discoveryRoots: [], coreUnit: "fixture.service", intercom: disabledIntercom() }), { mode: 0o600 });
+  enableMemoryCapture(f.global, "global");
+  const header = { type: "session" as const, version: 3, id, timestamp: "2026-01-01T00:00:00.000Z", cwd };
+  await productionParticipantAdmission(() => cwd).prepare(id, join(f.globalRoot, "pending.jsonl"), header);
+  expect(readLocal(f.global, "box-folder-create", cwd)).toBeUndefined();
+  expect(dbCore.resolveProject(cwd, { mode: "read-only" }).storage).toBe("native");
+  expect(readdirSync(target)).toEqual([]);
 });
 
 function placedSession(id: string) {

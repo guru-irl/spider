@@ -637,14 +637,28 @@ export function assertUnprovedSeed(db: Db, global: Db, root: string, epoch: numb
   assertLocalUnprovedRows(db, root, proof.machine);
 }
 
+// Stored changes are never removed, and a foreign row arrives only with one. After a full check,
+// the next page needs only the changes added since. The change ID detects a rolled-back sequence.
+const localThrough = new WeakMap<Db, Map<string, { seq: number; change_id: string }>>();
+
 /** A standalone first seed must not turn a foreign row into a local change. */
 export function assertLocalUnprovedRows(db: Db, root: string, machine: MachineId): void {
   if (!db.raw.inTransaction) throw new Error("Unproved seed requires a store lock");
   if (db.prepare("SELECT 1 FROM sessions WHERE id=? AND origin_machine<>? LIMIT 1").get(root, machine) ||
       db.prepare(`SELECT 1 FROM runs source WHERE source.session_id=? AND source.origin_machine<>? AND NOT EXISTS
         (SELECT 1 FROM roam_versions v WHERE v.entity='runs' AND v.row_key=source.id AND v.origin_machine=? AND v.deleted=0) LIMIT 1`)
-        .get(root, machine, machine) ||
-      db.prepare("SELECT 1 FROM roam_changes WHERE writer_session=? AND (origin_machine<>? OR writer_epoch IS NOT 1 AND NOT (schema_version=14 AND writer_epoch IS NULL)) LIMIT 1")
+        .get(root, machine, machine)) throw new Error("Unproved seed has foreign rows");
+  let checked = localThrough.get(db);
+  if (!checked) localThrough.set(db, checked = new Map());
+  const key = canonicalScopedJson([root, machine]), prior = checked.get(key);
+  const head = db.prepare("SELECT seq,change_id FROM roam_changes ORDER BY seq DESC LIMIT 1").get() as { seq: number; change_id: string } | undefined;
+  if (prior && db.prepare("SELECT change_id FROM roam_changes WHERE seq=?").pluck().get(prior.seq) === prior.change_id &&
+      !db.prepare(`SELECT 1 FROM roam_changes WHERE seq>? AND (origin_machine<>? OR writer_session=? AND writer_epoch IS NOT 1
+        AND NOT (schema_version=14 AND writer_epoch IS NULL)) LIMIT 1`).get(prior.seq, machine, root)) {
+    checked.set(key, head!);
+    return;
+  }
+  if (db.prepare("SELECT 1 FROM roam_changes WHERE writer_session=? AND (origin_machine<>? OR writer_epoch IS NOT 1 AND NOT (schema_version=14 AND writer_epoch IS NULL)) LIMIT 1")
         .get(root, machine) || db.prepare(`SELECT 1 FROM roam_changes WHERE origin_machine<>? AND writer_session IS NULL AND
           (entity='sessions' AND row_key=? OR json_extract(body_json,'$.session_id')=?) LIMIT 1`).get(machine, root, root)) {
     throw new Error("Unproved seed has foreign rows");
@@ -665,6 +679,7 @@ export function assertLocalUnprovedRows(db: Db, root: string, machine: MachineId
       ON v.entity=? AND v.row_key=source.${descriptor.key} WHERE ${owner}=? AND v.origin_machine<>? LIMIT 1`)
       .get(entity, root, machine)) throw new Error("Unproved seed has foreign rows");
   }
+  if (head) checked.set(key, head);
 }
 
 function postCutRoot(db: Db, project: string, root: string, globalDb?: Db, offer?: Completion): RootProof {

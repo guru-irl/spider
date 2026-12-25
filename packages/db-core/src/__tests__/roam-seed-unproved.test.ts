@@ -251,6 +251,25 @@ it("rolls a failed page back and resumes without doubling", () => {
     .toEqual(["e0", "e1", "e2", "e3"]);
 });
 
+it.each(["this session", "another session"])("checks a foreign row for %s that arrives between two pages", owner => {
+  const { db, global } = converted();
+  const other = "22222222-2222-4222-8222-222222222222";
+  db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES ('new',1,?)").run(HUB);
+  db.prepare("INSERT INTO runs(id,session_id,agent,status,origin_machine) VALUES ('finished','new','worker','done',?)").run(HUB);
+  const insert = db.prepare("INSERT INTO run_events(uuid,run_id,session_id,ts,type,payload) VALUES (?,'finished',?,1,'progress',?)");
+  db.raw.transaction(() => { for (let i = 0; i < 2500; i++) insert.run(`event-${i}`, "new", "x"); insert.run("other-event", "parent", "x"); }).immediate();
+  expect(seedSession(db, "new", 1, KEY, 65536, global).complete).toBe(false);
+  const row = owner === "this session" ? "event-2499" : "other-event";
+  db.prepare(`INSERT INTO roam_changes
+    (change_id,entity,row_key,op,hlc_ms,hlc_count,origin_machine,origin_stream,writer_session,writer_epoch,schema_version,body_json)
+    VALUES ('late','run_events',?,'put',1,0,?,'foreign-stream',NULL,NULL,14,'{}')`).run(row, other);
+  db.prepare(`INSERT OR REPLACE INTO roam_versions(entity,row_key,change_id,hlc_ms,hlc_count,origin_machine,origin_stream,deleted)
+    VALUES ('run_events',?,'late',1,0,?,'foreign-stream',0)`).run(row, other);
+  const finish = () => { for (let i = 0; i < 100; i++) if (seedSession(db, "new", 1, KEY, 65536, global).complete) return true; return false; };
+  if (owner === "this session") expect(finish).toThrow("Unproved seed has foreign rows");
+  else expect(finish()).toBe(true);
+});
+
 it.each(["foreign session", "foreign run", "foreign history", "child", "foreign home", "past move", "past action", "damaged root", "damaged post-cut"])(
   "refuses unproved sessions with %s", damage => {
     const { db, global } = converted();

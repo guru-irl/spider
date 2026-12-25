@@ -431,8 +431,8 @@ function inspect(db: Db, access: LedgerAccess | undefined, request: RelocateRequ
         (!home || home.machineId === current.machineId && home.epoch === current.epoch));
     }
     requireProof(!readSeedConflict(local, key, sender.machine, root));
-    const release = assertReleased(db, key, root);
-    requireProof(same(release, decision) && release.root === root && release.result === value.result);
+    const release = decision;
+    requireProof(release.root === root && release.result === value.result);
     // The first receipt binds the empty prefix, not a missing projection
     // of an existing chain or the earlier native conversion digest.
     if (current) homeHistory(db, plan.hub, root, release.tip);
@@ -459,6 +459,7 @@ function inspect(db: Db, access: LedgerAccess | undefined, request: RelocateRequ
       matches.push({ kind: "unreleased" as const, unreleased: { key, receiver: readScopedStoreIdentity(local), origin: value.home.machine } });
       continue;
     }
+    requireProof(same(assertReleased(db, key, root), release));
     if (current) assertHomeHistory(db, plan.hub, root, release.tip);
     const { cut, frozen, movement } = local.raw.transaction(() => {
       checkPreviousMoves(db, local, access, value, release.generation);

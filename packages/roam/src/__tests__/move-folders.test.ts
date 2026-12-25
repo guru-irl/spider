@@ -62,17 +62,7 @@ vi.mock('node:fs/promises', async importOriginal => {
       return h;
     },
     lstat: async (path: any, ...args: any[]) => {
-      let p = translate(path);
-      const checkoutFd = typeof path === 'string' ? /^\/proc\/self\/fd\/(\d+)\/\.git$/.exec(path) : null;
-      if (checkoutFd && fake.fault === 'swap-on-git-stat') {
-        fake.fault = '';
-        const checkout = fake.fds.get(Number(checkoutFd[1]));
-        if (!checkout) throw new Error('unknown fixture checkout fd');
-        await real.rename(checkout, checkout + '-old');
-        await real.mkdir(checkout); await real.mkdir(join(checkout, '.git'));
-        for (const [fd, held] of fake.fds) if (resolve(held) === resolve(checkout)) fake.fds.set(fd, checkout + '-old');
-        p = translate(path);
-      }
+      const p = translate(path);
       const st = await (real.lstat as any)(p, ...args);
       if (typeof path === 'string' && /^\/proc\/self\/fd\/\d+\/[^/]+$/.test(path) && fake.fault === 'swap-after-stat') {
         fake.fault = ''; await real.rename(p, p + '-old'); await real.mkdir(p, { mode: 0o700 });
@@ -314,13 +304,6 @@ it('claims a separate sibling when an existing checkout cannot be adopted', asyn
   expect(await withProvedMoveFolder(input, folder, 0n, () => {}, async () => 'verified')).toBe('verified');
 });
 
-it('refuses a checkout replaced while inspecting its identity', async () => {
-  const f = fixture(); mkdirSync(join(f.leaf, '.git'), { recursive: true });
-  const policy = { ...f.input.policy, approvedParents: [{ ...f.input.policy.approvedParents[0], namePattern: '[a-z0-9-]+' }] };
-  fake.fault = 'swap-on-git-stat';
-  await expect(claimMoveFolder({ ...f.input, policy })).rejects.toMatchObject({ code: 'destination-folder-exists' });
-  expect(readdirSync(f.parent).some(name => name.startsWith('roam-'))).toBe(false);
-});
 
 it('re-proves an interrupted sibling claim when the checkout disappears', async () => {
   const f = fixture(); mkdirSync(join(f.leaf, '.git'), { recursive: true });

@@ -70,14 +70,14 @@ async function recheckParent(parent: FolderIdentity, handle: FileHandle, box: Ma
 async function leafStat(path: string) {
   try { return await lstat(path, { bigint: true }); } catch (error) { if (isMissing(error)) return null; throw error; }
 }
-async function withPinnedLeaf<T>(descriptorPath: string, expected: BigIntStats, target: string, box: MachineId, run: (leaf: FileHandle) => Promise<T>): Promise<T> {
+async function withPinnedLeaf<T>(descriptorPath: string, expected: BigIntStats, target: string, box: MachineId, run: () => Promise<T>): Promise<T> {
   let leaf: FileHandle;
   try { leaf = await open(descriptorPath, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW); }
   catch { throw folderExists(target, box); }
   try {
     const pinned = await leaf.stat({ bigint: true }); const named = await leafStat(descriptorPath);
     if (!named || !named.isDirectory() || named.isSymbolicLink() || pinned.dev !== expected.dev || pinned.ino !== expected.ino || named.dev !== expected.dev || named.ino !== expected.ino) throw folderExists(target, box);
-    return await run(leaf);
+    return await run();
   } finally { await leaf.close(); }
 }
 async function assertNoSimilar(handle: FileHandle, name: string, target: string, box: MachineId): Promise<void> {
@@ -157,20 +157,7 @@ async function claimSelectedFolder(input: FolderRequest & { checkApproval?: () =
           throw refusal('store-link-conflict', `The folder ${target} on ${box} is linked to different stores.`);
         }
         if (st) {
-          if (!old && allowAlternate && st.isDirectory() && !st.isSymbolicLink() && st.uid === BigInt(process.getuid!()) &&
-              await realpath(target) === target) {
-            // We never open or adopt this checkout or its databases. A new
-            // sibling must independently pass the same claim and policy checks.
-            const checkout = await withPinnedLeaf(descriptorPath, st, target, box, async leaf => {
-              await recheckParent(parent, handle, box);
-              const git = await leafStat(`/proc/self/fd/${leaf.fd}/.git`);
-              const named = await leafStat(descriptorPath);
-              await recheckParent(parent, handle, box);
-              if (!named?.isDirectory() || named.dev !== st.dev || named.ino !== st.ino) throw folderExists(target, box);
-              return !!git && !git.isSymbolicLink() && git.uid === st.uid && (git.isFile() || git.isDirectory());
-            });
-            if (checkout) return null;
-          }
+          // An occupied folder is never opened or adopted. Its sibling must pass every check itself.
           if (!old && allowAlternate) return null;
           if (!old || old.state !== 'proven' || !st.isDirectory() || st.isSymbolicLink() || String(st.dev) !== old.dev || String(st.ino) !== old.ino || String(st.dev) !== parent.dev) throw folderExists(target, box);
           return await withPinnedLeaf(descriptorPath, st, target, box, async () => {

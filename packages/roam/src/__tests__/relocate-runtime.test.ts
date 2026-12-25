@@ -8,6 +8,7 @@ import * as bytesClient from "../../../herdr/src/client/bytes";
 import * as liveness from "../../../herdr/src/client/liveness";
 import * as hcApi from "@spider/herdr/client/hc";
 import * as launcherApi from "../launcher";
+import { selectPlacementLabels } from "@spider/herdr/sessions/launcher";
 import * as registry from "@spider/herdr/sessions/registry";
 import * as processIdentity from "../../../subagents/src/process-identity";
 import { beginPause, endPause } from "../maintenance";
@@ -47,6 +48,8 @@ import { handleRelocateAgent } from "../relocate/remote";
 import { assertSafeHistories, deferred, destination, ports, request, state } from "./relocate-fakes";
 const hub = "11111111-1111-4111-8111-111111111111", box = "22222222-2222-4222-8222-222222222222";
 const id = "33333333-3333-4333-8333-333333333333" as SessionId;
+const movedPlace = {"herdr.space":"spf6222a1106eefe4f6b25302a9d963cfa","herdr.tab":"tbf6222a1106eefe4f6b25302a9d963cfa"};
+const movedLabels = [`herdr.space=${movedPlace["herdr.space"]}`,`herdr.tab=${movedPlace["herdr.tab"]}`];
 const fixtures: {close():void}[] = [];
 afterEach(()=>{ vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllEnvs(); for(const f of fixtures.splice(0)) f.close(); });
 afterEach(assertSafeHistories);
@@ -1051,7 +1054,7 @@ describe("v0 local runtime",()=>{
    expect(signal?.aborted).toBe(true);
    expect(await pending).toEqual({terminal:"selected:t"});
    expect(runs).toHaveLength(1);
-   expect(runs[0].filter((_value,index,all)=>all[index-1]==="--label")).toEqual(["spider.kind=session",`spider.session=${id}`,`spider.machine=${box}`,"spider.roam.epoch=3"]);
+   expect(runs[0].filter((_value,index,all)=>all[index-1]==="--label")).toEqual([...movedLabels,"spider.kind=session",`spider.session=${id}`,`spider.machine=${box}`,"spider.roam.epoch=3"]);
    late.resolve({"herdr.space":"late","herdr.tab":"late"});
    await completed.promise;
    expect(runs).toHaveLength(1);
@@ -1101,7 +1104,7 @@ describe("v0 local runtime",()=>{
    expect(runs).toHaveLength(1);
   } finally { answer.resolve({}); await pending; }
  });
- it("skips optional move placement when core observation spends the control allowance", async () => {
+ it("skips the placement lookup when core observation spends the control allowance", async () => {
   const f=runtimeFixture(), pi=join(f.options.root,"pi"); writeFileSync(pi,"#!/bin/sh\n",{mode:0o700});
   vi.stubEnv("SPIDER_ROAM_PI",pi);
   f.options.limits={...f.options.limits,controlMs:4_000};
@@ -1121,11 +1124,11 @@ describe("v0 local runtime",()=>{
   expect(await createLocalIO(f.options).launch({home:f.home,placement:f.placement})).toEqual({terminal:"selected:t"});
   expect(lookups).toBe(0);
   expect(runs).toHaveLength(1);
-  expect(runs[0].filter((_value,index,all)=>all[index-1]==="--label")).toEqual(["spider.kind=session",`spider.session=${id}`,`spider.machine=${box}`,"spider.roam.epoch=3"]);
+  expect(runs[0].filter((_value,index,all)=>all[index-1]==="--label")).toEqual([...movedLabels,"spider.kind=session",`spider.session=${id}`,`spider.machine=${box}`,"spider.roam.epoch=3"]);
  });
  it.each([
   [{"herdr.space":"sp-1","herdr.tab":"tb-1","herdr.close":"park","herdr.seen":"0","spider.machine":"forged.invalid"}, ["herdr.space=sp-1","herdr.tab=tb-1","herdr.close=park"]],
-  [{"herdr.space":"../unsafe","herdr.tab":"tb-1","herdr.close":"kill","extra":"value"}, []],
+  [{"herdr.space":"../unsafe","herdr.tab":"tb-1","herdr.close":"kill","extra":"value"}, movedLabels],
   [{"herdr.space":"sp-1","herdr.tab":"tb-1","herdr.close":"unsafe"}, ["herdr.space=sp-1","herdr.tab=tb-1"]],
  ] as const)("filters untrusted move placement before native launch %#", async (labels, expected) => {
   const f=runtimeFixture(), pi=join(f.options.root,"pi"); writeFileSync(pi,"#!/bin/sh\n",{mode:0o700});
@@ -1174,7 +1177,63 @@ describe("v0 local runtime",()=>{
   expect(runs).toHaveLength(1);
   expect(runs[0].filter((_value,index,all)=>all[index-1]==="--label")).toEqual(["herdr.space=sp-1","herdr.tab=tb-1","herdr.close=park","spider.kind=session",`spider.session=${id}`,`spider.machine=${box}`,"spider.roam.epoch=3"]);
  });
- it("detached exact-file launch without an earlier terminal carries no placement",async()=>{
+ it("gives a moved session without a known place stable placement labels",async()=>{
+  const f=runtimeFixture(),pi=join(f.options.root,"pi");writeFileSync(pi,"#!/bin/sh\n",{mode:0o700});
+  vi.stubEnv("SPIDER_ROAM_PI",pi);
+  vi.spyOn(hcApi,"observeCoreIdentity").mockResolvedValue({coreId:"selected",sessionNamespace:"selected",socket:"/selected.sock"} as CoreIdentity);
+  const runs:string[][]=[];
+  vi.spyOn(hcApi,"invokeCli").mockImplementation(async(_binary,argv)=>{
+   if(argv[0]==="ls")return {terminals:[]};
+   if(argv[0]==="run"){runs.push([...argv]);return {address:"selected:t"};}
+   throw new Error("unexpected hc call");
+  });
+  await createLocalIO(f.options).launch({home:f.home,placement:f.placement});
+  expect(runs).toHaveLength(1);
+  expect(runs[0]).toEqual(expect.arrayContaining(movedLabels));
+  expect(selectPlacementLabels(id,[{labels:{...movedPlace,"spider.kind":"session","spider.session":id}}])).toEqual(movedPlace);
+  expect(readLocal(f.options.globalDb,"herdr-placement",id)).toEqual(movedPlace);
+  // Recompute without the cache, as after a lost cache write or launch reply.
+  writeLocal(f.options.globalDb,"herdr-placement",id,undefined);
+  await createLocalIO(f.options).launch({home:f.home,placement:f.placement});
+  expect(runs).toHaveLength(2);
+  expect(runs[1]).toEqual(expect.arrayContaining(movedLabels));
+  expect(readLocal(f.options.globalDb,"herdr-placement",id)).toEqual(movedPlace);
+ });
+ it("generates valid placement for a long non-UUID session ID",async()=>{
+  const f=runtimeFixture(),pi=join(f.options.root,"pi");writeFileSync(pi,"#!/bin/sh\n",{mode:0o700});
+  vi.stubEnv("SPIDER_ROAM_PI",pi);
+  vi.spyOn(hcApi,"observeCoreIdentity").mockResolvedValue({coreId:"selected",sessionNamespace:"selected",socket:"/selected.sock"} as CoreIdentity);
+  const longId=("long-session-"+"x".repeat(200)) as SessionId;
+  const expected={"herdr.space":"sp9179830ea6391b580dbb3505656cc13d","herdr.tab":"tb9179830ea6391b580dbb3505656cc13d"};
+  const runs:string[][]=[];
+  vi.spyOn(hcApi,"invokeCli").mockImplementation(async(_binary,argv)=>{
+   if(argv[0]==="ls")return {terminals:[]};
+   if(argv[0]==="run"){runs.push([...argv]);return {address:"selected:t"};}
+   throw new Error("unexpected hc call");
+  });
+  await createLocalIO(f.options).launch({home:{...f.home,sessionId:longId},placement:{...f.placement,sessionId:longId}});
+  expect(runs).toHaveLength(1);
+  expect(runs[0]).toEqual(expect.arrayContaining([`herdr.space=${expected["herdr.space"]}`,`herdr.tab=${expected["herdr.tab"]}`]));
+  expect(selectPlacementLabels(longId,[{labels:{...expected,"spider.kind":"session","spider.session":longId}}])).toEqual(expected);
+  expect(readLocal(f.options.globalDb,"herdr-placement",longId)).toEqual(expected);
+ });
+ it("uses saved placement when the terminal lookup fails",async()=>{
+  const f=runtimeFixture(),pi=join(f.options.root,"pi");writeFileSync(pi,"#!/bin/sh\n",{mode:0o700});
+  vi.stubEnv("SPIDER_ROAM_PI",pi);
+  vi.spyOn(hcApi,"observeCoreIdentity").mockResolvedValue({coreId:"selected",sessionNamespace:"selected",socket:"/selected.sock"} as CoreIdentity);
+  writeLocal(f.options.globalDb,"herdr-placement",id,{"herdr.space":"saved-space","herdr.tab":"saved-tab","herdr.close":"park"});
+  const original=launcherApi.createLocalExactHc;
+  vi.spyOn(launcherApi,"createLocalExactHc").mockImplementation(input=>({...original(input),placementLabels:async()=>{throw new Error("lookup failed");}}));
+  const runs:string[][]=[];
+  vi.spyOn(hcApi,"invokeCli").mockImplementation(async(_binary,argv)=>{
+   if(argv[0]==="run"){runs.push([...argv]);return {address:"selected:t"};}
+   throw new Error("unexpected hc call");
+  });
+  await createLocalIO(f.options).launch({home:f.home,placement:f.placement});
+  expect(runs).toHaveLength(1);
+  expect(runs[0].filter((_value,index,all)=>all[index-1]==="--label")).toEqual(["herdr.space=saved-space","herdr.tab=saved-tab","herdr.close=park","spider.kind=session",`spider.session=${id}`,`spider.machine=${box}`,"spider.roam.epoch=3"]);
+ });
+ it("gives a moved session a place when lookup fails without a saved one",async()=>{
   const f=runtimeFixture(),pi=join(f.options.root,"pi");writeFileSync(pi,"#!/bin/sh\n",{mode:0o700});
   vi.stubEnv("SPIDER_ROAM_PI",pi);
   vi.spyOn(hcApi,"observeCoreIdentity").mockResolvedValue({coreId:"selected",sessionNamespace:"selected",socket:"/selected.sock"} as CoreIdentity);
@@ -1183,7 +1242,22 @@ describe("v0 local runtime",()=>{
    if(argv[0]==="ls")throw new Error("core unavailable");
    runs.push([...argv]);return {address:"selected:t"};});
   await createLocalIO(f.options).launch({home:f.home,placement:f.placement});
-  expect(runs[0].filter((_value,index,all)=>all[index-1]==="--label")).toEqual(["spider.kind=session",`spider.session=${id}`,`spider.machine=${box}`,"spider.roam.epoch=3"]);
+  expect(runs[0].filter((_value,index,all)=>all[index-1]==="--label")).toEqual([...movedLabels,"spider.kind=session",`spider.session=${id}`,`spider.machine=${box}`,"spider.roam.epoch=3"]);
+ });
+ it("leaves an unmoved session without a known place unplaced",async()=>{
+  const f=runtimeFixture(),pi=join(f.options.root,"pi");writeFileSync(pi,"#!/bin/sh\n",{mode:0o700});
+  vi.stubEnv("SPIDER_ROAM_PI",pi);
+  vi.spyOn(hcApi,"observeCoreIdentity").mockResolvedValue({coreId:"selected",sessionNamespace:"selected",socket:"/selected.sock"} as CoreIdentity);
+  const runs:string[][]=[];
+  vi.spyOn(hcApi,"invokeCli").mockImplementation(async(_binary,argv)=>{
+   if(argv[0]==="ls")return {terminals:[]};
+   if(argv[0]==="run"){runs.push([...argv]);return {address:"selected:t"};}
+   throw new Error("unexpected hc call");
+  });
+  await createLocalIO(f.options).launch({home:{...f.home,epoch:1},placement:f.placement});
+  expect(runs).toHaveLength(1);
+  expect(runs[0].filter((_value,index,all)=>all[index-1]==="--label")).toEqual(["spider.kind=session",`spider.session=${id}`,`spider.machine=${box}`,"spider.roam.epoch=1"]);
+  expect(readLocal(f.options.globalDb,"herdr-placement",id)).toBeUndefined();
  });
  it("detached exact-file launch uses the destination environment",async()=>{
   const f=runtimeFixture(),pi=join(f.options.root,"pi");writeFileSync(pi,"#!/bin/sh\n",{mode:0o700});
@@ -1193,7 +1267,7 @@ describe("v0 local runtime",()=>{
   const calls:{argv:readonly string[];env:Readonly<NodeJS.ProcessEnv>}[]=[];
   vi.spyOn(hcApi,"invokeCli").mockImplementation(async(_binary,argv,env)=>{if(argv[0]==="ls")return {terminals:[]};calls.push({argv,env});return {address:"selected:t"};});
   const io=createLocalIO(f.options);expect(await io.launch({home:f.home,placement:f.placement})).toEqual({terminal:"selected:t"});
-  expect(calls[0].argv).toEqual(["run","--json","--bg","--no-notify","--outlive-parent","--no-parent","--cwd","/mapped/sub","--label","spider.kind=session","--label",`spider.session=${id}`,"--label",`spider.machine=${box}`,"--label","spider.roam.epoch=3","--","/usr/bin/env",`PATH=${calls[0].env.PATH}`,`PI_CODING_AGENT_DIR=${calls[0].env.PI_CODING_AGENT_DIR}`,`SPIDER_GLOBAL_ROOT=${f.options.root}`,"PI_SUBAGENT_CHILD=0",`SPIDER_ROAM_V0_LAUNCH={"sessionId":"${id}","machineId":"${box}","homeEpoch":3}`,pi,"--session","/sessions/exact.jsonl"]);
+  expect(calls[0].argv).toEqual(["run","--json","--bg","--no-notify","--outlive-parent","--no-parent","--cwd","/mapped/sub","--label",movedLabels[0],"--label",movedLabels[1],"--label","spider.kind=session","--label",`spider.session=${id}`,"--label",`spider.machine=${box}`,"--label","spider.roam.epoch=3","--","/usr/bin/env",`PATH=${calls[0].env.PATH}`,`PI_CODING_AGENT_DIR=${calls[0].env.PI_CODING_AGENT_DIR}`,`SPIDER_GLOBAL_ROOT=${f.options.root}`,"PI_SUBAGENT_CHILD=0",`SPIDER_ROAM_V0_LAUNCH={"sessionId":"${id}","machineId":"${box}","homeEpoch":3}`,pi,"--session","/sessions/exact.jsonl"]);
   expect(calls[0].env).toMatchObject({HC_SESSION:"selected",HC_SOCKET:"/selected.sock",SPIDER_GLOBAL_ROOT:f.options.root});
   expect(calls[0].env.HC_TERMINAL_ID).toBeUndefined();expect(calls[0].env.SPIDER_HERDR_LEASE_TOKEN).toBeUndefined();expect(calls[0].env.SPIDER_HERDR_HANDOFF_FILE).toBeUndefined();
   expect(calls[0].env.PI_CODING_AGENT_DIR).toBeTruthy();expect(calls[0].env.PATH!.split(delimiter)).toContain(dirname(process.execPath));expect(calls[0].argv.join(" ")).not.toContain("synthetic-secret");

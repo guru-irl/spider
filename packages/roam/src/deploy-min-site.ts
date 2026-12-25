@@ -247,8 +247,6 @@ function linkDropped(result: V0SyncOutcome): boolean {
     failed.every(row => linkFailure.test(row.reason) || heldBack.includes(withoutStore(row.reason)));
 }
 
-const EARLY_SYNC_PREFIX = 'sync round=early', EARLY_SYNC_MS = 5 * 60_000;
-
 function logSyncResult(prefix: string, started: number, result: V0SyncOutcome | undefined, timedOut = false) {
   const end = Date.now(), timing = result?.timing;
   for (const peer of timing?.peers ?? []) {
@@ -272,7 +270,7 @@ function logSyncResult(prefix: string, started: number, result: V0SyncOutcome | 
     const safe = safeControlOutcome(result);
     const value = safe.value as { outcomes?: Array<{ code: number; reason: string; operationId: string; operationKind?: string; causeCode?: string }> } | null;
     const outcomes = (value?.outcomes ?? []).filter(row => row.code !== 0);
-    const refusal = prefix === EARLY_SYNC_PREFIX && result.value === null
+    const refusal = result.value === null
       ? recoveryRefusalCode(safe.reason) ?? fixedSyncReasons.find(reason => reason === safe.reason) ??
         (safe.reason === 'mac-hub-required' ? safe.reason : undefined)
       : undefined;
@@ -292,21 +290,13 @@ function logSyncResult(prefix: string, started: number, result: V0SyncOutcome | 
 }
 
 async function warmSync(root: string): Promise<void> {
-  const deadline = performance.now() + EARLY_SYNC_MS;
+  const prefix = 'sync round=early', started = performance.now();
+  console.log(`${prefix} start=${iso(Date.now())}`);
+  let result: V0SyncOutcome | undefined, timedOut = false;
   // The client deadline closes its socket without cancelling the hub's round.
-  let remaining = EARLY_SYNC_MS;
-  for (let attempt = 1; ; attempt++) {
-    const started = performance.now();
-    console.log(`${EARLY_SYNC_PREFIX} start=${iso(Date.now())}`);
-    let result: V0SyncOutcome | undefined, timedOut = false;
-    try { result = await requestV0Services(root, remaining).sync({}); }
-    catch (error) { timedOut = error instanceof V0ControlTimeoutError; }
-    logSyncResult(EARLY_SYNC_PREFIX, started, result, timedOut);
-    if (attempt === 2 || !result?.code || !linkDropped(result)) return;
-    remaining = Math.floor(deadline - performance.now());
-    if (remaining <= 0) return;
-    console.log(`${EARLY_SYNC_PREFIX} incomplete; retry 1 of 1`);
-  }
+  try { result = await requestV0Services(root, 5 * 60_000).sync({}); }
+  catch (error) { timedOut = error instanceof V0ControlTimeoutError; }
+  logSyncResult(prefix, started, result, timedOut);
 }
 
 async function syncDeploy(site: Site): Promise<void> {

@@ -95,40 +95,27 @@ it('logs a failed early round with peer timing and safe details, then deploys', 
   expect(log()).toContain(`sync round=early peer=${BOX} skipped=global (unreadable)`);
   expect(log()).toMatch(/sync round=early end=.* status=failed peers=1 omitted=0 .*transportMs=20/);
   expect(log()).toContain('sync round=early Synchronization needs attention code=1. Operations: Peer store is quarantined (fixture-op), code=1');
-  expect(log()).not.toMatch(/\/private\/fixture\.sock|FIXTURE_SECRET|retry/);
+  expect(log()).not.toMatch(/\/private\/fixture\.sock|FIXTURE_SECRET/);
 });
 
-it('logs an early hub refusal without nested outcomes', async () => {
+it.each(['roaming-disabled', 'mac-hub-required'])('logs the early hub refusal %s without nested outcomes', async reason => {
   const log = captureLog();
-  stubSync(async () => ({ ...reply, code: 1, reason: 'roaming-disabled', value: null }));
+  stubSync(async () => ({ ...reply, code: 1, reason, value: null }));
   expect(await deployWithEarlySync(hubSite())).toContain('stop');
-  expect(log()).toContain('sync round=early Synchronization needs attention code=1. roaming-disabled');
+  expect(log()).toContain(`sync round=early Synchronization needs attention code=1. ${reason}`);
 });
 
-it('reports an unavailable hub without printing the socket path or retrying', async () => {
+it('reports an unavailable hub without printing the socket path', async () => {
   const log = captureLog();
   const site = hubSite(); // No control socket in this test's isolated root.
   expect(await deployWithEarlySync(site)).toContain('stop');
   expect(log()).toMatch(/sync round=early end=.* status=unavailable peerTiming=unavailable/);
   expect(log()).not.toContain(site.root);
-  expect(log()).not.toContain('retry');
 });
 
-it.each([
-  [299_000, [300_000, 1_000]],
-  [300_000, [300_000]],
-])('retries a dropped link at %i ms only if the original deadline allows it', async (firstElapsed, expected) => {
-  vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
-  onTestFinished(() => { vi.useRealTimers(); });
-  const log = captureLog(), budgets: number[] = [];
-  stubSync(async timeout => {
-    budgets.push(timeout);
-    if (budgets.length === 1) await vi.advanceTimersByTimeAsync(firstElapsed);
-    return { ...reply, code: 1, reason: 'Synchronization needs attention', value: { outcomes: [
-      { ...reply, code: 1, reason: 'Peer command failed (connection-closed)', value: null },
-    ] } };
-  });
-  expect(await deployWithEarlySync(hubSite())).toContain('stop');
-  expect(budgets).toEqual(expected);
-  expect(log().split('\n').filter(line => /^sync round=early .*status=failed/.test(line))).toHaveLength(expected.length);
+it('continues with the stop when the early sync step itself throws', async () => {
+  const log = captureLog(), events: Step[] = [];
+  await deployFleet([hubSite()], true, async (_site, step) => { events.push(step); if (step === 'warm-sync') throw new Error('fixture'); });
+  expect(events).toContain('stop');
+  expect(log()).toContain('continuing');
 });

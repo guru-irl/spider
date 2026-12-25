@@ -694,6 +694,48 @@ it('keeps a new session working quietly if its folder cannot take part in moves'
   expect(await f.emit('input')).toBeUndefined(); expect(await f.emit('tool_call')).toBeUndefined();
 });
 
+it('registers a new session on a later try after its home could not be read', async () => {
+  vi.stubEnv('PI_SUBAGENT_CHILD', '0');
+  const f = fixture(snapshot({ home: null, states: [], participating: false }));
+  let written = false, readable = true, ready = 0;
+  Object.assign(f.ports, { captureVersion: () => written ? 'written' : 'no-session-file',
+    v0Lookup: async () => ({ kind: readable ? 'unmanaged' : 'unavailable' }),
+    prepare: async () => { if (!written) return 'pending-file'; f.setSnapshot(snapshot({ home: null, states: [{ ...active, epoch: 1 }] })); },
+    ready: async () => { ready++; } });
+  await f.emit('session_start'); written = true; readable = false;
+  await f.emit('agent_end'); await f.gate.whenSettled();
+  expect(f.gate.inspect().kind).toBe('ordinary'); expect(ready).toBe(0);
+  expect(await f.emit('input')).toBeUndefined(); expect(await f.emit('tool_call')).toBeUndefined();
+  readable = true; await f.emit('agent_end');
+  await vi.waitFor(() => expect(ready).toBe(1)); await f.gate.whenSettled();
+  expect(f.gate.inspect()).toEqual({ kind: 'ordinary', home: null, blockers: [] }); expect(f.warnings).toEqual([]);
+});
+
+it('stops a new session whose home turns out to be on another machine', async () => {
+  vi.stubEnv('PI_SUBAGENT_CHILD', '0');
+  const f = fixture(snapshot({ home: null, states: [], participating: false }));
+  let written = false;
+  Object.assign(f.ports, { captureVersion: () => written ? 'written' : 'no-session-file', prepare: async () => written ? undefined : 'pending-file',
+    v0Lookup: async () => written ? { kind: 'unavailable', awayMachine: 'away.invalid' } : { kind: 'unmanaged' } });
+  await f.emit('session_start'); written = true; await f.emit('agent_end');
+  await vi.waitFor(() => expect(f.gate.inspect().kind).toBe('blocked'));
+  expect(f.gate.inspect().blockers[0]?.detail).toContain('away.invalid');
+});
+
+it('keeps a new session working if registering stops after some of its rows were prepared', async () => {
+  vi.stubEnv('PI_SUBAGENT_CHILD', '0');
+  const f = fixture(snapshot({ home: null, states: [], participating: false }));
+  let written = false;
+  Object.assign(f.ports, { captureVersion: () => written ? 'written' : 'no-session-file', prepare: async () => {
+    if (!written) return 'pending-file';
+    f.setSnapshot(snapshot({ home: null, states: [{ ...active, epoch: 1 }] })); throw new Error('participant-seed-failed'); } });
+  await f.emit('session_start'); written = true; await f.emit('agent_end');
+  await vi.waitFor(() => expect(f.gate.inspect().blockers[0]?.detail).toContain('participant-seed-failed'));
+  expect(f.gate.inspect().kind).toBe('ordinary'); expect(f.warnings).toEqual([]);
+  expect(await f.emit('input')).toBeUndefined(); expect(await f.emit('tool_call')).toBeUndefined();
+  await expect(f.gate.freeze('move-1', 1)).rejects.toThrow();
+});
+
 it('late freeze recovery keeps the running session ordinary and releases provisional ownership', async () => {
   vi.stubEnv('PI_SUBAGENT_CHILD', '0');
   const f = fixture(snapshot({ home: null, states: [], participating: false }));

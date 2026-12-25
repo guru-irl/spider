@@ -332,6 +332,10 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
           }
           if (ticket !== generation) return;
           const away = lookup.kind === "unavailable" && lookup.awayMachine;
+          if (registering && lookup.kind === "unavailable" && !away) {
+            // This session began here without a home. Keep it working and look again after its next answer.
+            discoverable = true; publishResult("ordinary", null); return;
+          }
           const arg = /^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/.test(id) ? id : "<session>";
           if (lookup.kind === "legacy-record-unconverted") {
             v0Managed = true;
@@ -532,7 +536,7 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
             publish(result.kind, result.home, result.blockers[0]?.detail, result.setupFailure);
             if (result.setupFailure) warn(moveSetupMessage(result.setupFailure));
             watchSignals();
-          } else if (unsafeParticipantStore && result) {
+          } else if (unsafeParticipantStore && result && !registering) {
             observed.add(id);
             publish(result.kind, result.home, result.blockers[0]?.detail, result.setupFailure);
             if (result.blockers[0]) warn(result.blockers[0].detail);
@@ -683,7 +687,7 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
   pi.on('agent_end', () => {
     turnActive = false;
     // Pi has now written the transcript that a new session on a box needs to register for moves.
-    if (preparationPending) void gate.refreshInitialHome().catch(() => {});
+    if (preparationPending && session?.interactive) void gate.refreshInitialHome().catch(() => {});
   });
   pi.on("tool_call", () => ordinaryWorkAllowed() ? undefined : { block: true, reason: reason() });
   pi.on("user_bash", () => {

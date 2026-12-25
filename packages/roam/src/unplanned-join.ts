@@ -72,16 +72,19 @@ export function notePairCursor(globalDb: Db, machine: MachineId, key: StoreKey, 
 export function startReusable({ globalDb, machine, key, stream }: { globalDb: Db; machine: MachineId; key: StoreKey; stream: string }): (start: SessionStart) => boolean {
   return start => {
     if (!start || !natural(start.rows) || !natural(start.ledger)) return false;
+    const existing = pair(globalDb, machine, key);
+    if (existing && existing.sessions === undefined) return false;
     if (admittedSessions(globalDb, machine, key, stream) === null) return true;
     const saved = pair(globalDb, machine, key)!;
     const before = Math.min(start.rows, start.ledger);
     if (!natural(saved.cursor) || saved.cursor > before) return false;
-    const state = readLocal<{ pending?: Record<string, { batch?: { header?: { senderStream?: unknown; through?: unknown } } | null }> }>(globalDb, "sync-peer", machine);
+    const state = readLocal<{ pending?: Record<string, { after?: unknown; batch?: { header?: { senderStream?: unknown; through?: unknown } } | null }> }>(globalDb, "sync-peer", machine);
     if (state && (!state.pending || typeof state.pending !== "object" || Array.isArray(state.pending))) return false;
     const pending = state?.pending?.[`push:${key}`];
     if (!pending) return true;
     const header = pending.batch?.header;
-    return !!header && header.senderStream === stream && natural(header.through) && header.through <= before;
+    return !!header && header.senderStream === stream && natural(pending.after) && natural(header.through) &&
+      pending.after <= header.through && header.through <= before;
   };
 }
 

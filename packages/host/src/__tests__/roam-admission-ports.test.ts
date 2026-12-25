@@ -32,6 +32,7 @@ import { rollbackMoveId } from "@spider/roam/move-recovery";
 import { revokeMachine } from "@spider/roam/revocation";
 import { createAdmissionPorts, registerAdmission } from "../roam/admission";
 import * as relocateAdmission from "../roam/relocate-admission";
+import { liveStore } from "../session-run-db";
 
 let root = "";
 const initialGlobalRoot = paths.globalRoot;
@@ -179,9 +180,11 @@ it("prepares an unbound folder before the first write and seeds only after its t
   expect(project.storage).toBe("private");
   expect(existsSync(join(cwd, ".spider", "project.db"))).toBe(false);
   expect(readLocal(f.global, "participant-origin", id)).toBeUndefined();
-  const work = dbCore.openForWrite(project, "worktree", id);
-  try { work.prepare("INSERT INTO runs(id,session_id,agent,status) VALUES ('first-run',?,'worker','running')").run(id); }
-  finally { work.close(); }
+  const work = liveStore(project, "worktree", id);
+  try {
+    work.openForWrite();
+    work.prepare("INSERT INTO runs(id,session_id,agent,status) VALUES ('first-run',?,'worker','running')").run(id);
+  } finally { work.close(); }
   writeFileSync(file, JSON.stringify(header) + "\n", { mode: 0o600 });
   await admission.prepare(id, file);
   const opened = dbCore.openProjectReadOnly(project)!;

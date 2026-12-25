@@ -27,7 +27,7 @@ import { moveMachineLabel } from "./move-progress";
 import { readInterruptedMoves } from "./move-progress-recovery";
 import { readConfirmedMoveArrivals } from "./move-presentation";
 import { withV0HomeLifecycle } from "./home-lifecycle";
-import { matchesRestored, relocate, type StoppedPlacementPorts } from "./relocate";
+import { matchesRestored, relocate, type SettledRelocateOutcome, type StoppedPlacementPorts } from "./relocate";
 import { setHome, type ForceHomePorts } from "./set-home";
 import { createSessionOperations, type SessionOperations } from "./session-operations";
 import { createSessionReconciler, type SessionReconciler } from "./session-reconcile";
@@ -36,7 +36,7 @@ import { createStartCommand } from "./session-start";
 import { cacheWorkspaceConfigHold, createSessionStopStore, displacedByForce, hasStopProof, projectSessionStatus, readCachedSessionStatus } from "./session-stop-store";
 import type { SessionOutcome, SessionStatus, StartRequest, StopRequest } from "./session-stop-types";
 import { createRelocateAdapters } from "./adapters";
-import { createV0SyncTransport, createV0ArtifactTransport, dispatchRelocateAgent, guardV0PeerTransport, isBoxDeparture, parseAgentRequest,
+import { checkHello, createV0SyncTransport, createV0ArtifactTransport, dispatchRelocateAgent, guardV0PeerTransport, isBoxDeparture, parseAgentRequest,
   refusal, type RelocateAgentRequest } from "./remote";
 import { lowerBoxDeparturePriority } from "./box-departure-priority";
 import { checkMacSourceWriters, exactHome, localHerdrConnection } from "./local";
@@ -342,6 +342,29 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
         // Sibling of value: older clients validate the existing outcomes body.
         return { ...result, ...(timing && { timing }) };
       },
+      async relocateCheck(request) {
+        if (!isHub) return refusal("mac-required", "Relocation checks must run on the Mac hub.", "Run this command on the Mac.");
+        if (!config.enabled) return refusal("replication-disabled", "Relocation needs replication enabled.", "Run spider roam enable on the Mac, then retry.");
+        if (sessionBlocked(request.sessionId) || core.cutover?.globalBlockers.length) return cutoverRefusal;
+        if (forgotten(request.destinationMachine)) return revokedDestination;
+        try {
+          const home = await homes.read(request.sessionId);
+          if (home?.state === "moving") return refusal("move-in-progress", "The session is already moving.",
+            `Finish or undo the current move before checking another: spider roam status ${request.sessionId}.`);
+          const participants = await adapters.checkParticipants(home?.machineId ?? null, request.destinationMachine);
+          if (!participants.ok) return participants;
+          const after = await homes.read(request.sessionId);
+          if (home ? !sameManagedHome(after, home) : after !== null)
+            return refusal("home-conflict", "The session home changed during the check.", "Retry the check.");
+          return { ok: true, value: { sessionId: request.sessionId, sourceMachine: home?.machineId ?? null,
+            destinationMachine: request.destinationMachine,
+            checked: [home ? "The current managed home was read." : "No managed home was found.",
+              home ? "The source and destination advertise the required move capabilities." : "The destination advertises the required move capability."],
+            notChecked: ["Source placement, session writers and Stop readiness.", "Destination folder policy, available space and checkout.",
+              "Store joins, synchronization, session rows and transfer readiness.",
+              ...(home ? [] : ["The source machine and its first-home admission."])] } };
+        } catch { return refusal("home-unavailable", "The home or machine capabilities could not be checked safely.", "Run spider roam doctor, then retry the check."); }
+      },
       async relocate(request) {
         type Leg = { kind: "first"; expected: RelocateHome } | { kind: "second"; expected: RelocateHome; relay: RelayPlan };
         const runLeg = async (legRequest: RelocateRequest, leg?: Leg) => {
@@ -408,6 +431,21 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
           }
           return outcome;
         };
+        const withRecovery = async (result: Extract<SettledRelocateOutcome, { ok: false }>) => {
+          const home = result.home;
+          const retry = `spider roam relocate ${request.sessionId} ${request.destinationMachine}`;
+          if (home?.state === "stopped") return { ...result, refusal: { ...result.refusal,
+            nextStep: `Retry ${retry}; or, after Stop is confirmed, run spider roam start ${request.sessionId}.` } };
+          if (home?.state !== "moving") return result;
+          const saved = await adapters.ports.journal.load(home.moveId).catch(() => null);
+          if (!saved || saved.plan.source.sessionId !== request.sessionId || saved.plan.source.machineId !== home.machineId)
+            return { ...result, refusal: { ...result.refusal, nextStep: "The source could not be verified. Run spider roam doctor before starting it." } };
+          const source = relocatePorts.relocateMachineTarget?.(home.machineId) ?? home.machineId;
+          const undo = `spider roam relocate ${request.sessionId} ${source}`;
+          const recovery = saved.plan.source.state === "running" ? `run ${undo} to undo and start on the source`
+            : `run ${undo} to undo, then after Stop is confirmed run spider roam start ${request.sessionId}`;
+          return { ...result, refusal: { ...result.refusal, nextStep: `Retry ${retry}; or ${recovery}.` } };
+        };
         let initial = await homes.read(request.sessionId);
         let saved = initial?.moveId ? await adapters.ports.journal.load(initial.moveId).catch(() => null) : null;
         let relay = saved?.plan.version === 1 ? saved.plan.relay : undefined;
@@ -434,13 +472,7 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
         let landing = initial;
         if (newRelay || returning && relay?.leg === 1) {
           const result = await runLeg(firstRequest, newRelay ? { kind: "first", expected: initial } : undefined);
-          if (!result.ok) {
-            if (result.home?.state === "stopped") return { ...result, refusal: { ...result.refusal,
-              nextStep: `Retry spider roam relocate ${request.sessionId} ${request.destinationMachine}; or, after Stop is confirmed, run spider roam start ${request.sessionId}.` } };
-            if (result.moveId && result.home?.state === "moving") return { ...result, refusal: { ...result.refusal,
-              nextStep: `Retry spider roam relocate ${request.sessionId} ${request.destinationMachine} to finish this relay.` } };
-            return result;
-          }
+          if (!result.ok) return withRecovery(result);
           landing = result.value.home;
           if (landing.state !== "stopped" || landing.machineId !== config.hubMachineId || !landing.moveId)
             return { ...refusal("home-conflict", "The relay did not land as a stopped hub home."), step: "check" as const, home: landing, moveId: landing.moveId };
@@ -454,9 +486,7 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
             origin.plan.source.sessionId !== request.sessionId || origin.plan.relay.resume !== first.resume)
           return { ...refusal("journal-unavailable", "The original relay checkpoint could not be verified."), step: "check" as const, home: landing, moveId: landing.moveId };
         const result = await runLeg(request, { kind: "second", expected: landing, relay: first });
-        if (!result.ok && result.home?.state === "stopped") return { ...result, refusal: { ...result.refusal,
-          nextStep: `Retry spider roam relocate ${request.sessionId} ${request.destinationMachine}; or, after Stop is confirmed, run spider roam start ${request.sessionId}.` } };
-        return result;
+        return result.ok ? result : withRecovery(result);
       },
       async setHome(request) {
         const result = await operations.enqueue(request.sessionId, async () => {
@@ -497,6 +527,10 @@ export async function runV0Agent(input: unknown, root: string): Promise<V0Result
   let request: RelocateAgentRequest;
   try { request = parseAgentRequest(input); }
   catch { return refusal("invalid-arguments", "The private v0 request is invalid."); }
+  if (request.kind === "check-hello") {
+    try { return checkHello(readLocalIdentity(root)); }
+    catch { return refusal("home-unavailable", "The local roaming identity could not be read safely."); }
+  }
   const priorityIssue = isBoxDeparture(request) ? lowerBoxDeparturePriority() : undefined;
   const runtime = createV0Runtime(root);
   try { return await dispatchRelocateAgent(request, runtime.options, priorityIssue); }

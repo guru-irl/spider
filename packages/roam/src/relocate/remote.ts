@@ -14,7 +14,7 @@ import { decodeManagedHome, sameManagedHome } from "./home";
 import { decodeStopBlocker, type StopMode, type StopObservation } from "./session-stop-types";
 import { captureContextSession, installContextArrival, readPreparedCapture, stageContextArrival, stagingRoot, stopContextSource } from "./transfer";
 import { fields, parseContextCapture, parseContextPlan, parseHome, parseMoveHome, parseMoveId, parseMoveTarget, parsePlacement, parseStartupRowsProof, parseStoreCuts, isStartupDigest, sessionArtifactForMove } from "./journal";
-import type { Operation, Outcome, Peer, Transport } from "../contracts";
+import type { Operation, Outcome, Peer, RoamConfig, Transport } from "../contracts";
 import { artifactId, conversationStagingRoot, kindLimit } from "../staging";
 import { bulkExportSpace, bulkOffer, bulkStagingCap, isStoreArtifactKind, parseBulkEncoding } from "../bulk-format";
 import { errorDiagnostic, object, text } from "./journal";
@@ -107,7 +107,7 @@ export function decodeStopObservation(value: unknown, machineId: MachineId, expe
 type ContextPlanRequest = { version: 1; hubMachineId: MachineId; plan: ContextRelocatePlan };
 export type RelocateAgentRequest =
   | {version:1;kind:"data";operation:Operation;move?:MoveTransportScope}
-  | {version:1;kind:"hello"}
+  | {version:1;kind:"hello"|"check-hello"}
   | ConversationFeedRequest
   | {version:1;kind:"locate"|"home"|"owner";sessionId:SessionId}
   | {version:1;kind:"source";hubMachineId:MachineId;moveId:RelocateId;source:SettledHome;logicalPath?:LogicalPath;preparedTail?:1}
@@ -141,6 +141,7 @@ export function parseAgentRequest(input: unknown): RelocateAgentRequest {
   switch(r.kind) {
     case "data":parseDataOperation(r.operation);if(r.move!==undefined)parseMoveScope(r.move);break;
     case "hello":break;
+    case "check-hello":fields(r, "version", "kind");break;
     case "conversation-feed":return parseConversationFeedRequest(input);
     case "locate":case "home":case "owner":text(r.sessionId);break;
     case "source":
@@ -265,6 +266,7 @@ export async function dispatchRelocateAgent(r: RelocateAgentRequest, options: Re
   try {
     switch(r.kind) {
       // The hello bulk cap is diagnostic. Sync negotiates from the store inventory and cursor.
+      case "check-hello":return checkHello(options.config);
       case "hello":return {ok:true,value:{version:1,machineId:options.config.machineId,pi:!!resolveParticipantPi(),spider:true,sessionStopVersion:1,contextOnlyMove:1,relayMove:1,projectConfigCheck:2,startupRows:1,startupRowPages:1,bulkStoreV1:options.limits.bulkMaxBytes,preparedTail:1,
         ...(options.config.role === "box" && options.config.enabled && { conversationFeedV1: 1 })}};
       case "conversation-feed":
@@ -453,6 +455,11 @@ export async function dispatchRelocateAgent(r: RelocateAgentRequest, options: Re
       return relocationStopTimeout();
     return error instanceof MoveRefusal ? refusal(error.code as V0RefusalCode,error.message) : refusal("invalid-arguments","The private v0 operation could not be completed safely.");
   } finally { stopTime?.close(); }
+}
+export function checkHello(config: RoamConfig): V0Result<{ version: 1; machineId: MachineId; enabled: boolean; pi: boolean;
+  spider: true; checkReadOnly: 1; contextOnlyMove: 1; relayMove: 1 }> {
+  return { ok: true as const, value: { version: 1, machineId: config.machineId, enabled: config.enabled,
+    pi: !!resolveParticipantPi(), spider: true, checkReadOnly: 1, contextOnlyMove: 1, relayMove: 1 } };
 }
 export function guardV0PeerTransport(create: () => Transport, authorize: (peer: Peer) => void): Transport {
   let transport: Transport | undefined;

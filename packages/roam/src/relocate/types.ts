@@ -103,6 +103,13 @@ export interface PlacementV1 {
 }
 export type SessionPlacement = LegacySessionPlacement | PlacementV1;
 export interface RelocateRequest { sessionId: SessionId; destinationMachine: MachineId }
+export interface RelocateCheckResult {
+  sessionId: SessionId;
+  sourceMachine: MachineId | null;
+  destinationMachine: MachineId;
+  checked: readonly string[];
+  notChecked: readonly string[];
+}
 export interface LegacyRelocatePlan {
   version?: undefined;
   moveId: RelocateId;
@@ -315,7 +322,7 @@ export interface RelocateAdapters {
 }
 
 export type V0PublicControl =
-  | { kind: "relocate"; session: string; machine: string }
+  | { kind: "relocate"; session: string; machine: string; check?: true }
   | { kind: "set-home"; session: string; machine: string; force: true; confirmation: string | null };
 export interface V0ControlServices {
   relocate(request: RelocateRequest): Promise<RelocateOutcome>;

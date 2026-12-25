@@ -43,7 +43,7 @@ import { finalizeContextArrival, isBusyArrivalRead, readArrivalThrough, verifyIn
 import type { StopMode, StopObservation } from "./session-stop-types";
 import { relocateStopCheckFailed } from "../journal";
 import { requestSessionControl } from "../session-socket";
-import { START_REPLY_PENDING } from "./types";
+import { arrivalState, START_REPLY_PENDING } from "./types";
 import type { ArrivalFinalizer, MovingHome, RelocateAdapterOptions, RelocateHome, RunningHome, SessionId, SessionOwner, SessionPlacement, SessionMachinePorts, SettledHome, StoppedHome, SupervisorEntry, V0RefusalCode, V0Result, LegacySessionPlacement, PlacementV1 } from "./types";
 import { refusal } from "./remote";
 import { insideDirectory, isPiTitle, localProcessTree, localGroupBlockers, locklessPiInCheckout, processName, type SessionProcessTree, type StopTreeCheck } from "./local-process";
@@ -908,7 +908,7 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
       const arrival = contextArrival(home, placement);
       if (arrival?.finalized === false)
         throw new MoveRefusal("start-pending", "The committed arrival note is pending. Finish it with spider roam start or relocate.");
-      const firstRunningEpoch = arrival && arrival.installed.arrival.epoch + (arrival.plan.source.state === "stopped" ? 1 : 0);
+      const firstRunningEpoch = arrival && arrival.installed.arrival.epoch + (arrivalState(arrival.plan) === "stopped" ? 1 : 0);
       if (stage && arrival && !arrival.installed.proof.startupRows && home.epoch === firstRunningEpoch) {
         // Once this epoch is active, Pi can reopen through a remapped repo.
         // Keep the project pinned and check its current origin and Ledger proof.

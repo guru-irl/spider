@@ -107,10 +107,14 @@ export function enqueueMemoryReplay(db: Db, after: number): void {
 
 function encodedHeader(header: BatchHeader): Buffer { return Buffer.from(`${JSON.stringify(header)}\n`); }
 
-type ExportPosition = { after: number; batchId: string; relayRefs?: true };
+export interface SessionStart { rows: number; ledger: number }
+type ExportPosition = { after: number; batchId: string; relayRefs?: true; sessions?: Readonly<Record<string, SessionStart>> | null };
 function assertExportPosition(db: Db, request: ExportPosition, policy: ExportPolicy): void {
   if (!Number.isSafeInteger(request.after) || request.after < 0 || typeof request.batchId !== "string" || !request.batchId ||
       !policy || typeof policy.encode !== "function") throw new Error("Invalid roaming export request");
+  if (request.sessions != null && (typeof request.sessions !== "object" || Array.isArray(request.sessions) ||
+      Object.entries(request.sessions).some(([root, start]) => !root || !start || !Number.isSafeInteger(start.rows) || start.rows < 0 ||
+        !Number.isSafeInteger(start.ledger) || start.ledger < 0))) throw new Error("Invalid roaming session filter");
   if (db.raw.inTransaction) throw new Error("Cannot export from an open transaction");
   if (!db.raw.name || db.raw.name === ":memory:") throw new Error("Roaming export requires a file-backed store");
 }
@@ -133,11 +137,15 @@ function openExport(db: Db, request: ExportPosition): {
   return { head, sender, header };
 }
 function encodedChange(row: ChangeRow, header: BatchHeader, sender: ScopedStream, policy: ExportPolicy,
-  relayRefs?: true) {
+  relayRefs?: true, sessions?: Readonly<Record<string, SessionStart>> | null) {
   if (row.entity === "todos" || row.schema_version !== header.schema) throw new Error("Historical roaming changes require a pre-upgrade sync");
+  const ledger = isLedgerEntity(row.entity);
+  const sessionRow = ledger || row.entity === "sessions" || row.entity === "runs" || row.entity === "run_events";
+  const start = sessions && row.writer_session && Object.hasOwn(sessions, row.writer_session) ? sessions[row.writer_session] : undefined;
+  const withheld = sessions != null && sessionRow && (!start || row.seq <= (ledger ? start.ledger : start.rows));
   const relay = relayRefs === true && (isLedgerEntity(row.entity) ? sender.machineId !== row.origin_machine
     : peerRowSkip(sender.machineId, row.origin_machine, row.entity) === "relayed");
-  const { record, cache } = relay
+  const { record, cache } = withheld ? { record: { seq: row.seq, withheld: true }, cache: null } : relay
     ? { record: { seq: row.seq, relayedChangeId: row.change_id }, cache: null }
     : project(row, sender, policy);
   const line = Buffer.from(`${JSON.stringify(record)}\n`);
@@ -167,7 +175,7 @@ export async function exportBatch(
     const rows = changeRows(db, sender.storeKey, "seq > ?").iterate(request.after) as IterableIterator<ChangeRow>;
     for (const row of rows) {
       if (!Number.isSafeInteger(row.seq) || row.seq !== last + 1) throw new Error("Roaming change sequence has a gap");
-      const { line, cache } = encodedChange(row, header, sender, policy, request.relayRefs);
+      const { line, cache } = encodedChange(row, header, sender, policy, request.relayRefs, request.sessions);
       const next: BatchHeader = { ...header, through: row.seq, count: records.length + 1 };
       const size = encodedHeader(next).length + recordBytes + line.length;
       if (cache !== null) caches.set(row.seq, cache);
@@ -215,7 +223,7 @@ export async function exportBulkRows(db: Db, request: ExportPosition & { cutoffB
     let last = through, bytes = 0, capped = false, includesReplay = false;
     for (const row of statement.iterate(through, end) as IterableIterator<ChangeRow>) {
       if (!Number.isSafeInteger(row.seq) || row.seq !== last + 1) throw new Error("Roaming change sequence has a gap");
-      const { line, cache } = encodedChange(row, header, sender, policy, request.relayRefs);
+      const { line, cache } = encodedChange(row, header, sender, policy, request.relayRefs, request.sessions);
       if (headerBytes + recordBytes + bytes + line.length > maxBytes) { capped = true; break; }
       if (lines.length && bytes + line.length > HARD_BATCH_BYTES) break;
       if (cache !== null) caches.set(row.seq, cache);

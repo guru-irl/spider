@@ -295,7 +295,7 @@ export async function createHerdrHarness(mode: AcceptanceMode): Promise<HerdrHar
           if (!listening) await unlink(socketPath).catch(() => {});
         }
         const remaining = await h.remainingOwnedResources();
-        if (remaining.length) cleanupError ??= new HerdrError('cleanup-unproved', 'Owned resources survived cleanup', remaining);
+        if (remaining.length) cleanupError ??= new HerdrError('cleanup-unproved', `Owned resources survived cleanup: ${JSON.stringify(remaining)}`, remaining);
         else {
           h.cleanupProof = { mode, localSocket, remoteSocket, localCoreId: h.localCoreId, remoteCoreId: h.remoteCoreId, observed, remaining, defaultCoreUnchanged: defaultIdentity() === defaultBefore };
           await writeFile(join(scratch, `cleanup-${root.split('/').at(-1)}.json`), JSON.stringify(h.cleanupProof, null, 2));

@@ -1,4 +1,8 @@
-export function identityPill(name: string, theme: Record<string, string>, session?: { labels?: Readonly<Record<string, string>>; sessionId?: string }): { background: string; text: string } | null;
+type SessionIdentity = { labels?: Readonly<Record<string, string>>; sessionId?: string };
+export const DEFAULT_SESSION_ACCENT: string;
+export function sessionAccent(session: SessionIdentity): string | undefined;
+export function accentPill(color: string, theme: Record<string, string>): { background: string; text: string } | null;
+export function identityPill(name: string, theme: Record<string, string>, session?: SessionIdentity): ReturnType<typeof accentPill>;
 export function assignSpaceIdentities(spaces: readonly { id: string; name: string }[]): Map<string, { shape: string }>;
 export function threadKeylines(div: () => any, lines: string[], height?: number, options?: { start?: number; x?: number; first?: number }): any[];
 export const SPACE_ICON_IDS: ReadonlySet<string>;

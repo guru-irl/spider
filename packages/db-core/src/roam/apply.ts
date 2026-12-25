@@ -13,7 +13,7 @@ import {
 } from "./scoped-prefix";
 import { readScopedReceipt, writeScopedReceipt, type ScopedReceipt } from "./scoped-receipts";
 import type { ScopedPresentReceiver } from "./scoped-types";
-import { parseRoamJson, assertBatchHeader, batchRecord, isRoamUuid, normalizeHomeProjection, openPrivateBatch } from "./codec";
+import { parseRoamJson, assertBatchHeader, batchRecord, isRoamUuid, normalizeHomeProjection, openPrivateBatch, storeScope } from "./codec";
 import { HARD_BULK_APPLY_ROWS, HARD_BULK_BYTES, HARD_BULK_ROWS, InvalidBulkPayload, readBulkWindow, scanBulkFile, type RawBulkFile } from "./bulk-codec";
 import { DESCRIPTORS } from "./descriptors";
 import { assertClockWithinSkew, compareHlc, FutureRoamingClockError, observeHlc } from "./hlc";
@@ -267,6 +267,10 @@ function clearDecisionCollision(db: Db, change: OrdinaryChange, localMachine: Ma
   db.prepare("DELETE FROM decisions WHERE roam_key = ?").run(collision.roam_key);
 }
 
+function hasLocalEventFields(type: unknown): boolean {
+  return type === "child_transcript" || type === "child_supervisor" || type === "chain_steps";
+}
+
 function writeWinner(db: Db, change: OrdinaryChange, meta: Meta, effects: ReplicaWriter, sessionHome: SessionHome, peer: MachineId | null): void {
   const descriptor = DESCRIPTORS[change.entity];
   const before = baseRow(db, descriptor, change.rowKey);
@@ -278,7 +282,9 @@ function writeWinner(db: Db, change: OrdinaryChange, meta: Meta, effects: Replic
   clearDecisionCollision(db, change, meta.machine_id, sessionHome, peer);
   const body = change.body!;
   if (before) {
-    const columns = descriptor.columns.filter(column => column !== descriptor.key);
+    const localEvent = change.entity === "run_events" && before.body.type === body.type && hasLocalEventFields(body.type);
+    const columns = descriptor.columns.filter(column => column !== descriptor.key &&
+      !(localEvent && (column === "tool" || column === "summary" || column === "payload")));
     const clearLocal = change.entity === "runs" && body.origin_machine !== meta.machine_id
       ? ", pid = NULL, host_pid = NULL, pid_start_time = NULL, intercom_session = NULL"
       : change.entity === "status_pull_requests" && before.body.generation !== body.generation
@@ -615,6 +621,14 @@ function readBack(db: Db, input: ScopedInput): void {
       }
       const current = baseRow(db, DESCRIPTORS[record.entity], record.rowKey)?.body ?? null;
       if (isDeepStrictEqual(current, winner.body)) continue;
+      // A portable rewrite may win without replacing a previously stored local
+      // child body. Prove the retained fields against an earlier envelope.
+      if (winner.entity === "run_events" && current && winner.body && current.type === winner.body.type && hasLocalEventFields(current.type) &&
+          isDeepStrictEqual({ ...current, tool: winner.body.tool, summary: winner.body.summary, payload: winner.body.payload }, winner.body) &&
+          db.prepare(`SELECT 1 FROM roam_changes WHERE entity='run_events' AND row_key=? AND op='put' AND seq<? AND json_valid(body_json)
+            AND json_extract(body_json,'$.type')=? AND json_extract(body_json,'$.tool') IS ?
+            AND json_extract(body_json,'$.summary') IS ? AND json_extract(body_json,'$.payload') IS ? LIMIT 1`)
+            .get(winner.rowKey, winner.seq, current.type, current.tool, current.summary, current.payload)) continue;
       // A store can already hold its own local body when the frame relays its
       // portable envelope back to it. Only that same originating stream qualifies.
       if (winner.op === "put" && winner.clock.machine === options.receiver.store.machineId &&
@@ -723,10 +737,24 @@ function applyReceipt({ header, sha256 }: IncomingBatch, applyMs: number | null)
   return { batchId: header.batchId, stream: header.senderStream, through: header.through, sha256, applyMs };
 }
 
+function assertWithheldAllowed(db: Db, header: BatchHeader, options: ApplyOptions): void {
+  const joined = readLocal<{ id?: unknown; join?: { storeKey?: unknown; sourceMachine?: unknown; stream?: unknown } }>(db, "unplanned-join", header.storeKey);
+  const machine = db.prepare("SELECT machine_id FROM roam_meta WHERE id=1").pluck().get();
+  if (storeScope(header.storeKey) !== "worktree" || !joined || typeof joined.id !== "string" || !joined.id || joined.join?.storeKey !== header.storeKey ||
+      joined.join.sourceMachine !== options.hubMachine || header.senderMachine !== options.hubMachine ||
+      joined.join.stream !== header.senderStream || machine === options.hubMachine)
+    throw new Error("Withheld roaming record is not allowed in this store");
+}
+
 function replayEvidence(db: Db, header: BatchHeader, options: ApplyOptions): (row: BatchRecord) => void {
   const changes = prepareChangeLookup(db);
   const relays = relayLookup(db);
+  let checkedWithheld = false;
   return row => {
+    if ("withheld" in row) {
+      if (!checkedWithheld) { assertWithheldAllowed(db, header, options); checkedWithheld = true; }
+      return;
+    }
     if (assertRecordedGap(db, header, row)) return;
     if ("relayedChangeId" in row) {
       proveRelayedRecord(relays, header.senderMachine, row.relayedChangeId);
@@ -766,11 +794,14 @@ export async function applyBulkBatch(db: Db, artifact: Pick<BatchArtifact, "head
   const receivingOnHub = identity.machine_id === options.hubMachine;
   const peerToHub = receivingOnHub && header.senderMachine !== options.hubMachine;
   let relaySource: ReturnType<typeof relayLookup> | undefined;
+  let checkedWithheld = false;
   const fd = openPrivateBatch(raw.file, raw.byteLength);
   try {
     const windows = await scanBulkFile(fd, raw, header, { storeKey: header.storeKey, senderMachine: header.senderMachine,
       senderStream: header.senderStream, now: options.now, peerToHub }, options.maxRows, record => {
-      if ("relayedChangeId" in record) {
+      if ("withheld" in record) {
+        if (!checkedWithheld) { assertWithheldAllowed(db, header, options); checkedWithheld = true; }
+      } else if ("relayedChangeId" in record) {
         proveRelayedRecord(relaySource ??= relayLookup(db), header.senderMachine, record.relayedChangeId);
       } else {
         try { checkBatchAuthor(record, header.senderMachine, options, receivingOnHub); }
@@ -830,6 +861,7 @@ function applyRecords(db: Db, batch: IncomingBatch, changes: readonly BatchRecor
       throw new Error("Invalid Ledger receiver identity");
     }
     if (db.pragma("user_version") !== SCHEMA_VERSION) throw new Error(`Expected a schema ${SCHEMA_VERSION} store`);
+    if (changes.some(change => "withheld" in change)) assertWithheldAllowed(db, header, options);
     if (replayReceipt(db, batch)) {
       const checkEvidence = replayEvidence(db, header, options);
       for (const row of changes) checkEvidence(row);
@@ -855,6 +887,7 @@ function applyRecords(db: Db, batch: IncomingBatch, changes: readonly BatchRecor
     const applicable: RecordChange[] = [];
     for (const change of changes) {
       if (change.seq <= resume) continue;
+      if ("withheld" in change) continue;
       if ("relayedChangeId" in change) {
         if (peer === null) throw new Error("Unexpected relayed roaming record");
         proveRelayedRecord(relaySource ??= relayLookup(db), peer, change.relayedChangeId);

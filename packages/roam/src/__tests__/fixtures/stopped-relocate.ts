@@ -410,6 +410,9 @@ export async function contextRelocateFixture({ stopped = false, baseline, native
       const input = JSON.parse(options.stdin!.toString()) as RelocateAgentRequest;
       calls.push({ machine: p.machineId, input, timeoutMs: options.timeoutMs });
       const run = async () => {
+        if (input.kind === "check-hello" && oldBox) {
+          return { ok: false, refusal: { code: "invalid-arguments", message: "Unsupported operation.", nextStep: "Update the box." } };
+        }
         if (input.kind === "hello" && oldBox) {
           return { ok: true, value: { version: 1, machineId: destination, sessionStopVersion: 1, pi: true, spider: true, projectConfigCheck: 2 } };
         }

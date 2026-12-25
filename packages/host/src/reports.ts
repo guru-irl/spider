@@ -12,7 +12,9 @@ import type { SpiderArgs } from './dispatch.js';
 type Extension = '.md' | '.txt' | '.html' | '.htm';
 type ReportOwner = { sessionId: string; generation: string };
 export type RemoteReport = ReportOwner & { id: string; coreId: string };
-type RecordData = (ReportOwner | { sessionId?: never; generation?: never }) & Omit<ReportSummary, 'app' | 'unread'> & { extension: Extension; sha256: string };
+// A top-level sessionId is remote owner evidence in older readers. Keep local authors separate.
+type RecordData = Omit<ReportSummary, 'app' | 'unread' | 'sessionId' | 'accent'> & { extension: Extension; sha256: string } &
+  (ReportOwner | { sessionId?: never; generation?: never; localAuthor?: { sessionId: string; accent?: string } });
 type Snapshot = RecordData & { bytes: Buffer };
 export interface ReportAdapters {
   /** Local observations only. Return report ID to current space ID for this list. */
@@ -31,6 +33,7 @@ interface ReportSession {
   toolCallId?: string;
   cwd: string;
   agent?: string;
+  accent?: string;
   remote: boolean;
   owner?: ReportOwner | null;
   space(): Promise<string | null>;
@@ -218,7 +221,7 @@ export interface StatusFile {
 }
 
 /** Retry by publication, not by the call which asked for a refresh. */
-export async function postStatusFile(file: StatusFile, session: Pick<ReportSession, 'root' | 'remote' | 'agent' | 'owner' | 'space'>,
+export async function postStatusFile(file: StatusFile, session: Pick<ReportSession, 'root' | 'remote' | 'agent' | 'accent' | 'owner' | 'space'>,
   adapters: ReportAdapters): Promise<void> {
   const bytes = Buffer.from(file.text);
   if (bytes.length > MAX_BYTES) throw new Error(fileError('.txt'));
@@ -234,7 +237,8 @@ export async function postStatusFile(file: StatusFile, session: Pick<ReportSessi
   const root = join(session.root, 'reports');
   if (await record(root, id)) return;
   const space = await session.space().catch(() => null);
-  await publish(root, { ...data, spaceId: label(space) ? space : null }, bytes);
+  await publish(root, { ...data, spaceId: label(space) ? space : null,
+    localAuthor: { sessionId: file.sessionId, accent: session.accent } }, bytes);
 }
 
 export async function postReport(args: SpiderArgs, session: ReportSession, adapters: ReportAdapters = {}): Promise<{ id: string; status?: 'queued' | 'published' }> {
@@ -283,7 +287,7 @@ export async function postReport(args: SpiderArgs, session: ReportSession, adapt
     const snapshot: Snapshot = owner ? { ...data, ...owner, bytes } : { ...data, bytes };
     return { id, status: await deliverReport(snapshot, adapters) };
   }
-  try { await publish(root, data, bytes); }
+  try { await publish(root, { ...data, localAuthor: { sessionId: session.sessionId, accent: session.accent } }, bytes); }
   catch { throw new Error('Could not save the report snapshot. Check the private catalog permissions.'); }
   return { id };
 }
@@ -317,18 +321,24 @@ export function reportCatalog(globalRoot: string, openText: (file: string) => Pr
         const data = await record(root, id).catch(() => undefined);
         if (!data) continue;
         const { title, agent, createdAt, extension } = data;
-        let spaceId = data.spaceId;
+        let spaceId = data.spaceId, sessionId: string | undefined, accent: string | undefined;
         if ('sessionId' in data || 'generation' in data) {
           spaceId = null;
           const report = await remoteReport(root, data).catch(() => undefined);
-          if (report) remote.set(id, report);
-        } else if (spaceId !== null) {
+          if (report) { remote.set(id, report); sessionId = report.sessionId; }
+        } else if (spaceId !== null || data.localAuthor) {
           // A collector origin marks a remote snapshot even without owner evidence.
           const local = await lstat(join(root, id, 'origin.json')).then(() => false, error => error.code === 'ENOENT');
           if (!local) spaceId = null;
+          else if (label(data.localAuthor?.sessionId)) {
+            sessionId = data.localAuthor.sessionId;
+            const saved = data.localAuthor.accent;
+            if (typeof saved === 'string' && /^#[0-9a-f]{6}$/i.test(saved)) accent = saved;
+          }
         }
         const unread = !await directory(join(root, id, 'read')).catch(() => false);
-        rows.push({ id, title, agent, spaceId, createdAt, unread, app: extension === '.md' || extension === '.txt' ? 'Zed' : 'Firefox' });
+        rows.push({ id, title, agent, spaceId, createdAt, unread, app: extension === '.md' || extension === '.txt' ? 'Zed' : 'Firefox',
+          ...(sessionId && { sessionId }), ...(accent && { accent }) });
       }
       if (remote.size && adapters.resolveSpaces) {
         try {

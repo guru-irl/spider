@@ -28,7 +28,7 @@ import type { RelocateId, SessionId } from "../relocate/types";
 
 const KEY = "repo:fixture-repo" as const;
 const WORK = "worktree:fixture-repo:fixture-workspace" as const;
-const peer: Peer = { machineId: BOX, alias: "box", node: "/node", pi: "/pi", cli: "/cli", core: "/core", globalRoot: "/global" };
+const peer: Peer = { machineId: BOX, alias: "box.fixture.invalid", node: "/node", pi: "/pi", cli: "/cli", core: "/core", globalRoot: "/global" };
 const config = (machineId: string, role: "hub" | "box"): RoamConfig => ({ enabled: true, role, machineId, hubMachineId: HUB,
   peers: role === "hub" ? [peer] : [], discoveryRoots: [], coreUnit: "fixture", syncMs: 10000,
   limits: { ...DEFAULT_LIMITS }, intercom: disabledIntercom() });
@@ -75,8 +75,12 @@ function fleet(withForeignRun = false) {
   const ports: AgentPorts = { config: boxConfig, root: join(box.root, "roam", "staging"), journal, openStore: adapter.openStore };
   const transport = {
     async resolve(p: Peer) { return p; },
-    async exec(_p: Peer, argv: readonly string[]) {
+    async exec(_p: Peer, argv: readonly string[], options: { stdin?: Buffer }) {
       if (argv[0] !== "roam" || argv[1] !== "agent") throw new Error("unexpected command");
+      if (argv[2] === "--v0") {
+        expect(JSON.parse(options.stdin!.toString())).toEqual({ version: 1, kind: "hello" });
+        return Buffer.from(JSON.stringify({ ok: true, value: { version: 1, machineId: BOX, pi: true, spider: true, sessionFilterV1: 1 } }));
+      }
       return Buffer.from(JSON.stringify(await handleAgentOperation(JSON.parse(argv[2]), ports)));
     },
   } as unknown as Transport;
@@ -260,10 +264,31 @@ it("creates an empty unplanned receiver at the converted cut and then syncs both
   } finally { f.close(); }
 }, 60_000);
 
+it("refuses an older peer before creating a join or writing either store", async () => {
+  const f = fleet();
+  try {
+    const beforeHub = f.hubDb.prepare("SELECT total_changes()").pluck().get();
+    const beforeBox = f.boxDb.prepare("SELECT total_changes()").pluck().get();
+    let calls = 0;
+    const transport = { ...f.transport, async exec(_peer: Peer, argv: readonly string[]) {
+      calls++;
+      expect(argv).toEqual(["roam", "agent", "--v0"]);
+      return Buffer.from(JSON.stringify({ ok: true, value: { version: 1, machineId: BOX, pi: true, spider: true } }));
+    } } as Transport;
+    await expect(joinUnplannedStore({ config: f.hubConfig, globalDb: f.hubDb, peer, key: KEY,
+      transport, operationId: "old-peer" })).rejects.toMatchObject({ message: "box.fixture.invalid has to be updated first" });
+    expect(calls).toBe(1);
+    expect(f.hubDb.prepare("SELECT total_changes()").pluck().get()).toBe(beforeHub);
+    expect(f.boxDb.prepare("SELECT total_changes()").pluck().get()).toBe(beforeBox);
+    expect(readStoreLink(f.boxDb, KEY)).toBeUndefined();
+  } finally { f.close(); }
+}, 60_000);
+
 it("uses a fixed message instead of peer text for other refused joins", async () => {
   const f = fleet();
   try {
-    const transport = { ...f.transport, async exec(_peer: Peer, argv: readonly string[]) {
+    const transport = { ...f.transport, async exec(_peer: Peer, argv: readonly string[], options: Parameters<Transport["exec"]>[2]) {
+      if (argv[2] === "--v0") return f.transport.exec(_peer, argv, options);
       const operation = JSON.parse(argv[2]);
       return Buffer.from(JSON.stringify({ code: 2, operationId: operation.id, reason: "/private/peer/path" }));
     } } as Transport;
@@ -306,7 +331,8 @@ it("reconciles a lost reply after the box commits", async () => {
   try {
     const original = f.transport.exec.bind(f.transport);
     const transport = { ...f.transport, async exec(...args: Parameters<Transport["exec"]>) {
-      await original(...args);
+      const result = await original(...args);
+      if (args[1][2] === "--v0") return result;
       throw new Error("lost reply");
     } } as Transport;
     const input = { config: f.hubConfig, globalDb: f.hubDb, peer, key: KEY, transport, operationId: "lost-reply" };
@@ -347,7 +373,8 @@ it.each(["linked", "before", "after"] as const)("recovers after the receiver pro
     const output = join(f.box.root, "join-crash.mjs");
     await buildFixture({ entryPoints: [resolve("packages/roam/src/__tests__/fixtures/unplanned-crash.ts")], outfile: output,
       external: ["better-sqlite3"] });
-    const transport = { ...f.transport, async exec(_p: Peer, argv: readonly string[]) {
+    const transport = { ...f.transport, async exec(_p: Peer, argv: readonly string[], options: Parameters<Transport["exec"]>[2]) {
+      if (argv[2] === "--v0") return f.transport.exec(_p, argv, options);
       const input = JSON.stringify({ file: f.boxDb.raw.name, config: f.boxConfig, operation: JSON.parse(argv[2]), when });
       const child = spawnSync(process.execPath, [output, input], { encoding: "utf8", env: process.env, timeout: 30000 });
       expect(child.signal, child.stderr).toBe("SIGKILL");
@@ -396,7 +423,7 @@ it("direct receiver establishes a converted store", () => {
     expect(receiveUnplannedJoin(f.boxDb, f.boxConfig, { id: "direct", kind: "join-unplanned", machineId: BOX, expectedEpoch: null,
       args: { storeKey: KEY, sourceMachine: HUB, stream, through, instance: scopedFileIdentity(f.source.raw.name).instance,
         generation: binding.generation, manifest: proof.manifest } }))
-      .toEqual({ storeKey: KEY, through });
+      .toEqual({ storeKey: KEY, through, receiverStream: expect.any(String), receiverInstance: expect.any(String) });
   } finally { f.close(); }
 }, 60_000);
 
@@ -448,7 +475,7 @@ it("sends the saved fleet generation and manifest in the join request", async ()
     const original = f.transport.exec.bind(f.transport);
     let sent: Record<string, unknown> | undefined;
     const transport = { ...f.transport, async exec(p: Peer, argv: readonly string[], options: Parameters<Transport["exec"]>[2]) {
-      sent = JSON.parse(argv[2]).args;
+      if (argv[2] !== "--v0") sent = JSON.parse(argv[2]).args;
       return original(p, argv, options);
     } } as Transport;
     await joinUnplannedStore({ config: f.hubConfig, globalDb: f.hubDb, peer, key: KEY, transport, operationId: "fleet-binding" });
@@ -535,7 +562,8 @@ it("creates the receiver through the packaged roam agent command", async () => {
     writeFileSync(join(f.box.root, "roam", "config.json"), JSON.stringify(f.boxConfig), { mode: 0o600 });
     const built = join(f.box.root, "roam-cli");
     await buildRoamFixture(built);
-    const transport = { ...f.transport, async exec(_p: Peer, argv: readonly string[]) {
+    const transport = { ...f.transport, async exec(_p: Peer, argv: readonly string[], options: Parameters<Transport["exec"]>[2]) {
+      if (argv[2] === "--v0") return f.transport.exec(_p, argv, options);
       const child = spawnSync(process.execPath, [join(built, "cli.mjs"), "--global-root", f.box.root, ...argv],
         { encoding: "utf8", env: process.env, timeout: 30000 });
       expect(child.status, child.stderr).toBe(0);
@@ -543,6 +571,7 @@ it("creates the receiver through the packaged roam agent command", async () => {
     } } as Transport;
     const input = { config: f.hubConfig, globalDb: f.hubDb, peer, key: KEY, transport, operationId: "packaged-cli" };
     const altered = { ...transport, async exec(p: Peer, argv: readonly string[], options: Parameters<Transport["exec"]>[2]) {
+      if (argv[2] === "--v0") return transport.exec(p, argv, options);
       const op = JSON.parse(argv[2]); op.args.generation = "4".repeat(64);
       return transport.exec(p, [argv[0], argv[1], JSON.stringify(op)], options);
     } } as Transport;

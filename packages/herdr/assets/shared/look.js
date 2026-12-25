@@ -253,15 +253,20 @@ export function threadKeylines(div, lines, height = 26, { start = 0, x = 24, fir
   });
 }
 
-function sessionAccent({ labels, sessionId }) {
+export const DEFAULT_SESSION_ACCENT = '#82aaff';
+
+export function sessionAccent({ labels, sessionId }) {
   const value = labels?.['spider.session-accent'];
   const accent = typeof value === 'string' && /^([^:]+):(#[0-9a-f]{6})$/i.exec(value);
-  return accent && (!sessionId || accent[1] === sessionId) ? accent[2] : '#82aaff';
+  return accent && (!sessionId || accent[1] === sessionId) ? accent[2] : undefined;
+}
+
+export function identityPill(name, t, session) {
+  return accentPill(session ? sessionAccent(session) ?? DEFAULT_SESSION_ACCENT : t[colors[hashName(name) % 6]], t);
 }
 
 // Use the focused header over the lightest glass stop as a conservative backdrop.
-export function identityPill(name, t, session) {
-  const color = session ? sessionAccent(session) : t[colors[hashName(name) % 6]];
+export function accentPill(color, t) {
   if (typeof color !== "string" || !/^#[0-9a-f]{6}$/i.test(color)) return null;
   const rgb = [1, 3, 5].map(i => parseInt(color.slice(i, i + 2), 16));
   const luminance = values => values.reduce((sum, value, i) => {

@@ -22,12 +22,12 @@ import { createConversationSender } from "../conversation-feed-send";
 import { createStoppedReturnIndexer } from "../conversation-return";
 import type { Clock, GitPorts, Peer, RoamConfig, Transport } from "../contracts";
 import { openOutgoingStaging } from "../staging";
-import { createHomeStore, readManagedHome, type HubHomeStore } from "./home";
+import { createHomeStore, readManagedHome, sameManagedHome, type HubHomeStore } from "./home";
 import { moveMachineLabel } from "./move-progress";
 import { readInterruptedMoves } from "./move-progress-recovery";
 import { readConfirmedMoveArrivals } from "./move-presentation";
 import { withV0HomeLifecycle } from "./home-lifecycle";
-import { relocate, type StoppedPlacementPorts } from "./relocate";
+import { matchesRestored, relocate, type SettledRelocateOutcome, type StoppedPlacementPorts } from "./relocate";
 import { setHome, type ForceHomePorts } from "./set-home";
 import { createSessionOperations, type SessionOperations } from "./session-operations";
 import { createSessionReconciler, type SessionReconciler } from "./session-reconcile";
@@ -37,16 +37,17 @@ import { cacheWorkspaceConfigHold, createSessionStopStore, displacedByForce, has
 import type { SessionOutcome, SessionStatus, StartRequest, StopRequest } from "./session-stop-types";
 import { createRelocateAdapters } from "./adapters";
 import { initializeBoxOriginHome } from "./box-origin";
-import { createV0SyncTransport, createV0ArtifactTransport, dispatchRelocateAgent, guardV0PeerTransport, isBoxDeparture, parseAgentRequest,
+import { checkParticipants } from "./check";
+import { checkHello, createV0SyncTransport, createV0ArtifactTransport, dispatchRelocateAgent, guardV0PeerTransport, isBoxDeparture, parseAgentRequest,
   refusal, type RelocateAgentRequest } from "./remote";
 import { lowerBoxDeparturePriority } from "./box-departure-priority";
 import { checkMacSourceWriters, exactHome, localHerdrConnection } from "./local";
-import { createRelocateJournal, parseCaptured, parseCheckpoint, pendingRelocateCheckpoints } from "./journal";
+import { createRelocateJournal, parseCaptured, parseCheckpoint, parseContextPlan, pendingRelocateCheckpoints } from "./journal";
 import { resolveVerifiedArtifact } from "./transfer";
 import { observeLinkManagerStartup, startManagedIntercomLinks, type ManagedIntercomLinks } from "./relay-service";
 import { createHomeSupervisor } from "./supervisor";
 import { serveV0Control, summarizeSync, type V0HubControlServices, type V0PlacementControlServices, type V0PresentationControl, type V0ProgressControl, type V0SessionControlServices, type V0SyncOutcome } from "./service";
-import type { RelocateAdapterOptions, HomeStore, RelocateHome, RunningHome, SessionId, SetHomeRequest, V0Result } from "./types";
+import type { RelocateAdapterOptions, HomeStore, RelocateHome, RelocateRequest, RelayPlan, RunningHome, SessionId, SetHomeRequest, V0Result } from "./types";
 
 export interface V0RuntimeOverrides {
   openCore?: (root: string) => LocalCore;
@@ -343,52 +344,162 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
         // Sibling of value: older clients validate the existing outcomes body.
         return { ...result, ...(timing && { timing }) };
       },
+      async relocateCheck(request) {
+        if (!isHub) return refusal("mac-required", "Relocation checks must run on the Mac hub.", "Run this command on the Mac.");
+        if (!config.enabled) return refusal("replication-disabled", "Relocation needs replication enabled.", "Run spider roam enable on the Mac, then retry.");
+        if (sessionBlocked(request.sessionId) || core.cutover?.globalBlockers.length) return cutoverRefusal;
+        if (forgotten(request.destinationMachine)) return revokedDestination;
+        try {
+          const home = await homes.read(request.sessionId);
+          if (home?.state === "moving") return refusal("move-in-progress", "The session is already moving.",
+            `Finish or undo the current move before checking another: spider roam status ${request.sessionId}.`);
+          const participants = await checkParticipants(options, home?.machineId ?? null, request.destinationMachine);
+          if (!participants.ok) return participants;
+          const after = await homes.read(request.sessionId);
+          if (home ? !sameManagedHome(after, home) : after !== null)
+            return refusal("home-conflict", "The session home changed during the check.", "Retry the check.");
+          return { ok: true, value: { sessionId: request.sessionId, sourceMachine: home?.machineId ?? null,
+            destinationMachine: request.destinationMachine,
+            checked: [home ? "The current managed home was read." : "No managed home was found.",
+              home ? "The source and destination advertise the required move capabilities." : "The destination advertises the required move capability."],
+            notChecked: ["Source placement, session writers and Stop readiness.", "Destination folder policy, available space and checkout.",
+              "Store joins, synchronization, session rows and transfer readiness.",
+              ...(home ? [] : ["The source machine and its first-home admission."])] } };
+        } catch { return refusal("home-unavailable", "The home or machine capabilities could not be checked safely.", "Run spider roam doctor, then retry the check."); }
+      },
       async relocate(request) {
-        const outcome = await operations.relocate(request, async (mark, progress) => {
-          if (sessionBlocked(request.sessionId) || core.cutover?.globalBlockers.length)
-            return { ...cutoverRefusal, step: "check", home: null, moveId: null };
-          if (forgotten(request.destinationMachine)) return { ...revokedDestination, step: "check", home: null, moveId: null };
-          if (!config.enabled) return { ok: false, step: "check", home: null, moveId: null, refusal: {
-            code: "replication-disabled", message: "Relocation needs replication enabled.", nextStep: "Run spider roam enable on the Mac, then retry relocation.",
-          } };
-          let readSource = false;
-          const moveHomes: HomeStore = {
-            ...homes,
-            async read(id) {
-              const home = await homes.read(id);
-              if (!readSource) {
-                readSource = true;
-                if (home) mark(home);
+        type Leg = { kind: "first"; expected: RelocateHome } | { kind: "second"; expected: RelocateHome; relay: RelayPlan };
+        const runLeg = async (legRequest: RelocateRequest, leg?: Leg) => {
+          const outcome = await operations.relocate(legRequest, async (mark, progress) => {
+            if (sessionBlocked(request.sessionId) || core.cutover?.globalBlockers.length)
+              return { ...cutoverRefusal, step: "check", home: null, moveId: null };
+            if (forgotten(request.destinationMachine) || forgotten(legRequest.destinationMachine))
+              return { ...revokedDestination, step: "check", home: null, moveId: null };
+            if (!config.enabled) return { ok: false, step: "check", home: null, moveId: null, refusal: {
+              code: "replication-disabled", message: "Relocation needs replication enabled.", nextStep: "Run spider roam enable on the Mac, then retry relocation.",
+            } };
+            let readSource = false;
+            const moveHomes: HomeStore = {
+              ...homes,
+              async read(id) {
+                const home = await homes.read(id);
+                if (!readSource) {
+                  readSource = true;
+                  if (leg && !sameManagedHome(home, leg.expected)) throw new Error("The relay home changed before the leg began");
+                  if (home) mark(home);
+                }
+                return home;
+              },
+              async initialize(id, source) {
+                const home = await initializeBoxOriginHome(options, id, source, () => homes.initialize(id, source));
+                mark(home);
+                return home;
+              },
+              async compareAndSwap(expected, next) {
+                const result = await homes.compareAndSwap(expected, next);
+                if (result.kind === "applied" && result.home.state === "moving") mark(result.home);
+                return result;
+              },
+            };
+            const check: typeof relocatePorts.check = async (input, source, id, verifyStopped) => {
+              if (leg && !sameManagedHome(source, leg.expected)) return refusal("home-conflict", "The relay source changed before its next leg.");
+              if (leg?.kind === "second") {
+                const supported = await adapters.relayDestination(request.destinationMachine);
+                if (!supported.ok) return supported;
               }
-              return home;
-            },
-            async initialize(id, source) {
-              const home = await initializeBoxOriginHome(options, id, source, () => homes.initialize(id, source));
-              mark(home);
-              return home;
-            },
-            async compareAndSwap(expected, next) {
-              const result = await homes.compareAndSwap(expected, next);
-              if (result.kind === "applied" && result.home.state === "moving") mark(result.home);
-              return result;
-            },
-          };
-          return relocate(request, { ...relocatePorts, homes: moveHomes, initializeMoveHome: moveHomes.initialize, stoppedPlacements, stoppedStatus: home => cachedStatus(home, home.sessionId) },
-            { clock: localClock, timeoutMs: config.limits.readyMs }, progress);
-        }, () => homes.read(request.sessionId));
-        // Reconciliation may queue writes for this session. Wait only after
-        // releasing the turn and the operation's process lock.
-        const home = outcome.ok ? outcome.value.home : outcome.home;
-        if (liveHub && reconciler && home?.state === "stopped" &&
-            (outcome.ok || outcome.step !== "check" && outcome.moveId !== null && outcome.moveId === home.moveId)) {
-          await reconciler.reconcile(home);
-          if (outcome.ok && "stop" in outcome.value) {
-            const status = cachedStatus(home, home.sessionId);
-            operations.observeStopped(home, status);
-            return { ok: true, value: { ...outcome.value, stop: status } };
+              const checked = await relocatePorts.check(input, source, id, verifyStopped);
+              if (!checked.ok || !leg) return checked;
+              if (checked.value.version !== 1) return refusal("legacy-record-unconverted", "This relay needs a context-only move.");
+              const relay: RelayPlan = leg.kind === "first"
+                ? { via: config.hubMachineId, target: request.destinationMachine, first: id, leg: 1, resume: source.state === "running" }
+                : { ...leg.relay, leg: 2 };
+              const plan = parseContextPlan({ ...checked.value, relay });
+              if (leg.kind === "first") {
+                const ready = await adapters.preflightRelay(plan, request.destinationMachine);
+                if (!ready.ok) return ready;
+              }
+              return { ok: true, value: plan };
+            };
+            return relocate(legRequest, { ...relocatePorts, check, homes: moveHomes, initializeMoveHome: moveHomes.initialize,
+              stoppedPlacements, stoppedStatus: home => cachedStatus(home, home.sessionId) },
+              { clock: localClock, timeoutMs: config.limits.readyMs }, progress);
+          }, () => homes.read(request.sessionId));
+          // Reconciliation can take both locks, so it runs after the leg releases them.
+          const home = outcome.ok ? outcome.value.home : outcome.home;
+          if (liveHub && reconciler && home?.state === "stopped" &&
+              (outcome.ok || outcome.step !== "check" && outcome.moveId !== null && outcome.moveId === home.moveId)) {
+            await reconciler.reconcile(home);
+            if (outcome.ok && "stop" in outcome.value) {
+              const status = cachedStatus(home, home.sessionId);
+              operations.observeStopped(home, status);
+              return { ok: true as const, value: { ...outcome.value, stop: status } };
+            }
           }
+          return outcome;
+        };
+        const withRecovery = async (result: Extract<SettledRelocateOutcome, { ok: false }>) => {
+          const home = result.home;
+          const retry = `spider roam relocate ${request.sessionId} ${request.destinationMachine}`;
+          if (home?.state === "stopped") return { ...result, refusal: { ...result.refusal,
+            nextStep: `Retry ${retry}; or, after Stop is confirmed, run spider roam start ${request.sessionId}.` } };
+          if (home?.state === "running" && result.moveId) {
+            const machine = relocatePorts.relocateMachineTarget?.(home.machineId) ?? home.machineId;
+            return { ...result, refusal: { ...result.refusal,
+              nextStep: `Retry ${retry}; or run spider roam relocate ${request.sessionId} ${machine} to start or resume at the current home.` } };
+          }
+          if (home?.state !== "moving") return result;
+          const saved = await adapters.ports.journal.load(home.moveId).catch(() => null);
+          if (!saved || saved.plan.source.sessionId !== request.sessionId || saved.plan.source.machineId !== home.machineId)
+            return { ...result, refusal: { ...result.refusal, nextStep: "The source could not be verified. Run spider roam doctor before starting it." } };
+          const source = relocatePorts.relocateMachineTarget?.(home.machineId) ?? home.machineId;
+          const undo = `spider roam relocate ${request.sessionId} ${source}`;
+          const recovery = saved.plan.source.state === "running" ? `run ${undo} to undo and start on the source`
+            : `run ${undo} to undo, then after Stop is confirmed run spider roam start ${request.sessionId}`;
+          return { ...result, refusal: { ...result.refusal, nextStep: `Retry ${retry}; or ${recovery}.` } };
+        };
+        let initial = await homes.read(request.sessionId);
+        let saved = initial?.moveId ? await adapters.ports.journal.load(initial.moveId).catch(() => null) : null;
+        let relay = saved?.plan.version === 1 ? saved.plan.relay : undefined;
+        if (initial && initial.state !== "moving" && relay?.target === request.destinationMachine && matchesRestored(saved, initial)) {
+          const restored = await runLeg({ ...request, destinationMachine: initial.machineId });
+          if (!restored.ok) return withRecovery(restored);
+          if (!sameManagedHome(restored.value.home, initial)) return { ...refusal("home-conflict", "The relay source changed while finishing its undo."),
+            step: "check" as const, home: restored.value.home, moveId: restored.value.home.moveId };
+          initial = restored.value.home;
+          saved = initial.moveId ? await adapters.ports.journal.load(initial.moveId).catch(() => null) : null;
+          relay = saved?.plan.version === 1 ? saved.plan.relay : undefined;
         }
-        return outcome;
+        if (!initial) return runLeg(request);
+        const returning = relay?.target === request.destinationMachine &&
+          (relay.leg === 1 && (initial.state === "moving" && initial.destination === config.hubMachineId ||
+            initial.state === "stopped" && initial.machineId === config.hubMachineId) ||
+           relay.leg === 2 && initial.state === "stopped" && initial.machineId === config.hubMachineId && saved?.result?.disposition === "undone");
+        const newRelay = initial.state !== "moving" && initial.machineId !== config.hubMachineId &&
+          request.destinationMachine !== config.hubMachineId && request.destinationMachine !== initial.machineId;
+        if (!returning && !newRelay) {
+          const result = await runLeg(request);
+          return !result.ok && relay?.target === request.destinationMachine ? withRecovery(result) : result;
+        }
+        const firstRequest = { ...request, destinationMachine: config.hubMachineId };
+        let first = relay;
+        let landing = initial;
+        if (newRelay || returning && relay?.leg === 1) {
+          const result = await runLeg(firstRequest, newRelay ? { kind: "first", expected: initial } : undefined);
+          if (!result.ok) return withRecovery(result);
+          landing = result.value.home;
+          if (landing.state !== "stopped" || landing.machineId !== config.hubMachineId || !landing.moveId)
+            return { ...refusal("home-conflict", "The relay did not land as a stopped hub home."), step: "check" as const, home: landing, moveId: landing.moveId };
+          const checkpoint = await adapters.ports.journal.load(landing.moveId).catch(() => null);
+          first = checkpoint?.plan.version === 1 ? checkpoint.plan.relay : undefined;
+        }
+        if (!landing || landing.state !== "stopped" || !first || first.target !== request.destinationMachine)
+          return { ...refusal("home-conflict", "The saved relay could not be verified.", `Check spider roam status ${request.sessionId} before retrying.`), step: "check" as const, home: landing ?? null, moveId: landing?.moveId ?? null };
+        const origin = await adapters.ports.journal.load(first.first).catch(() => null);
+        if (!origin || origin.plan.version !== 1 || origin.plan.relay?.leg !== 1 || origin.plan.relay.target !== first.target ||
+            origin.plan.source.sessionId !== request.sessionId || origin.plan.relay.resume !== first.resume)
+          return { ...refusal("journal-unavailable", "The original relay checkpoint could not be verified."), step: "check" as const, home: landing, moveId: landing.moveId };
+        const result = await runLeg(request, { kind: "second", expected: landing, relay: first });
+        return result.ok ? result : withRecovery(result);
       },
       async setHome(request) {
         const result = await operations.enqueue(request.sessionId, async () => {
@@ -429,6 +540,10 @@ export async function runV0Agent(input: unknown, root: string): Promise<V0Result
   let request: RelocateAgentRequest;
   try { request = parseAgentRequest(input); }
   catch { return refusal("invalid-arguments", "The private v0 request is invalid."); }
+  if (request.kind === "check-hello") {
+    try { return checkHello(readLocalIdentity(root)); }
+    catch { return refusal("home-unavailable", "The local roaming identity could not be read safely."); }
+  }
   const priorityIssue = isBoxDeparture(request) ? lowerBoxDeparturePriority() : undefined;
   const runtime = createV0Runtime(root);
   try { return await dispatchRelocateAgent(request, runtime.options, priorityIssue); }

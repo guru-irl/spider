@@ -356,6 +356,11 @@ function assertWireChange(value: unknown, key: StoreKey, schema: 14 | typeof SCH
 }
 
 export function batchRecord(value: unknown, key: StoreKey): BatchRecord {
+  if (object(value) && "withheld" in value) {
+    if (!exactKeys(value, ["seq", "withheld"]) || !positive(value.seq) || value.withheld !== true)
+      throw new Error("Invalid withheld roaming record");
+    return { seq: value.seq, withheld: true };
+  }
   if (object(value) && "relayedChangeId" in value) {
     if (!exactKeys(value, ["seq", "relayedChangeId"]) || !nonnegative(value.seq) || value.seq === 0 || !nonempty(value.relayedChangeId)) {
       throw new Error("Invalid relayed roaming record");
@@ -457,8 +462,9 @@ export function batchRecordValidator(header: BatchHeader, expected: BatchExpecta
       let value: unknown;
       try { value = parseRoamJson(line); } catch { throw new Error("Invalid roaming record JSON"); }
       const record = batchRecord(value, header.storeKey);
-      const id = keyForId("relayedChangeId" in record ? record.relayedChangeId : record.changeId);
-      if (record.seq !== ++through || through > header.through || changes.has(id)) throw new Error("Invalid roaming sequence or duplicate change");
+      const id = "withheld" in record ? null : keyForId("relayedChangeId" in record ? record.relayedChangeId : record.changeId);
+      if (record.seq !== ++through || through > header.through || (id !== null && changes.has(id))) throw new Error("Invalid roaming sequence or duplicate change");
+      if ("withheld" in record) return record;
       if ("relayedChangeId" in record) {
         if (expected.peerToHub !== true) throw new Error("Unexpected relayed roaming record");
       } else {
@@ -467,7 +473,7 @@ export function batchRecordValidator(header: BatchHeader, expected: BatchExpecta
           : peerRowSkip(expected.senderMachine, record.clock.machine, record.entity));
         if (!skip) assertClockWithinSkew(record.clock.ms, expected.now);
       }
-      changes.add(id);
+      if (id !== null) changes.add(id);
       return record;
     },
     finish(): void { if (through !== header.through) throw new Error("Roaming batch record count does not match"); },

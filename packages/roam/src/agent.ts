@@ -284,7 +284,7 @@ async function exportValue(operation: Operation, request: ExportRequest, ports: 
       if (bytes.length !== batch.byteLength || hash(bytes) !== batch.sha256) throw new Error("Export snapshot changed");
       const line = bytes.toString("utf8").split("\n")[1];
       const record = batchRecord(parseRoamJson(line), request.key);
-      if (!("relayedChangeId" in record)) throw new Error(`Roaming row ${record.entity}/${record.rowKey} exceeds the configured batch limit`);
+      if (!("relayedChangeId" in record) && !("withheld" in record)) throw new Error(`Roaming row ${record.entity}/${record.rowKey} exceeds the configured batch limit`);
     }
     throw new Error("Export exceeds the configured batch limit");
   }

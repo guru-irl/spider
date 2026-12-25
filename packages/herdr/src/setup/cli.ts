@@ -175,6 +175,8 @@ export interface ReportSummary {
   id: string;
   title: string;
   agent: string;
+  sessionId?: string;
+  accent?: string;
   spaceId: string | null;
   createdAt: number;
   unread: boolean;

@@ -8,7 +8,7 @@ import { associateFolder, containsPath, openLinkedStore, readFolderAssociation, 
   type StoreLink } from "@spider/db-core/roam/store-links";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { isUnprovedSeed, readRelease, readUpgrade } from "@spider/db-core/roam/upgrade-state";
-import { assertSeeded } from "./ledger-gate";
+import { assertMoveRowRoot, assertSeeded } from "./ledger-gate";
 import type { MachineId, StoreKey } from "@spider/db-core/roam/types";
 import { inspectSession } from "../session-file";
 import { loadHerdrConfig } from "../host-config";
@@ -23,6 +23,7 @@ import { nativeOriginRecord, readManagedPlacementValue, writeLocalRecord } from 
 import { inspectBoxOrigin, savedBoxOrigin, saveBoxOrigin } from "./box-origin";
 import { assertBoxDepartureSpace } from "./box-departure";
 import { oversizedTranscript } from "./ordinary-source";
+import { arrivalState } from "./types";
 import type { ContextRelocatePlan, MovingHome, PlacementV1, RelocateAdapterOptions, RelocateId, SessionId, SettledHome } from "./types";
 
 const decisions = "relocate-context-decision";
@@ -42,7 +43,7 @@ export function contextMovingHome(plan: ContextRelocatePlan): MovingHome {
     moveId: plan.moveId, updatedAt: plan.startedAt };
 }
 export function contextArrivalHome(plan: ContextRelocatePlan): SettledHome {
-  return { ...plan.source, machineId: plan.destinationPlacement.machineId, epoch: plan.source.epoch + 2,
+  return { ...plan.source, state: arrivalState(plan), machineId: plan.destinationPlacement.machineId, epoch: plan.source.epoch + 2,
     moveId: plan.moveId, destination: null, updatedAt: plan.startedAt };
 }
 export function assertContextMoving(plan: ContextRelocatePlan, options: RelocateAdapterOptions): void {
@@ -163,13 +164,20 @@ export async function selectBoxDestination(hubMachineId: MachineId, request: Mov
     for (const key of request.stores) verifyStoreLink(options.globalDb, key);
     const link = verifyStoreLink(options.globalDb, request.stores[0]);
     const db = openLinkedStore(options.globalDb, link, openDbReadOnly);
-    try { if (!isUnprovedSeed(db, link.key, request.sessionId)) throw conflict("The receiver cannot prove this session had no upgrade root."); }
+    try { assertMoveRowRoot(db, link.key, request.sessionId); }
+    catch { throw conflict("The receiver cannot prove this session's upgrade root."); }
     finally { db.close(); }
   }
   const observed = await options.homes.read(request.sessionId);
   if (observed && (observed.epoch > request.expectedEpoch || observed.epoch === request.expectedEpoch &&
       (observed.machineId !== request.sourceMachine || observed.state === "moving"))) throw conflict("The box has a newer or different home.");
   const file = boxSessionFile(request.sessionId, options);
+  if (readLocal(options.globalDb, decisions, request.moveId) !== undefined) {
+    const saved = readDecision(request.moveId, options);
+    if (!isDeepStrictEqual(saved.request, request)) throw conflict("This move already has a different local folder decision.");
+    await withBoxDecision(saved, options, 0n, async () => {});
+    return saved.placement;
+  }
   const home = homedir(), { policy, sha256 } = approvedPolicy(options, home);
   const folder = await claimMoveFolder({ root: options.root, box: options.config.machineId, home, request, policy,
     checkApproval() { approvedPolicy(options, home, sha256); },
@@ -250,8 +258,10 @@ export async function selectBoxSource(hubMachineId: MachineId, moveId: RelocateI
   const link = verifyStoreLink(options.globalDb, placement.stores[0]);
   const db = openLinkedStore(options.globalDb, link, openDbReadOnly);
   try { const proof = readUpgrade(db); if (proof.kind !== "fresh" && proof.kind !== "noLegacy" && !readRelease(db, link.key, source.sessionId)) {
-    if (!isUnprovedSeed(db, link.key, source.sessionId)) throw conflict("The source cannot prove this session had no upgrade root.");
-    assertSeeded(db, source.sessionId);
+    const unproved = isUnprovedSeed(db, link.key, source.sessionId);
+    try { assertMoveRowRoot(db, link.key, source.sessionId); }
+    catch { throw conflict("The source cannot prove this session's upgrade root."); }
+    assertSeeded(db, source.sessionId, !unproved);
   } }
   finally { db.close(); }
   proveBoxDeparture(decision, options);

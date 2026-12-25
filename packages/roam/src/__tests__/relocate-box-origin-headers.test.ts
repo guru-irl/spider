@@ -11,7 +11,7 @@ it("moves a box-born session between group-writable session folders, one with a 
   mkdirSync(directory, { recursive: true });
   writeFileSync(join(directory, "2026-01-01_x.jsonl"), "");
   // Pi creates its session folders with the user's umask, which is 0002 on many Linux systems.
-  chmodSync(directory, 0o775); chmodSync(dirname(file), 0o775);
+  for (const folder of [directory, dirname(file), dirname(dirname(file))]) chmodSync(folder, 0o775);
   const result = await f.hub.services.relocate({ sessionId: id, destinationMachine: HUB });
   expect(result, JSON.stringify(result)).toMatchObject({ ok: true });
 }, 90_000);

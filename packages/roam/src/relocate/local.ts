@@ -312,7 +312,7 @@ export function createLocalIO(options: RelocateAdapterOptions, shellInspection: 
 }
 
 type StopRetryCommand = "relocate" | "set-home --force";
-export function busy<T>(blockers: readonly string[], retry: StopRetryCommand = "relocate", scope: "session" | "checkout" = "session"): V0Result<T> {
+function busy<T>(blockers: readonly string[], retry: StopRetryCommand = "relocate", scope: "session" | "checkout" = "session"): V0Result<T> {
   const unique = new Set(blockers);
   const list = [...unique].filter(item => !item.endsWith(" (pi)") || !unique.has(`${item.slice(0,-1)}; this session)`));
   const shown = list.slice(0,12);

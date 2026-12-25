@@ -731,7 +731,7 @@ describe("v0 controls", () => {
       expect(await main(["roam", "relocate", id, "box-a.invalid", "--json"], missing.io,
         { v0: { services: missing.services, catalog: [] } })).toBe(1);
       expect(JSON.parse(missing.out.join("")).refusal).toMatchObject({ code: "session-not-found",
-        message: expect.stringMatching(/no saved conversation/i), nextStep: expect.stringMatching(/send .* a message/i) });
+        message: expect.stringMatching(/no saved transcript/i), nextStep: expect.stringMatching(/send it a message/i) });
       expect(missing.services.relocate).not.toHaveBeenCalled();
     } finally { await lock.release(); }
   });

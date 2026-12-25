@@ -181,12 +181,15 @@ it("requires exactly mode 0700 on the enrolled agent directory, not its parents"
   chmodSync(f.boxHome, 0o755);
   await f.onBox(async () => {
     expect(boxSessionFile(id, f.target.options)).toBe(f.boxTranscript);
-    chmodSync(f.boxAgent, 0o755);
-    expect(() => boxSessionFile(id, f.target.options)).toThrow(expect.objectContaining({
-      code: "destination-not-provisioned",
-      message: "Use the enrolled Pi agent directory, owned by this account and set to mode 0700. " +
-        "Its parent and session directories must be owned by this account and not writable by group or others.",
-    }));
+    const sessions = join(f.boxAgent, "sessions"), refuses = (folder: string) =>
+      expect(() => boxSessionFile(id, f.target.options)).toThrow(expect.objectContaining({
+        code: "destination-not-provisioned", message: expect.stringContaining(`${folder} `) }));
+    // Pi creates its session folders with the user's umask. Nobody else can reach them inside a 0700 folder.
+    chmodSync(sessions, 0o775);
+    expect(boxSessionFile(id, f.target.options)).toBe(f.boxTranscript);
+    chmodSync(sessions, 0o777); refuses(sessions); chmodSync(sessions, 0o700);
+    chmodSync(f.boxHome, 0o775); refuses(f.boxHome); chmodSync(f.boxHome, 0o755);
+    chmodSync(f.boxAgent, 0o755); refuses(f.boxAgent);
   });
 });
 

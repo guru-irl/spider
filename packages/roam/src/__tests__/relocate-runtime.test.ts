@@ -876,6 +876,9 @@ describe("v0 local runtime",()=>{
   expect(await local.owner(id, capture)).toEqual({kind: "unknown", blockers: ["background job job-a"]});
   failures = Infinity;
   expect(await local.owner(id, capture)).toEqual({kind: "unknown", blockers: [expect.stringContaining("fixture inventory")]});
+  // A Pi that takes the session during the wait is its owner, not a passing state.
+  f.io.pause = async () => { f.setLock({identity:{pid:42,startIdentity:"pi-42"},bootId:"boot",pendingOperationId:null,pendingFile:null,pendingCoreId:null,operationId:null}); f.setProbe({kind:"live",startIdentity:"pi-42",pi:true}); };
+  expect(await local.owner(id, capture)).toEqual({kind: "live", pid: 42, terminal: null});
  });
  it("looks again when another pi is only starting or exiting in the same folder", async () => {
   const f = runtimeFixture(), {moving, placement} = localCheckout(f); let sightings = 2, looks = 0, blocker = "PID 4242 (pi)";

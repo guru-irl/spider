@@ -934,16 +934,27 @@ it("derives fresh native project paths instead of reopening a stale linked locat
   expect(existsSync(file)).toBe(false);
 });
 
-it("reuses the arrival repo by common directory without assigning its project DB to a sibling", () => {
-  const { cwd, root, repo } = linkedProjectFixture();
+it("gives another worktree of a private arrival its own project store and the shared repo store", () => {
+  const { cwd, root, repo, worktree } = linkedProjectFixture();
   execFileSync("git", ["init", "-q"], { cwd });
   execFileSync("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-qm", "init"], { cwd });
-  const sibling = join(root, "sibling");
+  const sibling = join(root, "sibling"), file = join(sibling, ".spider", "project.db");
   execFileSync("git", ["worktree", "add", "--detach", sibling], { cwd });
   expect(repoRoot(sibling)).toBe(dirname(repo.file));
-  expect(() => resolveProject(sibling)).toThrow(/private project store/i);
-  expect(() => openProjectByPath(sibling).close()).toThrow(/private project store/i);
-  expect(readdirOutsideGit(sibling)).toEqual([]);
+  const info = resolveProject(sibling);
+  expect(info).toMatchObject({ projectKey: sibling, worktreeRoot: sibling, dbPath: file, repoDbPath: repo.file, storage: "native" });
+  expect(info.storeKeys).toBeUndefined();
+  const sessions = (db: dbCore.Db) => { try { return db.prepare("SELECT id FROM sessions").pluck().all(); } finally { db.close(); } };
+  const own = openProjectByPath(sibling);
+  try {
+    expect(own.raw.name).toBe(file);
+    own.prepare("INSERT INTO sessions(id,started_at) VALUES ('sibling-session',1)").run();
+  } finally { own.close(); }
+  const shared = openRepo(info);
+  try { expect(shared.raw.name).toBe(repo.file); } finally { shared.close(); }
+  expect(sessions(openProject(info.projectKey))).toEqual(["sibling-session"]);
+  expect(sessions(dbCore.openDbReadOnly(worktree.file)!)).toEqual(["linked"]);
+  expect(resolveProject(cwd)).toMatchObject({ dbPath: worktree.file, storage: "private" });
   expect(existsSync(join(cwd, ".git", "spider"))).toBe(false);
 });
 

@@ -368,7 +368,7 @@ describe("roaming schema migration", () => {
     }
   });
 
-  it("simultaneous migrations publish one verified backup", async () => {
+  it("simultaneous migrations keep only complete backups of the same old data", async () => {
     const root = fixtureRoot();
     const db = oldDb(root, "global");
     const path = join(root, "global-old.db");
@@ -428,10 +428,20 @@ describe("roaming schema migration", () => {
       expect(db.prepare("SELECT count(*) AS n FROM roam_meta").get()).toEqual({ n: 1 });
       const directory = join(root, "roam", "backups");
       const backups = readdirSync(directory).filter(name => name.endsWith(".db"));
-      expect(backups).toHaveLength(1);
-      const backup = new Database(join(directory, backups[0]), { readonly: true });
-      try { expect(backup.pragma("user_version", { simple: true })).toBe(13); }
-      finally { backup.close(); }
+      // The second process makes its own copy if the first has started writing
+      // without committing. Both copies then hold the same version 13 data.
+      expect([1, 2]).toContain(backups.length);
+      const digests = backups.map(name => {
+        const file = join(directory, name), digest = createHash("sha256").update(readFileSync(file)).digest("hex");
+        expect(JSON.parse(readFileSync(`${file}.json`, "utf8"))).toMatchObject({ version: 13, sha256: digest });
+        const backup = new Database(file, { readonly: true });
+        try {
+          expect(backup.pragma("user_version", { simple: true })).toBe(13);
+          expect(backup.pragma("integrity_check", { simple: true })).toBe("ok");
+        } finally { backup.close(); }
+        return digest;
+      });
+      expect(new Set(digests).size).toBe(1);
     } finally {
       for (const child of children) if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
       db.close();

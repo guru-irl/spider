@@ -112,7 +112,7 @@ export async function deployFleet<Site>(sites: Site[], trial: boolean,
   }
   try {
     try { await run(sites[0], 'warm-sync', false); }
-    catch { console.log('Pre-stop sync failed or exceeded five minutes; continuing'); }
+    catch { console.log('sync round=early status=unavailable; continuing'); }
     await keepNames?.('save');
     // Box supervisors relaunch homed sessions, so they stop before the Pis.
     // The hub keeps its service for the final sync.

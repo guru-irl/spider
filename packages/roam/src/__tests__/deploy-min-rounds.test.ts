@@ -51,3 +51,27 @@ it('finishes after three completed rounds even when every round skips a store an
     pkg: dir, trial: true, controller: '', run: 'fixture', syncAfter: 1000, syncPeers: [HUB, BOX] }, 'sync');
   expect(calls).toBe(3);
 });
+
+it('keeps the later round log format for a failed sync', async () => {
+  vi.useFakeTimers({ now: 1000, toFake: ['Date', 'performance'] });
+  const client = service.requestV0Services(process.env.SPIDER_GLOBAL_ROOT!);
+  const request = vi.spyOn(service, 'requestV0Services').mockReturnValue({ ...client, sync: async () => ({
+    code: 1, reason: 'Synchronization needs attention', operationId: '', home: null, epoch: null, repairCommand: null,
+    value: { outcomes: [{ code: 1, reason: 'Peer command failed (exit 42)', operationId: 'fixture-op',
+      home: null, epoch: null, repairCommand: null, value: null }] },
+    timing: { peers: [{ ...peer(BOX, 1000), transport: { start: 1001, end: 1004, ms: 3 }, pushedChanges: 2 }], omitted: 1,
+      skipped: [{ machineId: BOX, stores: [{ key: 'global', reason: 'unreadable' }] }] },
+  }) });
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  onTestFinished(() => { request.mockRestore(); log.mockRestore(); vi.useRealTimers(); });
+  const dir = process.env.SPIDER_GLOBAL_ROOT!;
+  await expect(runDeploySite({ root: dir, dir, machine: HUB, alias: 'hub.fixture.invalid', agentDir: dir,
+    pkg: dir, trial: true, controller: '', run: 'fixture' }, 'sync')).rejects.toThrow('Synchronization needs attention');
+  expect(log.mock.calls.flat()).toEqual([
+    'sync round=1 start=1970-01-01T00:00:01.000Z',
+    `sync round=1 peer=${BOX} start=1970-01-01T00:00:01.000Z end=1970-01-01T00:00:01.010Z queue=- transport=1970-01-01T00:00:01.001Z/1970-01-01T00:00:01.004Z/3ms apply=- pulledChanges=0 pushedChanges=2 remoteApplyMs=0`,
+    `sync round=1 peer=${BOX} skipped=global (unreadable)`,
+    'sync round=1 end=1970-01-01T00:00:01.000Z elapsedMs=0 status=failed peers=1 omitted=1 queueMs=0 transportMs=3 applyMs=0 remoteApplyMs=0 pulledChanges=0 pushedChanges=2',
+    'sync round=1 Synchronization needs attention code=1. Peer command failed (exit 42). Operations: Peer command failed (exit 42) (fixture-op)',
+  ]);
+});

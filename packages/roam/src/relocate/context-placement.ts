@@ -190,10 +190,18 @@ export async function selectBoxDestination(hubMachineId: MachineId, request: Mov
 
 function boxSourceFolder(placement: PlacementV1, options: RelocateAdapterOptions): FolderIdentity {
   const association = readFolderAssociation(options.globalDb, placement.cwd);
-  if (!association || association.path !== placement.cwd || association.worktreeKey !== placement.stores[0] || association.repoKey !== placement.stores[1])
+  if (!association || association.worktreeKey !== placement.stores[0] || association.repoKey !== placement.stores[1])
     throw conflict("The box's source folder association changed.");
-  try { verifyAssociatedFolder(association); }
-  catch { throw conflict("The box's source folder no longer matches its saved identity."); }
+  try {
+    verifyAssociatedFolder(association);
+    if (association.path !== placement.cwd) {
+      const born = savedBoxOrigin(options, placement.sessionId), stat = lstatSync(placement.cwd, { bigint: true });
+      if (!born || !isDeepStrictEqual(born.placement, placement) || !containsPath(association.path, placement.cwd) ||
+          !stat.isDirectory() || stat.uid !== BigInt(process.getuid!()) || realpathSync(placement.cwd) !== placement.cwd ||
+          born.folder.dev !== String(stat.dev) || born.folder.ino !== String(stat.ino)) throw new Error("Different working folder");
+      return born.folder;
+    }
+  } catch { throw conflict("The box's source folder no longer matches its saved identity."); }
   const { path, dev, ino } = association;
   return { path, dev, ino };
 }

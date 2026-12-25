@@ -7,11 +7,16 @@ import { boxBorn, HUB } from "./relocate-box-origin-linked-fixture";
 
 it("moves a box-born session between group-writable session folders, one with a file without a header", async () => {
   const { f, id, file } = await boxBorn({});
-  const directory = join(f.f.root, OTHER, "agent", "sessions", "other-project");
+  const agent = join(f.f.root, OTHER, "agent"), directory = join(agent, "sessions", "other-project");
   mkdirSync(directory, { recursive: true });
   writeFileSync(join(directory, "2026-01-01_x.jsonl"), "");
   // Pi creates its session folders with the user's umask, which is 0002 on many Linux systems.
   for (const folder of [directory, dirname(file), dirname(dirname(file))]) chmodSync(folder, 0o775);
+  // The group could move a transcript out of sight unless the agent folder keeps it out.
+  chmodSync(agent, 0o755);
+  expect(await f.hub.services.relocate({ sessionId: id, destinationMachine: HUB })).toMatchObject({ ok: false, step: "check", home: null });
+  expect(f.stops).toEqual([]);
+  chmodSync(agent, 0o700);
   const result = await f.hub.services.relocate({ sessionId: id, destinationMachine: HUB });
   expect(result, JSON.stringify(result)).toMatchObject({ ok: true });
 }, 90_000);

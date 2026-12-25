@@ -436,7 +436,7 @@ export async function dispatchRelocateAgent(r: RelocateAgentRequest, options: Re
         const local=createLocalRuntime(options);
         switch(r.kind){
           case "locate":return wrap(await local.locate(options.config.machineId,r.sessionId),"placement");
-          case "owner":return {ok:true,value:{version:1,owner:await local.owner(r.sessionId)}};
+          case "owner":return {ok:true,value:{version:1,owner:await local.owner(r.sessionId,undefined,"start")}};
           case "activate":return wrap(await local.activate(r.home, r.placement, { afterAuthoritativeSync: true }));
           case "start":return wrap(await local.start(r.home, r.placement, { waitForSessionRow: true }));
           case "confirm":{

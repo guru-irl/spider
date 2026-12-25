@@ -687,7 +687,7 @@ export function agents(root: string, dir: string, alias: string, controller: str
       }
       if (raw.pid !== p.pid) {
         // A shell's argv would reopen only the shell, not its interactive Pi.
-        record.argv = [process.env.SPIDER_ROAM_PI || join(dirname(process.execPath), 'pi'), ...p.extensionArguments, '--session', file];
+        record.argv = ['/usr/bin/env', `PATH=${env.PATH}`, process.env.SPIDER_ROAM_PI || join(dirname(process.execPath), 'pi'), ...p.extensionArguments, '--session', file];
         record.cwd = header.cwd;
       } else {
         record.argv = record.argv.filter((arg, i, argv) => !arg.startsWith('--session=') && arg !== '--session' && argv[i - 1] !== '--session');

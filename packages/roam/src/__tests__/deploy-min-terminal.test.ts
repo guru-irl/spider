@@ -1,4 +1,5 @@
 import { expect, it, onTestFinished, vi } from 'vitest';
+import { spawnSync } from 'node:child_process';
 import { createServer, type Server } from 'node:net';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -15,7 +16,7 @@ import { replayTerminal, terminalKeep } from '../deploy-min-terminal';
 
 const pid = 987651, stalePid = 987652, secondPid = 987653, thirdPid = 987654;
 
-async function fixture(options: { notPi?: boolean; changedSession?: boolean; coreId?: string; second?: boolean; third?: boolean; child?: boolean; sameSession?: boolean } = {}) {
+async function fixture(options: { notPi?: boolean; changedSession?: boolean; coreId?: string; second?: boolean; third?: boolean; child?: boolean; sameSession?: boolean; shell?: boolean; extensionArguments?: string[] } = {}) {
   const base = join(process.cwd(), '.spider/scratch');
   mkdirSync(base, { recursive: true });
   const root = mkdtempSync(join(base, 'terminal-'));
@@ -48,7 +49,7 @@ async function fixture(options: { notPi?: boolean; changedSession?: boolean; cor
   writeFileSync(file, JSON.stringify({ type: 'session', id: options.changedSession ? 'replacement' : 'saved', cwd: '/work', version: 3 }) + '\n');
   const presence = createProcessPresence(join(root, 'herdr'));
   await presence.record({ sessionId: 'saved' as PresenceRecord['sessionId'], sessionFile: file, pid, startIdentity: 'birth',
-    kind: 'top-level', sessionName: null, hcAddress: 't1' as PresenceRecord['hcAddress'] });
+    kind: 'top-level', sessionName: null, hcAddress: 't1' as PresenceRecord['hcAddress'], extensionArguments: options.extensionArguments });
   await presence.record({ sessionId: 'stale' as PresenceRecord['sessionId'], sessionFile: file, pid: stalePid, startIdentity: 'old',
     kind: 'top-level', sessionName: null, hcAddress: 't3' as PresenceRecord['hcAddress'] });
   if (options.second || options.child) {
@@ -68,8 +69,8 @@ async function fixture(options: { notPi?: boolean; changedSession?: boolean; cor
   const probe = vi.spyOn(local, 'probeLocalProcess').mockResolvedValue({ kind: 'live', pi: !options.notPi, startIdentity: 'birth' });
   vi.spyOn(hc, 'observeCoreIdentity').mockResolvedValue({ coreId: 'core-a', socket, sessionNamespace: 'fixture' } as Awaited<ReturnType<typeof hc.observeCoreIdentity>>);
   const terminal = vi.spyOn(hc, 'getTerminalRecord').mockImplementation(async (_binary, _env, _core, address) => ({
-    pid: address === 't2' ? secondPid : address === 't4' ? thirdPid : pid, state: 'live', keep: true,
-    argv: ['pi', '--model', 'test-model', '--session', '/old/session', '--verbose'], cwd: '/work',
+    pid: address === 't2' ? secondPid : address === 't4' ? thirdPid : options.shell ? 987650 : pid, state: 'live', keep: true,
+    argv: options.shell ? ['/bin/sh', '-l'] : ['pi', '--model', 'test-model', '--session', '/old/session', '--verbose'], cwd: '/work',
     labels: { 'herdr.tab': 'tab-a' }, restart_env: { FOO: 'bar' } }));
   vi.spyOn(IntercomClient.prototype, 'connect').mockResolvedValue();
   vi.spyOn(IntercomClient.prototype, 'disconnect').mockResolvedValue();
@@ -112,6 +113,44 @@ it('stops only the recorded process and replays its saved session and arguments'
     labels: { 'herdr.tab': 'tab-a' }, keep: true, env: { FOO: 'bar' },
     no_parent: true, no_notify: true, outlive_parent: true,
   } }]);
+});
+
+it('restarts a Pi typed in a shell without relying on the core PATH', async () => {
+  const extensions = ['--extension', '/fixture/extension with spaces.ts', '-e', '/fixture/second.ts'];
+  const f = await fixture({ shell: true, extensionArguments: extensions });
+  const pi = join(f.root, 'pi');
+  writeFileSync(pi, '#!/usr/bin/env node\nprocess.stdout.write(JSON.stringify(process.argv.slice(2)))\n', { mode: 0o700 });
+  vi.stubEnv('SPIDER_ROAM_PI', pi);
+  onTestFinished(() => { vi.unstubAllEnvs(); });
+  await f.stop();
+  const [saved] = JSON.parse(readFileSync(join(f.root, 'agents.json'), 'utf8')) as Agent[];
+  const argv = saved.record.argv;
+  const launched = spawnSync(argv[0], argv.slice(1), { env: { PATH: '/nonexistent' }, encoding: 'utf8' });
+  expect({ status: launched.status, stderr: launched.stderr }).toEqual({ status: 0, stderr: '' });
+  expect(JSON.parse(launched.stdout)).toEqual([...extensions, '--session', f.file]);
+  expect(saved.record.cwd).toBe('/work');
+
+  // On the next deploy the env wrapper has exec'd Pi in the terminal PID.
+  unlinkSync(join(f.root, 'agents.json'));
+  f.stopped.delete(pid);
+  f.terminal.mockResolvedValue({ pid, state: 'live', keep: true, argv, cwd: '/work', labels: {}, restart_env: {} });
+  await f.stop();
+  const [again] = JSON.parse(readFileSync(join(f.root, 'agents.json'), 'utf8')) as Agent[];
+  expect(again.record.argv).toEqual(argv);
+  await replayTerminal(f.socket, 'core-a', again.record);
+  expect(f.requests.filter(row => row.method === 'terminal.run')[0].params.argv).toEqual(argv);
+});
+
+it('keeps direct Pi arguments while rewriting the session to the saved file', async () => {
+  const f = await fixture();
+  const argv = ['pi', '--model', 'test-model', '--session=/old/session', '--extension', '/fixture/space name.ts', '--verbose'];
+  const expected = ['pi', '--model', 'test-model', '--extension', '/fixture/space name.ts', '--verbose', '--session', f.file];
+  f.terminal.mockResolvedValue({ pid, state: 'live', keep: true, argv, cwd: '/work', labels: {}, restart_env: {} });
+  await f.stop();
+  const [saved] = JSON.parse(readFileSync(join(f.root, 'agents.json'), 'utf8')) as Agent[];
+  expect(saved.record.argv).toEqual(expected);
+  await replayTerminal(f.socket, 'core-a', saved.record);
+  expect(f.requests.filter(row => row.method === 'terminal.run')[0].params.argv).toEqual(expected);
 });
 
 it('retries a brief terminal outage before signalling either agent', async () => {

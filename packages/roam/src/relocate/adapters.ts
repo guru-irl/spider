@@ -463,7 +463,7 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
     },
   };
   async function ownerAt(machineId:string,id:SessionId):Promise<boolean> {
-    if(machineId===options.config.machineId)return (await local.owner(id)).kind==="free";
+    if(machineId===options.config.machineId)return (await local.owner(id, undefined, "start")).kind==="free";
     const result=await rpc(machineId,{version:1,kind:"owner",sessionId:id});return result.ok && object(result.value.owner).kind==="free";
   }
   const start: StartMachinePorts = {
@@ -489,7 +489,7 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
     confirm: (home, placement, exact) => machines.confirm(home, placement, exact, true),
     async ownerFree(home, placement) {
       try {
-        if (home.machineId === sourceMachine) return (await local.owner(home.sessionId, placement)).kind === "free";
+        if (home.machineId === sourceMachine) return (await local.owner(home.sessionId, placement, "start")).kind === "free";
         return await ownerAt(home.machineId, home.sessionId);
       } catch { return false; }
     },
@@ -734,7 +734,7 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
     },
   };
   const supervisor: StopSupervisorPorts = {
-    machineId:sourceMachine,clock:options.clock,entries:local.entries,owner:local.owner,
+    machineId:sourceMachine,clock:options.clock,entries:local.entries,owner:id=>local.owner(id,undefined,"start"),
     stop:id=>local.stop(id),stopStopped:local.enforceStopped,finalizeArrival:local.finalizeArrival,activate:local.activate,start:local.start,
     report(sessionId,refusal){writeLocal(options.globalDb,"relocate-supervisor-refusal",sessionId??"service",refusal);},
     clearRefusal(sessionId){writeLocal(options.globalDb,"relocate-supervisor-refusal",sessionId,undefined);},

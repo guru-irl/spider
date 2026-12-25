@@ -110,7 +110,7 @@ function validateWinner(row: Candidate, entity: string, input: Input, meta: Meta
   if (typeof row.row_key !== "string" || !row.row_key || typeof row.body_json !== "string" || Buffer.byteLength(row.body_json) > HARD_BATCH_BYTES) {
     throw new Error(`Invalid session start row in ${entity}`);
   }
-  if (row.version_id === null) return;
+  if (row.version_id === null) throw new Error(`Unproved session start version in ${entity}`);
   if (row.change_id !== row.version_id || row.change_entity !== entity || row.change_key !== row.row_key || row.change_op !== "put" ||
       row.version_deleted !== 0 || row.version_ms !== row.change_ms || row.version_count !== row.change_count ||
       row.version_machine !== row.change_machine || row.version_stream !== row.change_stream ||

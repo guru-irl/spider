@@ -358,12 +358,17 @@ export async function finalizeContextArrival(plan: ContextRelocatePlan, installe
   });
 }
 
+export function formatMoveArrivalText(sourceCwd: string, cwd: string, alias: string, isHub: boolean): string {
+  return `Moved to ${alias} in ${cwd}. Only the session and Spider context moved. Workspace files stayed on the previous machine.` +
+    (sourceCwd === cwd ? "" : " The destination folder may be empty or contain different files.") +
+    (isHub ? "" : " See the box agent instructions before setting up the workspace.") +
+    " Open questions do not move with you. Run ask list and post again any question you still need answered.";
+}
+
 function createArrivalNote(plan: ContextRelocatePlan, home: SettledHome, leaf: string, options: RelocateAdapterOptions): ArrivalNote {
   const { cwd, sessionId } = plan.destinationPlacement;
   const alias = options.config.intercom.machineAlias ?? localMachineLabel();
-  const text = `Moved to ${alias} in ${cwd}. Only the session and Spider context moved. Workspace files stayed on the previous machine. The destination folder may be empty or contain different files.` +
-    (moveMachineRole(options) === "hub" ? "" : " See the box agent instructions before setting up the workspace.") +
-    " Open questions do not move with you. Run ask list and post again any question you still need answered.";
+  const text = formatMoveArrivalText(plan.sourcePlacement.cwd, cwd, alias, moveMachineRole(options) === "hub");
   const timestamp = new Date(plan.startedAt).toISOString(), epoch = home.epoch;
   return { epoch, timestamp, text, bytes: arrivalNoteBytes({ moveId: plan.moveId, sessionId, epoch, timestamp, text, leaf }) };
 }

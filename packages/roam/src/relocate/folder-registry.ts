@@ -112,7 +112,10 @@ async function folderSelection(input: FolderRequest, selected?: string) {
   if (!parent || !below(parent.path, home)) throw parentMissing(dirname(target), box);
   const pieces = relative(parent.path, target).split(sep);
   if (pieces.length !== 1) throw refusal('destination-parent-missing', `The folder ${target} on ${box} exceeds the allowed depth.`);
-  if (!compileNamePattern(parent.namePattern).test(pieces[0])) throw refusal('destination-name-unsafe', `The folder ${target} on ${box} does not match the approved name pattern.`);
+  if (!compileNamePattern(parent.namePattern).test(pieces[0])) {
+    if (parentTarget) throw refusal('destination-name-unsafe', `The approved parent ${parent.path} on ${box} does not allow the generated folder name ${pieces[0]}. Ask the box owner to approve a name pattern that allows it, then retry.`);
+    throw refusal('destination-name-unsafe', `The folder ${target} on ${box} does not match the approved name pattern.`);
+  }
   const foldedTarget = folded(target);
   if (policy.protectedEntries.some(p => [requested, target].some(candidate => folded(candidate) === folded(p) || below(folded(candidate), folded(p)))))
     throw refusal('destination-folder-exists', `The folder ${target} on ${box} is protected by the local move policy.`);

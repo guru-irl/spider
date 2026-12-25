@@ -180,7 +180,8 @@ it('does not bypass naming or protection policy for the selected parent child', 
   const f = fixture();
   const request = { ...f.input.request, sourceMachine: 'hub.fixture.invalid', logicalPath: ['src'] as const };
   const input = { ...f.input, box: 'box.fixture.invalid', request };
-  await expect(claimMoveFolder(input)).rejects.toMatchObject({ code: 'destination-name-unsafe' });
+  await expect(claimMoveFolder(input)).rejects.toMatchObject({ code: 'destination-name-unsafe',
+    message: expect.stringMatching(/approved parent.*does not allow.*generated folder name.*Ask the box owner/i) });
   const policy = { ...input.policy, approvedParents: [{ ...input.policy.approvedParents[0], namePattern: '[a-z0-9-]+' }], protectedEntries: [f.parent] };
   await expect(claimMoveFolder({ ...input, policy })).rejects.toMatchObject({ code: 'destination-folder-exists' });
   expect(readdirSync(f.parent)).toEqual([]);

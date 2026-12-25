@@ -5,7 +5,7 @@ import { openDb, openDbReadOnly, type Db } from "@spider/db-core";
 import { DEFAULT_LIMITS } from "@spider/roam/contracts";
 import { readPauseGeneration } from "@spider/roam/maintenance";
 import { dispatchPeers } from "@spider/roam/peer-policy";
-import { callV0 } from "@spider/roam/relocate/remote";
+import { callV0 } from "@spider/roam/relocate/peer-call";
 import type { V0RuntimeOverrides } from "@spider/roam/relocate/runtime";
 import { readLocalIdentity } from "@spider/roam/runtime";
 import { isUsageRequest, USAGE_MAX_BYTES, type UsageFailure, type UsagePage } from "@spider/roam/usage-contract";

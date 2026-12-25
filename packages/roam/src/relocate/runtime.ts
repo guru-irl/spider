@@ -6,6 +6,7 @@ import { admitDeploy } from "../deploy-admission";
 import { assertDispatch, dispatchPeers } from "../peer-policy";
 import { createLinkDispatcher } from "./intercom";
 import { isDeepStrictEqual } from "node:util";
+import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { join } from "node:path";
 import { openDb, openDbReadOnly, type Db } from "@spider/db-core";
@@ -310,7 +311,14 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
         machineId: null, homeEpoch: null, homeState: null, status: null, observedAt: null };
     }
     return {options,adapters,homes,operations,sync,services:{
-      moveProgress: operations.moveProgress,
+      moveProgress() {
+        return operations.moveProgress().filter(row => {
+          if (!row.relayTarget) return true;
+          const home = readManagedHome(core.db, row.sessionId as SessionId);
+          return home?.state === "stopped" && home.machineId === config.hubMachineId && home.moveId === row.moveId &&
+            row.availability.state === "stopped" && home.epoch === row.availability.homeEpoch;
+        });
+      },
       movePresentation(request) {
         if (!liveHub || !revocationDb || !config.enabled) return [];
         const peers = config.peers;
@@ -468,6 +476,35 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
           relay = saved?.plan.version === 1 ? saved.plan.relay : undefined;
         }
         if (!initial && request.destinationMachine === config.hubMachineId) return runLeg(request);
+        if (initial?.state === "stopped" && initial.machineId === config.hubMachineId && saved?.plan.version === 1 &&
+            saved.result === null && relay?.leg === 1 && relay.resume && relay.target !== request.destinationMachine &&
+            saved.plan.destinationPlacement.machineId === config.hubMachineId && initial.epoch === saved.plan.source.epoch + 2) {
+          const completed = await runLeg({ ...request, destinationMachine: config.hubMachineId });
+          if (!completed.ok) return withRecovery(completed);
+          if (!sameManagedHome(completed.value.home, initial)) return { ...refusal("home-conflict", "The landed relay changed while it was being recovered."),
+            step: "check" as const, home: completed.value.home, moveId: completed.value.home.moveId };
+          saved = initial.moveId ? await adapters.ports.journal.load(initial.moveId).catch(() => null) : null;
+          relay = saved?.plan.version === 1 ? saved.plan.relay : undefined;
+        }
+        if (initial?.state === "running" && initial.machineId === config.hubMachineId && request.destinationMachine === config.hubMachineId &&
+            saved?.result?.disposition === "relocated" && saved.result.home.state === "stopped" &&
+            saved.result.home.moveId === initial.moveId && saved.result.home.epoch + 1 === initial.epoch &&
+            relay?.leg === 1 && relay.resume && cachedStatus(initial, request.sessionId).status !== "running")
+          return { ...refusal("start-pending", "The hub has not confirmed the restarted agent.",
+            `Check spider roam status ${request.sessionId} before retrying Start.`), step: "check" as const, home: initial, moveId: initial.moveId };
+        const landedRunningRelay = initial?.state === "stopped" && initial.machineId === config.hubMachineId &&
+          saved?.result?.disposition === "relocated" && saved.result.home.moveId === initial.moveId &&
+          saved.result.home.epoch === initial.epoch && relay?.leg === 1 && relay.resume;
+        if (initial && landedRunningRelay && request.destinationMachine === config.hubMachineId) {
+          if (!start) return { ...refusal("start-pending", "Start is unavailable on the hub.",
+            `Confirm Stop, then run spider roam start ${request.sessionId}.`), step: "check" as const, home: initial, moveId: initial.moveId };
+          const started = await start({ operationId: randomUUID(), sessionId: request.sessionId,
+            machineId: initial.machineId, homeEpoch: initial.epoch });
+          if (started.outcome !== "complete") return { ...refusal("start-pending", started.reason ?? "Start has not been confirmed.",
+            `Check spider roam status ${request.sessionId} before retrying Start.`), step: "check" as const,
+            home: await homes.read(request.sessionId), moveId: initial.moveId };
+          return runLeg(request);
+        }
         const returning = !!initial && relay?.target === request.destinationMachine &&
           (relay.leg === 1 && (initial.state === "moving" && initial.destination === config.hubMachineId ||
             initial.state === "stopped" && initial.machineId === config.hubMachineId) ||
@@ -476,6 +513,8 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
           request.destinationMachine !== config.hubMachineId && request.destinationMachine !== initial.machineId;
         if (!returning && !newRelay) {
           const result = await runLeg(request);
+          if (landedRunningRelay && result.ok && "stop" in result.value) return { ...result, value: { ...result.value,
+            resumeNotice: `This agent was running before the relay. After Stop is confirmed, run spider roam start ${request.sessionId}.` } };
           return !result.ok && relay?.target === request.destinationMachine ? withRecovery(result) : result;
         }
         const firstRequest = { ...request, destinationMachine: config.hubMachineId };

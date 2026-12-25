@@ -1,6 +1,5 @@
 import { spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, it, onTestFinished } from "vitest";
@@ -27,7 +26,7 @@ function child(root: string, point: "after-stop" | "after-commit" | "retry") {
 }
 
 it.each(["after-stop", "after-commit"] as const)("recovers a killed hub process %s with one retry", async point => {
-  const root = mkdtempSync(join(tmpdir(), "relocate-crash-"));
+  const root = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, "relocate-crash-"));
   onTestFinished(() => rmSync(root, { recursive: true, force: true }));
   const home = { sessionId: "disposable", machineId: HUB, epoch: 1, state: "running", destination: null, moveId: null, updatedAt: 100 };
   writeFileSync(join(root, "state.json"), JSON.stringify({ home, owners: [HUB], history: [], unsafe: false }));

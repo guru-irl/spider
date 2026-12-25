@@ -4,7 +4,7 @@ import { V0_INTERCOM_BYTES, V0_INTERCOM_MS } from "@spider/intercom/roam-v0";
 import type { LinkDispatchOperation } from "./intercom";
 import { chmodSync, lstatSync, unlinkSync } from "node:fs";
 import { createConnection, createServer, type Socket } from "node:net";
-import { dirname } from "node:path";
+import { dirname, isAbsolute } from "node:path";
 import { isMoveProgress, type MoveProgress } from "../../../herdr/assets/shared/feed.js";
 import { assertTestConfigPath } from "@spider/db-core";
 import type { ApplyReceipt, MachineId } from "@spider/db-core/roam/types";
@@ -190,7 +190,8 @@ function checkRelocateSuccess(value: Record<string, unknown>, request: RelocateR
   const home = decodeManagedHome(value.home);
   const stop = value.stop;
   if (home.state !== "stopped" || home.sessionId !== request.sessionId || home.machineId !== request.destinationMachine ||
-      Object.keys(value).length !== 4 || Object.hasOwn(value, "terminal") || value.moveId !== home.moveId ||
+      !exactKeys(value, ["home", "moveId", "disposition", "stop", ...(Object.hasOwn(value, "resumeNotice") ? ["resumeNotice"] : [])]) ||
+      Object.hasOwn(value, "resumeNotice") && !text(value.resumeNotice) || value.moveId !== home.moveId ||
       (value.disposition !== "already-home" && value.disposition !== "relocated" && value.disposition !== "undone") ||
       !object(stop) || !exactKeys(stop, ["sessionId", "machineId", "homeEpoch", "homeState", "status", "reason", "observedAt",
         ...(Object.hasOwn(stop, "workspaceConfigHold") ? ["workspaceConfigHold"] : [])]) ||
@@ -398,10 +399,27 @@ export function requestV0Services(root: string, syncTimeoutMs: number = CONTROL_
           if (request.kind === "relocate-check" && value.result.ok === true && object(value.result.value)) {
             const result = value.result.value;
             const messages = (value: unknown) => Array.isArray(value) && value.length > 0 && value.length <= 16 && value.every(text);
-            if (!exactKeys(result, ["sessionId", "sourceMachine", "destinationMachine", "checked", "notChecked"]) ||
+            const optional = ["folder", "sourceState", "writers", "policy", "stores"].filter(key => Object.hasOwn(result, key));
+            if (!exactKeys(result, ["sessionId", "sourceMachine", "destinationMachine", "checked", "notChecked", ...optional]) ||
                 result.sessionId !== request.request.sessionId || result.destinationMachine !== request.request.destinationMachine ||
-                result.sourceMachine !== null && !isMachineId(result.sourceMachine) || !messages(result.checked) || !messages(result.notChecked))
+                result.sourceMachine !== null && !isMachineId(result.sourceMachine) || !messages(result.checked) || !messages(result.notChecked) ||
+                Object.hasOwn(result, "folder") && result.folder !== null && (!text(result.folder) || !isAbsolute(result.folder)) ||
+                Object.hasOwn(result, "sourceState") && !["running", "not-running", "unknown"].includes(result.sourceState as string) ||
+                Object.hasOwn(result, "writers") && (!Array.isArray(result.writers) || result.writers.length > 1000 || !result.writers.every(text)))
               throw new Error("Invalid v0 relocation check reply");
+            if (Object.hasOwn(result, "policy")) {
+              const policy = result.policy;
+              if (!object(policy) || !exactKeys(policy, ["freeBytes", "floorBytes"]) || typeof policy.freeBytes !== "string" ||
+                  !/^(0|[1-9][0-9]*)$/.test(policy.freeBytes) || policy.freeBytes.length > 32 ||
+                  typeof policy.floorBytes !== "number" || !Number.isSafeInteger(policy.floorBytes) || policy.floorBytes < 0 ||
+                  BigInt(policy.freeBytes) < BigInt(policy.floorBytes)) throw new Error("Invalid v0 relocation check policy");
+            }
+            if (Object.hasOwn(result, "stores")) {
+              const stores = result.stores;
+              if (!object(stores) || !exactKeys(stores, ["linked", "new"]) || typeof stores.linked !== "number" ||
+                  typeof stores.new !== "number" || !Number.isInteger(stores.linked) || !Number.isInteger(stores.new) ||
+                  stores.linked < 0 || stores.new < 0 || stores.linked + stores.new !== 2) throw new Error("Invalid v0 relocation check stores");
+            }
           }
           finish(); done(value.result);
         } catch (error) { fail(error); }

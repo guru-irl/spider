@@ -443,7 +443,7 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
   const fence = (plan: ContextRelocatePlan): MoveSyncFence => ({ hubMachineId: options.config.hubMachineId, moveId: plan.moveId, movingEpoch: plan.source.epoch + 1 });
   const contextRpc = (machine: string, kind: string, plan: ContextRelocatePlan, fields: Record<string, unknown> = {}, pinned?: Peer) =>
     rpc(machine, { version: 1, kind, hubMachineId: options.config.hubMachineId, plan: wireContextPlan(plan), ...fields },
-      kind === "stop" ? options.limits.readyMs + options.limits.controlMs : options.limits.controlMs, pinned);
+      kind === "stop" || kind === "capture" ? options.limits.readyMs + options.limits.controlMs : options.limits.controlMs, pinned);
   const stopUnreachable = () => refusal("source-unreachable", "The box v0 agent is unreachable.", "Restore contact with the box, then retry Stop.");
   const invalidStopReply = () => refusal("home-unavailable", "The v0 Stop reply could not be verified.", "Check roaming on the box, then retry Stop.");
   const sourceMachine = options.config.machineId;

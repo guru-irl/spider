@@ -131,7 +131,7 @@ export async function captureContextSession(plan: ContextRelocatePlan, options: 
     return await withLocalMovePlacement(plan, "source", options, 0n, async () => {
       assertPinnedMoveLinks(plan, "source", options);
       const owner = await local.owner(placement.sessionId, placement);
-      if (owner.kind === "unknown" && owner.blockers?.length) return busy(owner.blockers);
+      if (owner.kind === "unknown" && owner.blockers) return busy(owner.blockers);
       if (owner.kind !== "free")
         return refusal("session-busy", "The source ID lock and its session writers must be clear before capture.");
       return withPhysicalLocks(options, placement.file, placement.sessionId, async () => {

@@ -595,7 +595,9 @@ try {
         const entries = manager.stdout.split('\n').filter(line => line.startsWith('PI_CODING_AGENT_DIR='));
         if (entries.length > 1) reply('unknown');
         else {
-          const value = entries.length ? entries[0].slice('PI_CODING_AGENT_DIR='.length) : '';
+          let value = entries.length ? entries[0].slice('PI_CODING_AGENT_DIR='.length) : '';
+          if (/^'[^']*'$/.test(value)) value = value.slice(1, -1);
+          else if (/^"(?:[^"\\$\x60]|\\["\\$\x60])*"$/.test(value)) value = value.slice(1, -1).replace(/\\(["\\$\x60])/g, '$1');
           // Configured launches set their own directory without a manager override.
           reply((input.agentDir !== undefined && !value) || isDefault(value, home) ? 'default' : 'custom');
         }

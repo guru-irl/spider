@@ -140,6 +140,24 @@ it.each([['unset', undefined], ['empty', '']] as const)("accepts a private confi
   expect(f.run(override, "PI_CODING_AGENT_DIR=~/.pi/agent\n", false, f.home, f.home, agent).reply.value).toBe("custom");
 });
 
+it("accepts shell-quoted manager values with spaces without evaluating them", () => {
+  const f = fixture(), agent = join(f.home, "custom agent"); mkdirSync(agent, { mode: 0o700 });
+  for (const quoted of [`'${agent}'`, `"${agent}"`]) {
+    expect(f.run(undefined, `PI_CODING_AGENT_DIR=${quoted}\n`, false, f.home, f.home, agent).reply.value).toBe("default");
+  }
+  expect(f.run(undefined, `PI_CODING_AGENT_DIR='${join(f.home, "wrong agent")}'\n`, false, f.home, f.home, agent).reply.value).toBe("custom");
+  expect(f.run(undefined, `PI_CODING_AGENT_DIR='${agent}\n`, false, f.home, f.home, agent).reply.value).not.toBe("default");
+  expect(f.run(undefined, `PI_CODING_AGENT_DIR="${agent}\\q"\n`, false, f.home, f.home, agent).reply.value).not.toBe("default");
+  expect(f.run(undefined, 'PI_CODING_AGENT_DIR="$(unexpected-command)"\n', false, f.home, f.home, agent).reply.value).not.toBe("default");
+});
+
+it("accepts escaped literal dollar signs in a double-quoted manager value", () => {
+  const f = fixture(), agent = join(f.home, "agent$dir"); mkdirSync(agent, { mode: 0o700 });
+  const quoted = `"${agent.replace("$", "\\$")}"`;
+  expect(f.run(undefined, `PI_CODING_AGENT_DIR=${quoted}\n`, false, f.home, f.home, agent).reply.value).toBe("default");
+  expect(f.run(undefined, `PI_CODING_AGENT_DIR="${agent}"\n`, false, f.home, f.home, agent).reply.value).not.toBe("default");
+});
+
 it("accepts a configured exec override that resolves to the same directory", () => {
   const f = fixture(), agent = join(f.home, "custom-agent"), cwd = join(f.home, "work");
   mkdirSync(agent, { mode: 0o700 }); mkdirSync(cwd, { mode: 0o700 });

@@ -25,13 +25,17 @@ export type SeedResult = { complete: boolean; through: number; retryable?: false
 
 class SessionTooBusy extends Error {}
 
-interface SeedCandidate { row_key: string; bytes: number }
+interface SeedCandidate { row_key: string; bytes: number; position: number }
+
+// Pages seed rows in rowid order and a version is never removed, so the next page can start after the last
+// committed row. The final check still reads every row; if it finds an earlier one, the next page starts over.
+const seededThrough = new WeakMap<Db, Map<string, Map<SessionEntity, number>>>();
 
 function projection(descriptor: Descriptor): string {
   return descriptor.columns.map(column => `'${column}', source.${column}`).join(", ");
 }
 
-function seedCandidates(db: Db, entity: SessionEntity, sessionId: string, recentSince?: number): IterableIterator<SeedCandidate> {
+function seedCandidates(db: Db, entity: SessionEntity, sessionId: string, recentSince?: number, after = Number.MIN_SAFE_INTEGER): IterableIterator<SeedCandidate> {
   const descriptor = DESCRIPTORS[entity];
   const runIsActive = (alias: string) => `(${alias}.status IN ('queued', 'running', 'paused', 'waiting')
     OR (${alias}.status = 'cancelled' AND (${alias}.ended_at IS NULL OR ${alias}.ended_at >= ?)))`;
@@ -39,12 +43,12 @@ function seedCandidates(db: Db, entity: SessionEntity, sessionId: string, recent
     : entity === "runs" ? ` AND ${runIsActive("source")}`
     : entity === "run_events" ? ` AND EXISTS (SELECT 1 FROM runs AS run
         WHERE run.id = source.run_id AND run.session_id = source.session_id AND ${runIsActive("run")})` : "";
-  const params: Array<string | number> = [sessionId];
+  const params: Array<string | number> = [sessionId, after];
   if (recentSince !== undefined && (entity === "runs" || entity === "run_events")) params.push(recentSince);
   params.push(entity);
-  return db.prepare(`SELECT source.${descriptor.key} AS row_key,
+  return db.prepare(`SELECT source.${descriptor.key} AS row_key, source.rowid AS position,
       length(CAST(json_object(${projection(descriptor)}) AS BLOB)) AS bytes
-    FROM ${descriptor.table} AS source WHERE source.${descriptor.sessionColumn} = ?${predicate}
+    FROM ${descriptor.table} AS source WHERE source.${descriptor.sessionColumn} = ? AND source.rowid > ?${predicate}
       AND NOT EXISTS (SELECT 1 FROM roam_versions AS version
         WHERE version.entity = ? AND version.row_key = source.${descriptor.key})
     ORDER BY source.rowid`).iterate(...params) as IterableIterator<SeedCandidate>;
@@ -141,7 +145,7 @@ export function seedSession(db: Db, sessionId: string, epoch: number, key: Store
   const unproved = absent && !standalone;
   if (unproved && (!global || global.raw.inTransaction || nested)) throw new Error("Unproved seed requires an independent global store");
   let enrollment: Completion | undefined;
-  let result: SeedResult | { error: string };
+  let result: { complete: boolean; through: number; positions?: Map<SessionEntity, number> } | { error: string };
   // Read the settled history before taking the write lock, not while others wait for it.
   // The transaction repeats every check and reports the first real failure.
   if (!nested && !absent) try { if (nativeSeedProject(db)) nativePrefix(db, key); } catch { /* reported below */ }
@@ -174,21 +178,24 @@ export function seedSession(db: Db, sessionId: string, epoch: number, key: Store
       const recentSince = started ? undefined : Date.now() - RECENT_CANCELLATION_MS;
       let bytes = 0;
       const candidates: Array<{ entity: SessionEntity; row_key: string }> = [];
+      const positions = new Map(started ? seededThrough.get(db)?.get(sessionId) : undefined);
+      let left = false;
       select: for (const entity of entities) {
-        for (const row of seedCandidates(db, entity, sessionId, recentSince)) {
+        for (const row of seedCandidates(db, entity, sessionId, recentSince, positions.get(entity))) {
           if (!started && (bytes + row.bytes > (unproved ? SEED_PAGE_BYTES : HARD_BATCH_BYTES) ||
               unproved && candidates.length >= SEED_PAGE_ROWS)) throw new SessionTooBusy();
           if (row.bytes > (unproved ? SEED_PAGE_BYTES : HARD_BATCH_BYTES)) {
             throw new Error(`Roaming row ${entity}/${row.row_key} exceeds the ${unproved ? "seed" : "hard seed"} limit`);
           }
-          if (started && candidates.length && (bytes + row.bytes > target || unproved && candidates.length >= SEED_PAGE_ROWS)) break select;
+          if (started && candidates.length && (bytes + row.bytes > target || unproved && candidates.length >= SEED_PAGE_ROWS)) { left = true; break select; }
           candidates.push({ entity, row_key: row.row_key });
+          if (started) positions.set(entity, row.position);
           bytes += row.bytes;
           if (started && bytes >= target) break select;
         }
       }
       for (const row of candidates) appendSeed(db, row, sessionId, epoch);
-      const ordinary = !hasUnversionedRows(db, sessionId, sessionEntities);
+      const ordinary = !left && !hasUnversionedRows(db, sessionId, sessionEntities);
       markProgress(db, sessionId, sessionEntities, ordinary);
       let complete: boolean;
       const enrolled = db.prepare("SELECT 1 FROM main.roam_ledger_upgrade WHERE k=?").get(canonicalScopedJson(["root", key, sessionId]));
@@ -214,7 +221,7 @@ export function seedSession(db: Db, sessionId: string, epoch: number, key: Store
         markProgress(db, sessionId, LEDGER_ENTITIES, complete);
         if (complete && project && !unproved) enrollment = closeNativeEnrollment(db, project, key, sessionId);
       }
-      return { complete, through: through(db) } as const;
+      return { complete, through: through(db), positions: candidates.length ? positions : undefined } as const;
     }).immediate();
     result = unproved ? global!.raw.transaction(page).immediate() : page();
   } catch (error) {
@@ -228,7 +235,14 @@ export function seedSession(db: Db, sessionId: string, epoch: number, key: Store
     const ack = acknowledgeStore(db, [enrollment], readScopedStoreIdentity(db));
     if (ack.entries[0]?.kind !== "verified") throw new Error("Native enrollment readback held");
   }
-  return result;
+  // An outer transaction can still undo a nested page.
+  if (!nested) {
+    let sessions = seededThrough.get(db);
+    if (!sessions) seededThrough.set(db, sessions = new Map());
+    if (result.positions && !result.complete) sessions.set(sessionId, result.positions);
+    else sessions.delete(sessionId);
+  }
+  return { complete: result.complete, through: result.through };
 }
 
 export function enableMemoryCapture(db: Db, key: StoreKey): void {

@@ -251,6 +251,21 @@ it("rolls a failed page back and resumes without doubling", () => {
     .toEqual(["e0", "e1", "e2", "e3"]);
 });
 
+it("still seeds a row that appears before the last seeded one", () => {
+  const { db, global } = converted();
+  db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES ('new',1,?)").run(HUB);
+  db.prepare("INSERT INTO runs(id,session_id,agent,status,origin_machine) VALUES ('finished','new','worker','done',?)").run(HUB);
+  const insert = db.prepare("INSERT INTO run_events(rowid,uuid,run_id,session_id,ts,type,payload) VALUES (?,?,'finished','new',1,'progress','x')");
+  db.raw.transaction(() => { for (let i = 0; i < 4000; i++) insert.run(i + 10_000, `event-${i}`); }).immediate();
+  for (let page = 0; page < 2; page++) expect(seedSession(db, "new", 1, KEY, 16 * 1024 * 1024, global).complete).toBe(false);
+  insert.run(5, "early");
+  db.exec("DELETE FROM roam_versions WHERE entity='run_events' AND row_key='early'");
+  let done = false;
+  for (let page = 0; page < 20 && !done; page++) done = seedSession(db, "new", 1, KEY, 16 * 1024 * 1024, global).complete;
+  expect(done).toBe(true);
+  expect(db.prepare("SELECT count(*) FROM roam_versions WHERE entity='run_events'").pluck().get()).toBe(4001);
+});
+
 it.each(["this session", "another session"])("checks a foreign row for %s that arrives between two pages", owner => {
   const { db, global } = converted();
   const other = "22222222-2222-4222-8222-222222222222";

@@ -14,6 +14,13 @@ import { callV0 } from "./relocate/peer-call";
 import type { Operation, Peer, RoamConfig, Transport } from "./contracts";
 import type { PeerState, PendingBatch } from "./peer-state";
 
+export type BirthGrant = { root: string; stream: string; instance: string; nonce: string };
+
+/** Reserve a proved box birth on the hub before joining it. */
+export function admitBoxBirth(_db: Db, _peer: MachineId, _key: StoreKey, _birth: BirthGrant, _operationId: string): void {
+  throw new Error("Box birth admission is not yet available");
+}
+
 const pairName = (machine: MachineId, key: StoreKey) => JSON.stringify([machine, key]);
 
 /** Only a completed join lets the hub exchange an unplanned store. A peer's own claim does not. */
@@ -165,8 +172,9 @@ export async function assertPeerFiltersSessions(peer: Peer, transport: Transport
 }
 
 export async function joinUnplannedStore(input: { config: RoamConfig; globalDb: Db; peer: Peer; key: StoreKey;
-  transport: Transport; operationId: string }): Promise<{ through: number; warning: string }> {
-  const { config, globalDb, peer, key, transport, operationId } = input;
+  transport: Transport; operationId: string; birth?: BirthGrant }): Promise<{ through: number; warning: string }> {
+  const { config, globalDb, peer, key, transport, operationId, birth } = input;
+  if (birth) throw new Error("Box birth admission is not yet available");
   if (!config.enabled || config.role !== "hub" || config.machineId !== config.hubMachineId || storeScope(key) === "global" ||
       !config.peers.some(known => isDeepStrictEqual(known, peer))) throw new Error("Unplanned join requires an enrolled peer");
   assertDispatch(config, peer);

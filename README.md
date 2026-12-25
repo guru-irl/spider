@@ -1,6 +1,6 @@
 # ![SPIDER. Give pi a memory and a team.](docs/assets/readme/banner.png)
 
-Spider is an extension for the [pi coding agent](https://github.com/earendil-works/pi). It helps you keep project knowledge between sessions, split work among agents, and see what each one is doing. It also tracks commitments and picks models for workers. Use it in your terminal or add [Herdr](docs/guide/herdr.md) for a workspace that shows your agents side by side.
+Spider is an extension for the [pi coding agent](https://github.com/earendil-works/pi). It helps you keep project knowledge between sessions, split work among agents, and see what each one is doing. It also keeps track of what each session still has to do and picks a model for each worker task. Use it in your terminal or add [Herdr](docs/guide/herdr.md) for a workspace that shows your agents side by side.
 
 ## Install
 
@@ -34,7 +34,7 @@ See the [full install, update, and removal instructions](docs/reference.md#insta
 
 ### See your agents side by side
 
-[Herdr](docs/guide/herdr.md) is an optional terminal workspace for your pi sessions. The sidebar lists live sessions with their subagents, consoles, and running commands. Open a subagent to read along or steer a running RPC child. The run continues when you close its viewer.
+[Herdr](docs/guide/herdr.md) is an optional terminal workspace for your pi sessions. The sidebar lists live sessions with their subagents, consoles, and running commands. Open a running subagent to read along or send it a correction. The run continues when you close its viewer.
 
 The buttons on the right open Reports, Sessions, Machines, Notifications, Decisions, and Status. To set up Herdr, run `/herdr-setup` in pi and follow the [Herdr setup guide](docs/guide/herdr.md#set-up-the-integration).
 
@@ -44,7 +44,7 @@ The buttons on the right open Reports, Sessions, Machines, Notifications, Decisi
 
 Give independent tasks to subagents and keep working. They run in the background and report back when they finish. You can run tasks in parallel, one after another, or as a pipeline where every stage starts with a fresh subagent. For larger work, ask a planner to write a plan first.
 
-Run `/agents` to see every run. Select one to read its transcript, or type a message to steer a live RPC child. See the [subagent guide](docs/guide/subagents.md).
+Run `/agents` to see every run. Select one to read its transcript. While it's running, you can type a message to steer it. See the [subagent guide](docs/guide/subagents.md).
 
 ![The Agents table lists each subagent's role, name, turns, time, thinking level, and task](docs/assets/readme/agents-table.png)
 
@@ -52,7 +52,7 @@ Run `/agents` to see every run. Select one to read its transcript, or type a mes
 
 ### Let spider pick the model for each task
 
-A small edit doesn't need the same model as an open-ended design. In an eligible GitHub Copilot session, if you don't choose a model, thinking level, or profile, spider normally sorts each worker task into one of five kinds:
+A small edit doesn't need the same model as an open-ended design. If your session uses a GitHub Copilot model and you don't name one for the worker, spider sorts the task into one of five kinds and picks the model and thinking level for it:
 
 | Kind of task | Model and thinking level |
 | --- | --- |
@@ -62,9 +62,9 @@ A small edit doesn't need the same model as an open-ended design. In an eligible
 | Difficult: a diagnosis, or constraints that affect each other | `gpt-6.2-sol`, xhigh |
 | Architecture: an open-ended design with conflicting constraints | `gpt-6.3-astra`, medium |
 
-The launch card shows every pick. If unsure, spider reports a routine fallback when available. To choose yourself, name a `model`, a `thinking` level, or a `profile`. To turn routing off, set `"models.workerRouting": false` in your global config.
+The launch card shows every pick. If spider isn't sure, it says so and uses the routine pick. To choose yourself, name a `model`, a `thinking` level, or a `profile`. To turn routing off, set `"models.workerRouting": false` in your global config.
 
-In the same session, a fresh standalone `writing-plans` planner gets the architecture assignment by default. To sort a task, spider sends up to the first 2,048 Unicode code points of its text to a Copilot classifier, including any names and paths in it. See [automatic worker routing](docs/guide/subagents.md#automatic-worker-routing).
+A planner that writes a plan with the `writing-plans` skill gets the architecture pick without sorting. To sort any other task, spider sends up to the first 2,048 characters of its text to a Copilot classifier. That text can include names and paths. See [automatic worker routing](docs/guide/subagents.md#automatic-worker-routing).
 
 ![A launch card with three workers. Spider picked a different model and thinking level for each one.](docs/assets/readme/routing.png)
 
@@ -72,13 +72,13 @@ In the same session, a fresh standalone `writing-plans` planner gets the archite
 
 The Ledger lists what each session has committed to. Every piece of work has a goal, a condition for when it's done, and a next action. It can have steps and links to evidence. The list survives compaction, so a long session doesn't lose track of what it still owes you.
 
-Spider records assigned subagents' results against their steps. Only the session that owns the work can mark it as delivered, and it has to record how it checked the result. Open `/ledger` to see active work, including blocked work, and paused or ended work. See the [Ledger guide](docs/guide/using-spider.md#ledger).
+When a session hands a step to a subagent, spider attaches the result to that step. Only the session that owns the work can mark it as delivered, and it has to record how it checked the result. Open `/ledger` to see active, paused, and ended work. See the [Ledger guide](docs/guide/using-spider.md#ledger).
 
 ![The Ledger lists four pieces of work. Below the list are the selected one's next action, latest result, completion condition, and steps.](docs/assets/readme/ledger.png)
 
 ### Catch up with Status
 
-Read one page instead of the whole chat. A separate reporter normally writes the report from the Ledger, and spider checks the draft against the Ledger before publishing it. Blocked work comes first, then ongoing and next work, then recent deliveries.
+Read one page instead of the whole chat. A separate reporter usually writes the report from the Ledger, and spider checks the draft against the Ledger before publishing it. Blocked work comes first, then ongoing and next work, then recent deliveries.
 
 Open `/status` to read the latest report. Press `h` for earlier reports or `r` to ask for a new one. You can also tell a session how to write its reports, or have it add a summary table. See [customize reports](docs/guide/using-spider.md#customize-reports-for-one-session).
 
@@ -122,7 +122,7 @@ Open `/usage` for a dashboard of credits and tokens by model, session, and role.
 
 ### Keep long sessions going
 
-Spider can compact a session in the middle of a long task instead of waiting for the end of the turn. You can set a threshold per model. At 30%, for example, spider asks the agent to save its progress, at 35% it gets a warning, and at 40% spider compacts after a safe tool batch. Pi then continues the task. See [compaction](docs/guide/compaction.md#during-a-tool-run).
+Spider can compact a session in the middle of a long task instead of waiting for the end of the turn. You can set a threshold per model. At 30%, for example, spider asks the agent to save its progress, at 35% it gets a warning, and at 40% spider compacts once the current tools finish. Pi then continues the task. See [compaction](docs/guide/compaction.md#during-a-tool-run).
 
 Use `/loop` or a scheduled wakeup to have an agent check on something later, such as a CI run. See [loops and schedules](docs/guide/loop-and-schedule.md).
 

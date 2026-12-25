@@ -535,7 +535,7 @@ export async function runV0Agent(input: unknown, root: string): Promise<V0Result
     try { return checkHello(readLocalIdentity(root)); }
     catch { return refusal("home-unavailable", "The local roaming identity could not be read safely."); }
   }
-  if (request.kind === "check-source" || request.kind === "check-destination") {
+  if (request.kind === "check-source" || request.kind === "check-policy" || request.kind === "check-destination") {
     try {
       const config = readLocalIdentity(root), globalDb = openRoamPathReadOnly(join(root, "spider.db"));
       if (!globalDb) return refusal("home-unavailable", "The local roaming database is missing.");

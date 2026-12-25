@@ -7,7 +7,7 @@ import type { Pin } from "@spider/db-core/roam/upgrade-contracts";
 import type { MachineId } from "@spider/db-core/roam/types";
 import { bootIdChanged, inspectIdLock, localBootId } from "@spider/herdr/sessions/id-lock";
 import { boxSessionFile, contextStoreLinks, localContextPlacement } from "./context-placement";
-import { parseMoveStores, previewMoveFolder, type MoveStores, type MoveTargetRequest } from "./folder-registry";
+import { parseMoveStores, previewMoveFolder, previewMoveParent, type MoveStores, type MoveTargetRequest } from "./folder-registry";
 import { readManagedHome, sameManagedHome } from "./home";
 import { contextWriterBlockers, localWriterBlockers } from "./local-writers";
 import { probeLocalProcess } from "./local";
@@ -23,6 +23,7 @@ export type SourcePreview = { cwd: string; logicalPath: LogicalPath; stores: Mov
 export type DestinationPreviewRequest = { target: MoveTargetRequest; pins: readonly Pick<Pin, "key" | "instance" | "stream">[] };
 export type ReadOnlyAgentRequest =
   | { version: 1; kind: "check-source"; hubMachineId: MachineId; sessionId: SessionId; home: SettledHome | null }
+  | { version: 1; kind: "check-policy"; hubMachineId: MachineId; sessionId: SessionId; logicalPath: LogicalPath }
   | { version: 1; kind: "check-destination"; hubMachineId: MachineId; target: MoveTargetRequest; pins: DestinationPreviewRequest["pins"] };
 
 export async function handleReadOnlyAgent(request: ReadOnlyAgentRequest, options: ReadOptions): Promise<V0Result<unknown>> {
@@ -31,6 +32,14 @@ export async function handleReadOnlyAgent(request: ReadOnlyAgentRequest, options
   if (request.kind === "check-source") {
     const result = await inspectCheckSource(request.sessionId, request.home, options);
     return result.ok ? { ok: true, value: { version: 1, source: result.value } } : result;
+  }
+  if (request.kind === "check-policy") {
+    try {
+      boxSessionFile(request.sessionId, options);
+      const home = homedir(), { policy } = readMovePolicy(options.root, home);
+      const parent = await previewMoveParent({ root: options.root, box: options.config.machineId, home, policy, logicalPath: request.logicalPath });
+      return { ok: true, value: { version: 1, parent } };
+    } catch (error) { return checkRefusal(error, "The destination policy or parent could not be inspected safely."); }
   }
   const result = await inspectCheckDestination(request, options);
   return result.ok ? { ok: true, value: { version: 1, ...result.value } } : result;

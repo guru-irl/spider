@@ -93,6 +93,23 @@ it("answers a peer check without creating a runtime or database", async () => {
   expect((await import("node:fs")).readdirSync(join(root, "roam")).sort()).toEqual(["config.json", "machine.json"]);
 });
 
+it("runs a detailed peer check without opening a writable runtime", async () => {
+  const root = mkdtempSync(join(testTmpDir(), "check-detail-peer-")); roots.push(root);
+  mkdirSync(join(root, "roam"), { mode: 0o700 });
+  writeFileSync(join(root, "roam", "config.json"), JSON.stringify({ ...config, role: "box", machineId: box, peers: [] }), { mode: 0o600 });
+  writeFileSync(join(root, "roam", "machine.json"), JSON.stringify({ machineId: box }), { mode: 0o600 });
+  const db = openDb(join(root, "spider.db"));
+  try { migrate(db, "global", { machineId: box, globalRoot: root }); } finally { db.close(); }
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", root);
+  const writable = vi.spyOn(runtime, "openLocalCore").mockImplementation(() => { throw new Error("writable core used"); });
+  const before = (await import("node:fs")).readdirSync(root).sort();
+  const result = await runV0Agent({ version: 1, kind: "check-source", hubMachineId: hub, sessionId: "session", home: null }, root);
+  expect(result).toMatchObject({ ok: false });
+  expect(writable).not.toHaveBeenCalled();
+  expect((await import("node:fs")).readdirSync(root).sort()).toEqual(before);
+  expect((await import("node:fs")).readdirSync(join(root, "roam")).sort()).toEqual(["config.json", "machine.json"]);
+});
+
 it("routes only a valid check over the hub socket", async () => {
   const root = mkdtempSync(join(testTmpDir(), "check-socket-")); roots.push(root);
   const value = { sessionId: "session", sourceMachine: hub, destinationMachine: box, checked: ["Home read."], notChecked: ["Folder not checked."] };

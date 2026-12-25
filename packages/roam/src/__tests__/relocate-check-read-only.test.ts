@@ -20,7 +20,7 @@ it("reports a partial check without changing the home, stores, or destination fo
   expect(rows()).toEqual(before);
   expect(folders()).toEqual(folderBefore);
   expect(f.arrivalExists()).toBe(false);
-  expect(f.calls.map(call => call.input.kind)).toEqual(["check-hello"]);
+  expect(f.calls.map(call => call.input.kind)).toEqual(["check-hello", "check-policy"]);
   expect(f.stops).toEqual([]);
   expect(f.launches).toEqual([]);
 });

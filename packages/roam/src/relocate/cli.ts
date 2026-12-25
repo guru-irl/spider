@@ -293,9 +293,9 @@ export async function runV0Control(control: V0PublicControl, config: RoamConfig,
     const selected = control.machine === undefined ? undefined : resolveControlMachine(control.machine, config);
     if (control.machine !== undefined && !selected) return refuse({ code: "machine-not-found", message: "The destination does not identify exactly one machine.", nextStep: "Use mac or one configured machine ID or alias." });
     const peers = dispatchPeers(config);
-    const targets = selected ? [selected] : [config.machineId, ...peers.map(peer => peer.machineId)];
+    const targets = selected ? [selected] : [config.machineId, ...config.peers.map(peer => peer.machineId)];
     const results = await Promise.all(targets.map(async machine => {
-      const label = machine === config.machineId ? "mac" : peers.find(peer => peer.machineId === machine)?.alias ?? machine;
+      const label = machine === config.machineId ? "mac" : config.peers.find(peer => peer.machineId === machine)?.alias ?? machine;
       if (machine !== config.machineId && options.isForgotten?.(machine)) return { machine, label, result: { ok: false as const, refusal: forgottenDestinationRefusal } };
       if (machine !== config.machineId && !peers.some(peer => peer.machineId === machine)) return { machine, label, result: { ok: false as const, refusal: {
         code: "machine-not-found" as const, message: "The destination is not available for dispatch.", nextStep: "Choose an eligible machine." } } };
@@ -312,8 +312,8 @@ export async function runV0Control(control: V0PublicControl, config: RoamConfig,
           const { folder, sourceMachine, sourceState, writers = [] } = result.value;
           const source = sourceState ? `; source ${clean(sourceMachine ?? "unknown")} ${sourceState}` : "";
           const wait = writers.map(item => `; wait for ${clean(item)}`).join("");
-          io.out(folder ? `can move to ${clean(label)}, folder ${clean(folder)}${source}${wait}\n`
-            : `${clean(label)}: folder cannot be determined without a move${source}${wait}\n`);
+          io.out(folder ? `${result.value.sourceMachine === result.value.destinationMachine ? "already on" : "can move to"} ${clean(label)}, folder ${clean(folder)}${source}${wait}\n`
+            : `${clean(label)}: folder cannot be predicted until the first move assigns store identities; move when ready, then recheck${source}${wait}\n`);
         }
       }
       const unchecked = [...new Set(results.flatMap(({ result }) => result.ok ? result.value.notChecked : []))];

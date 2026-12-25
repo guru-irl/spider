@@ -90,20 +90,35 @@ async function assertNoSimilar(handle: FileHandle, name: string, target: string,
   }
 }
 type FolderRequest = { root: string; box: MachineId; home: string; request: MoveTargetRequest; policy: MovePolicyV1 };
-async function folderSelection(input: FolderRequest, selected?: string) {
-  const { root, box, request, policy } = input;
-  const logical = parseLogicalPath(request.logicalPath);
-  try {
-    if (!box || !request.moveId || !request.sessionId) throw new Error('Invalid claim identity');
-    parseMoveStores(request.stores);
-  } catch { throw refusal('store-link-conflict', 'The move request does not identify a valid folder claim and store pair.'); }
-  if (policy.overrides.some(r => matches(r.match, request))) throw refusal('destination-override-required', `The move to ${box} requires an approved folder override.`);
-  const home = await realpath(input.home); const requested = join(home, ...logical);
+type ParentRequest = Pick<FolderRequest, 'root' | 'box' | 'home' | 'policy'> & { logicalPath: LogicalPath };
+async function selectApprovedParent(input: ParentRequest) {
+  const { box, policy } = input;
+  const logical = parseLogicalPath(input.logicalPath);
+  const home = await realpath(input.home), requested = join(home, ...logical);
   const parentTarget = policy.approvedParents.find(p => p.path === requested);
   const parent = parentTarget ?? policy.approvedParents.filter(p => below(requested, p.path)).sort((a, b) => b.path.length - a.path.length)[0];
   if (!parent || !below(parent.path, home)) throw parentMissing(dirname(requested), box);
   if (!parentTarget && relative(parent.path, requested).split(sep).length !== 1)
     throw refusal('destination-parent-missing', `The folder ${requested} on ${box} exceeds the allowed depth.`);
+  return { requested, parent, parentTarget };
+}
+
+/** Check the same approved parent and current space when store IDs are not assigned yet. */
+export async function previewMoveParent(input: ParentRequest): Promise<string> {
+  const { parent } = await selectApprovedParent(input);
+  const { handles } = await pinnedParent(parent, input.box);
+  try { assertMovePolicy(input.policy, 0n, parent.path); return parent.path; }
+  finally { await Promise.all(handles.reverse().map(h => h.close())); }
+}
+
+async function folderSelection(input: FolderRequest, selected?: string) {
+  const { root, box, request, policy } = input;
+  try {
+    if (!box || !request.moveId || !request.sessionId) throw new Error('Invalid claim identity');
+    parseMoveStores(request.stores);
+  } catch { throw refusal('store-link-conflict', 'The move request does not identify a valid folder claim and store pair.'); }
+  if (policy.overrides.some(r => matches(r.match, request))) throw refusal('destination-override-required', `The move to ${box} requires an approved folder override.`);
+  const { requested, parent, parentTarget } = await selectApprovedParent({ ...input, logicalPath: request.logicalPath });
   const pattern = compileNamePattern(parent.namePattern);
   const shortName = `roam-${hash(JSON.stringify(request.stores)).slice(0, 8)}`;
   const named = `${basename(requested)}-${shortName}`;

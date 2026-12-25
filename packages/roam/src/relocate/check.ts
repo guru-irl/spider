@@ -109,8 +109,16 @@ export async function inspectRelocation(options: RelocateAdapterOptions, id: Ses
       if (native === undefined) return refusal("return-folder-missing", "The original Mac folder has no saved return proof.", "Restore the original folder proof, then retry --check.");
       return { ok: true, value: { ...common, folder: verifyNativeReturn(parseNativeOrigin(native)).path } };
     }
-    if (!detail.stores) return { ok: true, value: { ...common, folder: null,
-      notChecked: [...unchecked, "The first move will assign store identities, so its folder cannot yet be predicted."] } };
+    if (!detail.stores) {
+      const policy = await callV0(options.transport, await peer(target), { version: 1, kind: "check-policy",
+        hubMachineId: options.config.hubMachineId, sessionId: id, logicalPath: detail.logicalPath },
+        { controlMs: options.limits.controlMs, replyBytes: options.limits.replyBytes });
+      if (!policy.ok) return policy;
+      if (typeof policy.value.parent !== "string" || !isAbsolute(policy.value.parent)) throw new Error("Invalid checked parent");
+      return { ok: true, value: { ...common, folder: null,
+        checked: [...common.checked, "Approved destination policy and current parent space."],
+        notChecked: [...unchecked, "The first move will assign store identities, so its folder cannot yet be predicted."] } };
+    }
     let verifiedHubProject = detail.verifiedHubProject;
     if (source !== options.config.hubMachineId) {
       if (native === undefined) return refusal("source-binding-unproved", "The hub has no original project proof for folder policy.");

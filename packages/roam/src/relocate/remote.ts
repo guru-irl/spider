@@ -153,6 +153,10 @@ export function parseAgentRequest(input: unknown): RelocateAgentRequest {
         if (home.state === "moving" || home.sessionId !== r.sessionId) throw new Error("Invalid check home");
       }
       break;
+    case "check-policy":
+      fields(r, "version", "kind", "hubMachineId", "sessionId", "logicalPath");
+      if (!isMachineId(r.hubMachineId)) throw new Error("Invalid check hub");
+      text(r.sessionId); parseLogicalPath(r.logicalPath); break;
     case "check-destination": {
       fields(r, "version", "kind", "hubMachineId", "target", "pins");
       if (!isMachineId(r.hubMachineId)) throw new Error("Invalid check hub");
@@ -293,7 +297,7 @@ export async function dispatchRelocateAgent(r: RelocateAgentRequest, options: Re
     switch(r.kind) {
       // The hello bulk cap is diagnostic. Sync negotiates from the store inventory and cursor.
       case "check-hello":return checkHello(options.config);
-      case "check-source":case "check-destination":return await handleReadOnlyAgent(r, options);
+      case "check-source":case "check-policy":case "check-destination":return await handleReadOnlyAgent(r, options);
       case "hello":return {ok:true,value:{version:1,machineId:options.config.machineId,pi:!!resolveParticipantPi(),spider:true,sessionStopVersion:1,contextOnlyMove:1,relayMove:1,projectConfigCheck:2,startupRows:1,startupRowPages:1,bulkStoreV1:options.limits.bulkMaxBytes,preparedTail:1,
         ...(options.config.role === "box" && options.config.enabled && { conversationFeedV1: 1 })}};
       case "conversation-feed":

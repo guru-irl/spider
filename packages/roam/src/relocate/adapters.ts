@@ -32,6 +32,7 @@ import { callV0, createV0ArtifactTransport, createV0SyncTransport, decodeStopObs
 import { createLocalRuntime, exactHome, requestLocalStop, SessionSeedBusy, seedBusyRefusal, seedLocalWorktree } from "./local";
 import { captureContextSession, installContextArrival, rebuildContextReturn, stageContextArrival, stagingRoot, stopContextSource } from "./transfer";
 import { inspectNativeMoveSource, prepareNativeMoveSource, bindNativeMoveSource, nativeOriginRecord, nativeReturnLogicalPath, verifiedHubProjectPath } from "./ordinary-source";
+import { hubBoxOrigin, parkBoxOrigin, parseBoxOrigin, type BoxOrigin } from "./box-origin";
 import { assertContextMoving, assertPinnedMoveLinks, contextMovingHome, authorizeContextDestination, inspectContextSource, localContextPlacement, moveMachineRole, nativeReturnPlacement, wireContextPlan } from "./context-placement";
 import { assertParkedGeneration, assertParkedRoute, hasParkedDeparture, preparedRoute, selectParkedBase } from "./prepared-transcript";
 import { expectedStartupProof, packStartupPages, prepareStartupIndex, prepareStartupRows } from "./startup-rows";
@@ -168,6 +169,27 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
     }
     return callV0(options.transport,pinned ?? await peer(machineId),input,{ controlMs: timeoutMs, replyBytes: options.limits.replyBytes });
   }
+  async function findBoxOrigin(id: SessionId): Promise<V0Result<BoxOrigin>> {
+    const peers = dispatchPeers(options.config), found: { name: string; candidate: BoxOrigin }[] = [];
+    for (const configured of peers) {
+      const name = configured.alias || configured.machineId;
+      try {
+        const handle = await peer(configured.machineId);
+        const hello = await rpc(configured.machineId, { version: 1, kind: "hello" }, options.limits.controlMs, handle);
+        if (!hello.ok || hello.value.machineId !== configured.machineId) return refusal("source-unreachable", `Could not verify ${name}.`);
+        if (hello.value.boxOrigin !== 1) return refusal("source-upgrade-required", `${name} has to be updated first.`);
+        const result = await rpc(configured.machineId, { version: 1, kind: "origin-find", hubMachineId: options.config.hubMachineId, sessionId: id },
+          options.limits.controlMs, handle);
+        if (!result.ok) return refusal(result.refusal.code, `${name}: ${result.refusal.message}`, result.refusal.nextStep);
+        if (!dispatchPeers(options.config).some(current => sameIntercomRoute(current, handle)))
+          return refusal("source-unreachable", `${name} changed while the session was being checked.`);
+        if (result.value.candidate !== null) found.push({ name, candidate: parseBoxOrigin(result.value.candidate, id, configured.machineId) });
+      } catch { return refusal("source-unreachable", `Could not reach or verify ${name}.`, `Restore ${name} and retry relocation.`); }
+    }
+    if (!found.length) return refusal("session-not-found", `No box claimed the session (${peers.map(p => p.alias || p.machineId).join(", ") || "no boxes configured"}).`);
+    if (found.length !== 1) return refusal("ambiguous-session", `More than one box claimed the session: ${found.map(row => row.name).join(", ")}.`);
+    return { ok: true, value: found[0].candidate };
+  }
   async function initialSource(id: SessionId): Promise<V0Result<string>> {
     if (!hub) return refusal("mac-required", "Only the hub can select the initial home.", "Run spider roam relocate on the Mac.");
     try {
@@ -177,13 +199,15 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
       const location = options.globalDb.prepare("SELECT home_json FROM roam_locations WHERE session_id=?").get(id) as { home_json: string | null } | undefined;
       const known = legacy?.machine_id ?? (location?.home_json ? object(JSON.parse(location.home_json)).machineId : undefined);
       if (known !== undefined) return isMachineId(known) ? { ok: true, value: known } : refusal("home-conflict", "The source has no verified home owner.");
+      const box = hubBoxOrigin(options, id);
+      if (box) return { ok: true, value: box.placement.machineId };
       const prepared = await prepareNativeMoveSource(id, options);
       if (!prepared.ok) return prepared;
       const native = await inspectNativeMoveSource(id, options);
       return native.ok ? { ok: true, value: options.config.machineId } : native;
     } catch { return refusal("home-unavailable", "The source catalog could not be read safely."); }
   }
-  async function available(machineId:string,source:boolean,requireStopControl = false, move = false):Promise<V0Result<{ startupRows?: ContextRelocatePlan["startupRows"]; preparedTail?: 1; peer?: Peer }>> {
+  async function available(machineId:string,source:boolean,requireStopControl = false, move = false):Promise<V0Result<{ startupRows?: ContextRelocatePlan["startupRows"]; preparedTail?: 1; boxOrigin?: 1; peer?: Peer }>> {
     if(machineId===options.config.machineId)return resolveParticipantPi()?{ok:true,value:{}}:refusal("destination-not-provisioned","The local pi executable is unavailable.","Install pi and spider before retrying.");
     try {
       const handle = await peer(machineId);
@@ -200,7 +224,8 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
         return refusal("destination-not-provisioned", "The box does not support Start and Stop controls.", "Update roaming on the box, then retry Start.");
       return { ok: true, value: { peer: handle,
         ...(reply.value.startupRows === 1 && { startupRows: reply.value.startupRowPages === 1 ? 2 as const : 1 as const }),
-        ...(reply.value.preparedTail === 1 && { preparedTail: 1 as const }) } };
+        ...(reply.value.preparedTail === 1 && { preparedTail: 1 as const }),
+        ...(reply.value.boxOrigin === 1 && { boxOrigin: 1 as const }) } };
     }catch{return refusal(source?"source-unreachable":"destination-unreachable",`The ${source?"source":"destination"} v0 agent is unreachable.`);}
   }
   const cannotMoveLegacy = () => refusal("legacy-record-unconverted", "The saved relocation must be settled or converted before moving context.",
@@ -320,10 +345,14 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
       if (request.destinationMachine === hubMachineId) {
         destination = nativeReturnPlacement(placement, options);
       } else {
+        if (placement.historyMachine !== source.machineId && destinationAvailable.value.boxOrigin !== 1) {
+          const name = options.config.peers.find(p => p.machineId === request.destinationMachine)?.alias ?? request.destinationMachine;
+          return refusal("destination-upgrade-required", `${name} has to be updated first.`);
+        }
         await joinMissingStores(placement, request.destinationMachine, moveId);
         const target: MoveTargetRequest = { moveId, sessionId: source.sessionId, sourceMachine: source.machineId,
           expectedEpoch: source.epoch, logicalPath: placement.logicalPath, stores: placement.stores, ...(verifiedHubProject && { verifiedHubProject }),
-          ...(compareRows && { requireLinks: true }) };
+          ...(placement.historyMachine !== source.machineId && { historyMachine: placement.historyMachine }), ...(compareRows && { requireLinks: true }) };
         const reply = await rpc(request.destinationMachine, { version: 1, kind: "destination", hubMachineId, target }); if (!reply.ok) return reply;
         destination = parsePlacementV1(reply.value.placement);
         if (destination.machineId !== request.destinationMachine || destination.nativeOrigin !== null)
@@ -494,12 +523,42 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
       } catch { return false; }
     },
   };
-  const shared={verifyLedger:createLedgerGate(options.globalDb, options.ledger),homes:options.homes,newMoveId:()=>`v0-${randomUUID()}` as RelocateId,withSession:async<T>(id:SessionId,run:()=>Promise<T>):Promise<T>=>{
+  const ledgerGate = createLedgerGate(options.globalDb, options.ledger);
+  const shared={verifyLedger: async (...args: Parameters<typeof ledgerGate>) => {
+    const [request, , stage] = args;
+    if (stage === "initialize") {
+      const saved = hubBoxOrigin(options, request.sessionId);
+      if (saved) {
+        const current = await findBoxOrigin(request.sessionId);
+        if (!current.ok) return current;
+        if (!isDeepStrictEqual(saved, current.value)) return refusal("home-conflict", "The box session changed before its first home was written.");
+      }
+    }
+    return ledgerGate(...args);
+  },homes:options.homes,newMoveId:()=>`v0-${randomUUID()}` as RelocateId,withSession:async<T>(id:SessionId,run:()=>Promise<T>):Promise<T>=>{
     if(!hub)throw new Error("Only the hub may mutate a v0 home");return withProcessLock(join(options.root,"roam","v0-locks"),id,() => withLedgerOperation(run),{timeoutMs:options.limits.controlMs});
   },...machines};
   const ports:ExactRelocatePorts={...shared,journal,initialSource,check,contextOnlyMove:true,
     async prepareFirstMove(request, home) {
       if (!hub || !options.config.enabled || !options.ledger) return { ok: true, value: undefined };
+      if (!home) {
+        const native = await inspectNativeMoveSource(request.sessionId, options);
+        if (!native.ok && native.refusal.code === "session-not-found") {
+          const found = await findBoxOrigin(request.sessionId);
+          if (!found.ok) return found;
+          if (found.value.stopped) return refusal("home-unavailable", "A stopped box-born session cannot be prepared yet.");
+          try { parkBoxOrigin(found.value, options); }
+          catch (error) { return moveFailure(error, refusal("source-binding-unproved", "The linked hub landing could not be verified.")); }
+          const synced = await sync(found.value.placement.machineId, false, found.value.placement.stores);
+          if (!synced.ok) return synced;
+        }
+      } else {
+        const born = hubBoxOrigin(options, request.sessionId);
+        if (born && home.machineId === born.placement.machineId && home.epoch === 1 && home.state === "running" && !home.moveId) {
+          const published = await machines.publishHome(home, home.machineId, true, true);
+          if (!published.ok) return published;
+        }
+      }
       if (home && home.machineId !== sourceMachine && home.state === "running" && home.epoch === 1 && !home.moveId) {
         try {
           if ("manifest" in readUpgrade(options.globalDb)) {

@@ -93,9 +93,11 @@ function pathSessionId(value: unknown): void {
 export function parseMoveTarget(value: unknown): MoveTargetRequest {
   const r = object(value);
   fields(value, "moveId", "sessionId", "sourceMachine", "expectedEpoch", "logicalPath", "stores",
-    ...(Object.hasOwn(r, "verifiedHubProject") ? ["verifiedHubProject"] : []), ...(Object.hasOwn(r, "requireLinks") ? ["requireLinks"] : []));
+    ...(Object.hasOwn(r, "verifiedHubProject") ? ["verifiedHubProject"] : []), ...(Object.hasOwn(r, "requireLinks") ? ["requireLinks"] : []),
+    ...(Object.hasOwn(r, "historyMachine") ? ["historyMachine"] : []));
   if (Object.hasOwn(r, "requireLinks") && r.requireLinks !== true) throw new Error("Invalid store link requirement");
   parseMoveId(r.moveId); pathSessionId(r.sessionId); machine(r.sourceMachine); integer(r.expectedEpoch, 1);
+  if (Object.hasOwn(r, "historyMachine")) machine(r.historyMachine);
   parseMoveStores(r.stores); parseLogicalPath(r.logicalPath);
   if (Object.hasOwn(r, "verifiedHubProject")) parseLogicalPath(r.verifiedHubProject);
   return value as MoveTargetRequest;

@@ -289,7 +289,11 @@ export async function initializeBoxOriginHome(options: RelocateAdapterOptions, i
     held = await claimIdLock(join(options.root, "herdr"), id, { pid: process.pid, startIdentity }, probeLocalProcess,
       { bootId: async () => boot, exclusive: true });
   } catch (error) { throw new MacSessionOccupied(error); }
-  try { return await initialize(); } finally { await held.release(); }
+  try {
+    try { if ((await sessionHeaders(id, options)).length) throw new Error("Hub session ID already present"); }
+    catch (error) { throw new MacSessionOccupied(error); }
+    return await initialize();
+  } finally { await held.release(); }
 }
 
 export function hubBoxOrigin(options: RelocateAdapterOptions, id: SessionId): BoxOrigin | undefined {

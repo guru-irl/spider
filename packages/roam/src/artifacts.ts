@@ -665,12 +665,13 @@ export async function transferArtifact(peer: Peer, manifest: ArtifactManifest, p
           try { chunkReply = await send("chunk", { index }, bytes, state); break; }
           catch (error) {
             if (window > 1 && !retryOwner) retryOwner = stop();
-            if (!retryOwner) throw error;
             // The move retries a busy receiver after we release the lease.
             if (ports.movePriority && error instanceof TransferPending && error.message === ARTIFACT_PEER_SLOT_BUSY)
               throw error;
-            if (sliced || error instanceof TransferRefused || error instanceof MovePeerRefusal || peerFailureReason(error) || state.pending ||
-                attempt >= ports.limits.retryDelaysMs.length) throw error;
+            if (sliced || error instanceof TransferRefused || error instanceof MovePeerRefusal || peerFailureReason(error) || state.pending) throw error;
+            // One worker retries. The next inventory lists what the others lost.
+            if (!retryOwner) return;
+            if (attempt >= ports.limits.retryDelaysMs.length) throw error;
             const delay = ports.limits.retryDelaysMs[attempt];
             if (!Number.isSafeInteger(delay) || delay < 0 || delay >= remaining()) throw new TransferPending("Artifact transfer deadline expired");
             await bounded(new Promise<void>(resolve => setTimeout(resolve, delay)), remaining());
@@ -803,7 +804,9 @@ export async function pullArtifact(peer: Peer, manifest: ArtifactManifest, ports
             if (window > 1 && !retryOwner) retryOwner = stop();
             const peerFailure = peerFailureReason(error);
             if (peerFailure) throw new TransferRefused(peerFailure, 1);
-            if (!retryOwner || sliced || inFlight.has(call) || attempt === ports.limits.retryDelaysMs.length) {
+            const final = sliced || inFlight.has(call);
+            if (!final && !retryOwner) return;
+            if (final || attempt === ports.limits.retryDelaysMs.length) {
               if (error instanceof TransferPending || error instanceof TransferRefused) throw error;
               throw new TransferPending(error instanceof Error ? error.message : "Artifact pull failed");
             }

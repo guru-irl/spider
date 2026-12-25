@@ -256,8 +256,9 @@ it.each(["push", "pull"] as const)("%s retains its peer lease until every timed-
 });
 
 
-it.each([["push", "abcdefgh"], ["pull", "abcdefgh"], ["push", "abcdefghijklmnop"], ["pull", "abcdefghijklmnop"]] as const)(
-  "%s retries a failed chunk and reconciles a %s window", async (direction, text) => {
+it.each((["push", "pull"] as const).flatMap(direction => ["abcdefgh", "abcdefghijklmnop"].flatMap(text =>
+  [[0], [0, 3, 7]].map(lost => ({ direction, text, lost })))))(
+  "$direction retries after losing chunks $lost and reconciles a $text window", async ({ direction, text, lost }) => {
   const root = mkdtempSync(join(dirname(scratchDbPath("artifact-retry")), "retry-")); roots.push(root);
   const source = join(root, "source"), peerRoot = join(root, "peer");
   const bytes = Buffer.from(text); writeFileSync(source, bytes);
@@ -268,7 +269,8 @@ it.each([["push", "abcdefgh"], ["pull", "abcdefgh"], ["push", "abcdefghijklmnop"
   const store = openStaging(join(peerRoot, "roam", "staging"), hubId, limits);
   const journal = openJournal(join(root, "remote-journal.db"));
   const indexes: number[] = [], gates: (() => void)[] = [];
-  let first = true, gated = true, inventories = 0;
+  const failing = new Set(lost);
+  let gated = true, inventories = 0;
   const gate = () => gated ? new Promise<void>(resolve => gates.push(resolve)) : Promise.resolve();
   const transport: Transport = {
     bootstrapProbe: unexpectedBootstrapProbe,
@@ -278,14 +280,14 @@ it.each([["push", "abcdefgh"], ["pull", "abcdefgh"], ["push", "abcdefghijklmnop"
       if (request.action === "missing") inventories++;
       if (request.action === "chunk") {
         indexes.push(request.index); await gate();
-        if (request.index === 0 && first) { first = false; throw new Error("connection lost"); }
+        if (failing.delete(request.index)) throw new Error("connection lost");
       }
       return handleArtifactRequest(request, options.stdin, { store, journal, machineId: boxId, limits });
     },
     async read(_peer, file) {
       const index = Number(file.slice(file.lastIndexOf("/") + 1).split("-")[0]);
       indexes.push(index); await gate();
-      if (index === 0 && first) { first = false; throw new Error("connection lost"); }
+      if (failing.delete(index)) throw new Error("connection lost");
       return readFileSync(file);
     },
     async run() { throw new Error("unexpected run"); },
@@ -306,7 +308,7 @@ it.each([["push", "abcdefgh"], ["pull", "abcdefgh"], ["push", "abcdefghijklmnop"
     expect(result.code).toBe(0);
     expect(readFileSync(result.value!.file)).toEqual(bytes);
     expect(indexes.slice(0, 9)).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 0]);
-    expect(indexes.slice(9)).toEqual(text.length === 8 ? [] : [8, 9, 10, 11, 12, 13, 14, 15]);
+    expect(indexes.slice(9)).toEqual([...lost.slice(1), ...(text.length === 8 ? [] : [8, 9, 10, 11, 12, 13, 14, 15])]);
     if (direction === "push") expect(inventories).toBe(2);
   } finally { gated = false; for (const release of gates) release(); await transfer; store.close(); }
 });

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Gurupungav Narayanan
 import { constants, lstatSync, realpathSync, type BigIntStats } from 'node:fs';
 import { lstat, mkdir, open, readdir, realpath, rmdir, type FileHandle } from 'node:fs/promises';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { hash, readPrivateJson, withProcessLock, writePrivateJson } from '@spider/herdr/sessions/registry';
 import { storeScope } from '@spider/db-core/roam/codec';
 import type { MachineId, StoreKey } from '@spider/db-core/roam/types';
@@ -90,9 +90,6 @@ async function assertNoSimilar(handle: FileHandle, name: string, target: string,
   }
 }
 type FolderRequest = { root: string; box: MachineId; home: string; request: MoveTargetRequest; policy: MovePolicyV1 };
-function siblingTarget(target: string, stores: MoveStores): string {
-  return join(dirname(target), `roam-${hash(JSON.stringify(stores)).slice(0, 16)}`);
-}
 async function folderSelection(input: FolderRequest, selected?: string) {
   const { root, box, request, policy } = input;
   const logical = parseLogicalPath(request.logicalPath);
@@ -100,31 +97,37 @@ async function folderSelection(input: FolderRequest, selected?: string) {
     if (!box || !request.moveId || !request.sessionId) throw new Error('Invalid claim identity');
     parseMoveStores(request.stores);
   } catch { throw refusal('store-link-conflict', 'The move request does not identify a valid folder claim and store pair.'); }
-  if (policy.overrides.some(r => matches(r.match, request)) || policy.requireOverride.some(r => matches(r, request))) throw refusal('destination-override-required', `The move to ${box} requires an approved folder override.`);
+  if (policy.overrides.some(r => matches(r.match, request))) throw refusal('destination-override-required', `The move to ${box} requires an approved folder override.`);
   const home = await realpath(input.home); const requested = join(home, ...logical);
   const parentTarget = policy.approvedParents.find(p => p.path === requested);
-  const primary = parentTarget ? join(requested, `roam-${hash(JSON.stringify(request.stores)).slice(0, 16)}`) : requested;
-  const alternate = siblingTarget(primary, request.stores);
-  if (selected !== undefined && selected !== primary && (parentTarget || selected !== alternate)) throw folderExists(selected, box);
-  const target = selected ?? primary;
-  const parents = policy.approvedParents.filter(p => below(target, p.path)).sort((a, b) => b.path.length - a.path.length);
-  const parent = parents[0];
-  if (!parent || !below(parent.path, home)) throw parentMissing(dirname(target), box);
-  const pieces = relative(parent.path, target).split(sep);
-  if (pieces.length !== 1) throw refusal('destination-parent-missing', `The folder ${target} on ${box} exceeds the allowed depth.`);
-  if (!compileNamePattern(parent.namePattern).test(pieces[0])) {
-    if (parentTarget) throw refusal('destination-name-unsafe', `The approved parent ${parent.path} on ${box} does not allow the generated folder name ${pieces[0]}. Ask the box owner to approve a name pattern that allows it, then retry.`);
+  const parent = parentTarget ?? policy.approvedParents.filter(p => below(requested, p.path)).sort((a, b) => b.path.length - a.path.length)[0];
+  if (!parent || !below(parent.path, home)) throw parentMissing(dirname(requested), box);
+  if (!parentTarget && relative(parent.path, requested).split(sep).length !== 1)
+    throw refusal('destination-parent-missing', `The folder ${requested} on ${box} exceeds the allowed depth.`);
+  const pattern = compileNamePattern(parent.namePattern);
+  const shortName = `roam-${hash(JSON.stringify(request.stores)).slice(0, 8)}`;
+  const named = `${basename(requested)}-${shortName}`;
+  const alternateName = parentTarget || Buffer.byteLength(named) > 255 || !pattern.test(named) ? shortName : named;
+  const primary = parentTarget ? join(requested, shortName) : requested;
+  const alternate = parentTarget ? primary : join(dirname(requested), alternateName);
+  const protectedPath = (path: string) => policy.protectedEntries.some(p => folded(path) === folded(p) || below(folded(path), folded(p)));
+  const blockedPrimary = !parentTarget && (policy.requireOverride.some(r => matches(r, request)) || protectedPath(requested) || !pattern.test(basename(requested)));
+  if (selected !== undefined && selected !== primary && selected !== alternate) throw folderExists(selected, box);
+  const target = selected ?? (blockedPrimary ? alternate : primary);
+  if (selected === primary && blockedPrimary) throw folderExists(selected, box);
+  const leaf = basename(target);
+  if (protectedPath(target)) throw refusal('destination-folder-exists', `The folder ${target} on ${box} is protected by the local move policy.`);
+  if (!pattern.test(leaf)) {
+    if (target !== requested) throw refusal('destination-name-unsafe', `The approved parent ${parent.path} on ${box} does not allow the generated folder name ${leaf}. Ask the box owner to approve a name pattern that allows it, then retry.`);
     throw refusal('destination-name-unsafe', `The folder ${target} on ${box} does not match the approved name pattern.`);
   }
   const foldedTarget = folded(target);
-  if (policy.protectedEntries.some(p => [requested, target].some(candidate => folded(candidate) === folded(p) || below(folded(candidate), folded(p)))))
-    throw refusal('destination-folder-exists', `The folder ${target} on ${box} is protected by the local move policy.`);
   for (const dir of [root, join(root, 'roam')]) {
     try { const st = await lstat(dir); if (!st.isDirectory() || st.isSymbolicLink() || st.uid !== process.getuid!() || (st.mode & 0o077) !== 0 || await realpath(dir) !== resolve(dir)) throw new Error(); }
     catch { throw policyMissing(); }
   }
   const recordFile = join(root, 'roam', 'move-folders', `${hash(`${box}\0${target}`)}.json`);
-  return { target, parent, leaf: pieces[0], foldedTarget, recordFile, alternate, primary };
+  return { target, parent, leaf, foldedTarget, recordFile, alternate, primary };
 }
 
 type Selection = Awaited<ReturnType<typeof folderSelection>>;
@@ -149,8 +152,11 @@ async function claimSelectedFolder(input: FolderRequest & { checkApproval?: () =
         const descriptorPath = `/proc/self/fd/${handle.fd}/${leaf}`;
         const st = await leafStat(descriptorPath);
         const old = validateRecord(await readPrivateJson(recordFile), box, target);
+        if (old && !sameStores(old.stores, request.stores) && (st || target !== selection.primary)) {
+          if (allowAlternate) return null;
+          throw refusal('store-link-conflict', `The folder ${target} on ${box} is linked to different stores.`);
+        }
         if (st) {
-          if (old && !sameStores(old.stores, request.stores)) throw refusal('store-link-conflict', `The folder ${target} on ${box} is linked to different stores.`);
           if (!old && allowAlternate && st.isDirectory() && !st.isSymbolicLink() && st.uid === BigInt(process.getuid!()) &&
               await realpath(target) === target) {
             // We never open or adopt this checkout or its databases. A new
@@ -165,6 +171,7 @@ async function claimSelectedFolder(input: FolderRequest & { checkApproval?: () =
             });
             if (checkout) return null;
           }
+          if (!old && allowAlternate) return null;
           if (!old || old.state !== 'proven' || !st.isDirectory() || st.isSymbolicLink() || String(st.dev) !== old.dev || String(st.ino) !== old.ino || String(st.dev) !== parent.dev) throw folderExists(target, box);
           return await withPinnedLeaf(descriptorPath, st, target, box, async () => {
             await recheckParent(parent, handle, box);

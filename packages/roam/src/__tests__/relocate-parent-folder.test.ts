@@ -41,7 +41,7 @@ it("moves a session from an approved parent to a separate child and back", async
   expect(out, JSON.stringify({ out, stops: f.stops, launches: f.launches })).toMatchObject({ ok: true, value: { home: { machineId: BOX, state: "running" } } });
   if (!out.ok || !("placement" in out.value)) throw new Error("Move did not return a placement");
   const placement = out.value.placement;
-  expect(placement.cwd).toMatch(new RegExp(`^${destinationParent}/roam-[0-9a-f]{16}$`));
+  expect(placement.cwd).toMatch(new RegExp(`^${destinationParent}/roam-[0-9a-f]{8}$`));
   expect(lstatSync(placement.cwd).isDirectory()).toBe(true);
   expect(readdirSync(placement.cwd)).toEqual([]);
   expect(readFileSync(join(existing, "keep"), "utf8")).toBe("unchanged");

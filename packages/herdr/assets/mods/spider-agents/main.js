@@ -4,7 +4,7 @@ import { italicName } from "./shared/italic.js";
 
 /* spider-look:children-imports *//* spider-look:a-agents-imports */import { indexAgentChildren, projectAgentChildren, filterTopLevelAgents, selectAgentChildren, agentRenderInputs, agentChildRows, agentModelInputKey, agentModelRowKey, agentModelOutputKey, agentModelChildStats, agentModelTreeStates } from "./spider-children.js";
 import { View, div, image, svg } from "gpui-kit";
-import { FEED_DISCONNECT_MS, FEED_REFRESH_MS, createFeedReader, panelIpcArgv, parseFeed, parseSessionIpcReply, requestPaneService } from "./shared/feed.js";
+import { FEED_DISCONNECT_MS, FEED_REFRESH_MS, createFeedLoad, createFeedReader, panelIpcArgv, parseFeed, parseSessionIpcReply, requestPaneService } from "./shared/feed.js";
 import { createMoveDisplays, movePopupBounds, selectMoveRows } from "./shared/move-progress.js";
 import { renderMoveRow, renderMoveStatus, withMoveDetail } from "./move-rows.js";
 const MOVE_REFRESH_MS = 1000;
@@ -129,7 +129,7 @@ export default class Agents extends View {
         this.spiderMoveDisplays.tick();
         const elapsed = Date.now() - (this.spiderReloadAt ?? -Infinity);
         const interval = this.spiderMoveDisplays.hasLive() && window()?.visible !== false ? MOVE_REFRESH_MS : FEED_REFRESH_MS;
-        if (!this.spiderFeedLoad && (elapsed < 0 || elapsed >= interval)) {
+        if ((this.spiderFeedLoader?.ready() ?? true) && (elapsed < 0 || elapsed >= interval)) {
           cx.spawn(() => this.reloadSpiderFeeds());
         } else void this.spiderRefreshPaneService();
         this.spiderWatchExits(root, cx);
@@ -407,9 +407,11 @@ export default class Agents extends View {
   }
 
   reloadSpiderFeeds() {
-    if (this.spiderClosed || this.spiderFeedLoad) return this.spiderFeedLoad;
+    if (this.spiderClosed) return this.spiderFeedLoad;
+    this.spiderFeedLoader ??= createFeedLoad(() => this.spiderReader?.reset?.());
+    if (!this.spiderFeedLoader.ready()) return this.spiderFeedLoad;
     this.spiderReloadAt = Date.now();
-    return this.spiderFeedLoad = (async () => {
+    const load = this.spiderFeedLoader.run(async current => {
       try {
         const p = spiderProps();
         if (!p.feedRoot || !p.nodePath) { this.spiderFeeds = []; this.spiderFeedError = "Session feeds not configured; run doctor"; return; }
@@ -417,7 +419,7 @@ export default class Agents extends View {
         const pane = this.spiderRefreshPaneService(p);
         const loaded = await this.spiderReader.read();
         if (p.moveMenu) await pane;
-        if (this.spiderClosed) return;
+        if (this.spiderClosed || !current()) return;
         this.spiderFeeds = loaded.feeds;
         this.spiderMoveDisplays?.observe(loaded.moves, loaded.feeds);
         this.spiderFeedComplete = loaded.errors.length === 0;
@@ -431,18 +433,22 @@ export default class Agents extends View {
         this.spiderDecisionToasts ??= createDecisionToasts({ shared, setShared, notify: spiderPostToast, report: message => { this.spiderFeedError = message; } });
         this.spiderDecisionToasts.observe(loaded);
       } catch {
-        if (this.spiderClosed) return;
+        if (this.spiderClosed || !current()) return;
         this.spiderFeedComplete = false;
         this.spiderFeedError = "Session feeds unavailable; run doctor";
       }
-    })().finally(() => {
+    });
+    const tracked = load.finally(() => {
+      if (this.spiderFeedLoad !== tracked) return;
       this.spiderFeedLoad = null;
       this.spiderRequestRefresh();
     });
+    return this.spiderFeedLoad = tracked;
   }
 
   async close() {
     this.spiderClosed = true;
+    this.spiderFeedLoader?.cancel();
     this.spiderFeedPoll?.cancel();
     this.spiderMoveDisplays?.close();
     this.spiderPaneService?.close();

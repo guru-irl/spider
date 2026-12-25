@@ -7,6 +7,7 @@ import { paths } from '@spider/db-core';
 import { runPanelScene } from './acceptance/i.js';
 import type { Owner, SessionFeed } from '../contracts.js';
 import { createFeedReader } from '../../assets/shared/feed.js';
+import emptyRunName from './fixtures/empty-run-name.json' with { type: 'json' };
 import { createSnapshots } from '../feed/reader.js';
 import { indexPaneNavigation, sidebarActivity, sidebarActivitySources } from '../../assets/shared/navigation.js';
 
@@ -68,6 +69,43 @@ it('retries one failed feed read without disconnecting either row, but isolates 
   expect(twice.errors).toEqual([{ source: 'planner', message: 'EIO' }]);
   expect(status(twice)).toEqual({ planner: 'disconnected', worker: 'idle' });
 });
+it('keeps the newer cache and lease when a lost snapshot settles late', async ({ onTestFinished }) => {
+  let starts = 0, requests = 0, finishOld!: (response: any) => void;
+  const closes: string[] = [];
+  const response = (name: string, known: boolean, ownerLive = false) => {
+    const feed = { ...structuredClone(emptyRunName), updatedAt: Date.now(), owner: { ...emptyRunName.owner, name } };
+    const entry = { source: feed.sessionId, stamp: name, updatedAt: feed.updatedAt, ownerLive };
+    return { ok: true, json: async () => ({ version: 1, entries: [entry], changes: known ? [] : [{ ...entry, feed }], errors: [] }) };
+  };
+  const reader = createFeedReader({ nodePath: '/fixture/node', cliPath: '/fixture/cli.mjs', feedRoot: '/fixture/feeds' }, {
+    timer: { every: () => ({ cancel() {} }) },
+    exec: async () => ({ code: 0, stdout: JSON.stringify({ version: 1, port: 34567, pid: 1, token: (++starts === 1 ? 'a' : 'b').repeat(64) }), stderr: '' }),
+    fetch: (url, options) => {
+      if (url.endsWith('/close')) { closes.push(options.headers.authorization); return Promise.resolve({ ok: true, json: async () => ({}) }); }
+      if (++requests === 1) return new Promise(resolve => { finishOld = resolve; });
+      const body = JSON.parse(options.body);
+      return Promise.resolve(response('Fresh', body.known[emptyRunName.sessionId] === 'Fresh', body.ownerTerminals?.includes(emptyRunName.owner.terminal.address) === true));
+    },
+  });
+  onTestFinished(async () => { finishOld?.(response('Stale', false)); await reader.close(); });
+  const flush = async () => { for (let i = 0; i < 30; i++) await Promise.resolve(); };
+  void reader.read().catch(() => {}); await flush();
+  reader.reset();
+  const fresh = reader.read(); void fresh.catch(() => {}); await flush();
+  expect(starts).toBe(2);
+  expect((await fresh).feeds[0].owner.name).toBe('Fresh');
+  finishOld(response('Stale', false)); await flush();
+  expect([...reader.stamps().values()]).toEqual(['Fresh']);
+  expect((await reader.read()).feeds[0].owner.name).toBe('Fresh');
+  const [present, absent] = await Promise.all([
+    reader.read({ ownerTerminals: [emptyRunName.owner.terminal.address] }),
+    reader.read({ ownerTerminals: [] }),
+  ]);
+  expect([...present.liveOwners]).toEqual([emptyRunName.sessionId]);
+  expect([...absent.liveOwners]).toEqual([]);
+  expect(closes).toEqual([`Bearer ${'a'.repeat(64)}`]);
+});
+
 it('reader snapshots keep legacy run statuses and omit retired notices', async ({ onTestFinished }) => {
   const scratch = paths.scratch('worktree', process.cwd()); await mkdir(scratch, { recursive: true });
   const root = await mkdtemp(join(scratch, 'intentional-reader-'));
@@ -127,7 +165,7 @@ it('refreshes the panel after the first reader request hangs', async () => {
     await reached;
     timers.filter(timer=>!timer.cancelled).at(-1).f(cx);
     await tasks[0];
-    const result={loading:panel.reloading,sessions:panel.feeds.map(feed=>feed.sessionId)};
+    const result={loading:!panel.feedLoad.ready(),sessions:panel.feeds.map(feed=>feed.sessionId)};
     await panel.close();console.log(JSON.stringify(result));`, feed);
   expect(output).toEqual({ loading: false, sessions: ['planner'] });
 });

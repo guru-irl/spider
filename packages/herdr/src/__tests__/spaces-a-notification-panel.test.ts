@@ -12,7 +12,7 @@ import { projectPanePresentations } from '../../assets/shared/presentations.js';
 import { describeOpenFailure } from '../../assets/shared/open-failure.js';
 import { italicName } from '../../assets/shared/italic.js';
 import { identityPill } from '../../assets/shared/look.js';
-import { agentDisplayName, createFeedReader as createSharedFeedReader, FEED_DISCONNECT_MS, FEED_REFRESH_MS, panelIpcArgv, parseSessionIpcReply, requestPaneService } from '../../assets/shared/feed.js';
+import { agentDisplayName, createFeedLoad, createFeedReader as createSharedFeedReader, FEED_DISCONNECT_MS, FEED_REFRESH_MS, panelIpcArgv, parseSessionIpcReply, requestPaneService } from '../../assets/shared/feed.js';
 import { createSnapshots } from '../feed/reader.js';
 import { runHerdrCli } from '../setup/cli.js';
 import * as data from '../../assets/mods/spider-panel/data.js';
@@ -151,7 +151,7 @@ function panelHost(options: { checking?: boolean; hidden?: boolean; parked?: boo
   const createFeedReader = () => ({ read: async () => { calls.push(['read']); if (state.readGate) await state.readGate; if (state.failRead) throw new Error('offline');
     for (const feed of state.feeds) for (const notice of feed.notifications) feed.updatedAt = Math.max(feed.updatedAt, notice.createdAt);
     return { feeds: structuredClone(state.feeds), liveOwners: new Set(state.liveOwners), errors: structuredClone(state.snapshotErrors ?? []) }; }, close: async () => { calls.push(['closeReader']); } });
-  const api = { ...kit, ...base, ...data, ...sound, ...herdr, ...paneServiceState, gpuiBase: base, herdr, agentDisplayName, createFeedReader, projectNavigation: options.navigation ?? projectNavigation, indexPaneNavigation, validatePaneSnapshot: indexPaneNavigation, describeOpenFailure, italicName, identityPill, FEED_DISCONNECT_MS, FEED_REFRESH_MS, panelIpcArgv, parseSessionIpcReply, requestPaneService: options.paneService ?? requestPaneService };
+  const api = { ...kit, ...base, ...data, ...sound, ...herdr, ...paneServiceState, gpuiBase: base, herdr, agentDisplayName, createFeedLoad, createFeedReader, projectNavigation: options.navigation ?? projectNavigation, indexPaneNavigation, validatePaneSnapshot: indexPaneNavigation, describeOpenFailure, italicName, identityPill, FEED_DISCONNECT_MS, FEED_REFRESH_MS, panelIpcArgv, parseSessionIpcReply, requestPaneService: options.paneService ?? requestPaneService };
   const text = (options.panelSource ?? readFileSync(resolve('packages/herdr/assets/mods/spider-panel/main.js'), 'utf8')).replace(/^(?:\/\* spider-look:[a-z0-9-]+ \*\/)*import .*;\s*$/gm, '').replace('export default class SpiderPanel', 'class SpiderPanel');
   const Panel = new Function('api', `const { ${Object.keys(api).join(', ')} } = api; ${text}; return SpiderPanel;`)(api);
   const view = new Panel(); view.init({}, cx);

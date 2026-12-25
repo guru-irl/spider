@@ -133,7 +133,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5]
+        shard: [1, 2, 3, 4, 5, 6]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 25
     env:
@@ -205,9 +205,9 @@ jobs:
           # Roaming tests run in a separate serial phase: deploy checks pin
           # ancestor directory times, which concurrent tests can change.
           env -u PI_SUBAGENT_CHILD -u PI_SUBAGENT_RUN_ID -u PI_SPIDER_DB_PATH -u PI_SPIDER_SESSION_ID -u SPIDER_HERDR_E2E -u SPIDER_HERDR_APP_TESTS -u SPIDER_HERDR_APP_E2E -u XDG_RUNTIME_DIR TMPDIR="$PWD/.spider/scratch/tmp" \
-            node node_modules/vitest/vitest.mjs run --shard=${{ matrix.shard }}/5 --maxWorkers=4 --exclude 'packages/roam/src/**' --reporter=default --reporter=json --outputFile.json=.spider/scratch/test-results/ordinary.json
+            node node_modules/vitest/vitest.mjs run --shard=${{ matrix.shard }}/6 --maxWorkers=4 --exclude 'packages/roam/src/**' --reporter=default --reporter=json --outputFile.json=.spider/scratch/test-results/ordinary.json
           env -u PI_SUBAGENT_CHILD -u PI_SUBAGENT_RUN_ID -u PI_SPIDER_DB_PATH -u PI_SPIDER_SESSION_ID -u SPIDER_HERDR_E2E -u SPIDER_HERDR_APP_TESTS -u SPIDER_HERDR_APP_E2E -u XDG_RUNTIME_DIR TMPDIR="$PWD/.spider/scratch/tmp" \
-            node node_modules/vitest/vitest.mjs run packages/roam/src/ --shard=${{ matrix.shard }}/5 --maxWorkers=1 --reporter=default --reporter=json --outputFile.json=.spider/scratch/test-results/serial.json
+            node node_modules/vitest/vitest.mjs run packages/roam/src/ --shard=${{ matrix.shard }}/6 --maxWorkers=1 --reporter=default --reporter=json --outputFile.json=.spider/scratch/test-results/serial.json
 
       - name: Shard timing report
         if: always()

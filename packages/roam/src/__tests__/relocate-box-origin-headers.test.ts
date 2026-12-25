@@ -36,5 +36,11 @@ it("checks and moves a session whose Pi restarted after a lost first attempt", a
   db.raw.transaction(() => writeLocal(db, "relocate-box-origin", id,
     { ...saved, candidate: { ...saved.candidate, owner: { pid: 4242, startIdentity: "former" } } })).immediate();
   expect(await f.hub.services.relocateCheck!({ sessionId: id, destinationMachine: HUB })).toMatchObject({ ok: true });
+  // The landing remembers which folder it reserved, not just its path.
+  const reserved = readLocal<{ candidate: object; parked: { nativeOrigin: { folder: object } } }>(db, "relocate-box-origin", id)!, { parked } = reserved;
+  const save = (value: unknown) => db.raw.transaction(() => writeLocal(db, "relocate-box-origin", id, value)).immediate();
+  save({ ...reserved, parked: { ...parked, nativeOrigin: { ...parked.nativeOrigin, folder: { ...parked.nativeOrigin.folder, ino: "1" } } } });
+  expect(await f.hub.services.relocateCheck!({ sessionId: id, destinationMachine: HUB })).toMatchObject({ ok: false });
+  save(reserved);
   expect(await f.hub.services.relocate({ sessionId: id, destinationMachine: HUB })).toMatchObject({ ok: true });
 }, 90_000);

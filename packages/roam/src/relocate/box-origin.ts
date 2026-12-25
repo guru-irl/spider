@@ -213,13 +213,15 @@ function inspectLandingBase(candidate: BoxOrigin, options: LandingOptions) {
 
 /** Inspect a first landing without creating its transcript directory or saving an origin. */
 export function previewBoxOriginLanding(candidate: BoxOrigin, options: LandingOptions): string {
-  const { cwd, directory } = inspectLandingBase(candidate, options);
+  const { cwd, stat, directory } = inspectLandingBase(candidate, options);
   const id = candidate.placement.sessionId;
   const old = readLocal<unknown>(options.globalDb, kind, id);
   if (old !== undefined) {
     const record = object(old), previous = parseBoxOrigin(record.candidate, id, candidate.placement.machineId);
     const parked = parsePlacementV1(record.parked);
+    const folder = parked.nativeOrigin?.folder;
     if (!sameOrigin(previous, candidate) || parked.cwd !== cwd || parked.machineId !== options.config.machineId ||
+        folder?.path !== cwd || folder.dev !== String(stat.dev) || folder.ino !== String(stat.ino) ||
         dirname(parked.file) !== directory || !isDeepStrictEqual(parked.stores, candidate.placement.stores) ||
         lstatSync(parked.file, { throwIfNoEntry: false })) throw conflict("The saved first-home proof changed.");
   } else if (readManagedPlacementValue(options.globalDb, id) !== undefined || readLocal(options.globalDb, nativeOriginRecord, id) !== undefined)

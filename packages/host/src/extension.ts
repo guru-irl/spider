@@ -1430,7 +1430,8 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
   }
   function reportDestination(sessionId: string, remote: boolean) {
     const agent = (pi as unknown as ExtensionAPI).getSessionName?.() || sessionTargetName(sessionId);
-    return { root: paths.globalRoot, sessionId, agent, remote, owner: remote ? herdr?.owner() : null,
+    const accent = !remote && ownSession?.id === sessionId ? ownSession.accent : undefined;
+    return { root: paths.globalRoot, sessionId, agent, accent, remote, owner: remote ? herdr?.owner() : null,
       space: async () => herdr?.ownerSpace?.(sessionId) ?? null };
   }
   registerAction("report", async (args, ctx) => {

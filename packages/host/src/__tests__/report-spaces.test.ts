@@ -77,7 +77,7 @@ it('groups a batch by current verified space without changing metadata or exposi
   const first = add({ sessionId, generation }, {}), second = add({ sessionId, generation }, {});
   const rows = await catalog.list();
   expect(resolveSpaces).toHaveBeenCalledTimes(1);
-  expect(rows).toEqual([first, second].map(({ id }) => ({ id, title: 'Title', agent: 'Same name', spaceId: 'here', createdAt: 1, unread: true, app: 'Zed' })));
+  expect(rows).toEqual([first, second].map(({ id }) => ({ id, title: 'Title', agent: 'Same name', sessionId, spaceId: 'here', createdAt: 1, unread: true, app: 'Zed' })));
   const slot = state.presentations[0].slot!;
   state.layout.spaces[0].id = slot.space = 'moved' as typeof slot.space;
   expect((await catalog.list()).map(row => row.spaceId)).toEqual(['moved', 'moved']);
@@ -100,6 +100,7 @@ it('keeps local placement but never trusts a remote space, partial pair, or inva
   expect(rows).toHaveLength(16);
   expect(rows[0].spaceId).toBe('local');
   expect(rows.slice(1).every(row => row.spaceId === null)).toBe(true);
+  expect(rows.every(row => row.sessionId === undefined)).toBe(true);
   expect(resolveSpaces).not.toHaveBeenCalled();
 });
 

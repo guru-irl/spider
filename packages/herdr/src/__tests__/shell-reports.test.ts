@@ -7,14 +7,14 @@ import { createUiModules, initView } from './strict-mod-api.mjs';
 import { planReportModFiles } from '../setup/report-assets.js';
 import { createReportClient, type Report } from '../../assets/mods/spider-reports/backend.js';
 import { panelIsShown, selectedSpace } from '../../assets/mods/spider-panel/data.js';
-import { identityPill } from '../../assets/shared/look.js';
+import { accentPill, DEFAULT_SESSION_ACCENT, sessionAccent } from '../../assets/shared/look.js';
 import { italicName } from '../../assets/shared/italic.js';
 
 const now = new Date(2026, 0, 2, 12).getTime();
 const row: Report = { id: 'r-1', title: 'summary.md', agent: 'lumen', app: 'Zed', spaceId: 'a', createdAt: now, unread: true };
 const config = { modId: 'spider-reports', nodePath: '/fixture/node', cliPath: '/fixture/herdr/cli.mjs' };
 const palette = { foreground: '#ececed', dim: '#999999', hover: '#ffffff12', accent: '#ffffff',
-  ansi2: '#82aaff', ansi4: '#82aaff', ansi5: '#82aaff', ansi6: '#82aaff', ansi12: '#82aaff', ansi13: '#82aaff' };
+  ansi2: '#bd93f9', ansi4: '#bd93f9', ansi5: '#bd93f9', ansi6: '#bd93f9', ansi12: '#bd93f9', ansi13: '#bd93f9' };
 const staged = await planReportModFiles(fileURLToPath(new URL('../../assets/', import.meta.url)), '/fixture');
 const files = new Map(staged.map(file => [file.path, file.bytes.toString()]));
 const directory = '/fixture/mods/spider-reports';
@@ -27,16 +27,22 @@ it('stages a standalone panel with all its relative imports', () => {
 
 function nodes(el: any): any[] { return typeof el === 'object' ? [el, ...el.items.flatMap(nodes)] : []; }
 function text(el: any): string[] { return typeof el === 'string' ? [el] : el.items.flatMap(text); }
-function mount(reports: Report[], hidden = false) {
+function agent(name: string, id: string, accent?: string, space = 'a') {
+  return { pane: { pane: `pane-${id}`, terminal: id, tab: `tab-${space}`, title: `π - ${name} - work` },
+    terminal: { address: id, state: 'live', labels: { 'spider.kind': 'session', 'spider.session': id,
+      ...(accent === undefined ? {} : { 'spider.session-accent': accent }) } as Record<string, string> } };
+}
+function mount(reports: Report[], hidden = false, agents: ReturnType<typeof agent>[] = []) {
   const ui = createUiModules(), tasks: Promise<unknown>[] = [], commands: unknown[] = [], calls: unknown[] = [];
   const panel = { hidden, content: { mod: config.modId } };
   const state = { now, space: 'a', fail: '', cancelled: false, listGate: undefined as Promise<void> | undefined };
   let tick: () => void;
   const cx = { notify() {}, stop_propagation() {}, spawn(fn: (cx: unknown) => unknown) { tasks.push(Promise.resolve().then(() => fn(cx))); },
     timer: { every(_ms: number, fn: (cx: unknown) => void) { tick = () => fn(cx); return { cancel() { state.cancelled = true; } }; } } };
-  const api = { ...ui['gpui-kit'], ...ui['gpui-base'], identityPill, italicName, panelIsShown, selectedSpace, createReportClient,
-    Date: class extends Date { static now() { return state.now; } }, herdr: {}, theme: () => palette, props: () => config, layout: () => panel,
-    spaces: () => ['a', 'b'].map(id => ({ id, name: id === 'a' ? 'Studio' : 'Home', active: id === state.space })),
+  const inventory = { panes: () => agents.filter(a => a.terminal.state === 'live').map(a => a.pane), terminals: () => agents.map(a => a.terminal) };
+  const api = { ...ui['gpui-kit'], ...ui['gpui-base'], accentPill, DEFAULT_SESSION_ACCENT, sessionAccent, italicName, panelIsShown, selectedSpace, createReportClient, ...inventory,
+    Date: class extends Date { static now() { return state.now; } }, herdr: inventory, theme: () => palette, props: () => config, layout: () => panel,
+    spaces: () => ['a', 'b'].map(id => ({ id, name: id === 'a' ? 'Studio' : 'Home', active: id === state.space, tabs: [{ id: `tab-${id}` }] })),
     run: (...args: unknown[]) => commands.push(args),
     async exec(node: string, argv: string[]) {
       calls.push([node, ...argv]);
@@ -57,7 +63,8 @@ function mount(reports: Report[], hidden = false) {
   const view = initView(new Reports(), cx);
   const render = () => view.render(cx);
   const find = (id: string) => nodes(render()).find(el => el.styles.id?.[0] === id);
-  return { panel, state, calls, commands, find, render, tick: () => tick(), close: () => view.close(),
+  const pill = (id: string) => nodes(find(`report-${id}`)).find(el => el.styles.tooltip?.[0] && el.items.some((item: any) => item.richHtml));
+  return { panel, state, calls, commands, find, render, pill, tick: () => tick(), close: () => view.close(),
     click: (id: string) => find(id).events.on_click({}, cx), key: (id: string) => find(id).events.on_key_down({ key: 'enter' }, cx),
     lastTask: () => tasks.at(-1),
     async drain() { while (tasks.length) await Promise.all(tasks.splice(0)); } };
@@ -92,13 +99,61 @@ it('opens from the entire row once, passing only its ID, with a real pill and a 
   expect(nodes(button).filter(el => el.events.on_click)).toEqual([button]);
   expect(nodes(button).find(el => el.items.includes(title)).styles).toMatchObject({ truncate: [], tooltip: [title] });
   expect(nodes(button).some(el => el.richHtml === '<i>lumen</i>')).toBe(true);
-  expect(nodes(button).some(el => el.styles.bg?.[0] === identityPill(row.agent, palette)?.background)).toBe(true);
+  expect(s.pill(row.id).styles.bg).toEqual(['#82aaff33']);
   expect(text(button)).toContain('Zed ↗'); expect(text(button)).not.toContain('MD');
   s.click('report-r-1'); button.events.on_click({}, { spawn() { throw new Error('duplicate open'); } });
   await s.drain();
   expect(s.calls[0]).toEqual([config.nodePath, config.cliPath, 'reports', 'list']);
   expect(s.calls.filter(call => (call as string[])[3] === 'open')).toEqual([[config.nodePath, config.cliPath, 'reports', 'open', row.id]]);
   expect(s.find('report-unread-r-1')).toBeUndefined();
+});
+
+it('uses the pane accents for existing reports, preferring an exact name in the report space', async () => {
+  const spider = agent('spiderman', 'spider', 'spider:#8b2020');
+  delete spider.terminal.labels['spider.kind'];
+  delete spider.terminal.labels['spider.session'];
+  const s = mount([{ ...row, agent: 'peter parker' }, { ...row, id: 'r-2', agent: 'spiderman' }], false, [
+    agent('peter parker', 'peter-home', 'peter-home:#bd93f9', 'b'),
+    agent('Peter Parker', 'other', 'other:#ffffff'),
+    agent('peter parker', 'peter', 'peter:#82aaff'), spider,
+  ]);
+  await s.drain();
+  expect([s.pill('r-1').styles.bg[0], s.pill('r-2').styles.bg[0]]).toEqual(['#82aaff33', '#8b202033']);
+});
+
+it.each([undefined, 'owner:not-a-color', 'previous:#8b2020'])('uses the pane default for an absent, malformed or stale label (%s)', async accent => {
+  const s = mount([row], false, [agent(row.agent, 'owner', accent)]);
+  await s.drain();
+  expect(s.pill(row.id).styles.bg).toEqual(['#82aaff33']);
+});
+
+it('does not guess when live agents with the same name have different colors', async () => {
+  const s = mount([row], false, [agent(row.agent, 'one', 'one:#8b2020'), agent(row.agent, 'two', 'two:#bd93f9')]);
+  await s.drain();
+  expect(s.pill(row.id).styles.bg).toEqual(['#82aaff33']);
+});
+
+it('uses a remote report session ID instead of a same-name local pane', async () => {
+  const remote = agent('Renamed', 'remote', 'remote:#8b2020', 'b');
+  const report = { ...row, sessionId: 'remote' };
+  const s = mount([report, { ...report, id: 'r-2', sessionId: 'missing' }], false, [agent(row.agent, 'local', 'local:#bd93f9'), remote]);
+  await s.drain();
+  expect([s.pill(row.id).styles.bg[0], s.pill('r-2').styles.bg[0]]).toEqual(['#8b202033', '#82aaff33']);
+  remote.terminal.state = 'finished';
+  expect(s.pill(row.id).styles.bg).toEqual(['#8b202033']);
+});
+
+it('uses the saved local accent after the pane and terminal are gone', async () => {
+  const report = { ...row, sessionId: 'closed', accent: '#8b2020' };
+  const owner = agent(row.agent, 'closed', 'closed:#bd93f9');
+  delete owner.terminal.labels['spider.kind'];
+  delete owner.terminal.labels['spider.session'];
+  const agents = [agent(row.agent, 'other', 'other:#ffffff'), owner];
+  const s = mount([report], false, agents);
+  await s.drain();
+  expect(s.pill(row.id).styles.bg).toEqual(['#bd93f933']);
+  agents.pop();
+  expect(s.pill(row.id).styles.bg).toEqual(['#8b202033']);
 });
 
 it('distinguishes empty and failed reads, keeps unread on open failure and lets the keyboard retry', async () => {

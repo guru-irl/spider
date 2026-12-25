@@ -60,7 +60,7 @@ it("refuses departure when the sibling enrolled agent's transcript chain becomes
   const moved = await f.relocate();
   expect(moved).toMatchObject({ ok: true, value: { home: { machineId: destination } } });
   const before = readFileSync(f.boxTranscript), calls = f.calls.length;
-  chmodSync(join(f.boxAgent, "sessions"), 0o770);
+  chmodSync(join(f.boxAgent, "sessions"), 0o777);
   const returned = await f.relocate(mac);
   expect(returned, JSON.stringify(returned)).toMatchObject({ ok: false, step: "check", refusal: { code: "destination-not-provisioned" } });
   expect(await f.runtime.homes.read(id)).toEqual(moved.ok && moved.value.home);
@@ -241,7 +241,7 @@ it("does not install when the enrolled agent changes after destination selection
 it("rechecks the enrolled agent's session directories before installing", async () => {
   const f = await contextRelocateFixture({ siblingAgent: true });
   f.hooks(async (input, run) => {
-    if (input.kind === "stage-transcript") chmodSync(join(f.boxAgent, "sessions"), 0o770);
+    if (input.kind === "stage-transcript") chmodSync(join(f.boxAgent, "sessions"), 0o777);
     return run();
   });
   const result = await f.relocate();

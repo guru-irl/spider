@@ -287,10 +287,10 @@ function proveAssociation(catalog: Db, folder: FolderAssociation, fromCommon: bo
     verifyAssociatedFolder(folder);
     const realPath = canonical ?? realpathSync(cwd);
     if (!fromCommon && !containsPath(folder.path, realPath)) throw new StoreProofError(`Folder association no longer contains ${cwd}`);
-    // Only the repo is shared by a native sibling. The arrival's private
-    // project is never re-used by a sibling as its own project.
+    // A sibling worktree shares only the repo store, so the state of the
+    // arrival's project store does not concern it.
     const openSnapshot = (file: string) => openDbReadOnly(file, options);
-    if (!fromCommon || worktree.storage === "private") openLinkedStore(catalog, worktree, openSnapshot).close();
+    if (!fromCommon) openLinkedStore(catalog, worktree, openSnapshot).close();
     openLinkedStore(catalog, repo, openSnapshot).close();
     return { worktree, repo, realPath };
   } catch (error) {

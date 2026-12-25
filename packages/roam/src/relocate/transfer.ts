@@ -17,7 +17,7 @@ import { stageArtifact } from "../artifacts";
 import { storedManifestLimits } from "../artifact-layout";
 import { createStorePort } from "../stores";
 import { arrivalNoteBytes, checkArrivalNote, finalizeArrivalNote, inspectSession, stageSession, installSession, SessionNoteError } from "../session-file";
-import { openOutgoingStaging, openStaging, readPrivate, sourceChunk, validateManifest, verifyStagedFile } from "../staging";
+import { openOutgoingStaging, openStaging, readPrivate, sourceChunk, validateManifest } from "../staging";
 import { sameManagedHome } from "./home";
 import { createLocalRuntime, probeLocalProcess, relocationStopTimeout, seedLocalPlacement, type LocalRuntime } from "./local";
 import { arrivalNoteTarget, errorDiagnostic, json, parseContextCapture, parseLegacyPlan, parsePreparedCapture, parseStoreCuts,
@@ -45,7 +45,7 @@ export async function resolveVerifiedArtifact(manifest: ArtifactManifest, source
   const limits=storedManifestLimits(manifest,options.limits);validateManifest(manifest,limits);
   const root=stagingRoot(options),store=openStaging(root,sourceMachine,limits);
   try {
-    try {const file=store.assemble(manifest);verifyStagedFile(file,manifest);return file;}
+    try {return store.assemble(manifest);}
     catch {
       // A local capture has immutable outgoing chunks but no incoming assembly.
       const outgoing=openOutgoingStaging(root,limits);
@@ -54,7 +54,7 @@ export async function resolveVerifiedArtifact(manifest: ArtifactManifest, source
         if (!current || current.sha256!==manifest.sha256 || current.byteLength!==manifest.byteLength || JSON.stringify(current.chunks)!==JSON.stringify(manifest.chunks)) throw new Error("Verified artifact is unavailable");
         store.declare(manifest,`v0-local-${manifest.id}`);
         for(const chunk of manifest.chunks)store.receive(manifest,chunk.index,readPrivate(sourceChunk(root,manifest.id,chunk.index,chunk.sha256),chunk.rawLength));
-        const file=store.assemble(manifest);verifyStagedFile(file,manifest);return file;
+        return store.assemble(manifest);
       } finally {outgoing.close();}
     }
   } finally {store.close();}

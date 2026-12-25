@@ -157,6 +157,78 @@ function fixture() {
 }
 const code = (code: string) => expect.objectContaining({ code });
 
+it.each(['required override', 'protected path', 'name pattern', 'occupied folder', 'occupied file'])(
+  'chooses a separate folder for a %s without changing the requested path', async reason => {
+    const f = fixture();
+    const request = { ...f.input.request, verifiedHubProject: ['src', 'fixture'] as const };
+    const pattern = reason === 'name pattern' ? '(?!fixture$)[a-z0-9-]+' : '[a-z0-9-]+';
+    const policy = { ...f.input.policy, approvedParents: [{ ...f.input.policy.approvedParents[0], namePattern: pattern }],
+      requireOverride: reason === 'required override' ? [{ hubAnchor: ['src', 'fixture'] as const }] : [],
+      protectedEntries: reason === 'protected path' ? [f.leaf] : [] };
+    if (reason === 'occupied folder') { mkdirSync(f.leaf); writeFileSync(join(f.leaf, 'keep'), 'unchanged'); }
+    if (reason === 'occupied file') writeFileSync(f.leaf, 'unchanged');
+    const input = { ...f.input, request, policy };
+    const folder = await claimMoveFolder(input);
+    expect(folder.path).toBe(join(f.parent, 'fixture-roam-19931eac'));
+    expect(readdirSync(folder.path)).toEqual([]);
+    if (reason === 'occupied folder') expect(readFileSync(join(f.leaf, 'keep'), 'utf8')).toBe('unchanged');
+    else if (reason === 'occupied file') expect(readFileSync(f.leaf, 'utf8')).toBe('unchanged');
+    else expect(() => lstatSync(f.leaf)).toThrow(code('ENOENT'));
+    expect(await claimMoveFolder(input)).toEqual(folder);
+    expect(await withProvedMoveFolder(input, folder, 0n, () => {}, async () => 'verified')).toBe('verified');
+  },
+);
+
+it('uses the short name if the descriptive name is too long or forbidden', async () => {
+  const f = fixture();
+  const name = 'x'.repeat(255);
+  const request = { ...f.input.request, logicalPath: ['src', name] as const, verifiedHubProject: ['src', name] as const };
+  const policy = { ...f.input.policy, approvedParents: [{ ...f.input.policy.approvedParents[0], namePattern: '[a-z0-9-]+' }],
+    requireOverride: [{ hubAnchor: ['src', name] as const }] };
+  expect((await claimMoveFolder({ ...f.input, request, policy })).path).toBe(join(f.parent, 'roam-19931eac'));
+  const g = fixture();
+  const restricted = { ...g.input.policy, approvedParents: [{ ...g.input.policy.approvedParents[0], namePattern: 'roam-[0-9a-f]{8}' }],
+    requireOverride: [{ repoKey: 'repo' }] };
+  expect((await claimMoveFolder({ ...g.input, policy: restricted })).path).toBe(join(g.parent, 'roam-19931eac'));
+});
+
+it('refuses different store pairs whose eight-character names collide', async () => {
+  const f = fixture();
+  const policy = { ...f.input.policy, approvedParents: [{ ...f.input.policy.approvedParents[0], namePattern: '[a-z0-9-]+' }],
+    requireOverride: [{ hubAnchor: ['src', 'fixture'] as const }] };
+  const request = { ...f.input.request, verifiedHubProject: ['src', 'fixture'] as const,
+    stores: ['worktree:fixture-51802:worktree', 'repo:fixture-51802'] as const };
+  const input = { ...f.input, policy, request };
+  const first = await claimMoveFolder(input);
+  expect(first.path).toBe(join(f.parent, 'fixture-roam-fc855ce4'));
+  const other = { ...request, moveId: 'other' as RelocateId,
+    stores: ['worktree:fixture-67596:worktree', 'repo:fixture-67596'] as const };
+  await expect(claimMoveFolder({ ...input, request: other })).rejects.toMatchObject({ code: 'store-link-conflict' });
+  expect(readdirSync(first.path)).toEqual([]);
+  expect(await claimMoveFolder(input)).toEqual(first);
+});
+
+it('names the rule that blocks a separate folder', async () => {
+  const f = fixture();
+  const policy = { ...f.input.policy, requireOverride: [{ repoKey: 'repo' }],
+    approvedParents: [{ ...f.input.policy.approvedParents[0], namePattern: 'fixture' }] };
+  await expect(claimMoveFolder({ ...f.input, policy })).rejects.toMatchObject({ code: 'destination-name-unsafe',
+    message: expect.stringMatching(/approved parent.*generated folder name/i) });
+  const protectedPolicy = { ...policy, approvedParents: [{ ...policy.approvedParents[0], namePattern: '[a-z0-9-]+' }],
+    protectedEntries: [f.parent] };
+  await expect(claimMoveFolder({ ...f.input, policy: protectedPolicy })).rejects.toMatchObject({ code: 'destination-folder-exists',
+    message: expect.stringContaining('protected') });
+  expect(readdirSync(f.parent)).toEqual([]);
+});
+
+it('still refuses an explicit override before creating a folder', async () => {
+  const f = fixture();
+  const policy: MovePolicyV1 = { ...f.input.policy, overrides: [{ match: { repoKey: 'repo' },
+    referenceClone: { path: f.parent, dev: '0', ino: '1' }, worktreeParent: { path: f.parent, dev: '0', ino: '1' }, removeWorktree: ['/bin/true'] }] };
+  await expect(claimMoveFolder({ ...f.input, policy })).rejects.toMatchObject({ code: 'destination-override-required' });
+  expect(readdirSync(f.parent)).toEqual([]);
+});
+
 it('creates a separate claimed child when the source works in the approved parent', async () => {
   const f = fixture();
   const sentinel = join(f.parent, 'existing');

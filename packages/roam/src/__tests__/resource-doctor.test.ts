@@ -208,9 +208,11 @@ it("reports a missing diagnostic core unit as information when the owned core so
   expect(typeof doctor).toBe("function");
   const value = healthyInventory();
   value.core = { unit: null, unitExists: false, unitOwned: false, transient: null, socketExists: true, socketOwned: true };
+  value.hardNofile = 2048;
   const test = fixture(value); test.ports.coreUnit = "session-host.service";
   const report = await doctor!(bootstrapPeer, test.ports);
-  expect(report.some(item => item.severity === "info" && /core unit.*missing/i.test(item.reason))).toBe(true);
+  expect(report.some(item => item.severity === "info" && /core unit.*missing.*does not match/i.test(item.reason))).toBe(true);
+  expect(report.find(item => /hard.*open.file/i.test(item.reason))?.repairCommand).toBeNull();
   expect(test.adminRepairCalls).toEqual([]);
 });
 

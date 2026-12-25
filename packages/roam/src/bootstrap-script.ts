@@ -452,8 +452,7 @@ try {
       let stat;
       try { stat = fs.lstatSync(file); } catch { return null; }
       const owned = stat.isFile() && !stat.isSymbolicLink() && stat.uid === uid;
-      if (!stat.isFile() && !stat.isSymbolicLink() || transient && (!owned || pid === null || Number(properties.MainPID) !== pid) ||
-          !transient && !input.coreUnit && (pid === null || Number(properties.MainPID) !== pid)) return null;
+      if (!stat.isFile() && !stat.isSymbolicLink() || pid === null || Number(properties.MainPID) !== pid || transient && !owned) return null;
       return { name, owned, transient };
     }
     const names = candidates.map(inspectUnit).filter(Boolean);

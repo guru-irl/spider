@@ -78,7 +78,7 @@ export async function doctorPeer(peer: BootstrapPeer, ports: DoctorPorts, option
   if (value.core.unit) info(`Herdr core unit ${value.core.unit} (${value.core.transient ? "transient" : "persistent"}; diagnostic only).`);
   else info("The core unit is unavailable (diagnostic only).");
   if (ports.coreUnit && !/^hc-serve-[a-fA-F0-9]+\.service$/.test(ports.coreUnit) && (value.core.unit !== ports.coreUnit || !value.core.unitOwned)) {
-    info(`Recorded core unit ${ports.coreUnit} is missing or not owned; startup uses the enrolled core pin.`);
+    info(`Recorded core unit ${ports.coreUnit} is missing, not owned, or does not match the running core; startup uses the enrolled core pin.`);
   }
   if (value.linger === false) warning("User lingering is disabled and may require administrative permission.", "loginctl enable-linger");
   if (value.linger === null) warning("User lingering could not be verified.");

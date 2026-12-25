@@ -215,6 +215,13 @@ function roots(db: Db, key: StoreKey): string[] {
     WHERE json_extract(k,'$[0]') IN ('root','post-cut') AND json_extract(k,'$[1]')=?`).all(key) as { root: string }[];
   return rows.map(row => row.root).sort();
 }
+/** The peer reports its own sealed history. Check the cuts that this hub recorded for it as well. */
+export function checkRecordedDelivery(db: Db, holder: Pin): void {
+  for (const root of roots(db, holder.key)) {
+    const record = readRoot(db, holder.key, root);
+    if (record.kind === "waiting" && record.origin.home.machine === holder.machine) checkDelivery(db, record.origin.home);
+  }
+}
 function origin({ project, root, input, home, epoch, history }: Completion): Origin {
   return { project, root, input, home, epoch, history };
 }

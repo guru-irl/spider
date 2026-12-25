@@ -177,14 +177,14 @@ export function createParticipantAdmission(input: {
         const origin = readLocal<BoxLocalOrigin>(runtime.db, "participant-origin", sessionId);
         const localOwner = origin?.kind === "box-local" && origin.machineId === runtime.config.machineId && origin.epoch === epoch &&
           origin.file === file && origin.cwd === cwd && !origin.stopped && origin.pid === terminal.owner.pid && origin.startIdentity === terminal.owner.startIdentity;
+        let local: BoxLocalOrigin | undefined;
         if (!previous) {
           if (terminal.operationId) throw new Error("participant-hub-intent-required");
           if (origin?.stopped && (home || origin.kind !== "box-local" || origin.machineId !== runtime.config.machineId || origin.epoch !== epoch ||
               origin.file !== file || origin.cwd !== cwd || origin.pid === terminal.owner.pid && origin.startIdentity === terminal.owner.startIdentity))
             throw new Error("participant-stopped");
           if (home && (home.machineId !== runtime.config.machineId || home.epoch !== epoch || !localOwner)) throw new Error("participant-hub-intent-required");
-          const local: BoxLocalOrigin = { kind: "box-local", machineId: runtime.config.machineId, epoch, file, cwd, ...terminal.owner, stopped: false };
-          runtime.db.raw.transaction(() => writeLocal(runtime.db, "participant-origin", sessionId, local)).immediate();
+          local = { kind: "box-local", machineId: runtime.config.machineId, epoch, file, cwd, ...terminal.owner, stopped: false };
         } else if (!terminal.operationId && !localOwner) throw new Error("participant-launch-provenance-unavailable");
         const common = { sessionId, epoch, cwd, file, core: terminal.core, terminal: terminal.terminal };
         let ready: Readiness;
@@ -192,7 +192,10 @@ export function createParticipantAdmission(input: {
           ready = { origin: "hub-operation", opId: terminal.operationId, ...common };
           persistReadiness(runtime.journal, ready);
         } else ready = { origin: "box-local", machineId: runtime.config.machineId, ...common };
-        runtime.db.raw.transaction(() => writeLocal(runtime.db, "participant-ready", sessionId, ready)).immediate();
+        runtime.db.raw.transaction(() => {
+          if (local) writeLocal(runtime.db, "participant-origin", sessionId, local);
+          writeLocal(runtime.db, "participant-ready", sessionId, ready);
+        }).immediate();
       } finally { runtime.close(); }
     },
     async stopped(sessionId) {

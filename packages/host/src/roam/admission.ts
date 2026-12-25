@@ -169,7 +169,7 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
     session = undefined;
     ports.setContext?.(undefined);
   };
-  let signalled = false, watchingSignals = false;
+  let signalled = false, watchingSignals = false, ending = false;
   const observed = new Set<string>();
   const observedV0 = new Set<string>();
   let v0Managed = false;
@@ -228,6 +228,8 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
     if (pinned === previous) pinned = undefined;
   }
   async function start(current: NonNullable<typeof session>, reopening = false, late = false): Promise<void> {
+    // Nobody asked a new session to move. The next start warns if it can't.
+    const registering = late && preparationPending;
     const { id, file, interactive, header } = current;
     if (initialLaunch === undefined && reloadLaunch?.sessionId === id) initialLaunch = reloadLaunch;
     reloadLaunch = undefined;
@@ -330,6 +332,10 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
           }
           if (ticket !== generation) return;
           const away = lookup.kind === "unavailable" && lookup.awayMachine;
+          if (registering && lookup.kind === "unavailable" && !away && !lookup.fenceUnreadable) {
+            // This session began here without a home. Keep it working and look again after its next answer.
+            discoverable = true; publishResult("ordinary", null); return;
+          }
           const arg = /^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/.test(id) ? id : "<session>";
           if (lookup.kind === "legacy-record-unconverted") {
             v0Managed = true;
@@ -505,12 +511,19 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
           }
           ownershipVerified = true;
           stage = "readiness";
+          if (registering) watchSignals();
           if (ports.ready) await guarded(() => ports.ready!(id, file, epoch!, home));
-          if (ticket !== generation) return;
-          if (reopening) freeze = undefined;
-          admitted = true;
-          if (preparationFailed && !late) warn(moveSetupMessage(setupFailure!));
-          if (!setupFailure) await recordDiagnostic(null);
+          if (ticket === generation) {
+            if (reopening) freeze = undefined;
+            admitted = true;
+            if (preparationFailed && !late) warn(moveSetupMessage(setupFailure!));
+            if (!setupFailure) await recordDiagnostic(null);
+          }
+          if (ticket !== generation) {
+            // The user closed the session meanwhile. Its new record must not say that it still runs.
+            if (registering && ending && !signalled) await ports.stopped?.(id);
+            return;
+          }
           publishResult("ordinary", home, setupFailure ? moveSetupMessage(setupFailure) : undefined);
           if (!late) watchSignals();
         } catch (error) {
@@ -530,7 +543,7 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
             publish(result.kind, result.home, result.blockers[0]?.detail, result.setupFailure);
             if (result.setupFailure) warn(moveSetupMessage(result.setupFailure));
             watchSignals();
-          } else if (unsafeParticipantStore && result) {
+          } else if (unsafeParticipantStore && result && !registering) {
             observed.add(id);
             publish(result.kind, result.home, result.blockers[0]?.detail, result.setupFailure);
             if (result.blockers[0]) warn(result.blockers[0].detail);
@@ -544,7 +557,7 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
             try { await release(); } catch { detail = `late-admission-lock-release-failed. ${detail}`; }
             if (ticket === generation) {
               participating = false; ownershipVerified = false; epoch = null; discoverable = false;
-              publish("ordinary", null, detail); warn(detail);
+              publish("ordinary", null, detail); if (!registering) warn(detail);
             }
           }
         }
@@ -609,6 +622,7 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
     if (event.reason !== "reload" || !ordinaryWorkAllowed()) delete reloadState[RELOAD_ADMISSION];
     if (event.reason === "reload" && admittedLaunch?.sessionId === sessionId) reloadState[RELOAD_LAUNCH] = admittedLaunch;
     // Revoke access before a pending admission or an incoming control request can resume.
+    ending = event.reason !== "reload";
     endSession();
     // In-flight owner reads must see that this admission is no longer current.
     const control = v0Control;
@@ -678,7 +692,11 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
     }
     turnActive = true;
   });
-  pi.on('agent_end', () => { turnActive = false; });
+  pi.on('agent_end', () => {
+    turnActive = false;
+    // Pi has now written the transcript that a new session on a box needs to register for moves.
+    if (preparationPending && session?.interactive) void gate.refreshInitialHome().catch(() => {});
+  });
   pi.on("tool_call", () => ordinaryWorkAllowed() ? undefined : { block: true, reason: reason() });
   pi.on("user_bash", () => {
     if (hostWorkAllowed(gate)) return;

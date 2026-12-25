@@ -23,7 +23,7 @@ import { assertMoveBinding, isPlanned, isUnprovedSeed, nativeSeedProject, readPl
 import { readSeedConflict, unresolvedDependencies } from "@spider/db-core/roam/upgrade-readback";
 import { admittedSessions, admitSession, assertPeerFiltersSessions, isJoinedPair, joinUnplannedStore } from "../unplanned-join";
 import { writeSessionStart } from "@spider/db-core/roam/session-start";
-import { assertPeerAdmitted } from "../ledger-upgrade-sync";
+import { assertPeerAdmitted, upgradePlan } from "../ledger-upgrade-sync";
 import type { MachineId, StoreKey } from "@spider/db-core/roam/types";
 import { resolveParticipantPi } from "../launcher";
 import { pullArtifact, retryMoveArtifact, stageArtifact, transferArtifact } from "../artifacts";
@@ -346,31 +346,8 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
       const upgrade = readUpgrade(options.globalDb);
       const compareRows = upgrade.kind !== "fresh" && upgrade.kind !== "noLegacy";
       if (compareRows && source.machineId !== hubMachineId) {
-        try {
-          const handle = sourceAvailable.value.peer;
-          if (!handle || !options.sync.syncGlobal || !options.sync.syncMoveCuts) throw new Error("Source synchronization is unavailable");
-          await options.sync.syncGlobal(handle);
-          const cuts = [];
-          for (const key of placement.stores) {
-            const id = randomUUID();
-            const reply = await rpc(source.machineId, { version: 1, kind: "data", operation: {
-              id, machineId: source.machineId, expectedEpoch: null, kind: "inventory", args: { storeKey: key },
-            } }, options.limits.controlMs, handle);
-            if (!reply.ok) throw new Error("Source inventory unavailable");
-            const outcome = object(reply.value.outcome), inventory = object(outcome.value);
-            if (outcome.code !== 0 || outcome.operationId !== id || inventory.machineId !== source.machineId ||
-                inventory.storeKey !== key || !isMachineId(inventory.stream) || inventory.roamable !== true ||
-                typeof inventory.through !== "number" || !Number.isSafeInteger(inventory.through) || inventory.through < 0)
-              throw new Error("Source inventory identity changed");
-            cuts.push({ key, sender: source.machineId, streamId: inventory.stream, through: inventory.through });
-          }
-          await options.sync.syncMoveCuts(handle, "pull", cuts);
-        } catch (error) {
-          if (error instanceof Error && error.message === "Ledger holder unavailable")
-            return refusal("home-unavailable", "A copy of this project is missing or unavailable on one of its machines.",
-              "Run spider roam doctor on the hub, then retry the move.");
-          return refusal("home-unavailable", "The box's saved work could not be synchronized before the move.");
-        }
+        const pulled = await pullSavedWork(source.machineId, placement.stores, sourceAvailable.value.peer);
+        if (!pulled.ok) return pulled;
       }
       let destination: PlacementV1;
       if (request.destinationMachine === hubMachineId) {
@@ -427,18 +404,49 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
         refusal("home-unavailable", "The exact session placement or store pair could not pass the move check."));
     }
   }
-  async function sync(machineId: string, contextMove = false, stores?: readonly StoreKey[]): Promise<V0Result<void>> {
+  async function sync(machineId: string, contextMove = false): Promise<V0Result<void>> {
     if (machineId === options.config.machineId) return { ok: true, value: undefined };
     try {
       if (contextMove) {
         if (!options.sync.syncGlobal) return refusal("sync-failed", "Context home publication requires global synchronization.");
         await options.sync.syncGlobal(await peer(machineId));
-      } else if ((await options.sync.sync(machineId)).some(result => result.code !== 0 &&
-          (!stores || !result.storeKey || result.storeKey === "global" || stores.includes(result.storeKey) ||
-            result.storeKey.startsWith("repo:") && !stores.some(key => key.startsWith("repo:")))))
+      } else if ((await options.sync.sync(machineId)).some(result => result.code !== 0))
         return refusal("sync-failed", "Row synchronization did not complete.");
       return { ok: true, value: undefined };
     } catch { return refusal("sync-failed", "The peer's global rows could not be synchronized."); }
+  }
+  /** Fetch everything the box has saved by now. A round that is already running may have listed its rows earlier. */
+  async function pullSavedWork(machineId: string, stores: readonly StoreKey[], handle?: Peer): Promise<V0Result<void>> {
+    try {
+      if (!handle || !options.sync.syncGlobal || !options.sync.syncMoveCuts) throw new Error("Source synchronization is unavailable");
+      // The box names its stores itself. Take rows only for the ones it was joined to, as every round does.
+      const plan = upgradePlan(options.globalDb);
+      for (const key of stores) if (plan && !isPlanned(plan, machineId, key) &&
+          !isJoinedPair(options.globalDb, machineId, key, verifyStoreLink(options.globalDb, key).streamId)) throw new Error("The box was never joined to this store");
+      await options.sync.syncGlobal(handle);
+      const cuts = [];
+      for (const key of stores) {
+        const id = randomUUID();
+        const reply = await rpc(machineId, { version: 1, kind: "data", operation: {
+          id, machineId, expectedEpoch: null, kind: "inventory", args: { storeKey: key },
+        } }, options.limits.controlMs, handle);
+        if (!reply.ok) throw new Error("Source inventory unavailable");
+        const outcome = object(reply.value.outcome), inventory = object(outcome.value);
+        if (outcome.code !== 0 || outcome.operationId !== id || inventory.machineId !== machineId ||
+            inventory.storeKey !== key || !isMachineId(inventory.stream) || inventory.roamable !== true ||
+            typeof inventory.through !== "number" || !Number.isSafeInteger(inventory.through) || inventory.through < 0 ||
+            plan?.holders.some(holder => holder.machine === machineId && holder.key === key && holder.stream !== inventory.stream))
+          throw new Error("Source inventory identity changed");
+        cuts.push({ key, sender: machineId, streamId: inventory.stream, through: inventory.through });
+      }
+      await options.sync.syncMoveCuts(handle, "pull", cuts);
+      return { ok: true, value: undefined };
+    } catch (error) {
+      if (error instanceof Error && error.message === "Ledger holder unavailable")
+        return refusal("home-unavailable", "A copy of this project is missing or unavailable on one of its machines.",
+          "Run spider roam doctor on the hub, then retry the move.");
+      return refusal("home-unavailable", "The box's saved work could not be synchronized before the move.");
+    }
   }
   const fence = (plan: ContextRelocatePlan): MoveSyncFence => ({ hubMachineId: options.config.hubMachineId, moveId: plan.moveId, movingEpoch: plan.source.epoch + 1 });
   const contextRpc = (machine: string, kind: string, plan: ContextRelocatePlan, fields: Record<string, unknown> = {}, pinned?: Peer) => {
@@ -609,9 +617,8 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
           }
           try { parkBoxOrigin(found.value, options); }
           catch (error) { return moveFailure(error, refusal("source-binding-unproved", "The linked hub landing could not be verified.")); }
-          const synced = await sync(found.value.placement.machineId, false, found.value.placement.stores);
-          if (!synced.ok) return synced;
-          return { ok: true, value: undefined };
+          const source = found.value.placement, reached = await available(source.machineId, true);
+          return reached.ok ? pullSavedWork(source.machineId, source.stores, reached.value.peer) : reached;
         }
       } else {
         const born = hubBoxOrigin(options, request.sessionId);

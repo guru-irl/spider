@@ -168,26 +168,30 @@ export function assertMoveRowRoot(db: Db, key: StoreKey, root: string): void {
 
 /** Snapshot only the moving owner's portable rows, not a sibling's writes. */
 export function moveRows(db: Db, key: StoreKey, root: string): MoveRows {
-  assertMoveRowRoot(db, key, root);
-  const read = () => Object.fromEntries(moveRowKinds.map(kind => {
-    const ledger = kind.startsWith("ledger_");
-    const d = ledger ? LEDGER_DESCRIPTORS[kind as typeof LEDGER_ENTITIES[number]] : DESCRIPTORS[kind as "sessions" | "runs" | "run_events"];
-    const owner = ledger ? `${ledgerOwnerSql(LEDGER_DESCRIPTORS[kind as typeof LEDGER_ENTITIES[number]].owner, "source", "project")}=? AND
-      ${ledgerOwnerSql(LEDGER_DESCRIPTORS[kind as typeof LEDGER_ENTITIES[number]].owner, "source", "session_id")}=?`
-      : `source.${kind === "sessions" ? "id" : "session_id"}=?`;
-    const rows = db.prepare(`SELECT ${d.columns.map(column => `source.${column}`).join(",")} FROM ${d.table} source
-      WHERE ${owner} ORDER BY source.${d.key}`).iterate(...(ledger ? [key, root] : [root]));
-    const hash = createHash("sha256").update("["); let count = 0;
-    for (const row of rows) {
-      if (count++) hash.update(",");
-      const event = row as Record<string, unknown>;
-      if (kind === "run_events" && typeof event.type === "string" && Object.hasOwn(EVENT_POLICIES, event.type) && EVENT_POLICIES[event.type] !== "inert") {
-        const { tool: _tool, summary: _summary, payload: _payload, ...identity } = event;
-        hash.update(canonicalScopedJson(identity));
-      } else hash.update(canonicalScopedJson(row));
-    }
-    return [kind, { count, digest: hash.update("]").digest("hex") }];
-  })) as MoveRows;
+  const read = () => {
+    assertMoveRowRoot(db, key, root);
+    const gaps = unresolvedDependencies(db, key);
+    requireProof(!gaps.all && !gaps.roots.has(root) && !localEntries(db, "bulk-apply").length);
+    return Object.fromEntries(moveRowKinds.map(kind => {
+      const ledger = kind.startsWith("ledger_");
+      const d = ledger ? LEDGER_DESCRIPTORS[kind as typeof LEDGER_ENTITIES[number]] : DESCRIPTORS[kind as "sessions" | "runs" | "run_events"];
+      const owner = ledger ? `${ledgerOwnerSql(LEDGER_DESCRIPTORS[kind as typeof LEDGER_ENTITIES[number]].owner, "source", "project")}=? AND
+        ${ledgerOwnerSql(LEDGER_DESCRIPTORS[kind as typeof LEDGER_ENTITIES[number]].owner, "source", "session_id")}=?`
+        : `source.${kind === "sessions" ? "id" : "session_id"}=?`;
+      const rows = db.prepare(`SELECT ${d.columns.map(column => `source.${column}`).join(",")} FROM ${d.table} source
+        WHERE ${owner} ORDER BY source.${d.key}`).iterate(...(ledger ? [key, root] : [root]));
+      const hash = createHash("sha256").update("["); let count = 0;
+      for (const row of rows) {
+        if (count++) hash.update(",");
+        const event = row as Record<string, unknown>;
+        if (kind === "run_events" && typeof event.type === "string" && Object.hasOwn(EVENT_POLICIES, event.type) && EVENT_POLICIES[event.type] !== "inert") {
+          const { tool: _tool, summary: _summary, payload: _payload, ...identity } = event;
+          hash.update(canonicalScopedJson(identity));
+        } else hash.update(canonicalScopedJson(row));
+      }
+      return [kind, { count, digest: hash.update("]").digest("hex") }];
+    })) as MoveRows;
+  };
   return db.raw.inTransaction ? read() : db.raw.transaction(read).deferred();
 }
 
@@ -217,6 +221,8 @@ export function assertLedgerArrival(globalDb: Db, local: Db, hub: string, home: 
       return;
     }
     const release = readRelease(home.machineId === hub ? globalDb : local, key, root);
+    if (!release && home.machineId === hub && store.kind === "upgrade" &&
+        isPlanned(readPlan(globalDb), hub, key)) requireProof(isUnprovedSeed(local, key, root));
     if (release) {
       const proof = readRoot(local, key, root), value = completion(proof);
       requireProof(value && value.root === root && value.home.key === key && release.result === value.result &&

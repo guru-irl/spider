@@ -3,7 +3,8 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:f
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { testTmpDir } from "@spider/intercom/test-support";
-import { migrate, openDb } from "@spider/db-core";
+import { migrate, openDb, openDbReadOnly } from "@spider/db-core";
+import { applicationFiles, snapshotDatabase } from "./relocate-check-snapshot";
 import { main } from "../cli";
 import * as runtime from "../runtime";
 import { runV0Agent } from "../relocate/runtime";
@@ -28,6 +29,7 @@ it("parses check explicitly and never accepts unknown trailing flags", () => {
 it("dispatches only the check and tells the user what remains unverified", async () => {
   const relocate = vi.fn(), check = vi.fn(async () => ({ ok: true as const, value: {
     sessionId: "session", sourceMachine: hub, destinationMachine: box, folder: "/box/project",
+    policy: { freeBytes: "9000", floorBytes: 1000 }, stores: { linked: 1, new: 1 },
     checked: ["Source and destination are reachable."], notChecked: ["Destination folder and store join."] } }));
   const services = { relocate, relocateCheck: check, setHome: vi.fn() } as unknown as V0PlacementControlServices;
   const out: string[] = [], err: string[] = [];
@@ -37,6 +39,7 @@ it("dispatches only the check and tells the user what remains unverified", async
   expect(check).toHaveBeenCalledOnce();
   expect(relocate).not.toHaveBeenCalled();
   expect(out.join("")).toContain("Destination folder and store join.");
+  expect(out.join("")).toMatch(/policy approved, 9000 bytes free \(floor 1000\).*stores 1 linked, 1 to join/i);
   expect(out.join("")).toMatch(/not checked/i);
   expect(err).toEqual([]);
 });
@@ -58,6 +61,21 @@ it("checks every configured machine, including a refusal, without starting a mov
   expect(out.join("")).toMatch(/box\.invalid:.*offline.*Connect the box/i);
   expect(out.join("")).toMatch(/not checked.*Transfers/i);
   expect(err).toEqual([]);
+});
+
+it("lists configured machines excluded from dispatch without contacting them", async () => {
+  const blocked = { ...config, peerPolicySha256: "0".repeat(64) };
+  const check = vi.fn(async () => ({ ok: true as const, value: { sessionId: "session", sourceMachine: hub,
+    destinationMachine: hub, folder: "/hub/project", checked: [], notChecked: ["Transfers."] } }));
+  const services = { relocate: vi.fn(), relocateCheck: check, setHome: vi.fn() } as unknown as V0PlacementControlServices;
+  const out: string[] = [];
+  const result = await runV0Control({ kind: "relocate", session: "session", check: true }, blocked,
+    [{ id: "session", name: null }], services, { out: text => out.push(text), err: () => {}, confirmation: async () => null }, { json: true });
+  expect(result).toBe(1);
+  expect(check).toHaveBeenCalledOnce();
+  const parsed = JSON.parse(out.join(""));
+  expect(parsed.results.map((item: { machine: string }) => item.machine)).toEqual([hub, box]);
+  expect(parsed.results[1]).toMatchObject({ label: "box.invalid", result: { ok: false, refusal: { code: "machine-not-found" } } });
 });
 
 it("looks up a session for check without opening a writable roaming core", async () => {
@@ -98,16 +116,19 @@ it("runs a detailed peer check without opening a writable runtime", async () => 
   mkdirSync(join(root, "roam"), { mode: 0o700 });
   writeFileSync(join(root, "roam", "config.json"), JSON.stringify({ ...config, role: "box", machineId: box, peers: [] }), { mode: 0o600 });
   writeFileSync(join(root, "roam", "machine.json"), JSON.stringify({ machineId: box }), { mode: 0o600 });
-  const db = openDb(join(root, "spider.db"));
-  try { migrate(db, "global", { machineId: box, globalRoot: root }); } finally { db.close(); }
+  const file = join(root, "spider.db"), db = openDb(file);
+  let beforeDb: ReturnType<typeof snapshotDatabase>;
+  try { migrate(db, "global", { machineId: box, globalRoot: root }); beforeDb = snapshotDatabase(db); } finally { db.close(); }
   vi.stubEnv("SPIDER_GLOBAL_ROOT", root);
   const writable = vi.spyOn(runtime, "openLocalCore").mockImplementation(() => { throw new Error("writable core used"); });
-  const before = (await import("node:fs")).readdirSync(root).sort();
+  const before = applicationFiles(root);
   const result = await runV0Agent({ version: 1, kind: "check-source", hubMachineId: hub, sessionId: "session", home: null }, root);
   expect(result).toMatchObject({ ok: false });
   expect(writable).not.toHaveBeenCalled();
-  expect((await import("node:fs")).readdirSync(root).sort()).toEqual(before);
-  expect((await import("node:fs")).readdirSync(join(root, "roam")).sort()).toEqual(["config.json", "machine.json"]);
+  expect(applicationFiles(root)).toEqual(before);
+  expect(applicationFiles(join(root, "roam"))).toEqual(["config.json", "machine.json"]);
+  const after = openDbReadOnly(file)!;
+  try { expect(snapshotDatabase(after)).toEqual(beforeDb); } finally { after.close(); }
 });
 
 it("routes only a valid check over the hub socket", async () => {

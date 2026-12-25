@@ -112,6 +112,8 @@ export interface RelocateCheckResult {
   folder?: string | null;
   sourceState?: "running" | "not-running" | "unknown";
   writers?: readonly string[];
+  policy?: { freeBytes: string; floorBytes: number };
+  stores?: { linked: number; new: number };
 }
 export interface LegacyRelocatePlan {
   version?: undefined;

@@ -16,6 +16,8 @@ import { readExactHome } from "./home";
 import { MacSessionOccupied } from "./home-refusals";
 import { object, parseFolderIdentity, parsePlacementV1 } from "./journal";
 import { probeLocalProcess } from "./local";
+import { locklessPiInCheckout } from "./local-process";
+import { contextWriterBlockers } from "./local-writers";
 import { nativeOriginRecord, readLocalRecord, readManagedPlacementValue, writeLocalRecord } from "./local-records";
 import { MoveRefusal, nativeLogicalPath, type FolderIdentity } from "./logical-path";
 import type { PlacementV1, RelocateAdapterOptions, RunningHome, SessionId } from "./types";
@@ -37,7 +39,7 @@ export function parseBoxOrigin(value: unknown, id: SessionId, machine: string): 
 }
 
 /** A missing record is absence only if neither an owner nor a native location is present. */
-export async function inspectBoxOrigin(id: SessionId, options: RelocateAdapterOptions): Promise<BoxOrigin | null> {
+export async function inspectBoxOrigin(id: SessionId, options: Pick<RelocateAdapterOptions, "root" | "config" | "globalDb" | "limits">): Promise<BoxOrigin | null> {
   const { globalDb, config } = options;
   const lockRoot = join(options.root, "herdr"), lock = await inspectIdLock(lockRoot, id);
   const saved = readLocalRecord(globalDb, "participant-origin", id);
@@ -103,8 +105,8 @@ export async function inspectBoxOrigin(id: SessionId, options: RelocateAdapterOp
     if (former.kind === "unknown" || former.kind === "live" && former.startIdentity === owner.startIdentity)
       throw conflict("The stopped box session's former process may still be running.");
     // The full writer check must also pass before a stopped source can be adopted.
-    const { createLocalIO } = await import("./local");
-    if ((await createLocalIO(options).writerBlockers(id, placement, true)).length) throw conflict("The stopped box session still has writers.");
+    const writers = [...await locklessPiInCheckout(placement.cwd, { lockRoot, sessionId: id }), ...await contextWriterBlockers(placement, options)];
+    if (writers.length) throw conflict("The stopped box session still has writers.");
     if (await inspectIdLock(lockRoot, id)) throw conflict("The box session became live during discovery.");
   }
   return { placement, folder: { path: cwd, dev: String(dirStat.dev), ino: String(dirStat.ino) },
@@ -121,8 +123,9 @@ export function saveBoxOrigin(options: RelocateAdapterOptions, candidate: BoxOri
   writeLocal(options.globalDb, kind, id, candidate);
 }
 
-/** Park only an absent transcript in the existing home-relative linked folder. */
-export function parkBoxOrigin(candidate: BoxOrigin, options: RelocateAdapterOptions): PlacementV1 {
+type LandingOptions = Pick<RelocateAdapterOptions, "root" | "config" | "globalDb">;
+
+function inspectLandingBase(candidate: BoxOrigin, options: LandingOptions) {
   const source = candidate.placement, id = source.sessionId;
   const cwd = join(homedir(), ...source.logicalPath!);
   if (realpathSync(cwd) !== cwd) throw conflict("The home-relative hub folder is missing or changed.");
@@ -142,6 +145,36 @@ export function parkBoxOrigin(candidate: BoxOrigin, options: RelocateAdapterOpti
     if (!info.isDirectory() || info.isSymbolicLink() || typeof process.getuid === "function" && info.uid !== process.getuid() || (info.mode & 0o022) !== 0)
       throw conflict("The hub's Pi session directory is not safely owned.");
   }
+  return { cwd, stat, directory };
+}
+
+/** Inspect a first landing without creating its transcript directory or saving an origin. */
+export function previewBoxOriginLanding(candidate: BoxOrigin, options: LandingOptions): string {
+  const { cwd, directory } = inspectLandingBase(candidate, options);
+  const id = candidate.placement.sessionId;
+  const old = readLocal<unknown>(options.globalDb, kind, id);
+  if (old !== undefined) {
+    const record = object(old), previous = parseBoxOrigin(record.candidate, id, candidate.placement.machineId);
+    const parked = parsePlacementV1(record.parked);
+    if (!isDeepStrictEqual(previous, candidate) || parked.cwd !== cwd || parked.machineId !== options.config.machineId ||
+        dirname(parked.file) !== directory || !isDeepStrictEqual(parked.stores, candidate.placement.stores) ||
+        lstatSync(parked.file, { throwIfNoEntry: false })) throw conflict("The saved first-home proof changed.");
+  } else if (readManagedPlacementValue(options.globalDb, id) !== undefined || readLocal(options.globalDb, nativeOriginRecord, id) !== undefined)
+    throw conflict("The hub already has a different saved session placement.");
+  const dir = lstatSync(directory, { throwIfNoEntry: false });
+  if (dir && (!dir.isDirectory() || dir.isSymbolicLink() || realpathSync(directory) !== directory ||
+      typeof process.getuid === "function" && dir.uid !== process.getuid() || (dir.mode & 0o077) !== 0))
+    throw conflict("The hub's Pi session directory is not private.");
+  const testPlacement = { ...candidate.placement, machineId: options.config.machineId, cwd,
+    file: join(directory, "check.jsonl"), nativeOrigin: null };
+  contextStoreLinks(testPlacement, options);
+  return cwd;
+}
+
+/** Park only an absent transcript in the existing home-relative linked folder. */
+export function parkBoxOrigin(candidate: BoxOrigin, options: RelocateAdapterOptions): PlacementV1 {
+  const source = candidate.placement, id = source.sessionId;
+  const { cwd, stat, directory } = inspectLandingBase(candidate, options);
   const old = readLocal<unknown>(options.globalDb, kind, id);
   if (old !== undefined) {
     const record = object(old), previous = parseBoxOrigin(record.candidate, id, source.machineId);

@@ -44,20 +44,17 @@ async function sessionHeaders(id: SessionId, options: RelocateAdapterOptions): P
       throw conflict("The Pi session directory cannot be checked safely.");
   };
   safeDirectory(agent);
-  let directories;
-  try { directories = await readdir(sessions, { withFileTypes: true }); }
+  try { safeDirectory(sessions); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return []; throw error; }
-  safeDirectory(sessions);
-  const found: string[] = []; let visited = 0;
-  for (const directory of directories) {
-    if (++visited > 10_000 || directory.isSymbolicLink()) throw conflict("The Pi session directory cannot be checked safely.");
-    if (!directory.isDirectory()) continue;
-    safeDirectory(join(sessions, directory.name));
-    for (const entry of await readdir(join(sessions, directory.name), { withFileTypes: true })) {
-      if (++visited > 10_000 || entry.isSymbolicLink() && entry.name.endsWith(".jsonl"))
-        throw conflict("The Pi session directory cannot be checked safely.");
+  const found: string[] = [], directories = [sessions]; let visited = 0;
+  while (directories.length) {
+    const directory = directories.pop()!;
+    safeDirectory(directory);
+    for (const entry of await readdir(directory, { withFileTypes: true })) {
+      if (++visited > 10_000 || entry.isSymbolicLink()) throw conflict("The Pi session directory cannot be checked safely.");
+      const file = join(directory, entry.name);
+      if (entry.isDirectory()) { directories.push(file); continue; }
       if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
-      const file = join(sessions, directory.name, entry.name);
       let header: Awaited<ReturnType<typeof readSessionHeader>>;
       try { header = await readSessionHeader(file); } catch { throw conflict("A Pi transcript header cannot be checked safely."); }
       if (String(header.id) === id) found.push(file);

@@ -617,6 +617,14 @@ it("requires a local release, receiver identity and the actual global suffix bef
   expect(arrive).toThrow();
 });
 
+it("allows a verified native root to start without a release", () => {
+  const f = admitted("native");
+  remove(f.db, "release", f.key, sessionId);
+  f.db.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,updated_at,state) VALUES (?,?,1,?,'running')")
+    .run(sessionId, hub, f.home.updatedAt);
+  expect(() => assertLedgerArrival(f.db, f.local.db, hub, f.home)).not.toThrow();
+});
+
 it("rechecks the release generation before writing the home", async () => {
   const f = admitted();
   const homes = createHomeStore({ db: f.db, hubMachineId: hub, localMachineId: hub });

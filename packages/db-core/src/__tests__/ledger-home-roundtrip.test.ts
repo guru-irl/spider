@@ -14,6 +14,7 @@ import { claimMachineIdentity } from "../roam/machine";
 import { releaseDigest, upgradeLocal } from "../../../roam/src/ledger-upgrade";
 import { readScopedStoreIdentity, scopedFileIdentity } from "../roam/scoped-prefix";
 import { linkVerifiedStore } from "../roam/store-links";
+import { writeRoamMachineRole } from "../roam/machine-role";
 import { seedSession } from "../roam/seed";
 import { exportBatch } from "../roam/export";
 import { validateBatch } from "../roam/codec";
@@ -24,7 +25,7 @@ import type { Pin, RootProof, Selected, Sha, StoreAck } from "../roam/upgrade-co
 import { inspectLegacyFile } from "../roam/upgrade-input";
 import { verifyV14Archive } from "./fixtures/v14-archive";
 
-import { advanceLineage, assertLedgerArrival, createLedgerGate } from "../../../roam/src/relocate/ledger-gate";
+import { advanceLineage, assertLedgerArrival, createLedgerGate, moveRows } from "../../../roam/src/relocate/ledger-gate";
 import type { MovingHome, RelocateId, RunningHome, SessionId, StoppedHome } from "../../../roam/src/relocate/types";
 import { acknowledgeStore, readSeedConflict } from "../roam/upgrade-readback";
 import { homeHistory } from "../roam/upgrade-history";
@@ -298,6 +299,10 @@ it.each(["home first", "replica first"] as const)("converts, imports and acknowl
         },
         async transfer(_holder, direction) {
           if (direction === "pull" || mode === "empty") return;
+          const cursor = receiver.prepare("SELECT last_seq FROM roam_cursors WHERE peer_machine=? AND peer_stream=?").pluck()
+            .get(hub, home.stream) as number;
+          const head = source.prepare("SELECT max(seq) FROM roam_changes").pluck().get() as number;
+          if (cursor >= head) return;
           const artifact = await exportBatch(source, { after: 3, batchId: `v15-${mode}`, targetBytes: 65536 },
             createExportPolicy((_, machineId) => ({ machineId, reference: "history" })));
           expect(artifact.header).toMatchObject({ after: 3, through: 7, count: 4 });
@@ -323,6 +328,7 @@ it.each(["home first", "replica first"] as const)("converts, imports and acknowl
         expect(get(globalDb, "ack", project, pin(db).machine)).toEqual(ack);
       }
       for (const [catalog, db, machine] of [[globalDb, source, hub], [remoteGlobal, receiver, box]] as const) {
+        writeRoamMachineRole(catalog, { version: 1, role: machine === hub ? "hub" : "box", machineId: machine, hubMachineId: hub });
         const stat = lstatSync(db.raw.name, { bigint: true });
         linkVerifiedStore(catalog, { key: project, file: db.raw.name, storage: machine === hub ? "native" : "private", machineId: machine,
           streamId: readScopedStoreIdentity(db).store.stream, dev: String(stat.dev), ino: String(stat.ino) });
@@ -337,6 +343,7 @@ it.each(["home first", "replica first"] as const)("converts, imports and acknowl
         expect(applyBatch(receiver, batch, { hubMachine: hub, now: Date.now(), effects: createReplicaEffects(() => {}),
           sessionHome: () => ({ sessionId: "parent", machineId: hub, epoch: 1, moveId: null, updatedAt: 1 }) }).through).toBe(seeded.through);
       }
+      expect(moveRows(receiver, project, "parent")).toEqual(moveRows(source, project, "parent"));
       const gate = createLedgerGate(globalDb, {
         open: () => source, journal: ports.journal, syncGlobal: async () => {},
         movement: () => { throw new Error("No move yet"); },

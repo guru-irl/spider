@@ -46,7 +46,7 @@ it.each(["stop-source", "pull-source", "push-destination", "install-destination"
     expect(fired).toBe(true);
     if (fault === "pull-source") {
       expect(result).toMatchObject({ ok: false, step: fault, home: { machineId: HUB, state: "moving" },
-        refusal: { nextStep: expect.stringContaining("finish restoring the source") } });
+        refusal: { nextStep: expect.stringContaining("to undo and start on the source") } });
       expect(f.owners.get(OLD) ?? []).toEqual([]);
       renameSync(hidden, f.oldTranscript);
       process.env.HOME = join(f.f.root, HUB); process.env.PI_CODING_AGENT_DIR = f.f.root;

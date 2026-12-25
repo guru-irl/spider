@@ -823,7 +823,7 @@ export function nativeSeedProject(db: Db): string | undefined {
 }
 
 /** The final page owns this write. An interrupted self receipt can replay without reseeding. */
-export function closeNativeEnrollment(db: Db, project: string, key: StoreKey, root: string): Completion {
+export function closeNativeEnrollment(db: Db, project: string, key: StoreKey, root: string, after?: number): Completion {
   if (!db.raw.inTransaction || !isAbsolute(project)) throw new Error("Expected native seed transaction");
   const tuple = rootKey(key, root);
   if (db.prepare("SELECT 1 FROM main.roam_ledger_upgrade WHERE k=?").get(tuple)) {
@@ -832,7 +832,7 @@ export function closeNativeEnrollment(db: Db, project: string, key: StoreKey, ro
     verifySeedHistory(db, existing.enrollment);
     return existing.enrollment;
   }
-  const original = readRoot(db, project, root), enrollment = describeNativeEnrollment(db, project, root);
+  const original = readRoot(db, project, root), enrollment = describeNativeEnrollment(db, project, root, after);
   if (enrollment.project !== key) throw new Error("Native enrollment key changed");
   db.prepare("INSERT INTO main.roam_ledger_upgrade(k,proof) VALUES (?,?)").run(tuple,
     canonicalScopedJson({ version: 1, native: proofDigest(original), project, enrollment }));

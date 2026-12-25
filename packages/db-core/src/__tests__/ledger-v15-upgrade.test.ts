@@ -255,6 +255,7 @@ it.each([false, true])("commits and reads back a native result, empty: %s", empt
 it.each([true, false])("seeds a converted native root across real first-enrollment pages and reopens, intact: %s", intact => {
   const { db, root, storeKey, upgrade } = checkedNativeMigration(false);
   db.prepare("UPDATE sessions SET origin_machine=? WHERE id='parent'").run(machine);
+  db.prepare("INSERT INTO runs(id,session_id,agent,status,ended_at,origin_machine) VALUES ('old','parent','worker','done',1,?)").run(machine);
   db.raw.transaction(() => {
     upgradeLedgerV15(db, "worktree", { from: "v14", upgrade });
     installCheckedProof(db, upgrade, digest);
@@ -294,9 +295,9 @@ it.each([true, false])("seeds a converted native root across real first-enrollme
     expect(readUpgrade(current)).toEqual(store);
     expect(after.mapping).toEqual(original.mapping);
     const enrollment = current.raw.transaction(() => describeNativeEnrollment(current, root, "parent")).immediate();
-    expect(enrollment).toMatchObject({ after: 1, through: 5, ids, count: 1, project: storeKey, root: "parent", epoch: 1,
+    expect(enrollment).toMatchObject({ after: 2, through: 6, ids, count: 1, project: storeKey, root: "parent", epoch: 1,
       history: scopedHomeDigest([]), home: { machine, key: storeKey, instance: upgrade.inventory.file.instance,
-        stream: upgrade.inventory.stream, through: 1 } });
+        stream: upgrade.inventory.stream, through: 2 } });
     expect(enrollment.rows).not.toBe(original.rows);
     const key = JSON.stringify(["root", storeKey, "parent"]);
     expect(readRoot(current, storeKey, "parent")).toEqual({ ...original, enrollment });
@@ -304,7 +305,7 @@ it.each([true, false])("seeds a converted native root across real first-enrollme
       { kind: "verified", root: "parent", result: enrollment.result, rows: enrollment.rows },
     ]);
     expect(() => verifySeedHistory(current, enrollment)).not.toThrow();
-    if (!intact) current.prepare("UPDATE roam_seed_progress SET complete=0 WHERE session_id='parent' AND entity='ledger_work'").run();
+    if (!intact) current.prepare("DELETE FROM roam_versions WHERE entity='ledger_work'").run();
     const ack = acknowledgeStore(current, [enrollment], readScopedStoreIdentity(current));
     expect(ack.entries[0].kind).toBe(intact ? "verified" : "held");
     const link = JSON.parse(current.prepare("SELECT proof FROM roam_ledger_upgrade WHERE k=?").pluck().get(key) as string);
@@ -312,6 +313,40 @@ it.each([true, false])("seeds a converted native root across real first-enrollme
       native: "9".repeat(64) }), key);
     expect(() => verifySeedHistory(current, enrollment)).toThrow(/authority/i);
   } finally { current.close(); }
+});
+
+it("enrolls a native session that keeps working between the pages", () => {
+  const { db, root, storeKey, upgrade } = checkedNativeMigration(false);
+  db.prepare("UPDATE sessions SET origin_machine=? WHERE id='parent'").run(machine);
+  const run = db.prepare("INSERT INTO runs(id,session_id,agent,status,ended_at,origin_machine) VALUES (?,'parent','worker','done',1,?)");
+  run.run("old-1", machine); run.run("old-2", machine);
+  db.raw.transaction(() => {
+    upgradeLedgerV15(db, "worktree", { from: "v14", upgrade });
+    installCheckedProof(db, upgrade, digest);
+    saveBinding(db, { hub: machine, generation: digest });
+    db.raw.pragma("user_version = 15");
+  }).immediate();
+  const original = readRoot(db, root, "parent");
+  if (original.kind !== "native") throw new Error("Expected a native proof");
+  verifyNativeConversion(db, original); confirmNativeReadback(db);
+  expect(seedSession(db, "parent", 1, storeKey, 1).complete).toBe(false);
+  // Captured edits land between the pages, before the first Ledger page.
+  db.prepare("UPDATE ledger_work SET next='Changed meanwhile' WHERE session_id='parent'").run();
+  expect(db.prepare("SELECT count(*) FROM roam_changes WHERE entity='ledger_work'").pluck().get()).toBe(1);
+  let result = seedSession(db, "parent", 1, storeKey, 1);
+  for (let page = 0; page < 8 && !result.complete; page++) {
+    run.run(`live-${page}`, machine);
+    result = seedSession(db, "parent", 1, storeKey, 65536);
+  }
+  expect(result.complete).toBe(true);
+  const enrolled = readRoot(db, storeKey, "parent");
+  if (enrolled.kind !== "native" || !enrolled.enrollment) throw new Error("Expected an enrollment");
+  expect(enrolled.enrollment.through - enrolled.enrollment.after).toBe(enrolled.enrollment.ids.length);
+  expect(readAck(db, storeKey, machine)?.entries[0]).toMatchObject({ kind: "verified", root: "parent" });
+  expect(() => verifySeedHistory(db, enrolled.enrollment!)).not.toThrow();
+  const changes = db.prepare("SELECT count(*) FROM roam_changes").pluck().get();
+  expect(seedSession(db, "parent", 1, storeKey, 65536).complete).toBe(true);
+  expect(db.prepare("SELECT count(*) FROM roam_changes").pluck().get()).toBe(changes);
 });
 
 it("binds explicit native zero to the completed ordinary seed without fabricating Ledger slots", () => {

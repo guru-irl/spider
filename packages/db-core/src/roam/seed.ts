@@ -5,10 +5,10 @@ import { DESCRIPTORS, ordinaryDescriptors } from "./descriptors";
 import { sessionRowsActive, validateRoamLayout } from "./layout";
 import { validUnicode } from "./hlc";
 import { LEDGER_DESCRIPTORS, LEDGER_ENTITIES, ledgerOwnerSql, type LedgerEntity } from "./ledger-descriptors";
-import { assignStoreKey, ledgerSeedPage, type LedgerSeedCandidate, type LedgerSeedOwner } from "./ledger-seed";
+import { assignStoreKey, ledgerSeedAll, ledgerSeedPage, type LedgerSeedCandidate, type LedgerSeedOwner } from "./ledger-seed";
 import { assertLocalUnprovedRows, assertUnprovedSeed, closeNativeEnrollment, isUnprovedSeed, nativeSeedProject, readUpgrade } from "./upgrade-state";
-import { acknowledgeStore } from "./upgrade-readback";
-import { readScopedStoreIdentity } from "./scoped-prefix";
+import { acknowledgeStore, nativePrefix } from "./upgrade-readback";
+import { canonicalScopedJson, readScopedStoreIdentity } from "./scoped-prefix";
 import type { Completion, SeedRange } from "./upgrade-contracts";
 import type { Descriptor, Entity, Scope, StoreKey } from "./types";
 
@@ -114,7 +114,9 @@ function appendSeed(db: Db, row: { entity: Entity; row_key: string } | LedgerSee
   }
   db.exec(`INSERT INTO roam_versions
     SELECT entity, row_key, change_id, hlc_ms, hlc_count, origin_machine, origin_stream, 0
-    FROM roam_changes WHERE seq = last_insert_rowid()`);
+    FROM roam_changes WHERE seq = last_insert_rowid()
+    ON CONFLICT(entity, row_key) DO UPDATE SET change_id=excluded.change_id, hlc_ms=excluded.hlc_ms, hlc_count=excluded.hlc_count,
+      origin_machine=excluded.origin_machine, origin_stream=excluded.origin_stream, deleted=0`);
 }
 
 function through(db: Db): number {
@@ -140,6 +142,9 @@ export function seedSession(db: Db, sessionId: string, epoch: number, key: Store
   if (unproved && (!global || global.raw.inTransaction || nested)) throw new Error("Unproved seed requires an independent global store");
   let enrollment: Completion | undefined;
   let result: SeedResult | { error: string };
+  // Read the settled history before taking the write lock, not while others wait for it.
+  // The transaction repeats every check and reports the first real failure.
+  if (!nested && !absent) try { if (nativeSeedProject(db)) nativePrefix(db, key); } catch { /* reported below */ }
   try {
     const page = () => db.raw.transaction(() => {
       const problem = checkLayout(db, "worktree");
@@ -186,7 +191,15 @@ export function seedSession(db: Db, sessionId: string, epoch: number, key: Store
       const ordinary = !hasUnversionedRows(db, sessionId, sessionEntities);
       markProgress(db, sessionId, sessionEntities, ordinary);
       let complete: boolean;
-      {
+      const enrolled = db.prepare("SELECT 1 FROM main.roam_ledger_upgrade WHERE k=?").get(canonicalScopedJson(["root", key, sessionId]));
+      if (project && !unproved && !enrolled) {
+        const owner = { project: key, sessionId, epoch };
+        const rows = ordinary ? ledgerSeedAll(db, owner) : ledgerSeedPage(db, owner, 1, 1).rows, after = through(db);
+        if (ordinary) for (const row of rows) appendSeed(db, row, sessionId, epoch);
+        complete = ordinary;
+        markProgress(db, sessionId, LEDGER_ENTITIES, complete);
+        if (complete) enrollment = closeNativeEnrollment(db, project, key, sessionId, after);
+      } else {
         // Even a full ordinary page must validate the owner before committing membership.
         const remaining = target - bytes;
         const slots = unproved ? SEED_PAGE_ROWS - candidates.length : 256;
@@ -199,8 +212,8 @@ export function seedSession(db: Db, sessionId: string, epoch: number, key: Store
         }
         complete = ordinary && fits && page.complete;
         markProgress(db, sessionId, LEDGER_ENTITIES, complete);
+        if (complete && project && !unproved) enrollment = closeNativeEnrollment(db, project, key, sessionId);
       }
-      if (complete && project && !unproved) enrollment = closeNativeEnrollment(db, project, key, sessionId);
       return { complete, through: through(db) } as const;
     }).immediate();
     result = unproved ? global!.raw.transaction(page).immediate() : page();

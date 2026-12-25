@@ -32,7 +32,7 @@ import { callV0, createV0ArtifactTransport, createV0SyncTransport, decodeStopObs
 import { createLocalRuntime, exactHome, requestLocalStop, SessionSeedBusy, seedBusyRefusal, seedLocalWorktree } from "./local";
 import { captureContextSession, installContextArrival, rebuildContextReturn, stageContextArrival, stagingRoot, stopContextSource } from "./transfer";
 import { inspectNativeMoveSource, prepareNativeMoveSource, bindNativeMoveSource, nativeOriginRecord, nativeReturnLogicalPath, verifiedHubProjectPath } from "./ordinary-source";
-import { assertContextMoving, assertPinnedMoveLinks, contextMovingHome, authorizeContextDestination, inspectContextSource, localContextPlacement, moveMachineRole, nativeReturnPlacement, wireContextPlan } from "./context-placement";
+import { assertContextMoving, assertPinnedMoveLinks, contextMovingHome, contextStoreLinks, authorizeContextDestination, inspectContextSource, localContextPlacement, moveMachineRole, nativeReturnPlacement, wireContextPlan } from "./context-placement";
 import { assertParkedGeneration, assertParkedRoute, hasParkedDeparture, preparedRoute, selectParkedBase } from "./prepared-transcript";
 import { expectedStartupProof, packStartupPages, prepareStartupIndex, prepareStartupRows } from "./startup-rows";
 import { MoveRefusal } from "./logical-path";
@@ -111,6 +111,8 @@ export interface StopMachinePorts {
 }
 export type StopRelocateAdapters = RelocateAdapters & {
   ports: ExactRelocatePorts; supervisor: StopSupervisorPorts; stop: StopMachinePorts; start: StartMachinePorts;
+  preflightRelay(plan: ContextRelocatePlan, target: MachineId): Promise<V0Result<void>>;
+  relayDestination(target: MachineId): Promise<V0Result<void>>;
 };
 
 function transcriptTransferRefusal(message: string, reason: string) {
@@ -183,7 +185,7 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
       return native.ok ? { ok: true, value: options.config.machineId } : native;
     } catch { return refusal("home-unavailable", "The source catalog could not be read safely."); }
   }
-  async function available(machineId:string,source:boolean,requireStopControl = false, move = false):Promise<V0Result<{ startupRows?: ContextRelocatePlan["startupRows"]; preparedTail?: 1; peer?: Peer }>> {
+  async function available(machineId:string,source:boolean,requireStopControl = false, move = false):Promise<V0Result<{ startupRows?: ContextRelocatePlan["startupRows"]; preparedTail?: 1; relayMove?: 1; peer?: Peer }>> {
     if(machineId===options.config.machineId)return resolveParticipantPi()?{ok:true,value:{}}:refusal("destination-not-provisioned","The local pi executable is unavailable.","Install pi and spider before retrying.");
     try {
       const handle = await peer(machineId);
@@ -200,7 +202,8 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
         return refusal("destination-not-provisioned", "The box does not support Start and Stop controls.", "Update roaming on the box, then retry Start.");
       return { ok: true, value: { peer: handle,
         ...(reply.value.startupRows === 1 && { startupRows: reply.value.startupRowPages === 1 ? 2 as const : 1 as const }),
-        ...(reply.value.preparedTail === 1 && { preparedTail: 1 as const }) } };
+        ...(reply.value.preparedTail === 1 && { preparedTail: 1 as const }),
+        ...(reply.value.relayMove === 1 && { relayMove: 1 as const }) } };
     }catch{return refusal(source?"source-unreachable":"destination-unreachable",`The ${source?"source":"destination"} v0 agent is unreachable.`);}
   }
   const cannotMoveLegacy = () => refusal("legacy-record-unconverted", "The saved relocation must be settled or converted before moving context.",
@@ -739,6 +742,36 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
     report(sessionId,refusal){writeLocal(options.globalDb,"relocate-supervisor-refusal",sessionId??"service",refusal);},
     clearRefusal(sessionId){writeLocal(options.globalDb,"relocate-supervisor-refusal",sessionId,undefined);},
   };
-  return {ports,setHome:shared,stop,start,supervisor,
+  async function relayDestination(target: MachineId): Promise<V0Result<void>> {
+    const destination = await available(target, false, false, true);
+    if (!destination.ok) return destination;
+    return destination.value.relayMove === 1 ? { ok: true, value: undefined }
+      : refusal("destination-upgrade-required", "The destination box does not support relay moves.", "Upgrade the destination box, then retry relocation.");
+  }
+  async function preflightRelay(plan: ContextRelocatePlan, target: MachineId): Promise<V0Result<void>> {
+    try {
+      const source = await available(plan.source.machineId, true, false, true);
+      if (!source.ok) return source;
+      if (source.value.relayMove !== 1) return refusal("source-upgrade-required", "The source box does not support relay moves.", "Upgrade the source box, then retry relocation.");
+      const destination = await relayDestination(target);
+      if (!destination.ok) return destination;
+      const gate = await shared.verifyLedger({ sessionId: plan.source.sessionId, destinationMachine: target }, plan.source, "enter");
+      if (!gate.ok) return gate;
+      const placement = plan.destinationPlacement;
+      await joinMissingStores(placement, target, plan.moveId);
+      const verifiedHubProject = verifiedHubProjectPath(contextStoreLinks(placement, options).project);
+      const targetRequest: MoveTargetRequest = { moveId: `v0-${randomUUID()}` as RelocateId, sessionId: plan.source.sessionId,
+        sourceMachine, expectedEpoch: plan.source.epoch + 2, logicalPath: placement.logicalPath!, stores: placement.stores,
+        ...(verifiedHubProject && { verifiedHubProject }), ...(plan.compareRows && { requireLinks: true }) };
+      const result = await rpc(target, { version: 1, kind: "destination", hubMachineId: options.config.hubMachineId, target: targetRequest });
+      if (!result.ok) return result;
+      const selected = parsePlacementV1(result.value.placement);
+      if (selected.machineId !== target || selected.sessionId !== plan.source.sessionId || selected.nativeOrigin !== null ||
+          selected.historyMachine !== placement.historyMachine || !isDeepStrictEqual(selected.stores, placement.stores) ||
+          !isDeepStrictEqual(selected.logicalPath, placement.logicalPath)) return refusal("home-conflict", "The final relay destination has a different identity.");
+      return { ok: true, value: undefined };
+    } catch { return refusal("home-unavailable", "The final relay destination could not be prepared safely."); }
+  }
+  return {ports,setHome:shared,stop,start,supervisor,preflightRelay,relayDestination,
     async dispose(){/* Per-call local stores and staging handles are already closed. */}};
 }

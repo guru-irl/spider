@@ -33,7 +33,7 @@ import { SCOPED_PAGE_BYTES } from "@spider/db-core/roam/scoped-codec";
 import type { DeparturePriorityIssue } from "./box-departure-priority";
 import type { ContextCapturedSession, ContextRelocatePlan, RelocateId, V0RefusalCode, V0Result, RelocateAdapterOptions, SessionId, SessionPlacement, RunningHome, SettledHome, StoppedHome, StartupRowsProof } from "./types";
 
-import { v0RefusalCodes } from "./types";
+import { arrivalState, v0RefusalCodes } from "./types";
 
 export const dataKinds: ReadonlySet<string> = new Set(["ledger-proof", "join-unplanned", "stores", "inventory", "enable-capture", "export", "release-export", "split", "assemble", "cursor", "receipt", "import", "recheck-store"]);
 export function refusal<T = never>(code: V0RefusalCode, message: string, nextStep = "Retry spider roam relocate with the same session and target."): Extract<V0Result<T>, { ok: false }> {
@@ -157,6 +157,7 @@ export function parseAgentRequest(input: unknown): RelocateAgentRequest {
     case "startup-rows-begin":case "startup-rows-page":case "startup-rows-finish": {
       if (!isMachineId(r.hubMachineId)) throw new Error("Invalid move hub");
       const plan = parseContextPlan(r.plan);
+      if (plan.relay && plan.relay.via !== r.hubMachineId) throw new Error("Invalid relay hub");
       if (plan.preparedBase && (plan.destinationPlacement.machineId !== r.hubMachineId ||
           r.kind !== "stop" && r.kind !== "capture")) throw new Error("Prepared tails are for hub returns only");
       const startupProof = r.kind === "install" && Object.hasOwn(r, "startupRows");
@@ -168,7 +169,7 @@ export function parseAgentRequest(input: unknown): RelocateAgentRequest {
         ...(begin ? ["capture", "manifest"] : []), ...(page || finish ? ["offer"] : []), ...(page ? ["index", "bytes"] : []));
       if (r.kind === "stage-transcript" || r.kind === "install") parseContextCapture(r.captured, plan);
       if (cuts) parseStoreCuts(r.cuts, plan.destinationPlacement, plan.source.machineId);
-      if (r.kind === "install" && parseMoveHome(r.home).state !== plan.source.state) throw new Error("Invalid install home");
+      if (r.kind === "install" && parseMoveHome(r.home).state !== arrivalState(plan)) throw new Error("Invalid install home");
       if (startupProof) {
         if (!plan.startupRows) throw new Error("Startup proof without negotiation");
         parseStartupRowsProof(r.startupRows);
@@ -264,7 +265,7 @@ export async function dispatchRelocateAgent(r: RelocateAgentRequest, options: Re
   try {
     switch(r.kind) {
       // The hello bulk cap is diagnostic. Sync negotiates from the store inventory and cursor.
-      case "hello":return {ok:true,value:{version:1,machineId:options.config.machineId,pi:!!resolveParticipantPi(),spider:true,sessionStopVersion:1,contextOnlyMove:1,projectConfigCheck:2,startupRows:1,startupRowPages:1,bulkStoreV1:options.limits.bulkMaxBytes,preparedTail:1,
+      case "hello":return {ok:true,value:{version:1,machineId:options.config.machineId,pi:!!resolveParticipantPi(),spider:true,sessionStopVersion:1,contextOnlyMove:1,relayMove:1,projectConfigCheck:2,startupRows:1,startupRowPages:1,bulkStoreV1:options.limits.bulkMaxBytes,preparedTail:1,
         ...(options.config.role === "box" && options.config.enabled && { conversationFeedV1: 1 })}};
       case "conversation-feed":
         if (options.config.role !== "box" || !enrolledSender(r.sourceMachine) || boxReplicationDisabled())

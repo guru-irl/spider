@@ -281,6 +281,9 @@ export async function runV0Control(control: V0PublicControl, config: RoamConfig,
     nextStep: "Retry with the full session ID.",
   });
   const selectedLive = live.find(row => row.id === resolved.sessionId);
+  // Pi saves the transcript with the first answer.
+  if (selectedLive?.transcriptProblem === "session-not-found") return refuse({ code: "session-not-found",
+    message: "The session is running but has no saved conversation yet.", nextStep: "Send the agent a message and wait for its answer, then retry." });
   if (selectedLive?.transcriptProblem) return refuse({ code: selectedLive.transcriptProblem,
     message: "The session needs exactly one native transcript.", nextStep: "Restore a single transcript, then retry." });
   if (selectedLive?.oversized !== undefined) return refuse(oversizedTranscript(selectedLive.oversized, config.limits.sessionBytes).refusal);

@@ -20,7 +20,7 @@ import { MoveRefusal, nativeLogicalPath, type FolderIdentity, type LogicalPath }
 import { assertMoveSpace, readMovePolicy, readMoveSpaceFloor, policyMissing, withPolicyWrite } from "./move-policy";
 import { convertedLegacyArrival, isConvertedLegacyPlacement, recoverBoxLegacyLogicalPath } from "./context-cutover";
 import { nativeOriginRecord, readManagedPlacementValue, writeLocalRecord } from "./local-records";
-import { inspectBoxOrigin, savedBoxOrigin, saveBoxOrigin } from "./box-origin";
+import { inspectBoxOrigin, sameBoxPlacement, savedBoxOrigin, saveBoxOrigin } from "./box-origin";
 import { assertBoxDepartureSpace } from "./box-departure";
 import { oversizedTranscript } from "./ordinary-source";
 import { arrivalState } from "./types";
@@ -30,7 +30,9 @@ const decisions = "relocate-context-decision";
 const outgoingAction = "relocate-context-source";
 const conflict = (message: string) => new MoveRefusal("home-conflict", message);
 
-export function moveMachineRole(options: RelocateAdapterOptions): ReturnType<typeof readRoamMachineRole> {
+type ReadOnlyPlacementOptions = Pick<RelocateAdapterOptions, "root" | "config" | "globalDb">;
+
+export function moveMachineRole(options: ReadOnlyPlacementOptions): ReturnType<typeof readRoamMachineRole> {
   return readRoamMachineRole(options.globalDb, options.root);
 }
 // The original native return proof stays on the hub.
@@ -50,7 +52,7 @@ export function assertContextMoving(plan: ContextRelocatePlan, options: Relocate
   if (!options.config.enabled || !sameManagedHome(readManagedHome(options.globalDb, plan.source.sessionId), contextMovingHome(plan)))
     throw conflict("The exact moving home does not authorize this step.");
 }
-export function localContextPlacement(id: SessionId, options: RelocateAdapterOptions): PlacementV1 | undefined {
+export function localContextPlacement(id: SessionId, options: ReadOnlyPlacementOptions): PlacementV1 | undefined {
   const row = readManagedPlacementValue(options.globalDb, id);
   if (row === undefined) return undefined;
   if (object(row).version !== 1) throw new MoveRefusal("legacy-record-unconverted", "The saved placement must be converted before it can move.");
@@ -60,7 +62,7 @@ export function localContextPlacement(id: SessionId, options: RelocateAdapterOpt
 }
 
 /** Resolve with the same catalog and selection as Pi, then prove both actual linked files. */
-export function contextStoreLinks(placement: PlacementV1, options: RelocateAdapterOptions, busyTimeoutMs = 1_000): { project: ProjectInfo; links: readonly [StoreLink, StoreLink] } {
+export function contextStoreLinks(placement: PlacementV1, options: ReadOnlyPlacementOptions, busyTimeoutMs = 1_000): { project: ProjectInfo; links: readonly [StoreLink, StoreLink] } {
   const { globalDb } = options;
   const storage = moveMachineRole(options) === "hub" ? "native" : "private";
   const project = resolveProjectReadOnlyIn(globalDb, placement.cwd, placement.sessionId, { busyTimeoutMs });
@@ -95,7 +97,7 @@ export async function inspectContextSource(placement: PlacementV1, home: Settled
 }
 
 /** Recheck the enrollment and every existing directory used by a box transcript. */
-export function boxSessionFile(id: SessionId, options: RelocateAdapterOptions): string {
+export function boxSessionFile(id: SessionId, options: Pick<RelocateAdapterOptions, "root" | "config">): string {
   try {
     const home = homedir(), agentDir = loadHerdrConfig(options.root).agentDirectory;
     const selected = process.env.PI_CODING_AGENT_DIR;
@@ -190,10 +192,18 @@ export async function selectBoxDestination(hubMachineId: MachineId, request: Mov
 
 function boxSourceFolder(placement: PlacementV1, options: RelocateAdapterOptions): FolderIdentity {
   const association = readFolderAssociation(options.globalDb, placement.cwd);
-  if (!association || association.path !== placement.cwd || association.worktreeKey !== placement.stores[0] || association.repoKey !== placement.stores[1])
+  if (!association || association.worktreeKey !== placement.stores[0] || association.repoKey !== placement.stores[1])
     throw conflict("The box's source folder association changed.");
-  try { verifyAssociatedFolder(association); }
-  catch { throw conflict("The box's source folder no longer matches its saved identity."); }
+  try {
+    verifyAssociatedFolder(association);
+    if (association.path !== placement.cwd) {
+      const born = savedBoxOrigin(options, placement.sessionId), stat = lstatSync(placement.cwd, { bigint: true });
+      if (!born || !sameBoxPlacement(born.placement, placement) || !containsPath(association.path, placement.cwd) ||
+          !stat.isDirectory() || stat.uid !== BigInt(process.getuid!()) || realpathSync(placement.cwd) !== placement.cwd ||
+          born.folder.dev !== String(stat.dev) || born.folder.ino !== String(stat.ino)) throw new Error("Different working folder");
+      return born.folder;
+    }
+  } catch { throw conflict("The box's source folder no longer matches its saved identity."); }
   const { path, dev, ino } = association;
   return { path, dev, ino };
 }
@@ -204,11 +214,11 @@ function boxSourceFile(placement: PlacementV1, options: RelocateAdapterOptions):
     // file within the enrolled agent's sessions directory.
     const born = savedBoxOrigin(options, placement.sessionId);
     if (expected !== path && (!(isConvertedLegacyPlacement(options.globalDb, placement) ||
-        born && isDeepStrictEqual(born.placement, placement)) ||
+        born && sameBoxPlacement(born.placement, placement)) ||
         !containsPath(dirname(dirname(expected)), path) || realpathSync(path) !== path)) throw new Error("Different agent directory");
     const st = lstatSync(path, { bigint: true });
     if (!st.isFile() || st.uid !== BigInt(process.getuid!()) || st.ino === 0n ||
-        born && isDeepStrictEqual(born.placement, placement) &&
+        born && sameBoxPlacement(born.placement, placement) &&
           (born.file.dev !== String(st.dev) || born.file.ino !== String(st.ino))) throw new Error("Different transcript");
     return { path, dev: String(st.dev), ino: String(st.ino) };
   } catch (error) {
@@ -234,13 +244,13 @@ export async function selectBoxSource(hubMachineId: MachineId, moveId: RelocateI
         source.epoch !== 1 || source.moveId !== null || source.updatedAt !== 0)
       throw conflict("The box has not observed the exact source home.");
     const candidate = await inspectBoxOrigin(source.sessionId, options);
-    if (!candidate || candidate.stopped || logicalPath && !isDeepStrictEqual(candidate.placement.logicalPath, logicalPath))
-      throw conflict("The box cannot prove the initial running session.");
+    if (!candidate || candidate.stopped) throw conflict("The box cannot prove the initial running session.");
+    const selected = { ...candidate.placement, logicalPath: logicalPath ?? candidate.placement.logicalPath };
     options.globalDb.raw.transaction(() => {
       const current = localContextPlacement(source.sessionId, options);
-      if (current && !isDeepStrictEqual(current, candidate.placement)) throw conflict("The box already has a different placement.");
+      if (current && !isDeepStrictEqual(current, selected)) throw conflict("The box already has a different placement.");
       saveBoxOrigin(options, candidate);
-      writeLocalRecord(options.globalDb, "relocate-managed", source.sessionId, candidate.placement);
+      writeLocalRecord(options.globalDb, "relocate-managed", source.sessionId, selected);
     }).immediate();
   }
   let placement = localContextPlacement(source.sessionId, options);

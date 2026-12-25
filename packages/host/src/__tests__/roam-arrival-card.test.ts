@@ -45,6 +45,7 @@ describe("roam arrival card", () => {
   it.each([
     ["hub", "hub.invalid", hubExplanation, "text", "◆"],
     ["box", "box-4", boxExplanation, "nerd", "\uF090"],
+    ["separate folder", "box-4", `${hubExplanation} The destination folder may be empty or contain different files. See the box agent instructions before setting up the workspace.`, "nerd", "\uF090"],
   ] as const)("shows the %s destination and the verbatim dimmed explanation", (_role, machine, explanation, style, glyph) => {
     const folder = "/work/project";
     const rows = render(note(machine, folder, explanation), style).render(60);

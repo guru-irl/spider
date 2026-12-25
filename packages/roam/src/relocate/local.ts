@@ -20,7 +20,7 @@ import { inspectSession, SessionNoteError } from "../session-file";
 import { readPause, readPauseGeneration, withAdmission } from "../maintenance";
 import { readAdmission } from "../deploy-admission";
 import { seedSession, enableMemoryCapture } from "@spider/db-core/roam/seed";
-import { isUnprovedSeed, readUpgrade } from "@spider/db-core/roam/upgrade-state";
+import { assertLocalUnprovedRows, isUnprovedSeed, readUpgrade } from "@spider/db-core/roam/upgrade-state";
 import { createStorePort } from "../stores";
 import { parseLegacyPlacement, parsePlacement, readLocalArrival, object, text, readInstalledPlacement, recordStartupSpawn, errorDiagnostic, type Diagnostic } from "./journal";
 import { homedir } from "node:os";
@@ -614,7 +614,8 @@ export async function inspectLocalSource(id: SessionId, options: RelocateAdapter
     return {ok:true,value:{placement,epoch,state,root,relativeCwd,head}};
   } catch { return refusal("unsupported-workspace","The source checkout or membership could not be inspected safely."); }
 }
-const MAX_SEED_BATCHES = 64;
+// Bounds a session that writes faster than it is prepared; the largest real history needs about 100.
+const MAX_SEED_BATCHES = 1024;
 export class SessionSeedBusy extends Error {
   readonly code = "session-busy";
 }
@@ -622,7 +623,7 @@ export function seedBusyRefusal<T = never>(error: SessionSeedBusy): V0Result<T> 
   return refusal(error.code,error.message,"Close running subagents, then rerun relocate.");
 }
 export async function seedLocalWorktree(db: Db, key: StoreKey, sessionId: SessionId, epoch: number,
-  options: RelocateAdapterOptions, checkHome?: () => Promise<void>): Promise<void> {
+  options: RelocateAdapterOptions, checkHome?: () => Promise<void>, localOnly?: true): Promise<void> {
   const global = readUpgrade(options.globalDb);
   if (epoch > 1 && global.kind !== "fresh" && global.kind !== "noLegacy" && isUnprovedSeed(db, key, sessionId)) {
     assertSeeded(db, sessionId); return;
@@ -630,7 +631,14 @@ export async function seedLocalWorktree(db: Db, key: StoreKey, sessionId: Sessio
   let through = -1;
   for (let batch = 1; ; batch++) {
     if (batch > 1 && checkHome) await checkHome();
-    const seeded = seedSession(db, sessionId, epoch, key, options.limits.hardBatchBytes, options.globalDb);
+    const seed = () => seedSession(db, sessionId, epoch, key, options.limits.hardBatchBytes, options.globalDb);
+    const seeded = localOnly ? db.raw.transaction(() => {
+      if (db.prepare("SELECT 1 FROM roam_seed_progress WHERE session_id=? AND entity='sessions' AND complete=1").get(sessionId) &&
+          !db.prepare("SELECT 1 FROM roam_versions WHERE entity='sessions' AND row_key=?").get(sessionId))
+        throw new Error("Completed session seed has no root version");
+      assertLocalUnprovedRows(db, sessionId, options.config.machineId);
+      return seed();
+    }).immediate() : seed();
     if (seeded.complete) return;
     if (seeded.retryable || seeded.through <= through) throw new SessionSeedBusy("The session is too busy to prepare its capture rows.");
     if (batch === MAX_SEED_BATCHES) throw new SessionSeedBusy("The session has more capture rows to prepare.");

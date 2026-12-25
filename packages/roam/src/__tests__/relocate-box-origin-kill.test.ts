@@ -1,6 +1,5 @@
 import { spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, it, onTestFinished } from "vitest";
@@ -20,7 +19,7 @@ function child(root: string, point: "after-first-home" | "retry") {
 }
 
 it("retries safely after a hub process dies with the first home written and the box still live", async () => {
-  const root = mkdtempSync(join(tmpdir(), "box-origin-kill-"));
+  const root = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, "box-origin-kill-"));
   onTestFinished(() => rmSync(root, { recursive: true, force: true }));
   writeFileSync(join(root, "state.json"), JSON.stringify({ home: null, owners: [BOX], history: [], unsafe: false, fence: null }));
   const killed = await child(root, "after-first-home");

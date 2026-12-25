@@ -310,9 +310,11 @@ function hubRuntime(fixture: LinkFixture) {
 }
 
 function firstHomePorts(ports: RelocatePorts, target: LinkEndpoint): RelocatePorts {
-  // Supply the already-verified ordinary source and placement. Keep the real
-  // adapter, lock, and home writer. Do not copy the hub's new row to the source.
+  // Supply the already-verified ordinary source and placement. This resident
+  // is a simulated source without box-origin provenance, so bypass discovery.
+  // Keep the real fence, lock, and home writer; withhold home publication.
   return { ...ports,
+    prepareFirstMove: async () => ({ ok: true, value: undefined }),
     initialSource: async () => ({ ok: true, value: target.machineId }),
     locate: async () => ({ ok: true, value: { sessionId: target.id as SessionId, machineId: target.machineId,
       historyMachine: target.machineId, repoKey: randomUUID(), workspaceId: randomUUID(), repository: target.cwd,

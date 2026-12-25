@@ -593,6 +593,25 @@ export function* pendingRelocateCheckpoints(db: Db, hub: MachineId): Iterable<Re
   }
 }
 
+export function* landedRelayCheckpoints(db: Db, hub: MachineId): Iterable<RelocateCheckpoint> {
+  const rows = db.prepare(`SELECT op.operation_id, action.result_json
+    FROM roam_operations op JOIN roam_operation_actions action ON action.seq = (
+      SELECT seq FROM roam_operation_actions WHERE operation_id = op.operation_id
+        AND action = 'relocate-checkpoint' ORDER BY seq DESC LIMIT 1
+    )
+    WHERE op.machine_id = ? AND op.kind = 'relocate-v0' AND op.result_json IS NOT NULL
+      AND CASE WHEN json_valid(action.result_json) THEN json_extract(action.result_json, '$.checkpoint.plan.relay.leg') END = 1
+    ORDER BY action.seq DESC`).iterate(hub) as Iterable<{operation_id: string; result_json: string}>;
+  for (const row of rows) {
+    try {
+      const checkpoint = parseCheckpoint(object(JSON.parse(row.result_json)).checkpoint);
+      const plan = checkpoint.plan;
+      if (plan.moveId === row.operation_id && plan.version === 1 && plan.relay?.leg === 1 && plan.relay.resume &&
+          checkpoint.result?.disposition === "relocated" && checkpoint.result.home.state === "stopped") yield checkpoint;
+    } catch { /* Missing or malformed evidence cannot identify a relay. */ }
+  }
+}
+
 export function createRelocateJournal(journal: Journal, hubMachineId: MachineId): RelocateJournal {
   function load(moveId: string): RelocateCheckpoint | null {
     const rows = journal.read(moveId).filter(row => row.action === "relocate-checkpoint");

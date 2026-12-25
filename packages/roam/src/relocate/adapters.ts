@@ -31,7 +31,8 @@ import { MovePeerRefusal } from "../peer-errors";
 import type { CallOptions, Peer } from "../contracts";
 import { resolveControlMachine } from "../commands";
 import { createRelocateJournal, errorDiagnostic, json, parseMoveStoreLinks, parseContextCapture, parseContextInstall, parseContextPlan, parseHome, parsePreparedCapture, preparedDeltaLimit, preparedHeaderLimit, parsePlacement, parsePlacementV1, parseStartupRowsProof, text, object } from "./journal";
-import { callV0, createV0ArtifactTransport, createV0SyncTransport, decodeStopObservation, handleRelocateAgent, refusal, reviewLocalCheckout } from "./remote";
+import { createV0ArtifactTransport, createV0SyncTransport, decodeStopObservation, handleRelocateAgent, refusal, reviewLocalCheckout } from "./remote";
+import { callV0 } from "./peer-call";
 import { createLocalRuntime, exactHome, requestLocalStop, SessionSeedBusy, seedBusyRefusal, seedLocalWorktree } from "./local";
 import { captureContextSession, installContextArrival, rebuildContextReturn, stageContextArrival, stagingRoot, stopContextSource } from "./transfer";
 import { inspectNativeMoveSource, prepareNativeMoveSource, bindNativeMoveSource, nativeOriginRecord, nativeReturnLogicalPath, verifiedHubProjectPath } from "./ordinary-source";
@@ -185,7 +186,9 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
         if (hello.value.boxOrigin !== 1) return refusal("source-upgrade-required", `${name} has to be updated first.`);
         const result = await rpc(configured.machineId, { version: 1, kind: "origin-find", hubMachineId: options.config.hubMachineId, sessionId: id },
           options.limits.controlMs, handle);
-        if (!result.ok) return refusal(result.refusal.code, `${name}: ${result.refusal.message}`, result.refusal.nextStep);
+        if (!result.ok) return result.refusal.code === "replication-disabled"
+          ? refusal("replication-disabled", `Roaming is disabled on ${name}. Enable it there or forget the box, then retry.`)
+          : refusal(result.refusal.code, `${name}: ${result.refusal.message}`, result.refusal.nextStep);
         if (!dispatchPeers(options.config).some(current => sameIntercomRoute(current, handle)))
           return refusal("source-unreachable", `${name} changed while the session was being checked.`);
         if (result.value.candidate !== null) found.push({ name, candidate: parseBoxOrigin(result.value.candidate, id, configured.machineId) });
@@ -587,12 +590,11 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
             const name = options.config.peers.find(p => p.machineId === found.value.placement.machineId)?.alias ?? found.value.placement.machineId;
             return refusal("home-unavailable", `This session is stopped on ${name}.`, `Start it on ${name} first, then retry the move.`);
           }
-          if (request.destinationMachine !== sourceMachine)
-            return refusal("home-conflict", "Move the session to its hub folder before assigning it to a box.", "Relocate the session to mac first.");
           try { parkBoxOrigin(found.value, options); }
           catch (error) { return moveFailure(error, refusal("source-binding-unproved", "The linked hub landing could not be verified.")); }
           const synced = await sync(found.value.placement.machineId, false, found.value.placement.stores);
           if (!synced.ok) return synced;
+          return { ok: true, value: undefined };
         }
       } else {
         const born = hubBoxOrigin(options, request.sessionId);
@@ -700,6 +702,12 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
         const sessions = admittedSessions(options.globalDb, request.destinationMachine, link.key, link.streamId);
         if (joined && sessions === null) throw new Error("Joined store admission is unavailable");
         if (sessions !== null && !Object.hasOwn(sessions, root)) {
+          // A converted first home may have older changes but no seeded root yet.
+          if (released && (!home || home.state === "running" && home.epoch === 1 && !home.moveId) &&
+              !candidate.db.prepare("SELECT 1 FROM roam_versions WHERE entity='sessions' AND row_key=?").get(root)) {
+            await seedLocalWorktree(candidate.db, candidate.key, root, 1, options, checkHome, true);
+            await checkHome();
+          }
           let admitted = false;
           for (let attempt = 0; attempt < 3; attempt++) {
             const start = await writeSessionStart(candidates[0].db, { globalDb: options.globalDb, key: link.key, root,
@@ -907,14 +915,21 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
       if (source.value.relayMove !== 1) return refusal("source-upgrade-required", "The source box does not support relay moves.", "Upgrade the source box, then retry relocation.");
       const destination = await relayDestination(target);
       if (!destination.ok) return destination;
-      const gate = await shared.verifyLedger({ sessionId: plan.source.sessionId, destinationMachine: target }, plan.source, "enter");
+      const stage = await options.homes.read(plan.source.sessionId) ? "enter" : "initialize";
+      const gate = await shared.verifyLedger({ sessionId: plan.source.sessionId, destinationMachine: target }, plan.source, stage);
       if (!gate.ok) return gate;
       const placement = plan.destinationPlacement;
+      if (placement.historyMachine !== sourceMachine) {
+        const peer = await available(target, false, false, true);
+        if (!peer.ok) return peer;
+        if (peer.value.boxOrigin !== 1) return refusal("destination-upgrade-required", "The destination box has to be updated first.");
+      }
       await joinMissingStores(placement, target, plan.moveId);
       const verifiedHubProject = verifiedHubProjectPath(contextStoreLinks(placement, options).project);
       const targetRequest: MoveTargetRequest = { moveId: `v0-${randomUUID()}` as RelocateId, sessionId: plan.source.sessionId,
         sourceMachine, expectedEpoch: plan.source.epoch + 2, logicalPath: placement.logicalPath!, stores: placement.stores,
-        ...(verifiedHubProject && { verifiedHubProject }), ...(plan.compareRows && { requireLinks: true }) };
+        ...(verifiedHubProject && { verifiedHubProject }), ...(plan.compareRows && { requireLinks: true }),
+        ...(placement.historyMachine !== sourceMachine && { historyMachine: placement.historyMachine }) };
       const result = await rpc(target, { version: 1, kind: "destination", hubMachineId: options.config.hubMachineId, target: targetRequest });
       if (!result.ok) return result;
       const selected = parsePlacementV1(result.value.placement);

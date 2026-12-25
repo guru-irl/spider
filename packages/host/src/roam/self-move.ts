@@ -214,7 +214,8 @@ export function registerSelfMove(pi: ExtensionAPI, inspectAdmission: () => Admis
     const id = ctx.sessionManager.getSessionId(), file = ctx.sessionManager.getSessionFile();
     if (!file) return notLocal;
     const control = typeof args.to === "string" && parseV0Control(["roam", "relocate", id, args.to]);
-    if (!control || args.id !== undefined || args.session !== undefined || args.cwd !== undefined || args.on !== undefined)
+    if (!control || control.kind !== "relocate" || control.check || !control.machine ||
+        args.id !== undefined || args.session !== undefined || args.cwd !== undefined || args.on !== undefined)
       return refusal("invalid-arguments", "Pass only the destination machine in to. The request moves the calling session.");
     const sessionId = control.session as SessionId;
     let config: RoamConfig;

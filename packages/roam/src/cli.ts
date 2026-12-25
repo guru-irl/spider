@@ -306,7 +306,7 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { l
       const result = { ok: false, refusal: { code, message, nextStep } };
       if (json) io.out(`${JSON.stringify(result)}\n`); else io.err(`${message}\n${nextStep}\n`); return exit;
     };
-    if (!control) return refusal("invalid-arguments", "Invalid v0 command arguments.", "Use roam relocate <session> <machine> [--check] or roam set-home <session> <machine> --force.", 2);
+    if (!control) return refusal("invalid-arguments", "Invalid v0 command arguments.", "Use roam relocate <session> <machine> [--check], roam relocate <session> --check, or roam set-home <session> <machine> --force.", 2);
     let config: ReturnType<typeof readLocalIdentity>;
     try { config = readLocalIdentity(root); }
     catch { return refusal("home-unavailable", "The local roaming configuration could not be read.", "Run spider roam doctor to check the local configuration, then retry.", 1); }

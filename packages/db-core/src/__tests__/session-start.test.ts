@@ -170,6 +170,72 @@ it("keeps a run completion and a step completion ordered when they occur between
   expect(receiver.db.prepare("SELECT status FROM runs WHERE id='live'").pluck().get()).toBe("done");
 });
 
+it("finishes activation when the first seed never started but later changes exist", async () => {
+  const source = replica("worktree", A), global = replica("global", A), receiver = replica("worktree", B);
+  source.db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES (?,1,?)").run(SESSION, A);
+  source.db.prepare("INSERT INTO runs(id,session_id,agent,name,status,origin_machine) VALUES ('unseeded',?,'worker','worker','done',?)").run(SESSION, A);
+  source.db.exec("UPDATE roam_meta SET capture_enabled=1");
+  source.db.prepare("INSERT INTO roam_sessions(session_id,epoch,state) VALUES (?,1,'active')").run(SESSION);
+  source.db.prepare("INSERT INTO runs(id,session_id,agent,name,status,origin_machine) VALUES ('old',?,'worker','worker','queued',?)").run(SESSION, A);
+  const owner = { project: source.storeKey, sessionId: SESSION };
+  const work = commitChange(source.db, owner, { op: "add", operationId: "activation-work", goal: "Finish work",
+    doneWhen: "Done", next: "Check", steps: ["Check"] });
+  const step = source.db.prepare("SELECT id FROM ledger_steps WHERE work_id=?").pluck().get(work.id) as string;
+  bindAssignment(source.db, owner, { target: { id: work.id, stepId: step, expectedRevision: work.revision }, runId: "old", stageId: "single" });
+  source.db.prepare("UPDATE runs SET status='done' WHERE id='old'").run();
+  expect(source.db.prepare("SELECT 1 FROM roam_versions WHERE entity='sessions' AND row_key=?").get(SESSION)).toBeUndefined();
+  expect(source.db.prepare("SELECT 1 FROM roam_versions WHERE entity='runs' AND row_key='old'").get()).toBeDefined();
+  expect(source.db.prepare("SELECT 1 FROM roam_versions WHERE entity='runs' AND row_key='unseeded'").get()).toBeUndefined();
+  expect(source.db.prepare("SELECT 1 FROM roam_seed_progress WHERE session_id=?").get(SESSION)).toBeUndefined();
+  const before = snapshot(source.db, source.storeKey);
+  const input = { key: source.storeKey, root: SESSION, epoch: 1, machine: B, globalDb: global.db, reusable: () => true };
+  await expect(writeSessionStart(source.db, { ...input, pause: async () => { throw new Error("crash"); } })).rejects.toThrow("crash");
+  expect(snapshot(source.db, source.storeKey)).toEqual(before);
+  const start = await writeSessionStart(source.db, input);
+  const count = source.db.prepare("SELECT count(*) FROM roam_changes").pluck().get();
+  expect(await writeSessionStart(source.db, input)).toEqual(start);
+  expect(source.db.prepare("SELECT count(*) FROM roam_changes").pluck().get()).toBe(count);
+  await acceptStart(receiver, changes(source.db, start));
+  expect(snapshot(source.db, source.storeKey)).toEqual(before);
+  expect(snapshot(receiver.db, source.storeKey)).toEqual(before);
+});
+
+it("refuses a missing session winner when its history already exists", async () => {
+  const { source, input } = fixture();
+  source.db.prepare("DELETE FROM roam_seed_progress WHERE session_id=?").run(SESSION);
+  source.db.prepare("DELETE FROM roam_versions WHERE entity='sessions' AND row_key=?").run(SESSION);
+  const before = source.db.prepare("SELECT count(*) FROM roam_changes").pluck().get();
+  await expect(writeSessionStart(source.db, input)).rejects.toThrow();
+  expect(source.db.prepare("SELECT count(*) FROM roam_changes").pluck().get()).toBe(before);
+});
+
+it("refuses a missing run winner when activation was interrupted", async () => {
+  const source = replica("worktree", A), global = replica("global", A);
+  source.db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES (?,1,?)").run(SESSION, A);
+  source.db.exec("UPDATE roam_meta SET capture_enabled=1");
+  source.db.prepare("INSERT INTO roam_sessions(session_id,epoch,state) VALUES (?,1,'active')").run(SESSION);
+  source.db.prepare("INSERT INTO runs(id,session_id,agent,status,origin_machine) VALUES ('damaged',?,'worker','done',?)").run(SESSION, A);
+  source.db.prepare("DELETE FROM roam_versions WHERE entity='runs' AND row_key='damaged'").run();
+  const before = source.db.prepare("SELECT count(*) FROM roam_changes").pluck().get();
+  await expect(writeSessionStart(source.db, { key: source.storeKey, root: SESSION, epoch: 1, machine: B,
+    globalDb: global.db, reusable: () => true })).rejects.toThrow();
+  expect(source.db.prepare("SELECT count(*) FROM roam_changes").pluck().get()).toBe(before);
+});
+
+it("does not recover activation by seeding an unproved run", async () => {
+  const source = replica("worktree", A), global = replica("global", A);
+  source.db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES (?,1,?)").run(SESSION, A);
+  source.db.prepare("INSERT INTO runs(id,session_id,agent,status,origin_machine) VALUES ('unproved',?,'worker','done',?)").run(SESSION, C);
+  source.db.exec("UPDATE roam_meta SET capture_enabled=1");
+  source.db.prepare("INSERT INTO roam_sessions(session_id,epoch,state) VALUES (?,1,'active')").run(SESSION);
+  commitChange(source.db, { project: source.storeKey, sessionId: SESSION }, { op: "add", operationId: "activation-work",
+    goal: "Finish work", doneWhen: "Done", next: "Check" });
+  const before = source.db.prepare("SELECT count(*) FROM roam_changes").pluck().get();
+  await expect(writeSessionStart(source.db, { key: source.storeKey, root: SESSION, epoch: 1, machine: B,
+    globalDb: global.db, reusable: () => true })).rejects.toThrow();
+  expect(source.db.prepare("SELECT count(*) FROM roam_changes").pluck().get()).toBe(before);
+});
+
 it("finishes an already interrupted first-move seed before publishing a new start", async () => {
   const source = replica("worktree", A), global = replica("global", A), receiver = replica("worktree", B);
   source.db.prepare("INSERT INTO sessions(id,started_at) VALUES (?,1)").run(SESSION);

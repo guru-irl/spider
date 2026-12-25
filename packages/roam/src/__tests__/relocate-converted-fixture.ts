@@ -109,7 +109,7 @@ type Fixture = {
 let archivedSeed: readonly ArchiveFile[] | undefined, archiveRoot: string | undefined;
 afterAll(() => { if (archiveRoot) rmSync(archiveRoot, { recursive: true, force: true }); });
 
-async function convertedFixture(options: { orphanBeforeCut?: true | "deleted"; liveHub?: boolean; parentRunBeforeCut?: boolean; threeHolders?: boolean } = {}): Promise<Fixture> {
+async function convertedFixture(options: { orphanBeforeCut?: true | "deleted"; liveHub?: boolean; parentRunBeforeCut?: boolean; threeHolders?: boolean; nativeReportsOnly?: boolean } = {}): Promise<Fixture> {
   if (!archivedSeed) {
     archiveRoot = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, "v14-seed-"));
     archivedSeed = archivedGlobalOnlySeed(archiveRoot);
@@ -168,11 +168,6 @@ async function convertedFixture(options: { orphanBeforeCut?: true | "deleted"; l
     work.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES (?,1,?)").run(OLD, HUB);
     work.prepare("INSERT INTO todos(uuid,session_id,seq,text,created_at,done) VALUES (?,?,1,'unmoved work',1,0)").run("c".repeat(32), OLD);
     work.exec("UPDATE roam_meta SET capture_enabled=1");
-    if (options.parentRunBeforeCut) {
-      work.prepare("INSERT INTO roam_sessions(session_id,epoch,state) VALUES (?,1,'active')").run(OLD);
-      work.prepare("INSERT INTO runs(id,session_id,agent,name,status,origin_machine) VALUES ('precut-run',?,'worker','Fixture','queued',?)").run(PARENT, HUB);
-      work.prepare("INSERT INTO runs(id,session_id,agent,name,status,origin_machine) VALUES ('sibling-precut-run',?,'worker','Sibling','queued',?)").run(OLD, HUB);
-    }
     if (options.orphanBeforeCut) {
       work.prepare("INSERT INTO roam_sessions(session_id,epoch,state) VALUES ('absent-at-cut',1,'active')").run();
       work.prepare("INSERT INTO run_events(uuid,session_id,ts,type) VALUES ('old-event','absent-at-cut',1,'note')").run();
@@ -188,7 +183,9 @@ async function convertedFixture(options: { orphanBeforeCut?: true | "deleted"; l
     const wt = legacyReplica("worktree", machine), repo = legacyReplica("repo", machine);
     for (const replica of [wt, repo]) replica.db.exec("UPDATE roam_meta SET store_key=NULL,capture_enabled=0");
     wt.db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES (?,1,?)").run(id, machine);
-    wt.db.prepare("INSERT INTO todos(uuid,session_id,seq,text,created_at,done) VALUES (?,?,1,'local work',1,0)").run(uuid.repeat(32), id);
+    if (!(options.nativeReportsOnly && id === LOCAL)) {
+      wt.db.prepare("INSERT INTO todos(uuid,session_id,seq,text,created_at,done) VALUES (?,?,1,'local work',1,0)").run(uuid.repeat(32), id);
+    }
     wt.db.prepare("INSERT INTO todos(uuid,session_id,seq,text,created_at,done) VALUES (?,'orphan',1,'held original',2,0)").run("f".repeat(32));
     wt.db.close(); repo.db.close();
     const projectFile = join(state, "project.db"), repoFile = join(state, "repo.db");
@@ -250,6 +247,10 @@ ${options.orphanBeforeCut || options.parentRunBeforeCut ? `{
   const target = openDb(${JSON.stringify(f.sources[1].projects[0].path)});
   try {
     const { machine_id, stream_id, store_key } = work.prepare('SELECT * FROM roam_meta').get();
+    ${options.parentRunBeforeCut ? `const { seedSession } = await load('roam/seed.ts');
+    if (!seedSession(work, 'never-moved', 1, store_key, 65536).complete) throw new Error('Incomplete v14 sibling seed');
+    work.prepare("INSERT INTO runs(id,session_id,agent,name,status,origin_machine) VALUES ('precut-run','parent','worker','Fixture','queued',?)").run(machine_id);
+    work.prepare("INSERT INTO runs(id,session_id,agent,name,status,origin_machine) VALUES ('sibling-precut-run','never-moved','worker','Sibling','queued',?)").run(machine_id);` : ""}
     const after = target.prepare('SELECT last_seq FROM roam_cursors WHERE peer_machine=? AND peer_stream=?').pluck().get(machine_id, stream_id) ?? 0;
     const data = await exportBatch(work, { after, targetBytes: 65536, batchId: 'old-event-delivery', relayRefs: false }, { encode: (_, body) => body });
     const valid = await validateBatch(data, { storeKey: store_key, senderMachine: machine_id, senderStream: stream_id, now: Date.now(), peerToHub: false });
@@ -334,6 +335,17 @@ ${options.orphanBeforeCut || options.parentRunBeforeCut ? `{
   for (const site of stores) for (const store of site.stores) {
     const db = openDbReadOnly(store.target)!;
     try { expect(Number(db.pragma("user_version"))).toBe(15); } finally { db.close(); }
+  }
+  if (options.nativeReportsOnly) {
+    const db = openDb(nativeHub.projectFile, { fileMustExist: true });
+    try {
+      db.prepare("INSERT INTO ledger_owners(project,session_id,revision,next_number) VALUES (?,?,1,1)").run(nativeHub.project, LOCAL);
+      db.prepare("INSERT INTO ledger_report_causes(project,session_id,event_id,group_id) VALUES (?,?,?,?)")
+        .run(nativeHub.project, LOCAL, "report-cause", "report-group");
+      db.prepare(`INSERT INTO ledger_publications(publication_id,project,session_id,version,group_id,covered_revision,
+        published_at,headline,unresolved,paused_count,corrects) VALUES (?,?,?,1,?,1,?,'Published',0,0,NULL)`)
+        .run("report-publication", nativeHub.project, LOCAL, "report-group", stamp);
+    } finally { db.close(); }
   }
 
   vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[0].globalRoot);

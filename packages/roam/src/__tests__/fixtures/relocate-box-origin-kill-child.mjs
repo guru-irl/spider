@@ -15,8 +15,11 @@ registerHooks({
     }
   },
   load(url, context, next) {
-    if (!url.endsWith(".ts")) return next(url, context);
-    return { format: "module", shortCircuit: true, source: ts.transpileModule(readFileSync(new URL(url), "utf8"), {
+    const parsed = new URL(url);
+    if (parsed.search === "?raw") return { format: "module", shortCircuit: true,
+      source: `export default ${JSON.stringify(readFileSync(parsed, "utf8"))};` };
+    if (!parsed.pathname.endsWith(".ts")) return next(url, context);
+    return { format: "module", shortCircuit: true, source: ts.transpileModule(readFileSync(parsed, "utf8"), {
       compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
     }).outputText };
   },

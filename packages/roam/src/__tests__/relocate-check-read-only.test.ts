@@ -2,6 +2,7 @@ import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import { contextRelocateFixture, destination, id, mac } from "./fixtures/stopped-relocate";
+import { applicationTree, snapshotDatabase } from "./relocate-check-snapshot";
 
 it("reports a partial check without changing the home, stores, or destination folder", async () => {
   const f = await contextRelocateFixture();
@@ -13,14 +14,20 @@ it("reports a partial check without changing the home, stores, or destination fo
     return existsSync(path) ? readdirSync(path).sort() : [];
   };
   const before = rows(), folderBefore = folders();
+  const databases = () => [f.hub.db, f.box.db, f.project, f.repo].map(snapshotDatabase);
+  const trees = () => [applicationTree(f.hub.root), applicationTree(f.box.root)];
+  const beforeDatabases = databases(), beforeTrees = trees();
   const result = await f.runtime.services.relocateCheck!({ sessionId: id, destinationMachine: destination });
-  expect(result).toMatchObject({ ok: true, value: { sessionId: id, sourceMachine: mac, destinationMachine: destination,
+  expect(result).toMatchObject({ ok: true, value: { sessionId: id, sourceMachine: mac, destinationMachine: destination, folder: null,
+    policy: { freeBytes: expect.stringMatching(/^\d+$/), floorBytes: expect.any(Number) },
     notChecked: expect.arrayContaining([expect.stringContaining("folder"), expect.stringContaining("Store joins")]) } });
   expect(await f.runtime.homes.read(id)).toEqual(home);
   expect(rows()).toEqual(before);
   expect(folders()).toEqual(folderBefore);
+  expect(databases()).toEqual(beforeDatabases);
+  expect(trees()).toEqual(beforeTrees);
   expect(f.arrivalExists()).toBe(false);
-  expect(f.calls.map(call => call.input.kind)).toEqual(["check-hello"]);
+  expect(f.calls.map(call => call.input.kind)).toEqual(["check-hello", "check-policy"]);
   expect(f.stops).toEqual([]);
   expect(f.launches).toEqual([]);
 });

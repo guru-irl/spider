@@ -8,7 +8,7 @@ import { storeScope } from '@spider/db-core/roam/codec';
 import type { MachineId, StoreKey } from '@spider/db-core/roam/types';
 import type { RelocateId, SessionId } from './types.js';
 import { foldName, MoveRefusal, parseLogicalPath, type FolderIdentity, type LogicalPath } from './logical-path.js';
-import { compileNamePattern, policyMissing, withPolicyWrite, type MovePolicyV1, type OverrideMatch } from './move-policy.js';
+import { assertMovePolicy, compileNamePattern, policyMissing, withPolicyWrite, type MovePolicyV1, type OverrideMatch } from './move-policy.js';
 
 export type MoveStores = readonly [Extract<StoreKey, `worktree:${string}:${string}`>, Extract<StoreKey, `repo:${string}`>];
 export type NativeOrigin = { machineId: MachineId; folder: FolderIdentity; file: string };
@@ -90,20 +90,35 @@ async function assertNoSimilar(handle: FileHandle, name: string, target: string,
   }
 }
 type FolderRequest = { root: string; box: MachineId; home: string; request: MoveTargetRequest; policy: MovePolicyV1 };
-async function folderSelection(input: FolderRequest, selected?: string) {
-  const { root, box, request, policy } = input;
-  const logical = parseLogicalPath(request.logicalPath);
-  try {
-    if (!box || !request.moveId || !request.sessionId) throw new Error('Invalid claim identity');
-    parseMoveStores(request.stores);
-  } catch { throw refusal('store-link-conflict', 'The move request does not identify a valid folder claim and store pair.'); }
-  if (policy.overrides.some(r => matches(r.match, request))) throw refusal('destination-override-required', `The move to ${box} requires an approved folder override.`);
-  const home = await realpath(input.home); const requested = join(home, ...logical);
+type ParentRequest = Pick<FolderRequest, 'root' | 'box' | 'home' | 'policy'> & { logicalPath: LogicalPath };
+async function selectApprovedParent(input: ParentRequest) {
+  const { box, policy } = input;
+  const logical = parseLogicalPath(input.logicalPath);
+  const home = await realpath(input.home), requested = join(home, ...logical);
   const parentTarget = policy.approvedParents.find(p => p.path === requested);
   const parent = parentTarget ?? policy.approvedParents.filter(p => below(requested, p.path)).sort((a, b) => b.path.length - a.path.length)[0];
   if (!parent || !below(parent.path, home)) throw parentMissing(dirname(requested), box);
   if (!parentTarget && relative(parent.path, requested).split(sep).length !== 1)
     throw refusal('destination-parent-missing', `The folder ${requested} on ${box} exceeds the allowed depth.`);
+  return { requested, parent, parentTarget };
+}
+
+/** Check the same approved parent and current space when store IDs are not assigned yet. */
+export async function previewMoveParent(input: ParentRequest): Promise<string> {
+  const { parent } = await selectApprovedParent(input);
+  const { handles } = await pinnedParent(parent, input.box);
+  try { assertMovePolicy(input.policy, 0n, parent.path); return parent.path; }
+  finally { await Promise.all(handles.reverse().map(h => h.close())); }
+}
+
+async function folderSelection(input: FolderRequest, selected?: string) {
+  const { root, box, request, policy } = input;
+  try {
+    if (!box || !request.moveId || !request.sessionId) throw new Error('Invalid claim identity');
+    parseMoveStores(request.stores);
+  } catch { throw refusal('store-link-conflict', 'The move request does not identify a valid folder claim and store pair.'); }
+  if (policy.overrides.some(r => matches(r.match, request))) throw refusal('destination-override-required', `The move to ${box} requires an approved folder override.`);
+  const { requested, parent, parentTarget } = await selectApprovedParent({ ...input, logicalPath: request.logicalPath });
   const pattern = compileNamePattern(parent.namePattern);
   const shortName = `roam-${hash(JSON.stringify(request.stores)).slice(0, 8)}`;
   const named = `${basename(requested)}-${shortName}`;
@@ -131,6 +146,56 @@ async function folderSelection(input: FolderRequest, selected?: string) {
 }
 
 type Selection = Awaited<ReturnType<typeof folderSelection>>;
+type LeafChoice = { kind: 'alternate' } | { kind: 'existing'; folder: FolderIdentity } | { kind: 'create'; old: RecordState | null };
+
+// Both the preview and the locked claim make exactly the same leaf decision.
+async function inspectSelectedFolder(input: FolderRequest, selection: Selection, handle: FileHandle, allowAlternate: boolean): Promise<LeafChoice> {
+  const { root, box, request } = input;
+  const { target, parent, leaf, recordFile, alternate } = selection;
+  await recheckParent(parent, handle, box); await assertNoSimilar(handle, leaf, target, box);
+  const descriptorPath = `/proc/self/fd/${handle.fd}/${leaf}`;
+  const st = await leafStat(descriptorPath);
+  const old = validateRecord(await readPrivateJson(recordFile), box, target);
+  if (old && !sameStores(old.stores, request.stores) && (st || target !== selection.primary)) {
+    if (allowAlternate) return { kind: 'alternate' };
+    throw refusal('store-link-conflict', `The folder ${target} on ${box} is linked to different stores.`);
+  }
+  if (st) {
+    if (!old && allowAlternate) return { kind: 'alternate' };
+    if (!old || old.state !== 'proven' || !st.isDirectory() || st.isSymbolicLink() || String(st.dev) !== old.dev || String(st.ino) !== old.ino || String(st.dev) !== parent.dev) throw folderExists(target, box);
+    const folder = await withPinnedLeaf(descriptorPath, st, target, box, async () => {
+      await recheckParent(parent, handle, box);
+      return { path: target, dev: old.dev!, ino: old.ino! };
+    });
+    return { kind: 'existing', folder };
+  }
+  if (!old && allowAlternate) {
+    const alternateFile = join(root, 'roam', 'move-folders', `${hash(`${box}\0${alternate}`)}.json`);
+    const saved = validateRecord(await readPrivateJson(alternateFile), box, alternate);
+    if (saved?.moveId === request.moveId && saved.sessionId === request.sessionId) {
+      if (!sameStores(saved.stores, request.stores)) throw refusal('store-link-conflict', `The folder ${alternate} on ${box} is linked to different stores.`);
+      return { kind: 'alternate' };
+    }
+  }
+  if (target !== selection.primary && old?.state === 'proven' && old.moveId === request.moveId) throw folderExists(target, box);
+  return { kind: 'create', old };
+}
+
+/** Predict a claim without creating a folder, claim record, or lock. */
+export async function previewMoveFolder(input: FolderRequest): Promise<string> {
+  let selection = await folderSelection(input);
+  for (;;) {
+    const { handle, handles } = await pinnedParent(selection.parent, input.box);
+    let choice: LeafChoice;
+    try {
+      assertMovePolicy(input.policy, 0n, selection.parent.path);
+      choice = await inspectSelectedFolder(input, selection, handle, selection.target !== selection.alternate);
+    } finally { await Promise.all(handles.reverse().map(h => h.close())); }
+    if (choice.kind !== 'alternate') return selection.target;
+    selection = await folderSelection(input, selection.alternate);
+  }
+}
+
 export async function claimMoveFolder(input: FolderRequest & { checkApproval?: () => void }): Promise<FolderIdentity> {
   const primary = await folderSelection(input);
   const claimed = await claimSelectedFolder(input, primary, primary.target !== primary.alternate);
@@ -142,38 +207,17 @@ export async function claimMoveFolder(input: FolderRequest & { checkApproval?: (
 }
 async function claimSelectedFolder(input: FolderRequest & { checkApproval?: () => void }, selection: Selection, allowAlternate: boolean): Promise<FolderIdentity | null> {
   const { root, box, request, policy, checkApproval } = input;
-  const { target, parent, leaf, foldedTarget, recordFile, alternate } = selection;
+  const { target, parent, leaf, foldedTarget, recordFile } = selection;
   return withProcessLock(join(root, 'roam', 'move-folder-locks'), `${box}\0${foldedTarget}`, async () => {
     const { handle, handles } = await pinnedParent(parent, box);
     try {
       return await withPolicyWrite(policy, 0n, parent.path, async () => {
         checkApproval?.();
-        await recheckParent(parent, handle, box); await assertNoSimilar(handle, leaf, target, box);
+        const choice = await inspectSelectedFolder(input, selection, handle, allowAlternate);
+        if (choice.kind === 'alternate') return null;
+        if (choice.kind === 'existing') return choice.folder;
+        const { old } = choice;
         const descriptorPath = `/proc/self/fd/${handle.fd}/${leaf}`;
-        const st = await leafStat(descriptorPath);
-        const old = validateRecord(await readPrivateJson(recordFile), box, target);
-        if (old && !sameStores(old.stores, request.stores) && (st || target !== selection.primary)) {
-          if (allowAlternate) return null;
-          throw refusal('store-link-conflict', `The folder ${target} on ${box} is linked to different stores.`);
-        }
-        if (st) {
-          // An occupied folder is never opened or adopted. Its sibling must pass every check itself.
-          if (!old && allowAlternate) return null;
-          if (!old || old.state !== 'proven' || !st.isDirectory() || st.isSymbolicLink() || String(st.dev) !== old.dev || String(st.ino) !== old.ino || String(st.dev) !== parent.dev) throw folderExists(target, box);
-          return await withPinnedLeaf(descriptorPath, st, target, box, async () => {
-            await recheckParent(parent, handle, box);
-            return { path: target, dev: old.dev!, ino: old.ino! };
-          });
-        }
-        if (!st && !old && allowAlternate) {
-          const alternateFile = join(root, 'roam', 'move-folders', `${hash(`${box}\0${alternate}`)}.json`);
-          const saved = validateRecord(await readPrivateJson(alternateFile), box, alternate);
-          if (saved?.moveId === request.moveId && saved.sessionId === request.sessionId) {
-            if (!sameStores(saved.stores, request.stores)) throw refusal('store-link-conflict', `The folder ${alternate} on ${box} is linked to different stores.`);
-            return null;
-          }
-        }
-        if (!st && target !== selection.primary && old?.state === 'proven' && old.moveId === request.moveId) throw folderExists(target, box);
         const retired = old?.retired ?? [];
         if (old?.state === 'proven') retired.push({ ...old, state: 'retired', retired: [] });
         const record: RecordState = { version: 1, box, path: target, moveId: request.moveId, sessionId: request.sessionId, stores: request.stores, createdAt: new Date().toISOString(), state: 'reserved', retired };

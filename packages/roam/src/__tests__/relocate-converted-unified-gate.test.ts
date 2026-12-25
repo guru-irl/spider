@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { commitChange } from "@spider/ledger";
+import { seedSession } from "@spider/db-core/roam/seed";
 import { readAck, readPlan, readRelease } from "@spider/db-core/roam/upgrade-state";
 import { canonicalScopedJson, readScopedStoreIdentity } from "@spider/db-core/roam/scoped-prefix";
 import { HUB, BOX, WORK_KEY } from "../../../db-core/src/__tests__/fixtures/upgrade-plan";
@@ -72,6 +73,70 @@ it.each(["global gap", "seed conflict", "missing release"] as const)("refuses %s
   expect(await f.hub.homes.read(PARENT)).toEqual(before);
   expect(f.stops).toEqual([]);
   expect(f.owners.get(PARENT)?.map(owner => owner.machine)).toEqual([HUB]);
+}, 90_000);
+
+it("moves a released session with an unversioned root and an older captured run", async () => {
+  const f = await convertedFixture({ parentRunBeforeCut: true });
+  expect((await f.hub.sync.sync(BOX)).filter(row => row.code !== 0)).toEqual([]);
+  expect(readRelease(f.hub.options.globalDb, WORK_KEY, PARENT)).toBeDefined();
+  const source = f.hub.options.ledger!.open(WORK_KEY);
+  expect(source.prepare("SELECT 1 FROM roam_versions WHERE entity='sessions' AND row_key=?").get(PARENT)).toBeUndefined();
+  expect(source.prepare("SELECT 1 FROM roam_versions WHERE entity='runs' AND row_key='precut-run'").get()).toBeDefined();
+  const moved = await f.hub.services.relocate({ sessionId: PARENT, destinationMachine: OTHER });
+  expect(moved, JSON.stringify(moved)).toMatchObject({ ok: true, value: { home: { machineId: OTHER, state: "running" } } });
+  expect(f.owners.get(PARENT)?.map(owner => owner.machine)).toEqual([OTHER]);
+  const target = f.runtimes.get(OTHER)!.options.ledger!.open(WORK_KEY);
+  expect(target.prepare("SELECT id FROM sessions WHERE id=?").get(PARENT)).toEqual({ id: PARENT });
+  expect(target.prepare("SELECT id FROM runs WHERE id='precut-run'").get()).toEqual({ id: "precut-run" });
+}, 90_000);
+
+it("refuses a foreign unversioned run while preparing a released session", async () => {
+  const f = await convertedFixture({ parentRunBeforeCut: true });
+  expect((await f.hub.sync.sync(BOX)).filter(row => row.code !== 0)).toEqual([]);
+  expect(readRelease(f.hub.options.globalDb, WORK_KEY, PARENT)).toBeDefined();
+  const source = f.hub.options.ledger!.open(WORK_KEY);
+  source.exec("UPDATE roam_meta SET capture_enabled=0");
+  try {
+    source.prepare("INSERT INTO runs(id,session_id,agent,status,origin_machine) VALUES ('foreign-unproved',?,'worker','done',?)")
+      .run(PARENT, BOX);
+  } finally { source.exec("UPDATE roam_meta SET capture_enabled=1"); }
+  const moved = await f.hub.services.relocate({ sessionId: PARENT, destinationMachine: OTHER });
+  expect(moved, JSON.stringify(moved)).toMatchObject({ ok: false, step: "check" });
+  expect(f.stops).toEqual([]);
+  expect(f.owners.get(PARENT)?.map(owner => owner.machine)).toEqual([HUB]);
+  expect(source.prepare("SELECT 1 FROM roam_versions WHERE entity='runs' AND row_key='foreign-unproved'").get()).toBeUndefined();
+}, 90_000);
+
+it("refuses a foreign row when resuming an incomplete first seed", async () => {
+  const f = await convertedFixture({ parentRunBeforeCut: true });
+  expect((await f.hub.sync.sync(BOX)).filter(row => row.code !== 0)).toEqual([]);
+  const source = f.hub.options.ledger!.open(WORK_KEY);
+  let seeded;
+  do { seeded = seedSession(source, PARENT, 1, WORK_KEY, 65536, f.hub.options.globalDb); } while (!seeded.complete && !seeded.retryable);
+  expect(seeded.complete).toBe(true);
+  source.prepare("UPDATE roam_seed_progress SET complete=0 WHERE session_id=? AND entity='ledger_work'").run(PARENT);
+  source.exec("UPDATE roam_meta SET capture_enabled=0");
+  try { source.prepare("INSERT INTO runs(id,session_id,agent,status,origin_machine) VALUES ('foreign-late',?,'worker','done',?)").run(PARENT, BOX); }
+  finally { source.exec("UPDATE roam_meta SET capture_enabled=1"); }
+  const moved = await f.hub.services.relocate({ sessionId: PARENT, destinationMachine: OTHER });
+  expect(moved, JSON.stringify(moved)).toMatchObject({ ok: false, step: "check" });
+  expect(f.stops).toEqual([]);
+  expect(source.prepare("SELECT 1 FROM roam_versions WHERE entity='runs' AND row_key='foreign-late'").get()).toBeUndefined();
+}, 90_000);
+
+it("refuses a missing root version after a released session was seeded", async () => {
+  const f = await convertedFixture({ parentRunBeforeCut: true });
+  expect((await f.hub.sync.sync(BOX)).filter(row => row.code !== 0)).toEqual([]);
+  const source = f.hub.options.ledger!.open(WORK_KEY);
+  let seeded;
+  do { seeded = seedSession(source, PARENT, 1, WORK_KEY, 65536, f.hub.options.globalDb); } while (!seeded.complete && !seeded.retryable);
+  expect(seeded.complete).toBe(true);
+  expect(source.prepare("DELETE FROM roam_versions WHERE entity='sessions' AND row_key=?").run(PARENT).changes).toBe(1);
+  const moved = await f.hub.services.relocate({ sessionId: PARENT, destinationMachine: OTHER });
+  expect(moved, JSON.stringify(moved)).toMatchObject({ ok: false, step: "check" });
+  expect(f.stops).toEqual([]);
+  expect(f.owners.get(PARENT)?.map(owner => owner.machine)).toEqual([HUB]);
+  expect(source.prepare("SELECT 1 FROM roam_versions WHERE entity='sessions' AND row_key=?").get(PARENT)).toBeUndefined();
 }, 90_000);
 
 it("refuses a changed released-session row before committing the destination", async () => {

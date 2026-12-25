@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { afterEach, expect, it, onTestFinished, vi } from 'vitest';
 import * as processIdentity from '../../../subagents/src/process-identity';
-import { claimMoveFolder, verifyNativeReturn, withProvedMoveFolder, type MoveTargetRequest } from '../relocate/folder-registry.js';
+import { claimMoveFolder, previewMoveFolder, previewMoveParent, verifyNativeReturn, withProvedMoveFolder, type MoveTargetRequest } from '../relocate/folder-registry.js';
 import { MoveRefusal } from '../relocate/logical-path.js';
 import type { MovePolicyV1 } from '../relocate/move-policy.js';
 import type { RelocateId, SessionId } from '../relocate/types.js';
@@ -146,6 +146,27 @@ function fixture() {
   return { input, leaf, parent, record };
 }
 const code = (code: string) => expect.objectContaining({ code });
+
+it('checks the approved parent without needing store identities or creating a claim', async () => {
+  const f = fixture();
+  const before = readdirSync(join(f.input.root, 'roam'));
+  expect(await previewMoveParent({ ...f.input, logicalPath: f.input.request.logicalPath })).toBe(f.parent);
+  expect(readdirSync(join(f.input.root, 'roam'))).toEqual(before);
+  expect(readdirSync(f.parent)).toEqual([]);
+});
+
+it.each([false, true])('previews the actual folder without a claim or write (occupied=%s)', async occupied => {
+  const f = fixture();
+  const policy = { ...f.input.policy, approvedParents: [{ ...f.input.policy.approvedParents[0], namePattern: '[a-z0-9-]+' }] };
+  if (occupied) { mkdirSync(f.leaf); writeFileSync(join(f.leaf, 'keep'), 'unchanged'); }
+  const before = readdirSync(join(f.input.root, 'roam'));
+  const selected = await previewMoveFolder({ ...f.input, policy });
+  expect(readdirSync(join(f.input.root, 'roam'))).toEqual(before);
+  expect(readdirSync(f.parent)).toEqual(occupied ? ['fixture'] : []);
+  const claimed = await claimMoveFolder({ ...f.input, policy });
+  expect(selected).toBe(claimed.path);
+  if (occupied) expect(readFileSync(join(f.leaf, 'keep'), 'utf8')).toBe('unchanged');
+});
 
 it.each(['required override', 'protected path', 'name pattern', 'occupied folder', 'occupied file'])(
   'chooses a separate folder for a %s without changing the requested path', async reason => {

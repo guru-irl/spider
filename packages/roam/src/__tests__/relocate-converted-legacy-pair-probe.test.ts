@@ -5,7 +5,7 @@ import { writeSessionStart } from "@spider/db-core/roam/session-start";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { readRelease } from "@spider/db-core/roam/upgrade-state";
 import { HUB, BOX, WORK_KEY } from "../../../db-core/src/__tests__/fixtures/upgrade-plan";
-import { OTHER, PARENT, OLD, convertedFixture } from "./relocate-converted-fixture";
+import { OTHER, PARENT, OLD, LOCAL, SIBLING, convertedFixture } from "./relocate-converted-fixture";
 import { sealedThrough } from "../ledger-upgrade-sync";
 import { admittedSessions, admitSession, joinUnplannedStore } from "../unplanned-join";
 import { createV0SyncTransport } from "../relocate/remote";
@@ -56,4 +56,29 @@ it("delivers an appended start to an existing unfiltered pair", async () => {
   expect(target.prepare("SELECT 1 FROM runs WHERE id='sibling-precut-run'").get()).toBeUndefined();
   expect(target.prepare("SELECT 1 FROM ledger_assignments WHERE run_id='sibling-precut-run'").get()).toBeUndefined();
   expect(f.owners.get(PARENT)?.map(row => row.machine)).toEqual([HUB]);
+}, 90_000);
+
+it("moves a sibling through an old pair after another agent was forced away", async () => {
+  const f = await convertedFixture({ liveHub: true });
+  f.addSibling();
+  const first = await f.hub.services.relocate({ sessionId: LOCAL, destinationMachine: OTHER });
+  expect(first, JSON.stringify(first)).toMatchObject({ ok: true, value: { home: { machineId: OTHER, state: "running" } } });
+  if (!first.ok || !("placement" in first.value)) throw new Error("First move failed");
+  const key = first.value.placement.stores[0];
+  const stream = f.hub.options.ledger!.open(key).prepare("SELECT stream_id FROM roam_meta").pluck().get() as string;
+  f.offline.add(OTHER);
+  f.owners.delete(LOCAL);
+  const forced = await f.hub.services.setHome({ sessionId: LOCAL, destinationMachine: HUB, force: true,
+    confirmation: `reassign ${LOCAL} to ${HUB}; source will not run` });
+  expect(forced, JSON.stringify(forced)).toMatchObject({ ok: true, value: { machineId: HUB, state: "running" } });
+  const resumed = await f.hub.services.relocate({ sessionId: LOCAL, destinationMachine: HUB });
+  expect(resumed, JSON.stringify(resumed)).toMatchObject({ ok: true, value: { home: { machineId: HUB, state: "running" } } });
+  f.offline.delete(OTHER);
+  const pairKey = JSON.stringify([OTHER, key]);
+  writeLocal(f.hub.options.globalDb, "unplanned-pair", pairKey, { stream });
+  expect(readLocal(f.hub.options.globalDb, "unplanned-pair", pairKey)).toEqual({ stream });
+  const sibling = await f.hub.services.relocate({ sessionId: SIBLING, destinationMachine: OTHER });
+  expect(sibling, JSON.stringify(sibling)).toMatchObject({ ok: true, value: { home: { machineId: OTHER, state: "running" } } });
+  expect(f.owners.get(LOCAL)?.map(owner => owner.machine)).toEqual([HUB]);
+  expect(f.owners.get(SIBLING)?.map(owner => owner.machine)).toEqual([OTHER]);
 }, 90_000);

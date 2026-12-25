@@ -74,6 +74,21 @@ it.each(["global gap", "seed conflict", "missing release"] as const)("refuses %s
   expect(f.owners.get(PARENT)?.map(owner => owner.machine)).toEqual([HUB]);
 }, 90_000);
 
+it("moves a released session with an unversioned root and an older captured run", async () => {
+  const f = await convertedFixture({ parentRunBeforeCut: true });
+  expect((await f.hub.sync.sync(BOX)).filter(row => row.code !== 0)).toEqual([]);
+  expect(readRelease(f.hub.options.globalDb, WORK_KEY, PARENT)).toBeDefined();
+  const source = f.hub.options.ledger!.open(WORK_KEY);
+  expect(source.prepare("SELECT 1 FROM roam_versions WHERE entity='sessions' AND row_key=?").get(PARENT)).toBeUndefined();
+  expect(source.prepare("SELECT 1 FROM roam_versions WHERE entity='runs' AND row_key='precut-run'").get()).toBeDefined();
+  const moved = await f.hub.services.relocate({ sessionId: PARENT, destinationMachine: OTHER });
+  expect(moved, JSON.stringify(moved)).toMatchObject({ ok: true, value: { home: { machineId: OTHER, state: "running" } } });
+  expect(f.owners.get(PARENT)?.map(owner => owner.machine)).toEqual([OTHER]);
+  const target = f.runtimes.get(OTHER)!.options.ledger!.open(WORK_KEY);
+  expect(target.prepare("SELECT id FROM sessions WHERE id=?").get(PARENT)).toEqual({ id: PARENT });
+  expect(target.prepare("SELECT id FROM runs WHERE id='precut-run'").get()).toEqual({ id: "precut-run" });
+}, 90_000);
+
 it("refuses a changed released-session row before committing the destination", async () => {
   const f = await convertedFixture();
   const target = f.runtimes.get(BOX)!.options.ledger!.open(WORK_KEY);

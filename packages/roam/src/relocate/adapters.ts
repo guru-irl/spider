@@ -700,6 +700,11 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
         const sessions = admittedSessions(options.globalDb, request.destinationMachine, link.key, link.streamId);
         if (joined && sessions === null) throw new Error("Joined store admission is unavailable");
         if (sessions !== null && !Object.hasOwn(sessions, root)) {
+          // Match the existing first-move seed used for an original holder.
+          if (released && (!home || home.state === "running" && home.epoch === 1 && !home.moveId)) {
+            await seedLocalWorktree(candidate.db, candidate.key, root, 1, options, checkHome);
+            await checkHome();
+          }
           let admitted = false;
           for (let attempt = 0; attempt < 3; attempt++) {
             const start = await writeSessionStart(candidates[0].db, { globalDb: options.globalDb, key: link.key, root,

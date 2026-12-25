@@ -20,7 +20,7 @@ import { inspectSession, SessionNoteError } from "../session-file";
 import { readPause, readPauseGeneration, withAdmission } from "../maintenance";
 import { readAdmission } from "../deploy-admission";
 import { seedSession, enableMemoryCapture } from "@spider/db-core/roam/seed";
-import { isUnprovedSeed, readUpgrade } from "@spider/db-core/roam/upgrade-state";
+import { assertLocalUnprovedRows, isUnprovedSeed, readUpgrade } from "@spider/db-core/roam/upgrade-state";
 import { createStorePort } from "../stores";
 import { parseLegacyPlacement, parsePlacement, readLocalArrival, object, text, readInstalledPlacement, recordStartupSpawn, errorDiagnostic, type Diagnostic } from "./journal";
 import { homedir } from "node:os";
@@ -622,7 +622,7 @@ export function seedBusyRefusal<T = never>(error: SessionSeedBusy): V0Result<T> 
   return refusal(error.code,error.message,"Close running subagents, then rerun relocate.");
 }
 export async function seedLocalWorktree(db: Db, key: StoreKey, sessionId: SessionId, epoch: number,
-  options: RelocateAdapterOptions, checkHome?: () => Promise<void>): Promise<void> {
+  options: RelocateAdapterOptions, checkHome?: () => Promise<void>, localOnly?: true): Promise<void> {
   const global = readUpgrade(options.globalDb);
   if (epoch > 1 && global.kind !== "fresh" && global.kind !== "noLegacy" && isUnprovedSeed(db, key, sessionId)) {
     assertSeeded(db, sessionId); return;
@@ -630,7 +630,11 @@ export async function seedLocalWorktree(db: Db, key: StoreKey, sessionId: Sessio
   let through = -1;
   for (let batch = 1; ; batch++) {
     if (batch > 1 && checkHome) await checkHome();
-    const seeded = seedSession(db, sessionId, epoch, key, options.limits.hardBatchBytes, options.globalDb);
+    const seed = () => seedSession(db, sessionId, epoch, key, options.limits.hardBatchBytes, options.globalDb);
+    const seeded = localOnly ? db.raw.transaction(() => {
+      assertLocalUnprovedRows(db, sessionId, options.config.machineId);
+      return seed();
+    }).immediate() : seed();
     if (seeded.complete) return;
     if (seeded.retryable || seeded.through <= through) throw new SessionSeedBusy("The session is too busy to prepare its capture rows.");
     if (batch === MAX_SEED_BATCHES) throw new SessionSeedBusy("The session has more capture rows to prepare.");

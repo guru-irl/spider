@@ -2644,6 +2644,42 @@ it.each(['0.1.21'] as const)('%s: B pane service keeps refreshing when a feed re
   }
 });
 
+it('recovers the Agents sidebar when a read and its timer are lost', async ({ onTestFinished }) => {
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(100_000);
+  let starts = 0, requests = 0;
+  const closes: number[] = [];
+  let old!: (response: any) => void, fresh!: (response: any) => void;
+  const response = (name: string) => {
+    const row = { ...structuredClone(emptyRunName), updatedAt: Date.now(), owner: { ...emptyRunName.owner, name },
+      runs: { ...emptyRunName.runs, rows: emptyRunName.runs.rows.map(run => ({ ...run, name: `${name} run` })) } };
+    return { ok: true, json: async () => ({ version: 1, entries: [{ source: row.sessionId, stamp: name, updatedAt: row.updatedAt }], changes: [{ source: row.sessionId, stamp: name, feed: row }], errors: [] }) };
+  };
+  const h = fixture('0.1.21', { feedRoot: true, ports: {
+    createFeedReader: feed.createFeedReader,
+    exec: async () => ({ code: 0, stdout: JSON.stringify({ version: 1, port: 42000 + ++starts, pid: starts, token: 'a'.repeat(64) }), stderr: '' }),
+    fetch: (url: string) => {
+      if (url.endsWith('/close')) { closes.push(Number(new URL(url).port)); return Promise.resolve({ ok: true, json: async () => ({}) }); }
+      return new Promise(resolve => { if (++requests === 1) old = resolve; else fresh = resolve; });
+    },
+  } });
+  onTestFinished(async () => { clock.mockRestore(); old?.(response('Stale')); fresh?.(response('Fresh')); await h.view.close(); });
+  h.nativeAgents.splice(0, h.nativeAgents.length, agent('t1', 'p1'));
+  h.nativeTerminals.splice(0, h.nativeTerminals.length, terminal('t1', { 'spider.session': 'planner' }));
+  await microtasks();
+  expect(requests).toBe(1);
+  clock.mockReturnValue(100_000 + feed.FEED_DISCONNECT_MS + 1);
+  h.timers.find(timer => timer.delay === 1000 && !timer.cancelled)!.callback(h.cx);
+  await microtasks(); await microtasks();
+  expect(requests).toBe(2);
+  old(response('Stale')); await microtasks(); await microtasks();
+  expect(h.view.spiderFeedLoad).toBeInstanceOf(Promise);
+  expect(h.view.spiderFeeds).toEqual([]);
+  expect(closes).not.toContain(42002);
+  fresh(response('Fresh')); await h.view.spiderFeedLoad; await microtasks(); h.flushTasks();
+  expect(h.view.spiderFeeds.map((row: any) => row.owner.name)).toEqual(['Fresh']);
+  expect(texts(h.view.render(h.cx))).toContain('Fresh run');
+});
+
 it('Agents view reads ten old feeds alongside seven complete live feeds without errors', async ({ onTestFinished }) => {
   const root = mkdtempSync(resolve('.spider/scratch/agent-mixed-feeds-'));
   onTestFinished(() => rmSync(root, { recursive: true, force: true }));

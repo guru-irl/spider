@@ -51,11 +51,16 @@ export const MOVE_ELAPSED_MS_LIMIT: number;
 export function isMoveProgress(value: unknown): value is MoveProgress;
 export type FeedMoves = Readonly<Record<string, MoveProgress>>;
 export interface FeedSnapshot { feeds: SessionFeed[]; errors: { source: string; message: string }[]; moves?: FeedMoves }
+export function createFeedLoad(discard?: () => void): {
+  ready(): boolean;
+  run<T>(work: (current: () => boolean) => T | Promise<T>): Promise<T>;
+  cancel(): void;
+};
 export function createFeedReader(config: { nodePath: string; cliPath: string; feedRoot: string }, ports: {
   exec(command: string, args: string[]): Promise<{ code: number; stdout: string; stderr: string }>;
   fetch(url: string, options: { method: string; headers: Record<string, string>; body: string }): Promise<{ ok: boolean; json(): Promise<unknown> }>;
   timer: { every(ms: number, callback: () => void): { cancel(): void } };
-}): { read(): Promise<FeedSnapshot>; read(options: { ownerTerminals: readonly string[]; ownerPids?: Readonly<Record<string, number>> }): Promise<FeedSnapshot & { liveOwners: Set<string> }>; contentTimes(): ReadonlyMap<string, number>; stamps(): ReadonlyMap<string, string>; close(): Promise<void> };
+}): { read(): Promise<FeedSnapshot>; read(options: { ownerTerminals: readonly string[]; ownerPids?: Readonly<Record<string, number>> }): Promise<FeedSnapshot & { liveOwners: Set<string> }>; contentTimes(): ReadonlyMap<string, number>; stamps(): ReadonlyMap<string, string>; reset(): void; close(): Promise<void> };
 export function panelIpcArgv(nodePath: string, cliPath: string, descriptor: IpcDescriptor, request: SessionIpcRequest): string[];
 export function parsePanelIpcArgv(argv: readonly string[]): { nodePath: string; cliPath: string; descriptor: IpcDescriptor; request: SessionIpcRequest } | null;
 export function parseSessionIpcRequest(line: string): SessionIpcRequest | null;

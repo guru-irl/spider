@@ -228,11 +228,56 @@ export function applyFeedHeartbeat(feed, text) {
   } catch { return feed; }
 }
 
+// A host can lose both a promise and its timer. The next poll retires it.
+const lostFeedLoad = started => Date.now() - started > FEED_DISCONNECT_MS;
+export function createFeedLoad(discard = () => {}) {
+  let active = null;
+  const ready = () => !active || lostFeedLoad(active.started);
+  return {
+    ready,
+    run(work) {
+      if (!ready()) return active.promise;
+      if (active) discard();
+      const load = active = { started: Date.now() };
+      let result;
+      try { result = work(() => active === load); } catch (error) { result = Promise.reject(error); }
+      load.promise = Promise.resolve(result).finally(() => {
+        if (active === load) active = null;
+      });
+      return load.promise;
+    },
+    cancel() { active = null; },
+  };
+}
+
 // Two attempts fit in one refresh interval, even if both time out.
 const FEED_ATTEMPT_MS = FEED_REFRESH_MS / 2;
 
 /** Hold one lease per mod copy and transfer only changed, validated feeds. */
 export function createFeedReader(config, ports) {
+  let reader = createFeedLease(config, ports), closed = false;
+  const pending = new Set();
+  const reset = () => {
+    if (closed) return;
+    pending.clear();
+    void reader.close().catch(() => {});
+    reader = createFeedLease(config, ports);
+  };
+  return {
+    read(options) {
+      if ([...pending].some(load => lostFeedLoad(load.started))) reset();
+      const load = { started: Date.now() };
+      pending.add(load);
+      return reader.read(options).finally(() => pending.delete(load));
+    },
+    contentTimes() { return reader.contentTimes(); },
+    stamps() { return reader.stamps(); },
+    reset,
+    close() { closed = true; pending.clear(); return reader.close(); },
+  };
+}
+
+function createFeedLease(config, ports) {
   let connection = null, starting = null, closing = null, cache = new Map();
   const bounded = async (work, deadline) => {
     const remaining = Math.min(FEED_ATTEMPT_MS, deadline - Date.now());

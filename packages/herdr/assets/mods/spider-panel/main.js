@@ -5,7 +5,7 @@ import { v_flex, h_flex, Button, TextView } from 'gpui-base';
 import * as gpuiBase from 'gpui-base';
 import { exec, run, theme, watchFolder, panes, spaces, shared, setShared, props } from 'herdr';
 import * as herdr from 'herdr';
-import { FEED_REFRESH_MS, agentDisplayName, createFeedReader, panelIpcArgv, parseSessionIpcReply, requestPaneService } from './shared/feed.js';
+import { FEED_REFRESH_MS, agentDisplayName, createFeedLoad, createFeedReader, panelIpcArgv, parseSessionIpcReply, requestPaneService } from './shared/feed.js';
 import { panelSessionState, projectSpacePanel, projectNotifications, pruneDismissed, readDismissed, notificationBadge, panelIsShown, projectMemoryReview, ledgerOpenRequest, projectSessionView, selectedSpace, notificationText, panelConfigProblem, soundPreference, describePanelProblems, describeFeedError, doctorCommand, projectSpaceNotifications, readDockSelection, relativeAge, ownerReadOptions, SPACE_NOTIFICATION_DISMISSED_KEY, spaceNotificationDismissals } from './data.js';
 /* spider-look:panel-snapshot-index-import */import { projectNavigation, indexPaneNavigation } from './shared/navigation.js';
 /* spider-look:panel-b-imports */import { describeOpenFailure } from './shared/open-failure.js';
@@ -88,6 +88,7 @@ export default class SpiderPanel extends View {
     this.notificationScroll = gpuiBase.ScrollHandle?.new?.() ?? null;
     this.soundMountedAt = Date.now(); this.soundObserved = false; this.soundWasHidden = false; this.soundSnapshotReady = false;
 /* spider-look:panel-b-start-snapshot */    this.reader = createFeedReader(config, { exec, fetch: (url, options) => fetch(url, options), timer: cx.timer });
+    this.feedLoad = createFeedLoad(() => this.reader?.reset?.());
     this.paneService = createPaneServiceState(config, { exec, timer: cx.timer, request: requestPaneService, index: validatePaneSnapshot,
       refreshMs: FEED_REFRESH_MS, staleMs: FEED_DISCONNECT_MS, changed: () => { if (!this.closed) cx.notify(); } });
     void this.paneService.refresh();
@@ -105,9 +106,9 @@ export default class SpiderPanel extends View {
       void this.discoverPaneCore(cx);
       // Leave one clock tick of slack before the heartbeat refresh deadline.
       const refreshDue = Date.now() - this.reloadAt >= FEED_REFRESH_MS - PANEL_TICK_MS;
-      if ((this.pendingReload || refreshDue) && !this.reloading && Date.now() - this.reloadAt >= 1000) {
+      if ((this.pendingReload || refreshDue) && (!this.reloading || this.feedLoad.ready()) && Date.now() - this.reloadAt >= 1000) {
         this.pendingReload = false;
-        cx.spawn(async next => { if (this.watchFailed) this.startWatch(next); await this.reload(next); });
+        cx.spawn(async next => { if (this.watchFailed) this.startWatch(next); await this.initializeFeed(next); });
       }
       // Session states, the shown space and the minute (for relative ages) decide a redraw.
       let space = null; try { space = selectedSpace(spaces())?.id ?? null; } catch { space = null; }
@@ -117,16 +118,19 @@ export default class SpiderPanel extends View {
       this.syncDismissed(); this.syncSoundProblem(cx); this.updateBadge(); this.observeSounds(cx);
       if (config.rail) this.markVisibleStatuses();
     });
-    cx.spawn(async cx => {
+    cx.spawn(next => this.initializeFeed(next));
+  }
+  async initializeFeed(cx) {
+    const load = this.reload(cx);
+    await load;
+    if (this.closed || this.latestReload !== load || this.feedMonitoring) return;
+    this.feedMonitoring = true;
+    try {
+      this.startWatch(cx);
+      this.startCommands(cx);
+      // A second snapshot closes the gap between the first read and arming the watch.
       await this.reload(cx);
-      if (this.closed) return;
-      try {
-        this.startWatch(cx);
-        // A second snapshot closes the gap between the first read and arming the watch.
-        await this.reload(cx);
-        this.startCommands(cx);
-      } catch (error) { this.unavailable('Feed watch', error.message, cx); }
-    });
+    } catch (error) { this.unavailable('Feed watch', error.message, cx); }
   }
   startCommands(cx) {
     if (typeof herdr.nextCommand !== 'function' || this.closed) return;
@@ -150,7 +154,7 @@ export default class SpiderPanel extends View {
           await next; next.cancel?.(); if (this.watch === next) this.watch = null;
           if (this.closed) break;
           next = watchFolder(this.config.feedRoot + '/sessions'); this.watch = next; next.catch(() => {});
-          if (Date.now() - this.reloadAt >= 1000 && !this.reloading) await this.reload(cx);
+          if (Date.now() - this.reloadAt >= 1000 && (!this.reloading || this.feedLoad.ready())) await this.reload(cx);
           else this.pendingReload = true;
         }
       } catch (error) { this.watchFailed = true; this.unavailable('Feed watch', error.message, cx); }
@@ -159,7 +163,7 @@ export default class SpiderPanel extends View {
   }
   async close() {
     if (this.closed) return;
-/* spider-look:panel-b-close-snapshot */    this.closed = true; this.paneService?.close(); this.timer?.cancel(); this.stopMachines(); this.watch?.cancel?.(); this.watchTask?.cancel(); this.refreshTask?.cancel?.();
+/* spider-look:panel-b-close-snapshot */    this.closed = true; this.feedLoad?.cancel(); this.paneService?.close(); this.timer?.cancel(); this.stopMachines(); this.watch?.cancel?.(); this.watchTask?.cancel(); this.refreshTask?.cancel?.();
     if (this.lastBadge && typeof herdr.setBadge === 'function') {
       try { herdr.setBadge(null); setShared('spider.notifications.badgeGeneration', Math.random()); } catch { /* Unsupported platforms ignore badges. */ }
     }
@@ -346,17 +350,19 @@ export default class SpiderPanel extends View {
     }
   }
 /* spider-look:panel-b-reload-coalesce */  reload(cx) {
-    if (this.reloadPromise) { this.pendingReload = true; return this.reloadPromise; }
-    this.reloadPromise = this.reloadFeeds(cx).finally(() => { this.reloadPromise = null; });
-    return this.reloadPromise;
+    if (this.closed || !this.feedLoad) return Promise.resolve(false);
+    if (this.reloadPromise && !this.feedLoad.ready()) { this.pendingReload = true; return this.reloadPromise; }
+    const load = this.feedLoad.run(current => this.reloadFeeds(cx, current));
+    const tracked = load.finally(() => { if (this.reloadPromise === tracked) this.reloadPromise = null; });
+    this.latestReload = this.reloadPromise = tracked;
+    return tracked;
   }
-  async reloadFeeds(cx) {
+  async reloadFeeds(cx, current) {
     if (this.closed || !this.reader) return false;
-    if (this.reloading) { this.pendingReload = true; return false; }
     this.reloading = true; this.pendingReload = false; this.reloadAt = Date.now(); let success = false;
     try {
       const snapshot = await this.reader.read(ownerReadOptions(panes(), herdr.terminals()));
-      if (this.closed) return false;
+      if (this.closed || !current()) return false;
       if (typeof herdr.notify === 'function') {
         this.decisionToasts ??= createDecisionToasts({ shared, setShared, notify: herdr.notify, report: message => this.unavailable('Notifications', message, cx) });
         this.decisionToasts.observe(snapshot);
@@ -368,11 +374,12 @@ export default class SpiderPanel extends View {
       this.dismissed = pruneDismissed(this.dismissed, projectNotifications(this.feeds, Date.now()), Date.now());
       this.saveDismissed(); this.updateBadge(); this.observeSounds(cx); success = true;
     } catch (error) {
+      if (this.closed || !current()) return false;
       this.notificationRead = 'failed'; this.liveOwners = new Set(); this.updateBadge();
       this.errors = [{ source: 'sessions', scope: 'sessions', message: String(error.message), updatedAt: Date.now() }, ...this.runtimeErrors()];
     }
-    finally { this.reloading = false; }
-    if (!this.closed) cx.notify();
+    finally { if (current()) this.reloading = false; }
+    if (!this.closed && current()) cx.notify();
     return success;
   }
   /** Keep recent runtime errors when a feed reload replaces the snapshot. */

@@ -6,7 +6,7 @@ import { describe, expect, it } from 'vitest';
 import * as data from '../../assets/mods/spider-panel/data.js';
 import { italicName } from '../../assets/shared/italic.js';
 import { identityPill } from '../../assets/shared/look.js';
-import { agentDisplayName, FEED_DISCONNECT_MS, panelIpcArgv, parseFeed, parsePanelIpcArgv, parseSessionIpcReply, requestPaneService } from '../../assets/shared/feed.js';
+import { agentDisplayName, createFeedLoad, FEED_DISCONNECT_MS, panelIpcArgv, parseFeed, parsePanelIpcArgv, parseSessionIpcReply, requestPaneService } from '../../assets/shared/feed.js';
 import { indexPaneNavigation, projectNavigation } from '../../assets/shared/navigation.js';
 import { describeOpenFailure } from '../../assets/shared/open-failure.js';
 import * as paneService from '../../assets/shared/pane-service-state.js';
@@ -205,7 +205,7 @@ function views(ownerLabels: Record<string, string> = {}, withIpc = false, withSc
     const path = new URL(`../../assets/mods/${name === 'spider' ? 'spider-panel' : name}/main.js`, import.meta.url);
     const source = readFileSync(path, 'utf8').replace(/^(?:\/\* spider-look:[a-z0-9-]+ \*\/)*import .*;\s*$/gm, '').replace('export default class ', 'class ');
     const className = /class (\w+) extends View/.exec(source)![1];
-    const api = { ...ui['gpui-kit'], ...gpuiBase, gpuiBase, ...data, ...herdr, ...paneService, herdr, italicName, identityPill, agentDisplayName, createFeedReader, FEED_REFRESH_MS: 5000, FEED_DISCONNECT_MS, panelIpcArgv, parseSessionIpcReply,
+    const api = { ...ui['gpui-kit'], ...gpuiBase, gpuiBase, ...data, ...herdr, ...paneService, herdr, italicName, identityPill, agentDisplayName, createFeedLoad, createFeedReader, FEED_REFRESH_MS: 5000, FEED_DISCONNECT_MS, panelIpcArgv, parseSessionIpcReply,
       projectNavigation, indexPaneNavigation, validatePaneSnapshot: indexPaneNavigation, describeOpenFailure, requestPaneService, createDecisionToasts,
       soundNotifications: () => [], observeNotificationSounds: () => undefined };
     const View = new Function('api', `const { ${Object.keys(api).join(', ')} } = api; ${source}; return ${className};`)(api);

@@ -4,7 +4,7 @@ import { View, div, svg } from 'gpui-kit';
 import { v_flex } from 'gpui-base';
 import { exec, home, layout, panes, props, readTextFile, run, setShared, shared, spaces, terminals, theme } from 'herdr';
 import * as herdr from 'herdr';
-import { createFeedReader, FEED_REFRESH_MS } from './shared/feed.js';
+import { createFeedLoad, createFeedReader, FEED_REFRESH_MS } from './shared/feed.js';
 import { dockPressedButton, ownerReadOptions, panelConfigProblem, pressDockButton, projectSpaceNotifications, readDockSelection, SPACE_NOTIFICATION_DISMISSED_KEY, spaceNotificationDismissals } from './data.js';
 
 const RAIL_WIDTH = 44, CELL_HEIGHT = 40, ICON_SIZE = 15, COUNT_SIZE = 9;
@@ -43,14 +43,17 @@ export default class SpiderRail extends View {
     if (Array.isArray(config?.entries)) this.entries = config.entries.filter(entry =>
       typeof entry?.id === 'string' && entry.id.startsWith('ext-') && typeof entry.name === 'string' && typeof entry.icon === 'string');
     if (panelConfigProblem(config)) this.read = 'failed';
-    else this.reader = createFeedReader(config, { exec, fetch: (url, options) => fetch(url, options), timer: cx.timer });
+    else {
+      this.reader = createFeedReader(config, { exec, fetch: (url, options) => fetch(url, options), timer: cx.timer });
+      this.feedLoad = createFeedLoad(() => this.reader?.reset?.());
+    }
     if (!this.reader && !this.entries.some(entry => typeof entry.badge === 'string')) return;
     this.refresh(cx);
     this.timer = cx.timer.every(FEED_REFRESH_MS, next => this.refresh(next));
   }
   refresh(cx) {
     if (this.closed) return;
-    if (this.reader && !this.reloading) cx.spawn(next => this.reload(next));
+    if (this.reader && (!this.reloading || this.feedLoad.ready())) cx.spawn(next => this.reload(next));
     for (const { id, badge } of this.entries) {
       if (typeof badge !== 'string' || this.readingBadges.has(id)) continue;
       this.readingBadges.add(id);
@@ -64,22 +67,24 @@ export default class SpiderRail extends View {
       });
     }
   }
-  async reload(cx) {
-    if (this.closed || this.reloading) return;
-    this.reloading = true;
-    try {
-      const snapshot = await this.reader.read(ownerReadOptions(panes(), terminals()));
-      if (this.closed) return;
-      this.feeds = snapshot.feeds; this.errors = snapshot.errors; this.liveOwners = snapshot.liveOwners ?? new Set(); this.read = 'ready';
-    } catch {
-      if (this.closed) return;
-      this.feeds = []; this.errors = []; this.liveOwners = new Set(); this.read = 'failed';
-    } finally { this.reloading = false; }
-    cx.notify();
+  reload(cx) {
+    if (this.closed || !this.feedLoad) return;
+    return this.feedLoad.run(async current => {
+      this.reloading = true;
+      try {
+        const snapshot = await this.reader.read(ownerReadOptions(panes(), terminals()));
+        if (this.closed || !current()) return;
+        this.feeds = snapshot.feeds; this.errors = snapshot.errors; this.liveOwners = snapshot.liveOwners ?? new Set(); this.read = 'ready';
+      } catch {
+        if (this.closed || !current()) return;
+        this.feeds = []; this.errors = []; this.liveOwners = new Set(); this.read = 'failed';
+      } finally { if (current()) this.reloading = false; }
+      if (!this.closed && current()) cx.notify();
+    });
   }
   async close() {
     if (this.closed) return;
-    this.closed = true; this.timer?.cancel();
+    this.closed = true; this.feedLoad?.cancel(); this.timer?.cancel();
     await this.reader?.close();
   }
   button([id, name, icon, unit], on, model) {

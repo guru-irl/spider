@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 import { afterEach, expect, onTestFinished, test, vi } from 'vitest';
-import { createFeedReader } from '../../assets/shared/feed.js';
+import { createFeedReader, FEED_DISCONNECT_MS } from '../../assets/shared/feed.js';
 
 const config = { nodePath: '/fixture/node', cliPath: '/fixture/cli.mjs', feedRoot: '/fixture/feeds' };
 const acknowledgement = { version: 1, port: 34567, pid: 1, token: 'a'.repeat(64) };
@@ -116,6 +116,46 @@ test('a late launch is used on the next read and another late launch is closed',
     for (const resolve of late) resolve({ code: 1, stdout: '', stderr: '' });
     await reader.close();
   }
+});
+
+test.each(['launch', 'request'] as const)('replaces a lost %s even when its deadline timer never fires', async lost => {
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(100_000);
+  onTestFinished(() => clock.mockRestore());
+  let starts = 0, requests = 0;
+  const closed: number[] = [];
+  let finishLaunch!: (reply: { code: number; stdout: string; stderr: string }) => void;
+  let finishOld!: (response: any) => void, finishNew!: (response: any) => void;
+  const ack = (port: number) => ({ code: 0, stdout: JSON.stringify({ ...acknowledgement, port }), stderr: '' });
+  const response = { ok: true, json: async () => empty };
+  const reader = createFeedReader(config, {
+    timer: { every: () => ({ cancel() {} }) }, // The app loses the timer as well as the read.
+    exec: () => ++starts === 1 && lost === 'launch'
+      ? new Promise(resolve => { finishLaunch = resolve; }) : Promise.resolve(ack(34567 + starts)),
+    fetch: url => {
+      const port = Number(new URL(url).port);
+      if (url.endsWith('/close')) {
+        closed.push(port);
+        return port === 34568 ? new Promise(() => {}) : Promise.resolve(response);
+      }
+      if (++requests === 1 && lost === 'request') return new Promise(resolve => { finishOld = resolve; });
+      return new Promise(resolve => { finishNew = resolve; });
+    },
+  });
+  onTestFinished(() => reader.close());
+  const flush = async () => { for (let i = 0; i < 30; i++) await Promise.resolve(); };
+  void reader.read().catch(() => {});
+  await flush();
+  clock.mockReturnValue(100_000 + FEED_DISCONNECT_MS + 1);
+  const fresh = reader.read(); void fresh.catch(() => {});
+  await flush();
+  expect(starts).toBe(2);
+  expect(requests).toBe(lost === 'launch' ? 1 : 2);
+  if (lost === 'launch') finishLaunch(ack(34568)); else finishOld(response);
+  await flush();
+  expect(closed).not.toContain(34569);
+  finishNew(response);
+  await expect(fresh).resolves.toEqual({ feeds: [], errors: [] });
+  expect(closed).toContain(34568);
 });
 
 test('closing a reader while its launch is still pending closes the helper when it acknowledges late', async () => {

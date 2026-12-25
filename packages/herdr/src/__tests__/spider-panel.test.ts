@@ -111,6 +111,23 @@ describe('Spider panel', () => {
       initView(panel,cx);await tasks[0];await panel.close();console.log(JSON.stringify(canceled));`);
     expect(output).toEqual([2500,2500,2500,2000,2500]);
   });
+  test('recovers the panel when a read and its timer are lost', async () => {
+    const output = await scene<{ calls: number; whileNewPending: string[]; busy: boolean; final: string[]; shown: string[]; watching: boolean; commands: boolean }>(`
+      let now=100000,calls=0,old,fresh; Date.now=()=>now;
+      const original=context.fetch;
+      const response=name=>{const f=JSON.parse(files[0]);f.updatedAt=now;f.owner.name=name;
+        return {ok:true,json:async()=>({version:1,entries:[{source:f.sessionId,stamp:name,updatedAt:now,ownerLive:true}],changes:[{source:f.sessionId,stamp:name,feed:f}],errors:[]})};};
+      context.fetch=(url,options)=>url.endsWith('/close')?original(url,options):new Promise(resolve=>{if(++calls===1)old=resolve;else fresh=resolve;});
+      const flush=async()=>{for(let i=0;i<80;i++)await Promise.resolve();};
+      initView(panel,cx);await flush();now+=20001;timers.find(t=>t.n===2000).f(cx);await flush();
+      const afterTick=calls;old(response('Stale'));await flush();
+      const whileNewPending=panel.feeds.map(f=>f.owner.name),busy=Boolean(panel.reloading);
+      fresh?.(response('Fresh'));await flush();
+      const final=panel.feeds.map(f=>f.owner.name),shown=texts(panel.render(cx)),watching=panel.watching,hasCommands=Boolean(panel.refreshTask);await panel.close();
+      console.log(JSON.stringify({calls:afterTick,whileNewPending,busy,final,shown,watching,commands:hasCommands}));`);
+    expect(output).toMatchObject({ calls: 2, whileNewPending: [], busy: true, final: ['Fresh'], watching: true, commands: true });
+    expect(output.shown).toContain('Fresh');
+  });
   test('watch bursts coalesce into at most one reload per second without another timer', async () => {
     const output = await scene<{ reads: number[]; timers: number[]; deadlines: number[] }>(`let now=10000;Date.now=()=>now;let reads=0;const samples=[],release=[];let registered;
       api.exec=async()=>{reads++;return {code:0,stdout:JSON.stringify({feeds:files,errors:[]}),stderr:''};};

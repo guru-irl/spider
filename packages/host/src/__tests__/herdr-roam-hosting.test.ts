@@ -269,7 +269,8 @@ it.each(["conflict", "foreign-origin", "retired"])("new admission does not overr
 });
 
 
-it.each([false, true])("a stopped box-local owner needs explicit resume after replacement, homed=%s", async homed => {
+it.each(["unhomed", "homed", "intent", "same-owner"] as const)("replaces a stopped box-local owner only when safe: %s", async scenario => {
+  const homed = scenario === "homed";
   const { global, config, input } = fixture(); seedNewParticipant(input);
   writeFileSync(input.file, JSON.stringify({ type: "session", version: 3, id: input.sessionId, cwd: input.cwd }) + "\n", { mode: 0o600 });
   const home = homed ? { sessionId: input.sessionId, machineId: BOX, epoch: 1, moveId: null, updatedAt: 1 } : null;
@@ -277,10 +278,21 @@ it.each([false, true])("a stopped box-local owner needs explicit resume after re
   const origin = { kind: "box-local", machineId: BOX, epoch: 1, file: input.file, cwd: input.cwd, pid: 123, startIdentity: "previous-owner", stopped: true };
   writeLocal(global.db, "participant-origin", input.sessionId, origin);
   const journal = openJournal(join(global.root, "roam/journal.db")), authority = createRunningIntentAuthority(global.db);
-  const adapter = createParticipantAdmission({ cwd: () => input.cwd, async terminal() { return { core: "core-2", terminal: "term-2", operationId: null, owner: { pid: 456, startIdentity: "new-owner" } }; },
+  if (scenario === "intent") {
+    await authority.set({ sessionId: input.sessionId, epoch: 1, desired: "running", suspended: null, file: input.file, cwd: input.cwd, moveId: null }, "start-1", { kind: "box-participant", machineId: BOX, hubMachineId: HUB });
+    await authority.stop(input.sessionId);
+  }
+  const owner = scenario === "same-owner" ? { pid: origin.pid, startIdentity: origin.startIdentity } : { pid: 456, startIdentity: "new-owner" };
+  const adapter = createParticipantAdmission({ cwd: () => input.cwd, async terminal() { return { core: "core-2", terminal: "term-2", operationId: null, owner }; },
     async open() { return { config, db: global.db, journal, authority, async stores() { return input.stores; }, close() {} }; } });
-  await expect(adapter.ready(input.sessionId, input.file, 1, home)).rejects.toThrow("participant-stopped");
-  expect(readLocal(global.db, "participant-origin", input.sessionId)).toEqual(origin);
-  expect(readLocal(global.db, "participant-ready", input.sessionId)).toBeUndefined();
-  expect(await authority.get(input.sessionId)).toBeNull();
+  if (scenario === "unhomed") {
+    await expect(adapter.ready(input.sessionId, input.file, 1, home)).resolves.toBeUndefined();
+    expect(readLocal(global.db, "participant-origin", input.sessionId)).toEqual({ ...origin, ...owner, stopped: false });
+    expect(readLocal(global.db, "participant-ready", input.sessionId)).toMatchObject({ origin: "box-local", machineId: BOX });
+    expect(await authority.get(input.sessionId)).toBeNull();
+  } else {
+    await expect(adapter.ready(input.sessionId, input.file, 1, home)).rejects.toThrow("participant-stopped");
+    expect(readLocal(global.db, "participant-origin", input.sessionId)).toEqual(origin);
+    expect(readLocal(global.db, "participant-ready", input.sessionId)).toBeUndefined();
+  }
 });

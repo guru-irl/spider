@@ -1,5 +1,5 @@
 import { checkPrefixReady, HistoryRequired, proofFrameBytes, receiveProof, sealedThrough } from "./ledger-upgrade-sync";
-import { receiveUnplannedJoin } from "./unplanned-receive";
+import { boxBirthAuthorization, receiveUnplannedJoin } from "./unplanned-receive";
 import { RegisteredStoreRefusal } from "@spider/db-core/roam/upgrade-state";
 import { SCHEMA_VERSION, openDbReadOnly } from "@spider/db-core";
 import { BULK_REJECTED_CAUSE, causeCode } from "./cause-codes";
@@ -169,6 +169,7 @@ function openStore(ports: AgentPorts, key: StoreKey, allowUnassigned = false): S
 }
 function inventory(ports: AgentPorts, key: StoreKey): JsonObject {
   const { db } = openStore(ports, key);
+  const birth = boxBirthAuthorization(openStore(ports, "global", true).db, ports.config, key, db);
   const meta = db.prepare("SELECT machine_id, stream_id, capture_enabled, roamable FROM roam_meta WHERE id = 1")
     .get() as { machine_id: string; stream_id: string; capture_enabled: number; roamable: number };
   const through = (db.prepare("SELECT coalesce(max(seq), 0) AS seq FROM roam_changes").get() as { seq: number }).seq;
@@ -177,7 +178,9 @@ function inventory(ports: AgentPorts, key: StoreKey): JsonObject {
   return { protocol: 1, schema: SCHEMA_VERSION, machineId: meta.machine_id, storeKey: key, stream: meta.stream_id,
     through, captureEnabled: meta.capture_enabled === 1, roamable: meta.roamable === 1, ...(cap > 0 && { bulkStoreV1: cap }),
     ...(ports.config.role === "box" && { ledgerProofV1: true, ledgerProofBytes: ports.config.limits.replyBytes, sealedThrough: sealedThrough(db), relayRefsV1: true, ...(storeScope(key) !== "worktree" && { memoryReplayV1: true }) }),
-    ...(key.startsWith("worktree:") ? { sessions: (db.prepare("SELECT id FROM sessions ORDER BY id").all() as { id: string }[]).map(row => row.id) } : {}) };
+    ...(key.startsWith("worktree:") ? { sessions: ((birth
+      ? db.prepare("SELECT id FROM sessions WHERE id=? ORDER BY id").all(birth.root)
+      : db.prepare("SELECT id FROM sessions ORDER BY id").all()) as { id: string }[]).map(row => row.id) } : {}) };
 }
 function receiptRow(db: Store["db"], machine: string, batchId: string): ReceiptRow | undefined {
   const row = db.prepare("SELECT peer_stream, after_seq, through_seq, sha256 FROM roam_receipts WHERE peer_machine = ? AND batch_id = ?")
@@ -258,13 +261,16 @@ function verifyOutgoing(ports: AgentPorts, manifest: ArtifactManifest): void {
 }
 async function exportValue(operation: Operation, request: ExportRequest, ports: AgentPorts): Promise<JsonObject> {
   const store = openStore(ports, request.key);
+  const birth = boxBirthAuthorization(openStore(ports, "global", true).db, ports.config, request.key, store.db);
   let saved = ports.journal.read(operation.id).find(action => action.action === "export-snapshot");
+  if (saved && saved.result.birthFilter !== birth?.identity) throw new Error("Export birth permission changed");
   if (!saved) {
     if (request.memoryReplayBefore !== undefined) enqueueMemoryReplay(store.db, request.memoryReplayBefore);
-    const batch = await exportStoreBatch(store.db, request, store.policy, ports.config.limits);
+    const sessions = birth && storeScope(request.key) === "worktree" ? { [birth.root]: { rows: 0, ledger: 0 } } : undefined;
+    const batch = await exportStoreBatch(store.db, { ...request, ...(sessions && { sessions }) }, store.policy, ports.config.limits);
     try {
       ports.journal.record(operation.id, "export-snapshot", { file: batch.file, byteLength: batch.byteLength,
-        sha256: batch.sha256, header: { ...batch.header }, ...(batch.bulk && { bulk: { ...batch.bulk } }) });
+        sha256: batch.sha256, header: { ...batch.header }, ...(birth && { birthFilter: birth.identity }), ...(batch.bulk && { bulk: { ...batch.bulk } }) });
     } catch {
       try {
         if (!ports.journal.read(operation.id).some(action => action.action === "export-snapshot" && action.result.file === batch.file)) {
@@ -308,6 +314,10 @@ async function exportValue(operation: Operation, request: ExportRequest, ports: 
     pageBytes: limits.manifestBytes, pageCount: pages.pages.length } };
 }
 function verifyExportResult(operation: Operation, request: ExportRequest, ports: AgentPorts, value: JsonObject): void {
+  const store = openStore(ports, request.key);
+  const birth = boxBirthAuthorization(openStore(ports, "global", true).db, ports.config, request.key, store.db);
+  const saved = ports.journal.read(operation.id).find(action => action.action === "export-snapshot");
+  if (!saved || saved.result.birthFilter !== birth?.identity) throw new Error("Export birth permission changed");
   assertBatchHeader(value.header);
   if (value.header.storeKey !== request.key || value.header.batchId !== request.batchId ||
       value.header.senderMachine !== ports.config.machineId || value.header.after !== request.after) throw new Error("Conflicting export evidence");

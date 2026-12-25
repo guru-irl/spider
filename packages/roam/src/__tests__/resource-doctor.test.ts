@@ -231,6 +231,16 @@ it.each([true, false])("doctor reports the current core unit and transient=%s", 
   expect(report.some(item => item.severity === "warning" && /core unit/.test(item.reason))).toBe(false);
 });
 
+it("reports a discovered core unit when no unit is configured", async () => {
+  const value = healthyInventory();
+  value.core = { unit: "hc-serve-1234.service", unitExists: true, unitOwned: true, transient: true, socketExists: true, socketOwned: true };
+  value.hardNofile = 2048;
+  const test = fixture(value), report = await doctorModule.doctorPeer(bootstrapPeer, test.ports);
+  expect(test.probeOptions[0]).not.toHaveProperty("coreUnit");
+  expect(report).toEqual(expect.arrayContaining([expect.objectContaining({ severity: "info", reason: expect.stringContaining("hc-serve-1234.service") })]));
+  expect(report.find(item => /hard.*open.file/i.test(item.reason))?.repairCommand).toBeNull();
+});
+
 it("does not suggest editing a transient unit to repair startup limits", async () => {
   const value = healthyInventory(); value.core.transient = true; value.hardNofile = 2048; value.softNofile = 1024;
   const report = await doctorModule.doctorPeer(bootstrapPeer, fixture(value).ports);

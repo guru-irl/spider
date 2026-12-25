@@ -210,6 +210,13 @@ it("refuses a birth key with another peer's pending join operation", async () =>
   expect(readLocal(global, "box-birth-admission", JSON.stringify([BOX, workKey]))).toBeUndefined();
 }, 90_000);
 
+it("refuses an unreadable reservation for the same birth key", async () => {
+  const { global, peer, birth, operationId } = await freshBirth();
+  writeLocal(global, "box-birth-admission", JSON.stringify([OTHER, workKey]), { broken: true });
+  expect(() => admitBoxBirth(global, peer.machineId, workKey, birth, operationId)).toThrow();
+  expect(readLocal(global, "box-birth-admission", JSON.stringify([BOX, workKey]))).toBeUndefined();
+}, 90_000);
+
 it("blocks another destination until the first birth join commits", async () => {
   const { f, global, peer, birth, operationId, joinInput } = await freshBirth();
   const otherPeer = f.hub.options.config.peers.find(p => p.machineId === OTHER)!;
@@ -232,6 +239,10 @@ it("joins a born repository and captures its existing memory without resetting i
   expect((await f.hub.sync.sync(BOX)).filter(row => row.code !== 0)).toEqual([]);
   expect(hubRepo.prepare("SELECT content FROM memory WHERE uuid='born-memory'").pluck().get()).toBe("keep this");
   expect(boxRepo.prepare("SELECT content FROM memory WHERE uuid='born-memory'").pluck().get()).toBe("keep this");
+  const landing = readLocal<Record<string, unknown>>(global, "box-landing", workKey)!;
+  const secondWork = "worktree:3ff563a5-930c-4dcc-a996-8f86d0f0b547:11111111-2222-4333-8444-555555555555";
+  writeLocal(global, "box-landing", secondWork, { ...landing, session: sibling, stores: [secondWork, repo] });
+  await expect(joinUnplannedStore({ ...joinInput, key: repo, birth, operationId })).resolves.toMatchObject({ through: 0 });
   expect(peer.machineId).toBe(BOX);
 }, 90_000);
 

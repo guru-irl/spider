@@ -77,9 +77,29 @@ it("keeps old unfiltered exports byte for byte and validates marker shape", asyn
   const before = await exportBatch(source.db, request, policy);
   const legacy = await exportBatch(source.db, { ...request, sessions: null }, policy);
   expect(readFileSync(legacy.file)).toEqual(readFileSync(before.file));
+  const bulkRequest = { after: 0, batchId: "same-bulk", cutoffBytes: 1, maxBytes: 65536 };
+  const bulkBefore = (await exportBulkRows(source.db, bulkRequest, policy))!;
+  const bulkLegacy = (await exportBulkRows(source.db, { ...bulkRequest, sessions: null }, policy))!;
+  expect(readFileSync(bulkLegacy.file)).toEqual(readFileSync(bulkBefore.file));
   for (const invalid of [{ seq: 1, withheld: false }, { seq: 1, withheld: true, rowKey: "secret" }, { seq: 0, withheld: true }])
     expect(() => batchRecord(invalid, source.storeKey)).toThrow();
   expect(batchRecord({ seq: 1, withheld: true }, source.storeKey)).toEqual({ seq: 1, withheld: true });
+});
+
+it("uses separate exclusive positions for session rows and Ledger rows", async () => {
+  const source = replica("worktree", A), sink = replica("worktree", B);
+  source.db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES (?,?,?)").run(SESSION, 1, A);
+  seedSession(source.db, SESSION, 1, source.storeKey, 4096);
+  source.db.prepare("INSERT INTO ledger_owners VALUES (?,?,1,1)").run(source.storeKey, SESSION);
+  source.db.prepare("UPDATE ledger_owners SET revision=2,next_number=2 WHERE session_id=?").run(SESSION);
+  const batch = await exportBatch(source.db, { after: 0, batchId: "different-starts", targetBytes: 65536,
+    sessions: { [SESSION]: { rows: 0, ledger: 2 } } }, policy);
+  expect(records(batch.file).map(row => row.withheld ? "withheld" : row.entity)).toEqual(["sessions", "withheld", "ledger_owners"]);
+  writeLocal(sink.db, "unplanned-join", sink.storeKey, { id: "join", join: {
+    sourceMachine: A, stream: batch.header.senderStream, storeKey: sink.storeKey } });
+  const valid = await validateBatch(batch, { storeKey: sink.storeKey, senderMachine: A, senderStream: batch.header.senderStream, now: opts.now });
+  applyBatch(sink.db, valid, opts);
+  expect(sink.db.prepare("SELECT revision,next_number FROM ledger_owners WHERE session_id=?").get(SESSION)).toEqual({ revision: 2, next_number: 2 });
 });
 
 it("rejects a marker on an original holder without a receipt", async () => {

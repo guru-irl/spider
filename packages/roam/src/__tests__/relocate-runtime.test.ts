@@ -1254,9 +1254,10 @@ describe("v0 local runtime",()=>{
    if(argv[0]==="run"){runs.push([...argv]);return {address:"selected:t"};}
    throw new Error("unexpected hc call");
   });
-  await createLocalIO(f.options).launch({home:{...f.home,epoch:1},placement:f.placement});
+  // Stop and Start raise the epoch without a move.
+  await createLocalIO(f.options).launch({home:{...f.home,epoch:3,moveId:null},placement:f.placement});
   expect(runs).toHaveLength(1);
-  expect(runs[0].filter((_value,index,all)=>all[index-1]==="--label")).toEqual(["spider.kind=session",`spider.session=${id}`,`spider.machine=${box}`,"spider.roam.epoch=1"]);
+  expect(runs[0].filter((_value,index,all)=>all[index-1]==="--label")).toEqual(["spider.kind=session",`spider.session=${id}`,`spider.machine=${box}`,"spider.roam.epoch=3"]);
   expect(readLocal(f.options.globalDb,"herdr-placement",id)).toBeUndefined();
  });
  it("detached exact-file launch uses the destination environment",async()=>{

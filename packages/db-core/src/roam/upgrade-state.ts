@@ -649,18 +649,19 @@ export function assertLocalUnprovedRows(db: Db, root: string, machine: MachineId
           (entity='sessions' AND row_key=? OR json_extract(body_json,'$.session_id')=?) LIMIT 1`).get(machine, root, root)) {
     throw new Error("Unproved seed has foreign rows");
   }
+  // CROSS JOIN reads this session's rows first; the planner may otherwise walk every version in the project.
   for (const entity of ["sessions", "runs", "run_events", ...SESSION_ROW_ENTITIES] as const) {
     const descriptor = DESCRIPTORS[entity];
     // Older schema 14 stores lack this table or its key, so no version can refer to a row in it.
     if (!db.prepare("SELECT 1 FROM pragma_table_xinfo(?) WHERE name=?").get(descriptor.table, descriptor.key)) continue;
-    if (db.prepare(`SELECT 1 FROM ${descriptor.table} AS source JOIN roam_versions v
+    if (db.prepare(`SELECT 1 FROM ${descriptor.table} AS source CROSS JOIN roam_versions v
       ON v.entity=? AND v.row_key=source.${descriptor.key} WHERE source.${descriptor.sessionColumn}=? AND v.origin_machine<>? LIMIT 1`)
       .get(entity, root, machine)) throw new Error("Unproved seed has foreign rows");
   }
   for (const entity of LEDGER_ENTITIES) {
     const descriptor = LEDGER_DESCRIPTORS[entity];
     const owner = ledgerOwnerSql(descriptor.owner, "source", "session_id");
-    if (db.prepare(`SELECT 1 FROM ${descriptor.table} AS source JOIN roam_versions v
+    if (db.prepare(`SELECT 1 FROM ${descriptor.table} AS source CROSS JOIN roam_versions v
       ON v.entity=? AND v.row_key=source.${descriptor.key} WHERE ${owner}=? AND v.origin_machine<>? LIMIT 1`)
       .get(entity, root, machine)) throw new Error("Unproved seed has foreign rows");
   }

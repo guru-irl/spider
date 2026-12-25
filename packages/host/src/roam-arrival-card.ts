@@ -10,7 +10,7 @@ export const ROAM_ARRIVAL_MESSAGE_TYPE = "spider-roam-arrival";
 
 // Match the complete note from relocate/transfer.ts. A path may contain spaces,
 // periods, or " in "; take the first separator that starts an absolute path.
-const arrivalNote = /^Moved to ([^\p{Cc}\u2028\u2029]+?) in ((?:\/|[A-Za-z]:[\\/]|\\\\)[^\p{Cc}\u2028\u2029]*)\. (Only the session and Spider context moved\. Workspace files stayed on the previous machine\.(?: See the box agent instructions before setting up the workspace\.)?(?: Open questions do not move with you\. Run ask list and post again any question you still need answered\.)?)(?![\s\S])/u;
+const arrivalNote = /^Moved to ([^\p{Cc}\u2028\u2029]+?) in ((?:\/|[A-Za-z]:[\\/]|\\\\)[^\p{Cc}\u2028\u2029]*)\. (Only the session and Spider context moved\. Workspace files stayed on the previous machine\.(?: The destination folder may be empty or contain different files\.)?(?: See the box agent instructions before setting up the workspace\.)?(?: Open questions do not move with you\. Run ask list and post again any question you still need answered\.)?)(?![\s\S])/u;
 
 const MAX_STRUCTURED_ARRIVAL_LENGTH = 4096;
 

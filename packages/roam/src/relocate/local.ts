@@ -614,7 +614,8 @@ export async function inspectLocalSource(id: SessionId, options: RelocateAdapter
     return {ok:true,value:{placement,epoch,state,root,relativeCwd,head}};
   } catch { return refusal("unsupported-workspace","The source checkout or membership could not be inspected safely."); }
 }
-const MAX_SEED_BATCHES = 64;
+// Bounds a session that writes faster than it is prepared; the largest real history needs about 100.
+const MAX_SEED_BATCHES = 1024;
 export class SessionSeedBusy extends Error {
   readonly code = "session-busy";
 }

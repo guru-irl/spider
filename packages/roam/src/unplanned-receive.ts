@@ -14,31 +14,6 @@ import { validBirthGrant, type BirthGrant } from "./unplanned-join";
 type Join = { storeKey: StoreKey; sourceMachine: string; stream: string; instance: string; through: number; generation: string; manifest: string };
 type BirthReceipt = { hub: string; generation: string; manifest: string; id: string; birth: BirthGrant };
 
-/** A local creation proves ownership, not permission to replicate. */
-export function boxBirthAuthorization(globalDb: Db, config: RoamConfig, key: StoreKey, store: Db):
-  { identity: string; root: string } | undefined {
-  const marker = readLocal(globalDb, "box-birth", key);
-  const stamp = readLocal(store, "box-birth", key);
-  const grant = readLocal<BirthReceipt>(globalDb, "box-birth-grant", key);
-  if (marker === undefined && grant === undefined && stamp === undefined) return;
-  if (marker === undefined || !isDeepStrictEqual(marker, stamp)) throw new Error("Box birth stamp is missing or changed");
-  const receipt = readLocal<{ id: string; join: Join }>(globalDb, "unplanned-join", key);
-  const binding = readBinding(globalDb), proof = readUpgrade(globalDb), join = receipt?.join;
-  if (config.role !== "box" || !grant || !validBirthGrant(grant.birth) || !receipt || !join ||
-      Object.keys(grant).sort().join() !== "birth,generation,hub,id,manifest" ||
-      Object.keys(join).sort().join() !== "generation,instance,manifest,sourceMachine,storeKey,stream,through" ||
-      !binding || binding.hub !== config.hubMachineId || !("manifest" in proof) ||
-      grant.hub !== binding.hub || grant.generation !== binding.generation || grant.manifest !== proof.manifest ||
-      grant.id !== receipt.id || join.storeKey !== key || join.sourceMachine !== grant.hub || join.generation !== grant.generation ||
-      join.manifest !== grant.manifest || join.through !== 0 || !isRoamUuid(join.stream) ||
-      typeof join.instance !== "string" || !/^[a-f0-9]{64}$/.test(join.instance)) throw new Error("Box birth permission is incomplete");
-  checkBirthIdentity(globalDb, config, key, grant.birth);
-  assertPlannedStore(globalDb, key, store);
-  const cursor = store.prepare("SELECT last_seq FROM roam_cursors WHERE peer_machine=? AND peer_stream=?").pluck().get(join.sourceMachine, join.stream);
-  if (typeof cursor !== "number" || !Number.isSafeInteger(cursor) || cursor < 0) throw new Error("Box birth cursor is missing");
-  return { identity: JSON.stringify([grant, join]), root: grant.birth.root };
-}
-
 function checkBirthIdentity(globalDb: Db, config: RoamConfig, key: StoreKey, birth: BirthGrant): void {
   const saved = readBoxBirth(globalDb, key), link = verifyStoreLink(globalDb, key);
   if (!saved || saved.machine !== config.machineId || saved.key !== key || saved.stream !== birth.stream ||

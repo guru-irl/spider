@@ -39,10 +39,11 @@ function emptyBirthSource(db: Db): void {
     throw new Error("Birth landing is not empty");
 }
 
-function birthLanding(db: Db, peer: MachineId, key: StoreKey, birth: BirthGrant, link: StoreLink): BoxLanding {
+function birthLanding(db: Db, peer: MachineId, key: StoreKey, birth: BirthGrant, link: StoreLink, saved?: BoxLanding): BoxLanding {
   const scope = storeScope(key);
-  const reservations = scope === "worktree" ? [readBoxLanding(db, key)] : localEntries(db, "box-landing")
-    .map(row => readBoxLanding(db, row.key as StoreKey)).filter(landing => landing?.stores[1] === key);
+  const reservations = (scope === "worktree" ? [readBoxLanding(db, key)] : localEntries(db, "box-landing")
+    .map(row => readBoxLanding(db, row.key as StoreKey)).filter(landing => landing?.stores[1] === key))
+    .filter(landing => !saved || isDeepStrictEqual(landing, saved));
   if (reservations.length !== 1) throw new Error("Box birth landing is not unique");
   const landing = reservations[0];
   if (!landing || landing.machine !== peer || landing.session !== birth.root || !landing.state ||
@@ -92,7 +93,8 @@ export function admitBoxBirth(db: Db, peer: MachineId, key: StoreKey, birth: Bir
         plan.holders.some(holder => holder.key === key)) throw new Error("Birth key is planned or hub binding is unavailable");
     const link = readStoreLink(db, key);
     if (!link || link.storage !== "native" || link.machineId !== binding.hub) throw new Error("Birth landing is not a native hub link");
-    const landing = birthLanding(db, peer, key, birth, link);
+    const old = readLocal<BirthAdmission>(db, "box-birth-admission", pairName(peer, key));
+    const landing = birthLanding(db, peer, key, birth, link, old?.landing);
     const source = openLinkedStore(db, link, openDbReadOnly);
     let admission: BirthAdmission;
     try {
@@ -100,14 +102,17 @@ export function admitBoxBirth(db: Db, peer: MachineId, key: StoreKey, birth: Bir
       const identity = readScopedStoreIdentity(source);
       admission = { peer, key, birth, operationId, hub: binding.hub, hubStream: identity.store.stream,
         hubInstance: identity.instance, generation: binding.generation, manifest: proof.manifest, landing };
-      const old = readLocal<BirthAdmission>(db, "box-birth-admission", pairName(peer, key));
       if (old !== undefined) {
         if (!isDeepStrictEqual(old, admission) || !isDeepStrictEqual(readLocal(db, "unplanned-join-operation", pairName(peer, key)), { id: operationId }))
           throw new Error("Conflicting birth admission");
         if (!pair(db, peer, key)) { noPriorBirthState(db, peer, key); emptyBirthSource(source); }
         return;
       }
-      if (localEntries<BirthAdmission>(db, "box-birth-admission").some(row => row.value?.key === key)) throw new Error("Birth key already reserved");
+      if (localEntries(db, "box-birth-admission").some(row => {
+        const name = JSON.parse(row.key);
+        if (!Array.isArray(name) || name.length !== 2 || name.some(value => typeof value !== "string")) throw new Error("Invalid birth reservation identity");
+        return name[1] === key;
+      })) throw new Error("Birth key already reserved");
       const saved = readLocal(db, "unplanned-join-operation", pairName(peer, key));
       if (saved !== undefined && !isDeepStrictEqual(saved, { id: operationId })) throw new Error("Conflicting join operation");
       noPriorBirthState(db, peer, key);

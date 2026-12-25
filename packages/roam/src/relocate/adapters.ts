@@ -702,8 +702,9 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
         const sessions = admittedSessions(options.globalDb, request.destinationMachine, link.key, link.streamId);
         if (joined && sessions === null) throw new Error("Joined store admission is unavailable");
         if (sessions !== null && !Object.hasOwn(sessions, root)) {
-          // Match the existing first-move seed used for an original holder.
-          if (released && (!home || home.state === "running" && home.epoch === 1 && !home.moveId)) {
+          // A converted first home may have older changes but no seeded root yet.
+          if (released && (!home || home.state === "running" && home.epoch === 1 && !home.moveId) &&
+              !candidate.db.prepare("SELECT 1 FROM roam_versions WHERE entity='sessions' AND row_key=?").get(root)) {
             await seedLocalWorktree(candidate.db, candidate.key, root, 1, options, checkHome, true);
             await checkHome();
           }

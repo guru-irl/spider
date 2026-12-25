@@ -8,7 +8,10 @@ import * as hc from "@spider/herdr/client/hc";
 import * as liveness from "../../../herdr/src/client/liveness";
 import { HerdrError } from "@spider/herdr/client/parse";
 import { createTransport } from "../transport";
-import { createV0SyncTransport } from "../relocate/remote";
+import { createV0SyncTransport, guardV0PeerTransport } from "../relocate/remote";
+import { openDb } from "@spider/db-core";
+import { openJournal } from "../journal";
+import { revokeMachine } from "../revocation";
 import { createSync } from "../sync";
 import { network, BOX } from "./sync-fixture";
 import type { CallOptions, Peer, Transport } from "../contracts";
@@ -37,16 +40,18 @@ function fixture() {
   const peer: Peer = { machineId, alias: "remote.fixture.invalid", node: process.execPath, pi: process.execPath,
     cli, core: "/fixture/hc", globalRoot: box };
   let coreId = "remote-core", dropped = false, dropAfterCall = false, beforeCall: (() => void) | undefined;
-  const commands: string[][] = [];
+  let afterCall: ((command: string) => void) | undefined, beforeObserve: (() => void | Promise<void>) | undefined;
+  const commands: string[][] = [], limits: number[] = [];
   vi.spyOn(liveness, "requireCoreAvailable").mockResolvedValue(undefined);
   vi.spyOn(hc, "invokeCli").mockImplementation(async (_binary, args) => {
     if (args[0] === "server") return { core: { id: "local-core" }, version: "0.1.16" };
+    if (args[0] === "machine") await beforeObserve?.();
     if (args[0] === "machine") return { machines: dropped ? [] : [{ name: peer.alias, id: coreId, state: "connected" }] };
     throw new Error("unexpected local command");
   });
   vi.spyOn(bytesClient, "invokeBytes").mockImplementation(async (_binary, args, _env, options) => {
     const command = args.slice(args.indexOf("--") + 1);
-    commands.push([...command]);
+    commands.push([...command]); limits.push(options.timeoutMs);
     beforeCall?.();
     const result = await new Promise<{ code: number | null; out: Buffer; err: string }>((done, reject) => {
       const child = spawn(command[0], command.slice(1), { stdio: ["pipe", "pipe", "pipe"] });
@@ -59,6 +64,7 @@ function fixture() {
       child.stdin.end(options.stdin);
     });
     if (dropAfterCall) dropped = true;
+    afterCall?.(command[0]);
     if (result.code !== 0) {
       let code = "cli-exit";
       try { code = JSON.parse(result.err).error.kind; } catch { /* same fallback as hc */ }
@@ -78,7 +84,10 @@ function fixture() {
   };
   const requestBody = (stdin: Buffer) => raw.request!(peer, ["roam", "agent", "--v0"], { timeoutMs: 10_000, maxBytes: 4096, stdin });
   const legacyRequest = () => raw.request!(peer, ["roam", "agent", JSON.stringify(operation)], { timeoutMs: 10_000, maxBytes: 4096 });
-  return { request, requestBody, legacyRequest, raw, changeCore: (id: string) => { coreId = id; }, forget: () => { enrolled.length = 0; }, peer, identity, cli, marker, bodyFile, commands,
+  return { request, requestBody, legacyRequest, raw, changeCore: (id: string) => { coreId = id; }, forget: () => { enrolled.length = 0; },
+    enroll: (next: Peer) => { enrolled.splice(0, enrolled.length, next); }, limits,
+    name: (id: string) => writeFileSync(identity, JSON.stringify({ machineId: id })),
+    afterCall: (fn?: (command: string) => void) => { afterCall = fn; }, beforeObserve: (fn?: () => void | Promise<void>) => { beforeObserve = fn; }, peer, identity, cli, marker, bodyFile, commands,
     dropAfterCall: () => { dropAfterCall = true; }, beforeCall: (fn: () => void) => { beforeCall = fn; } };
 }
 
@@ -113,6 +122,77 @@ it("sends nothing to a machine removed while its identity is checked", async () 
   await expect(f.request()).rejects.toMatchObject({ code: "machine-not-enrolled" });
   expect(f.commands.map(command => command[0])).toEqual(["cat"]);
   expect(existsSync(f.marker)).toBe(false);
+});
+
+it("sends nothing when the route moves to another machine during the identity read", async () => {
+  const f = fixture();
+  f.afterCall(command => { if (command === "cat") { f.changeCore("wrong-core"); f.name(otherId); } });
+  await expect(f.request()).rejects.toMatchObject({ code: expect.stringMatching(/core-changed|machine-mismatch/) });
+  expect(new Set(f.commands.map(command => command[0]))).toEqual(new Set(["cat"]));
+  expect(existsSync(f.marker)).toBe(false);
+});
+
+it("never accepts a core that did not name the machine itself", async () => {
+  const f = fixture();
+  f.changeCore("wrong-core");
+  f.beforeCall(() => { f.changeCore("remote-core"); f.name(machineId); f.beforeCall(() => {}); });
+  await f.request().catch(() => {});
+  rmSync(f.marker, { force: true }); f.commands.length = 0;
+  f.changeCore("wrong-core"); f.name(otherId);
+  await expect(f.request()).rejects.toMatchObject({ code: "machine-mismatch" });
+  expect(new Set(f.commands.map(command => command[0]))).toEqual(new Set(["cat"]));
+  expect(existsSync(f.marker)).toBe(false);
+});
+
+it.each([["first", 0], ["later", 1]] as const)("asks the guard again right before the %s request is sent", async (_name, before) => {
+  const f = fixture(); let revoked = false;
+  const guarded = guardV0PeerTransport(() => f.raw, () => { if (revoked) throw new Error("machine-revoked"); });
+  const send = (beforeSend?: () => void) => guarded.request!(f.peer, ["roam", "agent", "--v0"],
+    { timeoutMs: 10_000, maxBytes: 4096, stdin: Buffer.from("{}"), ...(beforeSend && { beforeSend }) });
+  for (let i = 0; i < before; i++) await send();
+  rmSync(f.marker, { force: true });
+  await expect(send(() => { throw new Error("caller-refused"); })).rejects.toThrow("caller-refused");
+  f.beforeObserve(() => { revoked = true; });
+  await expect(send()).rejects.toThrow("machine-revoked");
+  expect(existsSync(f.marker)).toBe(false);
+});
+
+it("keeps a newer handle when an older identity refusal arrives late", async () => {
+  const f = fixture(); await f.raw.resolve(f.peer); f.name(otherId);
+  let release!: () => void, reached!: () => void;
+  const waiting = new Promise<void>(done => { reached = done; }), held = new Promise<void>(done => { release = done; });
+  f.afterCall(() => { f.afterCall(); f.beforeObserve(() => { f.beforeObserve(); reached(); return held; }); });
+  const late = f.requestBody(Buffer.from("{}")).catch(error => error.code);
+  await waiting;
+  await expect(f.requestBody(Buffer.from("{}"))).rejects.toMatchObject({ code: "machine-mismatch" });
+  f.name(machineId);
+  const handle = await f.raw.resolve(f.peer);
+  release(); await late;
+  expect((await f.raw.read(handle, f.identity, { timeoutMs: 10_000, maxBytes: 4096 })).toString()).toContain(machineId);
+});
+
+it("limits the identity read and gives the agent only the time that is left", async () => {
+  const f = fixture();
+  f.afterCall(command => { if (command === "cat") { const until = performance.now() + 60; while (performance.now() < until); } });
+  await f.raw.request!(f.peer, ["roam", "agent", "--v0"], { timeoutMs: 100_000, maxBytes: 4096, stdin: Buffer.from("{}") });
+  expect(f.limits[0]).toBeLessThanOrEqual(30_000);
+  expect(f.limits[1]).toBeLessThanOrEqual(99_940);
+});
+
+it("checks the identity again after the enrollment under the same name changes", async () => {
+  const f = fixture(); await f.raw.resolve(f.peer); f.commands.length = 0;
+  const replaced = { ...f.peer, machineId: otherId };
+  f.enroll(replaced);
+  await expect(f.raw.request!(replaced, ["roam", "agent", "--v0"], { timeoutMs: 10_000, maxBytes: 4096, stdin: Buffer.from("{}") }))
+    .rejects.toMatchObject({ code: "machine-mismatch" });
+  expect(f.commands.map(command => command[0])).toEqual(["cat"]);
+});
+
+it("does not repeat a request that was already sent when the core changes", async () => {
+  const f = fixture(); await f.raw.resolve(f.peer); f.commands.length = 0;
+  f.afterCall(() => { f.changeCore("restarted-core"); });
+  await expect(f.request()).rejects.toMatchObject({ code: "core-changed" });
+  expect(f.commands.map(command => command[0])).toEqual(["/usr/bin/env"]);
 });
 
 it("continues in the same request when the right machine has a new core", async () => {
@@ -186,6 +266,26 @@ it("uses the atomic request for sync data operations", async () => {
   expect(result.every(row => row.code === 0)).toBe(true);
   expect(requests).toBeGreaterThan(0);
   expect(requests).toBe(f.calls.length);
+});
+
+it("sends no sync request to a machine revoked during its identity read", async () => {
+  const f = network();
+  onTestFinished(() => f.close());
+  const root = mkdtempSync(join(tmpdir(), "revoked-request-")), file = join(root, "journal.db");
+  openJournal(file);
+  const db = openDb(file);
+  onTestFinished(() => { db.close(); rmSync(root, { recursive: true, force: true }); });
+  const resolvePeer = f.transport.resolve.bind(f.transport), exec = f.transport.exec.bind(f.transport);
+  f.transport.request = async (peer, argv, options) => {
+    const handle = await resolvePeer(peer);
+    revokeMachine(db, peer.machineId);
+    options.beforeSend?.();
+    return exec(handle, argv, options);
+  };
+  const sync = createSync({ config: f.config, globalDb: f.global.db, transport: f.transport, journal: f.journal, clock: f.clock, stores: f.stores, revocationDb: db });
+  const result = await sync.sync(BOX);
+  expect(result.map(row => row.reason)).toContain("machine-revoked");
+  expect(f.calls).toHaveLength(0);
 });
 
 it("discards a reply when the box disappears before the post-call route check", async () => {

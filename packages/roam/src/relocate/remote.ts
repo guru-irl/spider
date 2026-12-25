@@ -465,7 +465,7 @@ export function guardV0PeerTransport(create: () => Transport, authorize: (peer: 
     async exec(peer, argv, options) { return checked(peer).exec(peer, argv, options); },
     async request(peer, argv, options) {
       const port = checked(peer);
-      if (port.request) return port.request(peer, argv, { ...options, beforeSend: () => { checked(peer); } });
+      if (port.request) return port.request(peer, argv, { ...options, beforeSend: () => { checked(peer); options.beforeSend?.(); } });
       const resolved = await port.resolve(peer, { timeoutMs: options.timeoutMs, signal: options.signal });
       return checked(peer).exec(resolved, argv, options);
     },

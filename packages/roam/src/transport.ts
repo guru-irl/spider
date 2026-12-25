@@ -287,23 +287,6 @@ function transportPorts(options: TransportOptions, journal?: Journal, reservatio
     } finally { clearTimeout(timer); callOptions?.signal?.removeEventListener('abort', aborted); }
   }
 
-  /** Remember the core whose machine file names the enrolled machine. */
-  function acceptIdentity(configured: Peer, previous: Resolved | undefined, core: CoreObservation, bytes: Buffer): Peer {
-    let machineId: unknown;
-    try { machineId = object(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes))).machineId; }
-    catch { invalidate(configured.alias, previous); throw new HerdrError('machine-mismatch', 'Cannot verify the enrolled machine identity'); }
-    if (machineId !== configured.machineId) {
-      invalidate(configured.alias, previous); throw new HerdrError('machine-mismatch', 'The remote machine identity does not match enrollment');
-    }
-    const existing = current.get(configured.alias);
-    const handle = Object.freeze({ ...configured });
-    const state = existing && sameCore(existing.core, core) && samePeer(existing.peer, configured) ? existing : { peer: handle, core };
-    if (existing && state !== existing) existing.invalidated = sameCore(existing.core, core) ? 'peer-invalidated' : 'core-changed';
-    current.set(configured.alias, state);
-    handles.set(handle, state);
-    return handle;
-  }
-
   const transport: Transport = {
     async resolve(peer, options) {
       const configured = Object.freeze({ ...enrollment(peer) });
@@ -315,7 +298,20 @@ function transportPorts(options: TransportOptions, journal?: Journal, reservatio
         return client.exec(configured.alias, ['cat', '--', file], { timeoutMs: remainingMs, maxBytes: DEFAULT_LIMITS.replyBytes, signal });
       }, { signal: options?.signal })
         .catch(error => { invalidate(configured.alias, previous); throw error; });
-      return acceptIdentity(configured, previous, observation.core, observation.value);
+      let machineId: unknown;
+      try { machineId = object(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(observation.value))).machineId; }
+      catch { invalidate(configured.alias, previous); throw new HerdrError('machine-mismatch', 'Cannot verify the enrolled machine identity'); }
+      if (machineId !== configured.machineId) {
+        invalidate(configured.alias, previous); throw new HerdrError('machine-mismatch', 'The remote machine identity does not match enrollment');
+      }
+      const existing = current.get(configured.alias);
+      const handle = Object.freeze({ ...configured });
+      const state = existing && sameCore(existing.core, observation.core) && samePeer(existing.peer, configured)
+        ? existing : { peer: handle, core: observation.core };
+      if (existing && state !== existing) existing.invalidated = sameCore(existing.core, observation.core) ? 'peer-invalidated' : 'core-changed';
+      current.set(configured.alias, state);
+      handles.set(handle, state);
+      return handle;
     },
     async bootstrapProbe(peer, kind, options) {
       if (kind !== 'inventory') throw new HerdrError('invalid-bootstrap-kind', 'Unsupported bootstrap probe');
@@ -386,25 +382,34 @@ function transportPorts(options: TransportOptions, journal?: Journal, reservatio
       const configured = Object.freeze({ ...enrollment(peer) });
       if (argv.length !== 3 || argv[0] !== 'roam' || argv[1] !== 'agent')
         throw new HerdrError('invalid-argv', 'An atomic request requires a private agent command');
-      const call = snapshotCall(options), file = posix.join(configured.globalRoot, 'roam', 'machine.json');
+      const call = snapshotCall(options);
+      deadline(call.timeoutMs);
       if (!Number.isSafeInteger(call.maxBytes) || call.maxBytes < 0) throw new HerdrError('invalid-byte-limit', 'Byte limit must be a nonnegative safe integer');
       const args = ['/usr/bin/env', `SPIDER_ROAM_PI=${configured.pi}`, ...(configured.agentDir ? [`PI_CODING_AGENT_DIR=${configured.agentDir}`] : []),
-        configured.node, '-e', checkedAgent, file, configured.machineId,
+        configured.node, '-e', checkedAgent, posix.join(configured.globalRoot, 'roam', 'machine.json'), configured.machineId,
         configured.cli, '--global-root', configured.globalRoot, ...argv];
-      const { value: bytes } = await bracket({ kind: 'enrolled', peer: configured }, undefined, call.timeoutMs, async (signal, remainingMs, core) => {
-        const pinned = provisionCores.get(configured.alias), known = current.get(configured.alias);
-        if (pinned && !sameCore(core, pinned)) throw coreChanged();
-        // Private data goes only to a core that has already named the enrolled machine.
-        if (!known || !sameCore(known.core, core) || !samePeer(known.peer, configured))
-          acceptIdentity(configured, known, core, await client.exec(configured.alias, ['cat', '--', file],
-            { timeoutMs: remainingMs, maxBytes: DEFAULT_LIMITS.replyBytes, signal }));
-        enrollment(peer);
-        call.beforeSend?.();
-        return client.exec(configured.alias, args, { ...call, maxBytes: Math.max(call.maxBytes, 2), timeoutMs: remainingMs, signal });
-      }, { signal: call.signal, onConnected: call.onConnected });
+      const expiresAt = performance.now() + call.timeoutMs;
+      const remaining = () => Math.max(1, Math.floor(expiresAt - performance.now()));
+      let state: Resolved | undefined, sent = false;
+      // Private data goes only to a core that resolve accepted. Skip resolve while that core is still current.
+      const send = async () => {
+        state = current.get(configured.alias);
+        if (!state || !samePeer(state.peer, configured))
+          state = resolved(await transport.resolve(configured, { timeoutMs: Math.min(DEFAULT_LIMITS.fileMs, remaining()), signal: call.signal }));
+        return (await bracket({ kind: 'enrolled', peer: configured }, state, remaining(), (signal, remainingMs) => {
+          call.beforeSend?.();
+          sent = true;
+          return client.exec(configured.alias, args, { ...call, maxBytes: Math.max(call.maxBytes, 2), timeoutMs: remainingMs, signal });
+        }, { signal: call.signal, onConnected: call.onConnected })).value;
+      };
+      const bytes = await send().catch(error => {
+        // Nothing left this machine yet, so a restarted core only needs a new identity check.
+        if (!sent && (error as { code?: string }).code === 'core-changed') return send();
+        throw error;
+      });
       if (bytes.length === 2 && bytes[0] === 0) {
         // Only an identity refusal casts doubt on other work with this machine.
-        invalidate(configured.alias, current.get(configured.alias));
+        invalidate(configured.alias, state);
         if (bytes[1] === 76) throw new HerdrError('reply-too-large', 'The enrolled machine identity exceeds its byte limit');
         if (bytes[1] === 82) throw new HerdrError('cli-exit', 'Cannot read the enrolled machine identity', { exitCode: 1 });
         throw new HerdrError('machine-mismatch', 'Cannot verify the enrolled machine identity');

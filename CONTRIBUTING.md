@@ -36,7 +36,7 @@ env -u PI_SUBAGENT_CHILD -u PI_SUBAGENT_RUN_ID \
   npm test -- packages/host/src/__tests__/config-reader-guard.test.ts
 ```
 
-- Run targeted tests while you work. To run the full gate locally when needed:
+- Run targeted tests while you work. First, [prepare the compatibility sources](#run-compatibility-tests). To run the full gate locally when needed:
 
 ```bash
 npm run check:lockfile
@@ -56,6 +56,19 @@ npm run build
 - `SPIDER_PLAYWRIGHT_WORDMARK_FONT` is optional. Set it to the absolute path of a local Bebas Neue WOFF2 file. The wordmark test then serves that file to the browser without a network request and checks that its ink lines up with the web glyph. The repository stores no font binary. Without the variable, the test uses an installed face if there is one, or else the system fallback. CI runs the fallback-face check with external requests blocked. A separate platform-font check confirms, offline, that regular and bold resolve to the same usable family.
 - Code at the bundle's top level must not open a database or start optional model setup.
 - For changes to interactive rendering, follow [UI testing](docs/dev-ui-testing.md) and the [Output guidelines](docs/output-ui-guidelines.md).
+
+### Run compatibility tests
+
+Before `npm test` or an individual compatibility test, prepare both pinned schema 14 sources from local Git objects. Run these commands in Bash from the checkout root, then run tests in the same shell:
+
+```bash
+archives=$(GIT_NO_LAZY_FETCH=1 bash scripts/ci/roam-v14-source.sh --offline) || exit 1
+{ read -r ROAM_V14_SOURCE && read -r LEDGER_V14_SOURCE; } <<< "$archives" || exit 1
+export ROAM_V14_SOURCE LEDGER_V14_SOURCE ROAM_V14_REQUIRED=1
+[[ -d "$ROAM_V14_SOURCE" && -d "$LEDGER_V14_SOURCE" && "$ROAM_V14_SOURCE" != "$LEDGER_V14_SOURCE" ]] || exit 1
+```
+
+The offline command never fetches. If a pinned commit is missing, obtain its Git objects before rerunning the command. Each run creates clean archives under the checkout's ignored `.spider/scratch` directory.
 
 ### CI checks
 

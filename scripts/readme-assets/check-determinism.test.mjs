@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { verifyRuns } from './check-determinism.mjs';
 
-const files = ['banner.png', 'herdr.png', 'roaming.png', 'skills.png', 'subagents.png', 'transcript.png', 'decisions-status.png'];
+const files = ['banner.png', 'herdr.png', 'roaming.png', 'skills.png', 'agents-table.png', 'run-view.png', 'transcript.png', 'ledger.png', 'status.png', 'decisions.png', 'routing.png', 'usage.png'];
 const good = () => Object.fromEntries(files.map((file, i) => [file, `hash-${i}`]));
 
 test('accepts four identical runs', () => {
@@ -17,10 +17,10 @@ test('checks only the selected banner and rejects a changed or missing banner', 
 });
 
 test('checks optional PNGs present in any run, including one missing from the first render', () => {
-  const withTable = () => ({ ...good(), 'agents-table.png': 'table' });
-  assert.doesNotThrow(() => verifyRuns([withTable(), withTable(), withTable(), withTable()]));
-  assert.throws(() => verifyRuns([good(), withTable(), withTable(), withTable()]), /agents-table\.png/);
-  assert.throws(() => verifyRuns([withTable(), withTable(), { ...withTable(), 'agents-table.png': 'changed' }, withTable()]), /agents-table\.png/);
+  const withExtra = () => ({ ...good(), 'extra.png': 'extra' });
+  assert.doesNotThrow(() => verifyRuns([withExtra(), withExtra(), withExtra(), withExtra()]));
+  assert.throws(() => verifyRuns([good(), withExtra(), withExtra(), withExtra()]), /extra\.png/);
+  assert.throws(() => verifyRuns([withExtra(), withExtra(), { ...withExtra(), 'extra.png': 'changed' }, withExtra()]), /extra\.png/);
 });
 
 test('rejects a changed or missing screenshot in any run', () => {

@@ -6,6 +6,7 @@ import { Value } from 'typebox/value';
 import { describe, expect, it } from 'vitest';
 import { parseLedger } from '@spider/ledger';
 import { RunLedgerParams } from '../../../subagents/src/schemas';
+import { ROUTE_REFS } from '../../../subagents/src/worker-policy';
 
 const root = resolve(import.meta.dirname, '../../../..');
 const readme = readFileSync(join(root, 'README.md'), 'utf8');
@@ -42,7 +43,7 @@ describe('README contracts', () => {
     expect(Value.Check(RunLedgerParams, assignment.ledger)).toBe(true);
   });
 
-  it('links to the status-report skill that ships with Ledger and loads in Pi', () => {
+  it('ships the status-report skill with Ledger and loads it in Pi', () => {
     const manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
     const skillsDir = 'packages/pstack/skills';
     expect(manifest.files).toContain(skillsDir);
@@ -51,7 +52,6 @@ describe('README contracts', () => {
     const reports = skills.filter(skill => skill.name === 'status-report');
     const skillPath = `${skillsDir}/status-report/SKILL.md`;
     expect(reports.map(skill => skill.filePath)).toEqual([join(root, skillPath)]);
-    expect(readme).toContain(`](${skillPath})`);
   });
 
   it('installs the named latest release and links to the full instructions', () => {
@@ -107,8 +107,20 @@ describe('README contracts', () => {
       .map(([, alt, file]) => [file, alt.trim()]));
     expect(readme.trimStart()).toMatch(/^(?:# )?!\[[^\]]+\]\(docs\/assets\/readme\/banner\.png\)/);
     expect(images.get('banner.png')).toBe('SPIDER. Give pi a memory and a team.');
-    for (const file of ['banner.png', 'transcript.png', 'subagents.png', 'herdr.png', 'roaming.png', 'skills.png', 'decisions-status.png']) {
+    for (const file of ['banner.png', 'transcript.png', 'agents-table.png', 'run-view.png', 'herdr.png', 'roaming.png', 'skills.png', 'ledger.png', 'status.png', 'decisions.png', 'routing.png', 'usage.png']) {
       expect(images.get(file), file).toBeTruthy();
+      const png = readFileSync(join(root, 'docs/assets/readme', file));
+      expect(png.subarray(0, 8).toString('hex'), file).toBe('89504e470d0a1a0a');
+    }
+  });
+
+  it('lists every automatic worker assignment in the routing table', () => {
+    const table = readme.split('### Let spider pick the model for each task')[1]?.split('### Track work in the Ledger')[0];
+    expect(table).toBeDefined();
+    for (const [slot, reference] of Object.entries(ROUTE_REFS)) {
+      const row = table!.split('\n').find(line => line.toLowerCase().startsWith(`| ${slot}:`));
+      const [model, thinking] = reference.replace(/^github-copilot\//, '').split(':');
+      expect(row, slot).toContain(`| \`${model}\`, ${thinking} |`);
     }
   });
 
@@ -152,9 +164,9 @@ describe('README contracts', () => {
   });
 
   it('describes decisions and status, credits rpiv, and points to its MIT notice', () => {
-    expect(readme).toContain('### Ask for a decision without stopping work');
+    expect(readme).toContain('### Answer questions when you\'re ready');
     expect(readme).not.toContain('`decisions.statusNudgeMinutes`');
-    expect(readme).toMatch(/compaction[^.]*Ledger/i);
+    expect(readme).toMatch(/Ledger[\s\S]*?survives compaction/i);
     const configGuide = readFileSync(join(root, 'docs/guide/configuration.md'), 'utf8');
     expect(configGuide).not.toContain('`decisions.statusNudgeMinutes`');
     expect(readme).toMatch(/\[rpiv-ask-user-question\]\(https:\/\/github\.com\/juicesharp\/rpiv-mono\/tree\/main\/packages\/rpiv-ask-user-question\) by juicesharp \(MIT\)/);
@@ -167,11 +179,9 @@ describe('README contracts', () => {
   });
 
   it('shows a staged session report and documents both screen shortcuts', () => {
-    for (const text of ['Option+Shift+D', 'Option+Shift+S', 'decisions.openKey', 'decisions.statusKey']) {
-      expect(readme).toContain(text);
-    }
-    const png = readFileSync(join(root, 'docs/assets/readme/decisions-status.png'));
-    expect(png.subarray(0, 8).toString('hex')).toBe('89504e470d0a1a0a');
+    for (const text of ['Option+Shift+D', 'Option+Shift+S']) expect(readme).toContain(text);
+    const config = readFileSync(join(root, 'docs/guide/configuration.md'), 'utf8');
+    for (const text of ['decisions.openKey', 'decisions.statusKey']) expect(config).toContain(text);
   });
 
   it('renders the staged README rows as escaped terminal cells with their colors intact', () => {

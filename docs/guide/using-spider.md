@@ -25,6 +25,7 @@ If you linked a checkout before this feature, rerun `npm run link` or `npm run d
 - To list skills, run `spider skill op:"list"`. To see one, run `op:"view" name:"<name>"`, or read its `SKILL.md`.
 - List and view label each skill's source as `bundled superpowers`, `bundled pstack`, or `project/agent-created`. If two sources share a name, both entries appear. Spider reads bundled skills from disk and never stores them as curation candidates.
 - `/doctor` reports each bundled skills folder it resolved and how many skills it holds.
+- Spider loads `.spider/skills` only when Pi trusts the project. If Pi does not protect any resources in the folder, Spider requires a saved trust decision, `--approve`, or a global `defaultProjectTrust` of `"always"`. A saved refusal takes precedence over that default. If Spider skips the folder, it shows a notice once per session. Use Pi's `/trust` command to save a decision.
 - Follow the skill's whole procedure, not only its summary.
 - [Data and privacy](../reference.md#data-and-privacy) covers the global managed instructions and where to keep personal notes.
 

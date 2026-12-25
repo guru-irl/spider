@@ -546,7 +546,10 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
         if (!native.ok && native.refusal.code === "session-not-found") {
           const found = await findBoxOrigin(request.sessionId);
           if (!found.ok) return found;
-          if (found.value.stopped) return refusal("home-unavailable", "A stopped box-born session cannot be prepared yet.");
+          if (found.value.stopped) {
+            const name = options.config.peers.find(p => p.machineId === found.value.placement.machineId)?.alias ?? found.value.placement.machineId;
+            return refusal("home-unavailable", `This session is stopped on ${name}.`, `Start it on ${name} first, then retry the move.`);
+          }
           try { parkBoxOrigin(found.value, options); }
           catch (error) { return moveFailure(error, refusal("source-binding-unproved", "The linked hub landing could not be verified.")); }
           const synced = await sync(found.value.placement.machineId, false, found.value.placement.stores);

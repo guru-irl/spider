@@ -1067,7 +1067,8 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
     async function launch(time?: ReadinessDeadline): Promise<V0Result<{ terminal: string }>> {
       // Retry the read without a state lock. The spawn guard checks it again.
       if (placement.version === 1) proveContextLaunch(home, placement);
-      return withSessionState(home.sessionId,async()=>{
+      let resumedTime: ReadinessDeadline | undefined;
+      try { return await withSessionState(home.sessionId,async()=>{
         if (!await runnable(home,placement)) return placement.version === 1 ? changedLaunchHome()
           : refusal("start-pending","The local running home does not authorize launch.");
         if (timeExpired(time)) return launchTimedOut();
@@ -1092,15 +1093,22 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
             if (holder.kind === "unknown" || holder.kind === "live" && holder.startIdentity === lease.startIdentity)
               throw new Error("The exact session file is still leased.");
           }
+          if (timeExpired(time)) throw new MoveRefusal("start-pending", "The exact session launch ran out of readiness time.");
+          const left = time?.remaining();
+          time?.close();
+          const scanStarted = options.clock.now();
           await verifyLocalTranscript(placement, options);
+          const scanBudget = Math.max(options.limits.controlMs, Math.min(options.limits.importMs, options.limits.directMs));
+          if (options.clock.now() - scanStarted >= scanBudget) throw new MoveRefusal("start-pending", "The transcript check ran out of time.");
+          if (left !== undefined) resumedTime = readinessDeadline(options.clock, left);
           if ((await inspectOwner(home.sessionId,placement,"start")).owner.kind !== "free")
             throw new Error("The session owner changed before the native spawn.");
           if (!sameManagedHome(await options.homes.read(home.sessionId), home))
             throw new MoveRefusal("home-conflict", "The local home changed before the native spawn.");
           const startup = placement.version === 1 ? proveContextLaunch(home, placement, placement.cwd, undefined, "spawn") : undefined;
-          if (timeExpired(time)) throw new MoveRefusal("start-pending", "The exact session launch ran out of readiness time.");
+          if (timeExpired(resumedTime ?? time)) throw new MoveRefusal("start-pending", "The exact session launch ran out of readiness time.");
           if (startup) recordStartupSpawn(options.journal, startup.plan, startup.installed);
-        }, time?.remaining, async spawn => {
+        }, time && (() => (resumedTime ?? time).remaining()), async spawn => {
           const admitted = await withAdmission(options.root, async () => {
             if (readPauseGeneration(options.root) !== generation) throw new Error("Maintenance generation changed");
             const admission = await readAdmission(options.root);
@@ -1114,7 +1122,7 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
           return admitted.value;
         });
         return {ok:true,value:launched};
-      }, time?.signal, time?.remaining());
+      }, time?.signal, time?.remaining()); } finally { resumedTime?.close(); }
     }
     try {
       if (placement.version === 1) return await withContextReadiness(home, async time => {

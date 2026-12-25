@@ -502,7 +502,8 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
   const machines={
     async locate(machineId:string,id:SessionId):Promise<V0Result<SessionPlacement>> {
       if(machineId===options.config.machineId)return local.locate(machineId,id);
-      try{const result=await rpc(machineId,{version:1,kind:"locate",sessionId:id});if(!result.ok)return result;const placement=parsePlacement(result.value.placement);return placement.machineId===machineId && placement.sessionId===id?{ok:true,value:placement}:refusal("destination-copy-missing","The remote copy has a different identity.");}catch{return refusal("destination-copy-missing","No verified destination copy is available.");}
+      const timeout = Math.max(options.limits.controlMs, Math.min(options.limits.importMs, options.limits.directMs));
+      try{const result=await rpc(machineId,{version:1,kind:"locate",sessionId:id},timeout);if(!result.ok)return result;const placement=parsePlacement(result.value.placement);return placement.machineId===machineId && placement.sessionId===id?{ok:true,value:placement}:refusal("destination-copy-missing","The remote copy has a different identity.");}catch{return refusal("destination-copy-missing","No verified destination copy is available.");}
     },
     async publishHome(home:Parameters<RelocatePorts["publishHome"]>[0],machineId:string,strict = false, contextMove = false):Promise<V0Result<void>> {
       if (machineId === sourceMachine) {
@@ -517,7 +518,8 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
       if (placement.version !== 1 || home.moveId === null) return { ok: true, value: undefined };
       if (home.machineId === sourceMachine) return local.finalizeArrival(home, placement);
       try {
-        const reply = await rpc(home.machineId, { version: 1, kind: "finalize-arrival", hubMachineId: options.config.hubMachineId, home, placement });
+        const timeout = Math.max(options.limits.controlMs, Math.min(options.limits.importMs, options.limits.directMs));
+        const reply = await rpc(home.machineId, { version: 1, kind: "finalize-arrival", hubMachineId: options.config.hubMachineId, home, placement }, timeout);
         return reply.ok ? { ok: true, value: undefined } : reply;
       } catch { return refusal("start-pending", "The committed arrival note has not been confirmed on its machine."); }
     },
@@ -528,7 +530,8 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
     },
     async start(home:RunningHome,placement:SessionPlacement):Promise<V0Result<{terminal:string}>> {
       if (home.machineId === options.config.machineId) return local.start(home, placement, { waitForSessionRow: true });
-      const timeout = options.limits.controlMs + options.limits.readyMs;
+      const timeout = Math.max(options.limits.controlMs + options.limits.readyMs,
+        Math.min(options.limits.importMs, options.limits.directMs));
       try{const reply=await rpc(home.machineId,{version:1,kind:"start",home,placement},timeout);if(!reply.ok)return reply;text(reply.value.terminal);return {ok:true,value:{terminal:reply.value.terminal}};}catch{return refusal("start-pending","The destination launch reply is pending.");}
     },
     async confirm(home:RunningHome,placement:SessionPlacement,exact?:true,admitted?:true):Promise<V0Result<{terminal:string}>> {
@@ -556,7 +559,8 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
     async reviewConfig(home, generation) {
       if (home.machineId === sourceMachine) return reviewLocalCheckout(options, home, generation);
       try {
-        const reply = await rpc(home.machineId, { version: 1, kind: "review-config", sourceMachine, home, generation });
+        const timeout = Math.max(options.limits.controlMs, Math.min(options.limits.importMs, options.limits.directMs));
+        const reply = await rpc(home.machineId, { version: 1, kind: "review-config", sourceMachine, home, generation }, timeout);
         return reply.ok ? { ok: true, value: undefined } : reply;
       } catch {
         return refusal("source-unreachable", "The box did not acknowledge the config review.", "Check spider roam status before retrying Start.");

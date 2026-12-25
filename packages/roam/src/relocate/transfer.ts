@@ -329,7 +329,8 @@ export async function finalizeContextArrival(plan: ContextRelocatePlan, installe
   const { placement, session, arrival } = installed;
   const input = arrivalNoteTarget(plan.moveId, installed);
   const bytes = BigInt(session.size + arrival.bytes);
-  await withCommittedArrivalWrite(plan, home, options, bytes, async recheck => {
+  const workTime = readinessDeadline(options.clock, Math.max(options.limits.controlMs, Math.min(options.limits.importMs, options.limits.directMs)));
+  try { await withCommittedArrivalWrite(plan, home, options, bytes, async recheck => {
     let entered = false;
     try {
       await withPhysicalLocks(options, input.file, input.sessionId, async () => {
@@ -343,7 +344,7 @@ export async function finalizeContextArrival(plan: ContextRelocatePlan, installe
           withBothLocks: (_id, run) => run(), // Both physical locks are already held here.
           async ownership() {
             await recheck();
-            if (time.signal.aborted || !time.remaining()) throw new MoveRefusal("start-pending", "The arrival note ran out of readiness time.");
+            if (workTime.signal.aborted || !workTime.remaining()) throw new MoveRefusal("start-pending", "The arrival note ran out of transcript time.");
             return { kind: "absent" };
           },
         });
@@ -359,7 +360,7 @@ export async function finalizeContextArrival(plan: ContextRelocatePlan, installe
         throw new SessionNoteError("lock-unavailable", "Arrival locks are unavailable", { cause: error });
       throw error;
     }
-  });
+  }); } finally { workTime.close(); }
 }
 
 export function formatMoveArrivalText(sourceCwd: string, cwd: string, alias: string, isHub: boolean): string {

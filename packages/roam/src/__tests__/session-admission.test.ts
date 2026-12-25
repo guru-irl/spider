@@ -47,6 +47,10 @@ it("refuses reuse or admission when a cursor or saved push batch consumed the st
   writeLocal(db, "sync-peer", box, { failures: 0, pulled: true, targetBytes: 1024, pending: { [`push:${key}`]: pending } });
   expect(reusable(start)).toBe(false);
   expect(() => admitSession(db, box, key, stream, "root", start)).toThrow();
+  pending.after = 6;
+  pending.batch.header.through = 5;
+  writeLocal(db, "sync-peer", box, { failures: 0, pulled: true, targetBytes: 1024, pending: { [`push:${key}`]: pending } });
+  expect(reusable(start)).toBe(false);
   pending.batch = null as never;
   writeLocal(db, "sync-peer", box, { failures: 0, pulled: true, targetBytes: 1024, pending: { [`push:${key}`]: pending } });
   expect(reusable(start)).toBe(false);

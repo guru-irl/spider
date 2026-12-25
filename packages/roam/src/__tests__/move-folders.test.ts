@@ -316,6 +316,18 @@ it('re-proves an interrupted sibling claim when the checkout disappears', async 
   await expect(claimMoveFolder(input)).rejects.toMatchObject({ code: 'destination-folder-exists' });
 });
 
+it('creates a deleted sibling again for a later move', async () => {
+  const f = fixture(); mkdirSync(join(f.leaf, '.git'), { recursive: true });
+  const policy = { ...f.input.policy, approvedParents: [{ ...f.input.policy.approvedParents[0], namePattern: '[a-z0-9-]+' }] };
+  const input = { ...f.input, box: 'box.fixture.invalid', policy };
+  const folder = await claimMoveFolder(input);
+  rmSync(folder.path, { recursive: true });
+  await expect(claimMoveFolder(input)).rejects.toMatchObject({ code: 'destination-folder-exists' });
+  const later = { ...input, request: { ...input.request, moveId: 'later' as RelocateId } };
+  await expect(claimMoveFolder(later)).resolves.toMatchObject({ path: folder.path });
+  expect(readdirSync(folder.path)).toEqual([]); expect(readdirSync(f.leaf)).toEqual(['.git']);
+});
+
 it('never switches to a sibling when an earlier claimed folder is replaced by a checkout', async () => {
   const f = fixture(); await claimMoveFolder(f.input);
   renameSync(f.leaf, `${f.leaf}-old`); mkdirSync(join(f.leaf, '.git'), { recursive: true });

@@ -389,12 +389,13 @@ it("refuses a damaged winning version rather than rewriting it", async () => {
   expect(source.db.prepare("SELECT count(*) FROM roam_changes").pluck().get()).toBe(before);
 });
 
-it("refuses a held session without writing a start", async () => {
+it("starts a session with archived to-dos and leaves the archive alone", async () => {
   const { source, input } = fixture();
-  source.db.exec("CREATE TABLE ledger_held_todos(session_id TEXT, done INTEGER); INSERT INTO ledger_held_todos VALUES ('session-1',0)");
-  const before = source.db.prepare("SELECT count(*) FROM roam_changes").pluck().get();
-  await expect(writeSessionStart(source.db, input)).rejects.toThrow(/held/i);
-  expect(source.db.prepare("SELECT count(*) FROM roam_changes").pluck().get()).toBe(before);
+  source.db.exec("CREATE TABLE ledger_held_todos(session_id TEXT, done INTEGER, text TEXT); INSERT INTO ledger_held_todos VALUES ('session-1',0,'archived')");
+  const start = await writeSessionStart(source.db, input);
+  expect(start.ledger).toBeGreaterThanOrEqual(start.rows);
+  expect(source.db.prepare("SELECT * FROM ledger_held_todos").all()).toEqual([{ session_id: "session-1", done: 0, text: "archived" }]);
+  expect(source.db.prepare("SELECT count(*) FROM roam_changes WHERE entity IN ('todos','ledger_held_todos')").pluck().get()).toBe(0);
 });
 
 it("accepts a stopped home only at its frozen epoch and refuses a foreign home", async () => {

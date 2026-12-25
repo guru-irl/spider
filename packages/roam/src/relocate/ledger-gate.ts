@@ -158,8 +158,7 @@ export function assertMoveRowRoot(db: Db, key: StoreKey, root: string): void {
   if (isUnprovedSeed(db, key, root)) return;
   const receiver = readScopedStoreIdentity(db), store = readUpgrade(db), proof = readRoot(db, key, root);
   const value = completion(proof), ack = readAck(db, key, receiver.store.machineId);
-  if (store.kind === "native") requireProof(proof.kind === "native" && nativeSeedProject(db) === proof.owner.project &&
-    !db.prepare("SELECT 1 FROM ledger_held_todos WHERE session_id=? LIMIT 1").get(root));
+  if (store.kind === "native") requireProof(proof.kind === "native" && nativeSeedProject(db) === proof.owner.project);
   requireProof(value && value.root === root && value.home.key === key && "manifest" in store &&
     !readSeedConflict(db, key, receiver.store.machineId, root) && ack && same(ack.receiver, receiver) &&
     ack.manifest === store.manifest && ack.entries.some(entry => entry.root === root && entry.kind === "verified" &&

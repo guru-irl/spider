@@ -1,10 +1,13 @@
 import { describe, expect, it } from "vitest";
+import { join } from "node:path";
+import { openDb } from "../db";
 import { applyBatch } from "../roam/apply";
 import { migrate } from "../migrate";
 import { createReplicaEffects } from "../roam/effects";
 import type { Change } from "../roam/types";
 import { A, NOW, batch, clock, deleted, memory, replica, session } from "./roam-apply-fixture";
 import { measureDerivedRows } from "./roam-sql-work";
+import { V13 } from "./fixtures/historical-schemas";
 
 async function measuredApply(root: ReturnType<typeof replica>, changes: Change[]) {
   const incoming = await batch(root, changes);
@@ -51,6 +54,24 @@ describe("roaming derived-state work", () => {
     expect(root.db.prepare("SELECT count(*) AS n FROM vector_map").get()).toEqual({ n: 32 });
     expect(root.db.prepare("SELECT count(*) AS n FROM embed_queue").get()).toEqual({ n: 32 });
     expect(root.db.pragma("user_version")).toBe(15);
+  });
+
+  it.each(["global", "repo", "worktree"] as const)("keeps fresh and v13-migrated %s owner indexes in parity", scope => {
+    const root = replica(scope), old = openDb(join(root.root, "v13.db"));
+    try {
+      old.exec(V13[scope]); old.raw.pragma("user_version = 13");
+      migrate(old, scope, { machineId: A, globalRoot: root.root });
+      const indexes = [["embed_queue", "idx_embed_queue_owner"], ["vector_map", "idx_vector_map_owner"]] as const;
+      for (const db of [root.db, old]) {
+        expect(db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name IN ('idx_embed_queue_owner','idx_vector_map_owner') ORDER BY name").all())
+          .toEqual(scope === "global" ? [] : indexes.map(([, name]) => ({ name })));
+        if (scope !== "global") for (const [table, name] of indexes) {
+          expect(db.prepare(`PRAGMA index_info('${name}')`).all().map(row => (row as { name: string }).name)).toEqual(["owner_kind", "owner_id"]);
+          expect(db.prepare(`EXPLAIN QUERY PLAN SELECT rowid FROM ${table} WHERE owner_kind=? AND owner_id=?`).all("memory", "sample"))
+            .toEqual([expect.objectContaining({ detail: expect.stringContaining(name) })]);
+        }
+      }
+    } finally { old.close(); }
   });
 
   it.each([false, true])("memory apply scales with winners instead of rescanning owners, replacing=%s", async replacing => {

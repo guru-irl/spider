@@ -193,7 +193,7 @@ function completionOrigin(value: Record<string, unknown>): Record<string, unknow
     epoch: value.epoch, history: value.history };
 }
 
-function validCompletion(value: unknown): value is Record<string, unknown> {
+function validCompletion(value: unknown, native = false): value is Record<string, unknown> {
   if (!object(value) || !fields(value, ["project", "root", "input", "home", "epoch", "history",
     "after", "through", "ids", "count", "envelopes", "rows", "result"]) || !validOrigin(completionOrigin(value)) ||
     typeof value.after !== "number" || !Number.isSafeInteger(value.after) || value.after < 0 ||
@@ -202,8 +202,9 @@ function validCompletion(value: unknown): value is Record<string, unknown> {
     !Array.isArray(value.ids) || !value.ids.every(text) || new Set(value.ids).size !== value.ids.length ||
     !Array.isArray(value.envelopes) || !value.envelopes.every(sha) || value.ids.length !== value.envelopes.length ||
     !sha(value.rows) || !sha(value.result)) return false;
-  return value.count === 0 ? value.ids.length === 0 && value.after === value.through &&
-    value.rows === "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945" : value.ids.length > 0;
+  // A native session can have reports without a work item.
+  return value.ids.length === 0 ? value.count === 0 && value.after === value.through &&
+    value.rows === "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945" : native || value.count > 0;
 }
 
 function validMapping(value: unknown): boolean {
@@ -270,7 +271,7 @@ export function readRoot(db: Db, key: string, root: string): RootProof {
     if (object(link) && Object.hasOwn(link, "native")) {
       if (!fields(link, ["version", "native", "project", "enrollment"]) || link.version !== 1 ||
           canonicalScopedJson(link) !== row.proof || !text(link.project) || !isAbsolute(link.project) ||
-          !validCompletion(link.enrollment) || link.enrollment.project !== key || link.enrollment.root !== root) {
+          !validCompletion(link.enrollment, true) || link.enrollment.project !== key || link.enrollment.root !== root) {
         throw new Error("Malformed native enrollment authority");
       }
       const original = readRoot(db, link.project, root);
@@ -636,33 +637,49 @@ export function assertUnprovedSeed(db: Db, global: Db, root: string, epoch: numb
   assertLocalUnprovedRows(db, root, proof.machine);
 }
 
+// Stored changes are never removed, and a foreign row arrives only with one. After a full check,
+// the next page needs only the changes added since. The change ID detects a rolled-back sequence.
+const localThrough = new WeakMap<Db, Map<string, { seq: number; change_id: string }>>();
+
 /** A standalone first seed must not turn a foreign row into a local change. */
 export function assertLocalUnprovedRows(db: Db, root: string, machine: MachineId): void {
   if (!db.raw.inTransaction) throw new Error("Unproved seed requires a store lock");
   if (db.prepare("SELECT 1 FROM sessions WHERE id=? AND origin_machine<>? LIMIT 1").get(root, machine) ||
       db.prepare(`SELECT 1 FROM runs source WHERE source.session_id=? AND source.origin_machine<>? AND NOT EXISTS
         (SELECT 1 FROM roam_versions v WHERE v.entity='runs' AND v.row_key=source.id AND v.origin_machine=? AND v.deleted=0) LIMIT 1`)
-        .get(root, machine, machine) ||
-      db.prepare("SELECT 1 FROM roam_changes WHERE writer_session=? AND (origin_machine<>? OR writer_epoch IS NOT 1 AND NOT (schema_version=14 AND writer_epoch IS NULL)) LIMIT 1")
+        .get(root, machine, machine)) throw new Error("Unproved seed has foreign rows");
+  let checked = localThrough.get(db);
+  if (!checked) localThrough.set(db, checked = new Map());
+  const key = canonicalScopedJson([root, machine]), prior = checked.get(key);
+  const head = db.prepare("SELECT seq,change_id FROM roam_changes ORDER BY seq DESC LIMIT 1").get() as { seq: number; change_id: string } | undefined;
+  if (prior && db.prepare("SELECT change_id FROM roam_changes WHERE seq=?").pluck().get(prior.seq) === prior.change_id &&
+      !db.prepare(`SELECT 1 FROM roam_changes WHERE seq>? AND (origin_machine<>? OR writer_session=? AND writer_epoch IS NOT 1
+        AND NOT (schema_version=14 AND writer_epoch IS NULL)) LIMIT 1`).get(prior.seq, machine, root)) {
+    checked.set(key, head!);
+    return;
+  }
+  if (db.prepare("SELECT 1 FROM roam_changes WHERE writer_session=? AND (origin_machine<>? OR writer_epoch IS NOT 1 AND NOT (schema_version=14 AND writer_epoch IS NULL)) LIMIT 1")
         .get(root, machine) || db.prepare(`SELECT 1 FROM roam_changes WHERE origin_machine<>? AND writer_session IS NULL AND
           (entity='sessions' AND row_key=? OR json_extract(body_json,'$.session_id')=?) LIMIT 1`).get(machine, root, root)) {
     throw new Error("Unproved seed has foreign rows");
   }
+  // CROSS JOIN reads this session's rows first; the planner may otherwise walk every version in the project.
   for (const entity of ["sessions", "runs", "run_events", ...SESSION_ROW_ENTITIES] as const) {
     const descriptor = DESCRIPTORS[entity];
     // Older schema 14 stores lack this table or its key, so no version can refer to a row in it.
     if (!db.prepare("SELECT 1 FROM pragma_table_xinfo(?) WHERE name=?").get(descriptor.table, descriptor.key)) continue;
-    if (db.prepare(`SELECT 1 FROM ${descriptor.table} AS source JOIN roam_versions v
+    if (db.prepare(`SELECT 1 FROM ${descriptor.table} AS source CROSS JOIN roam_versions v
       ON v.entity=? AND v.row_key=source.${descriptor.key} WHERE source.${descriptor.sessionColumn}=? AND v.origin_machine<>? LIMIT 1`)
       .get(entity, root, machine)) throw new Error("Unproved seed has foreign rows");
   }
   for (const entity of LEDGER_ENTITIES) {
     const descriptor = LEDGER_DESCRIPTORS[entity];
     const owner = ledgerOwnerSql(descriptor.owner, "source", "session_id");
-    if (db.prepare(`SELECT 1 FROM ${descriptor.table} AS source JOIN roam_versions v
+    if (db.prepare(`SELECT 1 FROM ${descriptor.table} AS source CROSS JOIN roam_versions v
       ON v.entity=? AND v.row_key=source.${descriptor.key} WHERE ${owner}=? AND v.origin_machine<>? LIMIT 1`)
       .get(entity, root, machine)) throw new Error("Unproved seed has foreign rows");
   }
+  if (head) checked.set(key, head);
 }
 
 function postCutRoot(db: Db, project: string, root: string, globalDb?: Db, offer?: Completion): RootProof {
@@ -822,7 +839,7 @@ export function nativeSeedProject(db: Db): string | undefined {
 }
 
 /** The final page owns this write. An interrupted self receipt can replay without reseeding. */
-export function closeNativeEnrollment(db: Db, project: string, key: StoreKey, root: string): Completion {
+export function closeNativeEnrollment(db: Db, project: string, key: StoreKey, root: string, after?: number): Completion {
   if (!db.raw.inTransaction || !isAbsolute(project)) throw new Error("Expected native seed transaction");
   const tuple = rootKey(key, root);
   if (db.prepare("SELECT 1 FROM main.roam_ledger_upgrade WHERE k=?").get(tuple)) {
@@ -831,7 +848,7 @@ export function closeNativeEnrollment(db: Db, project: string, key: StoreKey, ro
     verifySeedHistory(db, existing.enrollment);
     return existing.enrollment;
   }
-  const original = readRoot(db, project, root), enrollment = describeNativeEnrollment(db, project, root);
+  const original = readRoot(db, project, root), enrollment = describeNativeEnrollment(db, project, root, after);
   if (enrollment.project !== key) throw new Error("Native enrollment key changed");
   db.prepare("INSERT INTO main.roam_ledger_upgrade(k,proof) VALUES (?,?)").run(tuple,
     canonicalScopedJson({ version: 1, native: proofDigest(original), project, enrollment }));

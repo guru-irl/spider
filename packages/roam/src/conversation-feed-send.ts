@@ -11,7 +11,7 @@ import { cacheConversationCoverage, cachedConversationCoverage, forgetConversati
 import type { Peer, Transport } from "./contracts";
 import { hasMovingHome, readManagedHome, sameManagedHome } from "./relocate/home";
 import { fields, type createRelocateJournal } from "./relocate/journal";
-import { callV0 } from "./relocate/remote";
+import { callV0 } from "./relocate/peer-call";
 import { assertPinnedMoveLinks } from "./relocate/context-placement";
 import { sameIntercomRoute } from "./relocate/intercom-routes";
 import type { RelocateAdapterOptions, RelocateId, SessionId, SettledHome } from "./relocate/types";

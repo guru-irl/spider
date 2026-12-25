@@ -7,6 +7,7 @@ import { AwayHomeRecoveryRequired, MacSessionOccupied } from "./home-refusals";
 import { projectSessionStatus } from "./session-stop-store";
 import { installConfigChanges, type WorkspaceConfigHold } from "./project-config";
 import type { SessionStatus } from "./session-stop-types";
+import { arrivalState } from "./types";
 import type {
   MoveCapture, HomeCasResult, InstalledSession, MovingHome, RelocateCheckpoint, RelocateHome, RelocateId, RelocateOutcome, RelocateSuccess,
   RelocatePlan, RelocatePorts, RelocateRequest, RelocateStep, RunningHome, SessionPlacement,
@@ -25,7 +26,7 @@ function movingHome(plan: RelocatePlan): MovingHome {
     moveId: plan.moveId, destination: plan.destinationPlacement.machineId, updatedAt: plan.startedAt };
 }
 function committedHome(plan: RelocatePlan): SettledHome {
-  return { ...plan.source, machineId: plan.destinationPlacement.machineId,
+  return { ...plan.source, state: arrivalState(plan), machineId: plan.destinationPlacement.machineId,
     epoch: plan.source.epoch + 2, moveId: plan.moveId, destination: null, updatedAt: plan.startedAt };
 }
 function branchAdvice(home: RunningHome, installed: InstalledSession | null, captured: MoveCapture | null): Pick<RelocateSuccess, "branchRecovery"> {
@@ -47,7 +48,7 @@ function sameHome(left: RelocateHome, right: RelocateHome): boolean {
     left.epoch === right.epoch && left.state === right.state && left.destination === right.destination &&
     left.moveId === right.moveId && left.updatedAt === right.updatedAt;
 }
-function matchesRestored(checkpoint: RelocateCheckpoint | null, home: SettledHome): checkpoint is RelocateCheckpoint {
+export function matchesRestored(checkpoint: RelocateCheckpoint | null, home: SettledHome): checkpoint is RelocateCheckpoint {
   try { return checkpoint?.result === null && sameHome(restoredHome(checkpoint.plan), home); }
   catch { return false; }
 }
@@ -91,6 +92,7 @@ export type StoppedRelocateSuccess = {
   moveId: RelocateId | null;
   disposition: "already-home" | "relocated" | "undone";
   stop: SessionStatus;
+  resumeNotice?: string;
 };
 export type SettledRelocateOutcome = RelocateOutcome | { ok: true; value: StoppedRelocateSuccess };
 

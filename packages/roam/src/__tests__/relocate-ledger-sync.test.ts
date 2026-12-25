@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import nodeFs, { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import nodeFs, { chmodSync, copyFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { join, sep } from "node:path";
 import nodeUrl, { fileURLToPath } from "node:url";
@@ -15,6 +15,8 @@ import { createReplica as legacyReplica } from "../../../db-core/src/__tests__/r
 import { recordUnresolved } from "@spider/db-core/roam/upgrade-readback";
 import { homeHistory } from "@spider/db-core/roam/upgrade-history";
 import { writeLocal } from "@spider/db-core/roam/local-state";
+import { associateFolder, linkVerifiedStore, readStoreLink } from "@spider/db-core/roam/store-links";
+import { writeRoamMachineRole } from "@spider/db-core/roam/machine-role";
 import { claimMachineIdentity } from "@spider/db-core/roam/machine";
 import { checkDelivery, checkedCut, confirmedCut, evidenceDigest, type ReplayedCut } from "@spider/db-core/roam/upgrade-evidence";
 import { inspectLegacyFile } from "@spider/db-core/roam/upgrade-input";
@@ -29,7 +31,7 @@ import { assertReleased, upgradePlan } from "../ledger-upgrade-sync";
 import { createStorePort } from "../stores";
 import { createSync } from "../sync";
 import type { Clock, Peer, Transport } from "../contracts";
-import { assertLedgerArrival, createLedgerGate, ledgerMoveCut, withLedgerOperation, type LedgerAccess } from "../relocate/ledger-gate";
+import { assertLedgerArrival, createLedgerGate, ledgerMoveCut, moveRows, withLedgerOperation, type LedgerAccess } from "../relocate/ledger-gate";
 import { setHome } from "../relocate/set-home";
 import type { MovingHome, RelocateId, RunningHome, SessionId } from "../relocate/types";
 import { createHomeStore } from "../relocate/home";
@@ -97,25 +99,56 @@ function cohort(mode: string) {
       copyFileSync(join(f.root, "exchange", `presync-${mode}-${machine}`, "store.db"), source.projects[0].path);
     }
     chmodSync(join(globalRoot, "roam"), 0o700);
+    if (machine === box) {
+      const directory = join(globalRoot, "roam", "stores");
+      mkdirSync(directory, { recursive: true, mode: 0o700 });
+      const privateFile = join(directory, `${createHash("sha256").update(key).digest("hex")}.db`);
+      renameSync(source.projects[0].path, privateFile);
+      source.projects[0].path = privateFile;
+    }
     writeFileSync(join(globalRoot, "roam", "config.json"), JSON.stringify({ enabled: true, machineId: machine, hubMachineId: hub,
       role: machine === hub ? "hub" : "box", peers: machine === hub ? [peer] : [], coreUnit: "fixture.service",
       limits: { retryDelaysMs: [] } }), { mode: 0o600 });
     const common = join(source.projects[0].project, ".git");
     mkdirSync(join(common, "spider"), { recursive: true });
-    const repoPath = join(common, "spider", "repo.db");
+    const repoPath = machine === box
+      ? join(globalRoot, "roam", "stores", `${createHash("sha256").update("repo:fixture-repo").digest("hex")}.db`)
+      : join(common, "spider", "repo.db");
     renameSync(source.repos[0].path, repoPath);
     source.repos[0].path = repoPath;
     const repo = openDb(source.repos[0].path, { fileMustExist: true });
     try { repo.exec("UPDATE roam_meta SET store_key='repo:fixture-repo',capture_enabled=1"); } finally { repo.close(); }
     const global = openDb(join(globalRoot, "spider.db"), { fileMustExist: true });
     try {
-      global.prepare("UPDATE projects SET git_common_dir=? WHERE project_key=?").run(common, source.projects[0].project);
+      global.prepare("UPDATE projects SET git_common_dir=?,db_path=?,repo_key='fixture-repo' WHERE project_key=?").run(common, source.projects[0].path, source.projects[0].project);
+      writeRoamMachineRole(global, { version: 1, role: machine === hub ? "hub" : "box", machineId: machine, hubMachineId: hub });
+      writeLocal(global, "mapping-redirect", key, source.projects[0].path);
       writeLocal(global, "mapping-redirect", "repo:fixture-repo", repoPath);
       global.prepare("INSERT INTO roam_workspace_maps(repo_key,workspace_id,path) VALUES ('fixture-repo','fixture-workspace',?)")
         .run(source.projects[0].project);
       global.prepare("INSERT INTO roam_repo_maps(repo_key,path,worktree_command_json) VALUES ('fixture-repo',?,NULL)")
         .run(source.projects[0].project);
+      if (machine === box) {
+        for (const [storeKey, file] of [[key, source.projects[0].path], ["repo:fixture-repo", repoPath]] as const) {
+          const store = openDb(file, { fileMustExist: true });
+          const streamId = store.prepare("SELECT stream_id FROM roam_meta").pluck().get() as string;
+          store.close();
+          const stat = lstatSync(file, { bigint: true });
+          linkVerifiedStore(global, { key: storeKey, file, storage: "private", machineId: machine, streamId,
+            dev: String(stat.dev), ino: String(stat.ino) });
+        }
+        const folder = lstatSync(source.projects[0].project, { bigint: true });
+        associateFolder(global, { path: source.projects[0].project, dev: String(folder.dev), ino: String(folder.ino),
+          gitCommonDir: common, worktreeKey: key, repoKey: "repo:fixture-repo" });
+      }
     } finally { global.close(); }
+    if (machine === box) {
+      for (const file of [source.projects[0].path, source.repos[0].path]) {
+        const store = openDb(file, { fileMustExist: true });
+        try { expect(store.pragma("wal_checkpoint(TRUNCATE)")).toBe(0); }
+        finally { store.close(); }
+      }
+    }
     const content = collectOffline(source, { cohort, scratchRoot: f.control });
     expect(content.errors).toEqual([]);
     expect(content.files.flatMap(file => file.errors)).toEqual([]);
@@ -162,6 +195,11 @@ function connect(base: string, lose = true) {
     const stagingRoot = join(directory, "roam", "staging");
     const stores = createStorePort(config, globalDb, { stagingRoot });
     onTestFinished(() => stores.close());
+    if (!readStoreLink(globalDb, key)) {
+      const store = stores.openStore(key).db, stat = lstatSync(store.raw.name, { bigint: true });
+      linkVerifiedStore(globalDb, { key, file: store.raw.name, storage: machine === hub ? "native" : "private", machineId: machine,
+        streamId: readScopedStoreIdentity(store).store.stream, dev: String(stat.dev), ino: String(stat.ino) });
+    }
     return { config, globalDb, stores, stagingRoot, root: directory, db: stores.openStore(key).db,
       journal: openJournal(join(directory, "roam", "journal.db")) };
   }
@@ -316,6 +354,9 @@ async function releasedPair(stateOnly = false) {
     }
   }
   expect((await pair.sync.sync()).filter(r => r.code)).toEqual([]);
+  expect(seedSession(pair.source.db, root, 1, key, 65_536, pair.source.globalDb).complete).toBe(true);
+  expect((await pair.sync.sync()).filter(r => r.code)).toEqual([]);
+  expect(moveRows(pair.source.db, key, root)).toEqual(moveRows(pair.target.db, key, root));
   return { base, ...pair };
 }
 
@@ -367,6 +408,7 @@ it.each([false, true])("moves work written before the first proof round, restart
   expect((await sync.sync()).filter(r => r.code)).toEqual([]);
   expect((await sync.sync()).filter(r => r.code)).toEqual([]);
   expect(readWork(target.db, owner, receipt.id).revision).toBe(1);
+  expect(moveRows(source.db, key, id)).toEqual(moveRows(target.db, key, id));
   expect(assertReleased(source.globalDb, key, id)).toMatchObject({ root: id });
 
   const identity = vi.spyOn(handoff, "processStartIdentity").mockReturnValue("ledger-fixture-process");
@@ -383,7 +425,7 @@ it.each([false, true])("moves work written before the first proof round, restart
   const through = Number(head(target.db));
   const makeGate = () => createLedgerGate(source.globalDb, { journal: source.journal, open: k => source.stores.openStore(k).db,
     peer: () => source.config.peers[0], syncGlobal: sync.syncGlobal, exchange: sync.exchangeSeed,
-    movement: () => ({ source: initial, destination: hub, installed: true, startedAt: 2,
+    movement: () => ({ source: initial, destination: hub, installed: true, compareRows: true, startedAt: 2,
       capture: [{ key, sender: box, streamId, through }] }) });
   let gate = makeGate();
   source.journal.begin({ id: moveId, kind: "relocate-v0", machineId: hub, expectedEpoch: 1, args: {} });
@@ -478,8 +520,8 @@ function movePorts({ source, sync }: ReturnType<typeof connect>, initial: Runnin
     syncGlobal: sync.syncGlobal, exchange: sync.exchangeSeed,
     movement(id) {
       if (id !== moveId) throw new Error("Unexpected movement");
-      return { source: initial, destination: box, startedAt: moving.updatedAt, installed: true,
-        capture: [{ key, sender: hub, streamId, through: 7 }] };
+      return { source: initial, destination: box, startedAt: moving.updatedAt, installed: true, compareRows: true,
+        capture: [{ key, sender: hub, streamId, through: Number(head(source.db)) }] };
     } };
   return { gate: createLedgerGate(globalDb, access), homes, request, moving, arrival, moveId, access };
 }
@@ -528,7 +570,8 @@ it("advances an atomic home tip, restarts before commit, and verifies the next m
   });
   expect(() => assertLedgerArrival(remote.globalDb, remote.db, hub, arrival)).toThrow();
   expect(await gate(request, arrival, "resume")).toEqual({ ok: true, value: undefined });
-  expect(readRelease(remote.db, key, root)).toEqual(assertReleased(local.globalDb, key, root));
+  await restarted.sync.syncGlobal(local.config.peers[0]);
+  expect(readRelease(remote.db, key, root)).toBeUndefined();
   expect(() => assertLedgerArrival(remote.globalDb, remote.db, hub, arrival)).not.toThrow();
   const inactiveId = remote.db.prepare("SELECT id FROM ledger_work WHERE session_id=?").pluck().get(root) as string;
   expect(() => commitChange(remote.db, { project: key, sessionId: root }, { op: "record", id: inactiveId,
@@ -541,12 +584,14 @@ it("advances an atomic home tip, restarts before commit, and verifies the next m
   const disabled = createSync({ ...local, config: { ...local.config, enabled: false },
     transport: restarted.transport, clock: { now: Date.now, later() { throw new Error("Unexpected timer"); } } });
   const unavailable = async (): Promise<never> => { throw new Error("must not activate"); };
+  const locate = vi.fn(unavailable);
   const result = await setHome({ ...back, force: true, confirmation: `reassign ${root} to ${hub}; source will not run` }, {
     homes: reopened, withSession: (_id, run) => withLedgerOperation(run), newMoveId: () => start.moveId,
     verifyLedger: createLedgerGate(local.globalDb, { ...access, syncGlobal: disabled.syncGlobal, exchange: disabled.exchangeSeed }),
-    locate: unavailable, activate: unavailable, publishHome: unavailable, start: unavailable, confirm: unavailable,
+    locate, activate: unavailable, publishHome: unavailable, start: unavailable, confirm: unavailable,
   }, { enabled: false, machineId: hub });
-  expect(result).toMatchObject({ ok: false, refusal: { code: "home-unavailable" } });
+  expect(result).toMatchObject({ ok: false, refusal: { code: "destination-copy-missing" } });
+  expect(locate).toHaveBeenCalledOnce();
   expect(await reopened.read(sessionId)).toEqual(arrival);
   await withLedgerOperation(async () => {
     expect(await gate(back, arrival, "mark")).toEqual({ ok: true, value: undefined });
@@ -557,7 +602,7 @@ it("advances an atomic home tip, restarts before commit, and verifies the next m
     local.journal.begin({ id: next.moveId, kind: "relocate-v0", machineId: hub, expectedEpoch: 3, args: {} });
     const { store } = readScopedStoreIdentity(remote.db);
     const returning = createLedgerGate(local.globalDb, { ...access, movement: () => ({ source: arrival,
-      destination: hub, installed: true, startedAt: next.updatedAt,
+      destination: hub, installed: true, compareRows: true, startedAt: next.updatedAt,
       capture: [{ key, sender: box, streamId: store.stream, through: Number(head(remote.db)) }] }) });
     expect(await returning(back, next, "commit")).toEqual({ ok: true, value: undefined });
     const returned = { ...initial, moveId: next.moveId, epoch: 5, updatedAt: 5 };
@@ -589,7 +634,7 @@ async function movingPair() {
     const db = to === target ? source.db : target.db;
     const capture = [{ key, sender: from.machineId, streamId: readScopedStoreIdentity(db).store.stream, through: Number(head(db)) }] as const;
     const gate = createLedgerGate(source.globalDb, { ...access, movement: () => ({ source: from, destination,
-      installed: true, startedAt: moving.updatedAt, capture }) });
+      installed: true, compareRows: true, startedAt: moving.updatedAt, capture }) });
     const req = { sessionId, destinationMachine: destination };
     source.journal.begin({ id: moveId, kind: "relocate-v0", machineId: destination, expectedEpoch: from.epoch, args: {} });
     await withLedgerOperation(async () => {
@@ -600,6 +645,7 @@ async function movingPair() {
       expect(await homes.compareAndSwap(moving, arrival)).toMatchObject({ kind: "applied" });
       expect(await gate(req, arrival, "resume")).toEqual({ ok: true, value: undefined });
     });
+    if (to === target) await pair.sync.syncGlobal(source.config.peers[0]);
     expect(() => assertLedgerArrival(to.globalDb, to.db, hub, arrival)).not.toThrow();
     to.db.prepare("UPDATE roam_sessions SET state='active',epoch=? WHERE session_id=?").run(arrival.epoch, root);
     return arrival;
@@ -612,13 +658,13 @@ it("releases the same box after a round trip", async () => {
   const first = await move(initial, target, `v0-${randomUUID()}` as RelocateId);
   expect((await pair.sync.sync()).filter(r => r.code)).toEqual([]);
   const back = await move(first, source, `v0-${randomUUID()}` as RelocateId);
-  expect(readRelease(target.db, key, root)?.tip.count).toBe(3);
+  expect(readRelease(target.db, key, root)).toBeUndefined();
   await move(back, target, `v0-${randomUUID()}` as RelocateId);
-  expect(readRelease(target.db, key, root)?.tip.count).toBe(7);
+  expect(readRelease(source.globalDb, key, root)?.tip.count).toBe(7);
 });
 
 it("releases the box again after Stop and Start", async () => {
-  const { source, target, homes, initial, access, request, move } = await movingPair();
+  const { pair, source, target, homes, initial, access, request, move } = await movingPair();
   const arrival = await move(initial, target, `v0-${randomUUID()}` as RelocateId);
   const stopped = { ...arrival, epoch: 4, updatedAt: 4, state: "stopped" as const };
   const started = { ...arrival, epoch: 5, updatedAt: 5 };
@@ -629,7 +675,8 @@ it("releases the box again after Stop and Start", async () => {
     expect(await homes.compareAndSwap(stopped, started)).toMatchObject({ kind: "applied" });
     expect(await gate(request, started, "resume")).toEqual({ ok: true, value: undefined });
   });
-  expect(readRelease(target.db, key, root)?.tip.count).toBe(5);
+  expect(readRelease(target.db, key, root)).toBeUndefined();
+  await pair.sync.syncGlobal(source.config.peers[0]);
   expect(() => assertLedgerArrival(target.globalDb, target.db, hub, started)).not.toThrow();
 });
 
@@ -650,7 +697,7 @@ it("holds an unresolved gap even with an earlier verified receiver receipt", asy
   if (change.schema !== 15) throw new Error("Expected a converted Ledger slot");
   target.db.raw.transaction(() => recordUnresolved(target.db, { protocol: 1, schema: 15, batchId: "gap", senderMachine: hub,
     senderStream: change.clock.stream, storeKey: key, after: 3, through: 7, count: 4 }, change, "unresolved")).immediate();
-  expect(await gate(request, initial, "mark")).toMatchObject({ ok: false, refusal: { code: "home-unavailable" } });
+  expect(() => moveRows(target.db, key, root)).toThrow();
   expect(await homes.read(sessionId)).toEqual(initial);
 });
 
@@ -745,6 +792,10 @@ function enrollNative(globalDb: Db, db: Db, directory: string, projectKey: strin
   expect(complete).toBe(true);
   expect(readRoot(db, projectKey, root)).toEqual(original);
   expect(readRoot(db, key, root)).toMatchObject({ kind: "native", enrollment: { count: empty ? 0 : 1 } });
+  const stat = lstatSync(db.raw.name, { bigint: true });
+  writeRoamMachineRole(globalDb, { version: 1, role: "hub", machineId: hub, hubMachineId: hub });
+  linkVerifiedStore(globalDb, { key, file: db.raw.name, storage: "native", machineId: hub,
+    streamId: readScopedStoreIdentity(db).store.stream, dev: String(stat.dev), ino: String(stat.ino) });
   const holders = [globalDb, db].map(file => {
     const { store, instance } = readScopedStoreIdentity(file);
     return { machine: store.machineId, key: store.storeKey, stream: store.stream, instance };

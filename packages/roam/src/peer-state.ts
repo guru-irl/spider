@@ -9,6 +9,7 @@ export interface PendingBatch {
   relayRefs?: "requested" | "missing-proof";
   bulkBytes?: number;
   memoryReplayBefore?: number;
+  filterIdentity?: string;
   abandonBulk?: true;
 }
 export interface PeerState {

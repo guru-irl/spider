@@ -186,10 +186,14 @@ export function assertMoveSpace(floor: number, bytes: bigint, target: string): v
   } catch { throw new MoveRefusal('destination-space-low', 'The destination has insufficient or unknown free space.'); }
 }
 
+export function assertMovePolicy(policy: MovePolicyV1, bytes: bigint, target: string): void {
+  if (isBlocked(policy)) throw new MoveRefusal('destination-window-blocked', 'Moves are blocked at this time.');
+  assertMoveSpace(policy.freeBytesFloor, bytes, target);
+}
+
 export async function withPolicyWrite<T>(policy: MovePolicyV1, bytes: bigint, target: string, run: () => Promise<T>, flockPath: string | undefined = process.platform === 'linux' ? '/usr/bin/flock' : undefined): Promise<T> {
   const checkAndRun = async () => {
-    if (isBlocked(policy)) throw new MoveRefusal('destination-window-blocked', 'Moves are blocked at this time.');
-    assertMoveSpace(policy.freeBytesFloor, bytes, target);
+    assertMovePolicy(policy, bytes, target);
     return run();
   };
   return policy.installLock ? withInstallLock(policy.installLock, flockPath, checkAndRun) : checkAndRun();

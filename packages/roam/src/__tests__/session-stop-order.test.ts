@@ -196,9 +196,16 @@ describe("hub Stop order", () => {
   });
 
   it("does not pin a move that has not taken its turn", async () => {
-    const f = fixture(), release = deferred();
+    const f = fixture(), release = deferred(), queued = deferred();
+    const enqueueMove = f.runtime.operations.relocate;
+    vi.spyOn(f.runtime.operations, "relocate").mockImplementation((...args) => {
+      const result = enqueueMove(...args);
+      queued.resolve();
+      return result;
+    });
     const earlier = f.runtime.operations.enqueue(id, () => release.promise);
     const move = pausedMove(f, "commit");
+    await queued.promise;
     const stop = f.stop(input);
     release.resolve();
     await earlier;

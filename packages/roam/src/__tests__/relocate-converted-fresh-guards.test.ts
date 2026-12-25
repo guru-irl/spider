@@ -1,5 +1,5 @@
 // The converted fixture is shared; each case converts independent physical stores.
-import { OTHER, PARENT, LOCAL, NATIVE_KEY, convertedFixture } from "./relocate-converted-fixture";
+import { OTHER, PARENT, LOCAL, convertedFixture, sessionData } from "./relocate-converted-fixture";
 import { copyFileSync, lstatSync, mkdirSync, renameSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -102,21 +102,20 @@ describe("fresh store safety", () => {
     } finally { db.close(); }
   }, 60_000);
 
-  it("refuses an unplanned session present at the upgrade before stopping", async () => {
+  it("moves a verified unplanned session present at the upgrade", async () => {
     const f = await convertedFixture(), db = openDb(f.nativeHub.projectFile, { fileMustExist: true });
     try {
       const proof = readUpgrade(db);
       expect(proof.kind).toBe("native");
       expect("sessions" in proof && proof.sessions).toContain(LOCAL);
-      assignStoreKey(db, NATIVE_KEY);
-      const stat = lstatSync(db.raw.name, { bigint: true });
-      linkVerifiedStore(f.hub.options.globalDb, { key: NATIVE_KEY, file: db.raw.name, storage: "native", machineId: HUB,
-        streamId: proof.stream!, dev: String(stat.dev), ino: String(stat.ino) });
-      const result = await f.hub.services.relocate({ sessionId: LOCAL, destinationMachine: BOX });
-      expect(result).toMatchObject({ ok: false, step: "check", refusal: { message: expect.stringMatching(/before.*upgrade/i) } });
-      expect(f.owners.get(LOCAL)?.map(owner => owner.machine)).toEqual([HUB]);
-      expect(f.stops).toEqual([]);
     } finally { db.close(); }
+    const before = sessionData(f.nativeHub.projectFile, LOCAL);
+    const result = await f.hub.services.relocate({ sessionId: LOCAL, destinationMachine: BOX });
+    expect(result, JSON.stringify(result)).toMatchObject({ ok: true, value: { home: { machineId: BOX, state: "running" } } });
+    if (!result.ok || !("placement" in result.value)) throw new Error("Native session did not move");
+    const target = f.runtimes.get(BOX)!.options.ledger!.open(result.value.placement.stores[0]);
+    expect(sessionData(target.raw.name, LOCAL)).toEqual(before);
+    expect(f.owners.get(LOCAL)?.map(owner => owner.machine)).toEqual([BOX]);
   }, 60_000);
 
   it("refuses to seed a fresh replacement for a planned key", async () => {

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, writeFileSync, copyFileSync, lstatSync, mkdtempSync, realpathSync, rmSync, statSync } from "node:fs";
+import { mkdirSync, writeFileSync, copyFileSync, lstatSync, mkdtempSync, realpathSync, renameSync, rmSync, statSync } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { syncBuiltinESMExports } from "node:module";
 import nodeUrl, { fileURLToPath } from "node:url";
@@ -13,6 +13,9 @@ import { readPlan, readRoot } from "../roam/upgrade-state";
 import { claimMachineIdentity } from "../roam/machine";
 import { releaseDigest, upgradeLocal } from "../../../roam/src/ledger-upgrade";
 import { readScopedStoreIdentity, scopedFileIdentity } from "../roam/scoped-prefix";
+import { linkVerifiedStore } from "../roam/store-links";
+import { writeRoamMachineRole } from "../roam/machine-role";
+import { seedSession } from "../roam/seed";
 import { exportBatch } from "../roam/export";
 import { validateBatch } from "../roam/codec";
 import { applyBatch } from "../roam/apply";
@@ -22,7 +25,7 @@ import type { Pin, RootProof, Selected, Sha, StoreAck } from "../roam/upgrade-co
 import { inspectLegacyFile } from "../roam/upgrade-input";
 import { verifyV14Archive } from "./fixtures/v14-archive";
 
-import { advanceLineage, assertLedgerArrival, createLedgerGate } from "../../../roam/src/relocate/ledger-gate";
+import { advanceLineage, assertLedgerArrival, createLedgerGate, moveRows } from "../../../roam/src/relocate/ledger-gate";
 import type { MovingHome, RelocateId, RunningHome, SessionId, StoppedHome } from "../../../roam/src/relocate/types";
 import { acknowledgeStore, readSeedConflict } from "../roam/upgrade-readback";
 import { homeHistory } from "../roam/upgrade-history";
@@ -219,6 +222,11 @@ it.each(["home first", "replica first"] as const)("converts, imports and acknowl
       expect(originalSource).toHaveLength(3);
       expect(originalTarget).toHaveLength(3);
       source.close(); target.close();
+      const privateDir = join(root, mode, box, "roam", "stores");
+      mkdirSync(privateDir, { recursive: true, mode: 0o700 });
+      const privateFile = join(privateDir, `${createHash("sha256").update(project).digest("hex")}.db`);
+      renameSync(replica.file, privateFile);
+      replica.file = privateFile;
       const { globalDb, remoteGlobal, origin } = upgradedPair(root, files, pair, mode, releaseDigest, order);
       expect(homeHistory(remoteGlobal, hub, "parent")).toEqual(homeHistory(globalDb, hub, "parent"));
       source = openDb(home.file, { fileMustExist: true });
@@ -291,6 +299,10 @@ it.each(["home first", "replica first"] as const)("converts, imports and acknowl
         },
         async transfer(_holder, direction) {
           if (direction === "pull" || mode === "empty") return;
+          const cursor = receiver.prepare("SELECT last_seq FROM roam_cursors WHERE peer_machine=? AND peer_stream=?").pluck()
+            .get(hub, home.stream) as number;
+          const head = source.prepare("SELECT max(seq) FROM roam_changes").pluck().get() as number;
+          if (cursor >= head) return;
           const artifact = await exportBatch(source, { after: 3, batchId: `v15-${mode}`, targetBytes: 65536 },
             createExportPolicy((_, machineId) => ({ machineId, reference: "history" })));
           expect(artifact.header).toMatchObject({ after: 3, through: 7, count: 4 });
@@ -315,6 +327,23 @@ it.each(["home first", "replica first"] as const)("converts, imports and acknowl
         expect(ack).toMatchObject({ cuts: [origin.home], entries: [{ kind: "verified", root: "parent", result: decision.result }] });
         expect(get(globalDb, "ack", project, pin(db).machine)).toEqual(ack);
       }
+      for (const [catalog, db, machine] of [[globalDb, source, hub], [remoteGlobal, receiver, box]] as const) {
+        writeRoamMachineRole(catalog, { version: 1, role: machine === hub ? "hub" : "box", machineId: machine, hubMachineId: hub });
+        const stat = lstatSync(db.raw.name, { bigint: true });
+        linkVerifiedStore(catalog, { key: project, file: db.raw.name, storage: machine === hub ? "native" : "private", machineId: machine,
+          streamId: readScopedStoreIdentity(db).store.stream, dev: String(stat.dev), ino: String(stat.ino) });
+      }
+      const afterSeed = mode === "empty" ? 3 : 7;
+      const seeded = seedSession(source, "parent", 1, project, 65_536, globalDb);
+      expect(seeded.complete).toBe(true);
+      if (seeded.through > afterSeed) {
+        const artifact = await exportBatch(source, { after: afterSeed, batchId: `seed-${mode}`, targetBytes: 65_536 },
+          createExportPolicy((_, machineId) => ({ machineId, reference: "history" })));
+        const batch = await validateBatch(artifact, { storeKey: project, senderMachine: hub, senderStream: home.stream, now: Date.now() });
+        expect(applyBatch(receiver, batch, { hubMachine: hub, now: Date.now(), effects: createReplicaEffects(() => {}),
+          sessionHome: () => ({ sessionId: "parent", machineId: hub, epoch: 1, moveId: null, updatedAt: 1 }) }).through).toBe(seeded.through);
+      }
+      expect(moveRows(receiver, project, "parent")).toEqual(moveRows(source, project, "parent"));
       const gate = createLedgerGate(globalDb, {
         open: () => source, journal: ports.journal, syncGlobal: async () => {},
         movement: () => { throw new Error("No move yet"); },
@@ -326,7 +355,8 @@ it.each(["home first", "replica first"] as const)("converts, imports and acknowl
         moveId: null, updatedAt: 1, state: "running", destination: null }, "mark");
       expect(await mark()).toMatchObject({ ok: true });
       remoteGlobal.prepare("UPDATE roam_changes SET schema_version=15 WHERE entity='session_homes'").run();
-      expect(await mark()).toMatchObject({ ok: false });
+      expect(await mark()).toMatchObject({ ok: true });
+      expect(() => homeHistory(remoteGlobal, hub, sessionId, decision.tip)).toThrow();
       remoteGlobal.prepare("UPDATE roam_changes SET schema_version=14 WHERE entity='session_homes'").run();
       const prior: RunningHome = { sessionId, machineId: hub, epoch: 1, updatedAt: 1, moveId: null, state: "running", destination: null };
       const moving: MovingHome = { ...prior, state: "moving", destination: box, moveId: `v0-${randomUUID()}` as RelocateId,
@@ -351,7 +381,7 @@ it.each(["home first", "replica first"] as const)("converts, imports and acknowl
         sessionHome: () => null }).through).toBe(3);
       expect(homeHistory(remoteGlobal, hub, sessionId)).toEqual(advanced.tip);
       const arrive = () => assertLedgerArrival(remoteGlobal, receiver, hub, stopped);
-      expect(arrive).toThrow();
+      expect(arrive).not.toThrow();
       await expect(release()).resolves.toMatchObject({ kind: "release", roots: [sessionId] });
       expect(get(receiver, "release", project, sessionId)).toEqual(advanced);
       expect(arrive).not.toThrow();
@@ -365,8 +395,8 @@ it.each(["home first", "replica first"] as const)("converts, imports and acknowl
       }
       const forward = target.prepare("SELECT last_seq FROM roam_cursors WHERE peer_machine=? AND peer_stream=?").pluck()
         .get(hub, home.stream);
-      expect(forward).toBe(mode === "empty" ? 3 : 7);
-      expect(target.prepare("SELECT count(*) FROM roam_changes").pluck().get()).toBe(mode === "empty" ? 3 : 7);
+      expect(forward).toBe(seeded.through);
+      expect(target.prepare("SELECT count(*) FROM roam_changes").pluck().get()).toBe(seeded.through);
       const ledgerVersions = (db: Db) => db.prepare(`SELECT entity,row_key,change_id,hlc_ms,hlc_count,origin_machine,origin_stream,deleted
         FROM roam_versions WHERE entity LIKE 'ledger_%' ORDER BY entity,row_key`).all();
       expect(ledgerVersions(target)).toEqual(ledgerVersions(source));

@@ -61,7 +61,7 @@ To close a negotiated link, run `hc machine rm <box-alias> --json` on the hub's 
 
 ## Move a session onto a box
 
-1. Ask the box owner to prepare and approve a parent folder in the [box move policy](#approve-a-box-move-policy). Roam uses the same path relative to the account home on both machines. For example, a session in `~/src/example` needs an approved `~/src` on the box. Leave `~/src/example` absent on the box for the first move. Roam refuses to take over an existing folder it did not create.
+1. Ask the box owner to prepare and approve a parent folder in the [box move policy](#approve-a-box-move-policy). Roam uses the same path relative to the account home on both machines when it can. For example, a session in `~/src/example` needs an approved `~/src` on the box. Roam never takes over an existing folder it did not create.
 2. From the hub, run `spider roam relocate <session> <alias>`. Roam moves the Pi transcript and eligible Spider context, including Ledger work, its evidence, published status, and repo memory. It does not move your checkout, Git index, or local file changes. Pi uses the box's own sign-in and agent settings.
 3. Read the box owner's instructions in the local Pi agent directory's `AGENTS.md` before cloning, installing dependencies, or building. Set up the workspace yourself. The box keeps the linked Spider databases outside the launch folder so cloning there does not change which stores Pi uses.
 
@@ -71,7 +71,19 @@ Ask an agent running on the Mac to move itself. The agent calls the `spider` too
 
 If the session has never moved before, interactive Pi must be the program Herdr started in the pane. A Pi you started from a shell in the pane does not qualify. If your session does not qualify, close Pi and run `spider roam relocate <session> <machine>` from the Mac. Use the same command from the Mac to move a session that is already on a box.
 
-A session started directly on a box joins roaming as a participant when its folder's stores were linked by an earlier arrival. In any other folder, the session runs locally outside roaming and cannot move. For that local session, Pi shows one notice per start. To roam from an unlinked folder, start the session on the hub and move it to the box.
+A session started directly on a box joins roaming as a participant when its folder's stores were linked by an earlier arrival. Move that session to the Mac first before sending it to another box. A stopped box-born session must be started on its box before its first move. In any other folder, the session runs locally outside roaming and cannot move. For that local session, Pi shows one notice per start. To roam from an unlinked folder, start the session on the hub and move it to the box.
+
+### Check a move first
+
+From the hub, run `spider roam relocate <session> <machine> --check` to check one destination, or `spider roam relocate <session> --check` to check all configured machines. The result names the folder Roam would select or gives a reason and a next step. It also reports what it can establish about the source and lists the session's active subagents and background jobs as work to wait for.
+
+The check reads the approved box policy, current parent space, folder claims, and known store identities. It does not claim or create a folder, join a store, take a move lock, change the home, stop the session, or start it. A first move may need to assign new store identities, so the exact folder can remain unknown until the move. The result is a snapshot, not a reservation: the final transfer size, install lock, synchronization, Stop, and Start are checked during the move.
+
+### Move between boxes
+
+Run `spider roam relocate <session> <destination>` from the Mac. Roam stops the source, lands the session on the Mac without starting it there, and then moves it to the destination. A running session starts only on the destination. A stopped session stays stopped. The Mac and both boxes must be reachable and support the move.
+
+If a relay is interrupted, read the command's recovery message and retry the same relocation. Roam finishes any required undo before trying the original destination again. If the hub restarts after landing a formerly running session, the interrupted move notice names the exact command to continue. To keep it on the Mac instead, run `spider roam relocate <session> mac`. Roam starts it only after the usual Stop and admission checks; if Start remains pending, check `spider roam status <session>`. If you return it to the source box, it stays stopped: after Stop is confirmed, run `spider roam start <session>`.
 
 Use `spider roam repo map <repo-key> <local-store>` only for an existing, verified repo DB. Pass the DB file, not a checkout directory. On the hub, the command links the native DB in place. If you later move that file, or restore a copy of it at the same path, run the same command with the current path to repair the link. It refuses while the original file is still at the old path. On a box, it imports a private snapshot unless the file is already that key's private store. Retry with the same key to finish an interrupted snapshot without reopening the original file.
 
@@ -79,7 +91,11 @@ Use `spider roam repo map <repo-key> <local-store>` only for an existing, verifi
 
 The box owner writes `roam/move-policy.json` and `roam/move-policy.sha256` under the box's roaming root. Both files must be regular files owned by the box account, not symlinks, have mode `0600`, and be no larger than 1 MiB. The roaming root and its `roam` directory must be canonical, owned by that account, and inaccessible to group and other users. A missing, invalid, unsafe, or unapproved policy refuses a move with `destination-policy-missing`.
 
-Prepare an approved parent directory under the box account's home. It must be owned by the box account, must not be writable by group or other users, and must not have the setgid bit set. On the box, obtain its decimal device and inode numbers with `stat -c 'dev=%d ino=%i' /home/example/src`. Replace the example values below with the observed values. Leave the first arrival folder absent.
+Prepare an approved parent directory under the box account's home. It must be owned by the box account, must not be writable by group or other users, and must not have the setgid bit set. On the box, obtain its decimal device and inode numbers with `stat -c 'dev=%d ino=%i' /home/example/src`. Replace the example values below with the observed values.
+
+If the requested folder is occupied, protected, rejected by the name pattern, or matches `requireOverride`, Roam chooses a separate folder beside it. For example, `example` can become `example-roam-3fa2b1c0`. If that name is too long or the pattern rejects it, Roam tries `roam-3fa2b1c0`. A session working in the approved parent itself also uses the short name below that parent. The suffix is stable for the same pair of stores. A collision with a different pair is refused.
+
+The separate folder must still be directly under an approved parent, match its name pattern, and be unprotected. It must be free or already claimed by the same pair of stores. Roam leaves the requested folder untouched. If the separate folder is not allowed, Roam names the rule that blocks it. A missing, changed, or unapproved policy still refuses the move.
 
 Write the policy as UTF-8 JSON. This example allows one folder directly under `/home/example/src`, reserves 10 GiB of free space, and blocks incoming writes from 02:00 to 03:00 UTC on weekdays:
 
@@ -99,9 +115,9 @@ The policy accepts these fields. All fields are required except `installLock`. E
 
 - `version`: the number `1`.
 - `approvedParents`: an array of objects with `path`, `dev`, `ino`, and `namePattern`. The path is canonical, absolute, and below the box account's home. `dev` is a nonnegative decimal string and `ino` is a positive decimal string, without leading zeroes. The owner records the actual directory identity. The pattern is a nonempty Unicode JavaScript regular expression of at most 256 UTF-8 bytes and must match the entire new folder name. Roam chooses the most specific approved parent. The current release permits one level below it.
-- `protectedEntries`: canonical absolute paths below the box account's home. Record existing entries, including files, when writing the policy. Roam refuses a target at or below a protected path, even if the entry later disappears. Comparison folds case and Unicode normalization.
+- `protectedEntries`: canonical absolute paths below the box account's home. Record existing entries, including files, when writing the policy. Roam never claims or changes a path at or below a protected entry, even if the entry later disappears. Comparison folds case and Unicode normalization. A separate folder must also be outside every protected entry.
 - `overrides`: an array of objects with `match`, `referenceClone`, `worktreeParent`, and `removeWorktree`. `match` has exactly one of `repoKey` or `hubAnchor`. A `repoKey` contains 1 to 255 letters, digits, dots, underscores, or hyphens. A `hubAnchor` is a nonempty array of home-relative path components. Each reference and worktree parent is an object with canonical absolute `path`, decimal `dev`, and decimal `ino` under the box account's home. `removeWorktree` is a nonempty array whose first item is a canonical absolute executable path and remaining items are fixed arguments. The current release refuses a move that matches an override rather than using it.
-- `requireOverride`: an array of `match` objects in the same form as `overrides`. The current release also refuses a move that matches one of these rules.
+- `requireOverride`: an array of `match` objects in the same form as `overrides`. For a match, Roam uses a separate folder instead of the requested folder.
 - `freeBytesFloor`: a nonnegative safe integer in bytes. Roam checks available space after reserving the write against this floor.
 - `blockedWindows`: an array of objects with `days`, `start`, `end`, and `offset`. Days are distinct integers from `0` for Sunday to `6` for Saturday. Times use `HH:MM` from `00:00` through `23:59`; the fixed UTC offset uses signed `HH:MM`. The interval includes its start and excludes its end. An earlier end means the next day; equal times are invalid.
 - `installLock`: an optional canonical absolute path below the box account's home to an existing regular file owned by the box account. The file and its path must not use symlinks. Roam takes a nonblocking exclusive lock without writing to the file. It refuses the install if the lock is unavailable.

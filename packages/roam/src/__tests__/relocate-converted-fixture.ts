@@ -97,7 +97,8 @@ type Fixture = {
   oldTranscript: string;
   addOldWork(): void;
   addSibling(): string;
-  freshFolder(): { id: SessionId; project: string; projectFile: string; transcript: string };
+  freshFolder(name?: string, parent?: string): { id: SessionId; project: string; projectFile: string; transcript: string };
+  restartHub(): Promise<void>;
   dropNextJoinReply(): void;
   onStop(hook: (id: string) => void): void;
   onInstall(hook: () => void): void;
@@ -108,12 +109,12 @@ type Fixture = {
 let archivedSeed: readonly ArchiveFile[] | undefined, archiveRoot: string | undefined;
 afterAll(() => { if (archiveRoot) rmSync(archiveRoot, { recursive: true, force: true }); });
 
-async function convertedFixture(options: { orphanBeforeCut?: true | "deleted"; liveHub?: boolean } = {}): Promise<Fixture> {
+async function convertedFixture(options: { orphanBeforeCut?: true | "deleted"; liveHub?: boolean; parentRunBeforeCut?: boolean; threeHolders?: boolean; nativeReportsOnly?: boolean } = {}): Promise<Fixture> {
   if (!archivedSeed) {
     archiveRoot = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, "v14-seed-"));
     archivedSeed = archivedGlobalOnlySeed(archiveRoot);
   }
-  const f = roamingInput("globalOnlySynced", false, 1, archivedSeed);
+  const f = options.threeHolders ? roamingInput("threeHolders") : roamingInput("globalOnlySynced", false, 1, archivedSeed);
   vi.stubEnv("GIT_CEILING_DIRECTORIES", f.root);
   vi.spyOn(handoff, "processStartIdentity").mockReturnValue("converted-fixture-process");
   vi.spyOn(idLock, "localBootId").mockResolvedValue("00000000-0000-4000-8000-000000000003");
@@ -124,9 +125,9 @@ async function convertedFixture(options: { orphanBeforeCut?: true | "deleted"; l
     chmodSync(source.globalRoot, 0o700); chmodSync(join(source.globalRoot, "roam"), 0o700);
     if (!source.projects.length) continue;
     const old = source.projects[0].project, project = join(parent, "project");
-    if (source.machine === BOX) {
+    if (source.machine !== HUB) {
       const stat = lstatSync(parent, { bigint: true });
-      await claimMoveFolder({ root: source.globalRoot, box: BOX, home,
+      await claimMoveFolder({ root: source.globalRoot, box: source.machine, home,
         request: { moveId: "v0-11111111-1111-4111-8111-111111111111" as RelocateId, sessionId: PARENT,
           sourceMachine: HUB, expectedEpoch: 1, logicalPath: ["workspaces", "project"], stores: [WORK_KEY, REPO] },
         policy: { version: 1, approvedParents: [{ path: parent, dev: String(stat.dev), ino: String(stat.ino), namePattern: "[a-z-]+" }],
@@ -182,7 +183,9 @@ async function convertedFixture(options: { orphanBeforeCut?: true | "deleted"; l
     const wt = legacyReplica("worktree", machine), repo = legacyReplica("repo", machine);
     for (const replica of [wt, repo]) replica.db.exec("UPDATE roam_meta SET store_key=NULL,capture_enabled=0");
     wt.db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES (?,1,?)").run(id, machine);
-    wt.db.prepare("INSERT INTO todos(uuid,session_id,seq,text,created_at,done) VALUES (?,?,1,'local work',1,0)").run(uuid.repeat(32), id);
+    if (!(options.nativeReportsOnly && id === LOCAL)) {
+      wt.db.prepare("INSERT INTO todos(uuid,session_id,seq,text,created_at,done) VALUES (?,?,1,'local work',1,0)").run(uuid.repeat(32), id);
+    }
     wt.db.prepare("INSERT INTO todos(uuid,session_id,seq,text,created_at,done) VALUES (?,'orphan',1,'held original',2,0)").run("f".repeat(32));
     wt.db.close(); repo.db.close();
     const projectFile = join(state, "project.db"), repoFile = join(state, "repo.db");
@@ -239,16 +242,25 @@ try {
     } finally { target.close(); }
   }
 } finally { source.close(); }
-${options.orphanBeforeCut ? `{
+${options.orphanBeforeCut || options.parentRunBeforeCut ? `{
   const work = openDb(${JSON.stringify(f.sources[0].projects[0].path)});
   const target = openDb(${JSON.stringify(f.sources[1].projects[0].path)});
   try {
     const { machine_id, stream_id, store_key } = work.prepare('SELECT * FROM roam_meta').get();
+    ${options.parentRunBeforeCut ? `const { seedSession } = await load('roam/seed.ts');
+    if (!seedSession(work, 'never-moved', 1, store_key, 65536).complete) throw new Error('Incomplete v14 sibling seed');
+    work.prepare("INSERT INTO runs(id,session_id,agent,name,status,origin_machine) VALUES ('precut-run','parent','worker','Fixture','queued',?)").run(machine_id);
+    work.prepare("INSERT INTO runs(id,session_id,agent,name,status,origin_machine) VALUES ('sibling-precut-run','never-moved','worker','Sibling','queued',?)").run(machine_id);` : ""}
     const after = target.prepare('SELECT last_seq FROM roam_cursors WHERE peer_machine=? AND peer_stream=?').pluck().get(machine_id, stream_id) ?? 0;
     const data = await exportBatch(work, { after, targetBytes: 65536, batchId: 'old-event-delivery', relayRefs: false }, { encode: (_, body) => body });
     const valid = await validateBatch(data, { storeKey: store_key, senderMachine: machine_id, senderStream: stream_id, now: Date.now(), peerToHub: false });
-    applyBatch(target, valid, { hubMachine: machine_id, now: Date.now(), effects: createReplicaEffects(() => {}),
-      sessionHome: id => id === 'absent-at-cut' ? { sessionId: id, machineId: machine_id, epoch: 1, moveId: null, updatedAt: 1 } : null });
+    const home = id => id === 'absent-at-cut' || id === 'parent' ? { sessionId: id, machineId: machine_id, epoch: 1, moveId: null, updatedAt: 1 } : null;
+    applyBatch(target, valid, { hubMachine: machine_id, now: Date.now(), effects: createReplicaEffects(() => {}), sessionHome: home });
+    ${options.parentRunBeforeCut ? `const peer = target.prepare('SELECT * FROM roam_meta').get();
+    const reverseAfter = work.prepare('SELECT last_seq FROM roam_cursors WHERE peer_machine=? AND peer_stream=?').pluck().get(peer.machine_id, peer.stream_id) ?? 0;
+    const reverse = await exportBatch(target, { after: reverseAfter, targetBytes: 65536, batchId: 'old-event-ack', relayRefs: true }, { encode: (_, body) => body });
+    const checked = await validateBatch(reverse, { storeKey: store_key, senderMachine: peer.machine_id, senderStream: peer.stream_id, now: Date.now(), peerToHub: true });
+    applyBatch(work, checked, { hubMachine: machine_id, now: Date.now(), effects: createReplicaEffects(() => {}), sessionHome: home });` : ""}
   } finally { target.close(); work.close(); }
 }` : ""}
 `);
@@ -282,7 +294,7 @@ ${options.orphanBeforeCut ? `{
       writeLocal(global, "mapping-redirect", REPO, repoPath);
       global.prepare("INSERT INTO roam_workspace_maps(repo_key,workspace_id,path) VALUES ('fixture-repo','fixture-workspace',?)").run(source.projects[0].project);
       global.prepare("INSERT INTO roam_repo_maps(repo_key,path,worktree_command_json) VALUES ('fixture-repo',?,NULL)").run(source.projects[0].project);
-      if (machine === BOX) {
+      if (machine !== HUB) {
         // The archived pair models a cached box copy. It was never the running home.
         writeLocal(global, "relocate-managed", PARENT, undefined);
         mkdirSync(join(globalRoot, "roam", "stores"), { recursive: true, mode: 0o700 });
@@ -297,7 +309,7 @@ ${options.orphanBeforeCut ? `{
           // converter, not the test, creates all schema-upgrade proofs.
           renameSync(file, privateFile);
           const copy = lstatSync(privateFile, { bigint: true });
-          global.prepare("INSERT INTO roam_store_links VALUES (?,?,'private',?,?,?,?)").run(key, privateFile, BOX, stream, String(copy.dev), String(copy.ino));
+          global.prepare("INSERT INTO roam_store_links VALUES (?,?,'private',?,?,?,?)").run(key, privateFile, machine, stream, String(copy.dev), String(copy.ino));
           writeLocal(global, "mapping-redirect", key, privateFile);
           source.additional.push({ path: privateFile, scope });
         }
@@ -323,6 +335,17 @@ ${options.orphanBeforeCut ? `{
   for (const site of stores) for (const store of site.stores) {
     const db = openDbReadOnly(store.target)!;
     try { expect(Number(db.pragma("user_version"))).toBe(15); } finally { db.close(); }
+  }
+  if (options.nativeReportsOnly) {
+    const db = openDb(nativeHub.projectFile, { fileMustExist: true });
+    try {
+      db.prepare("INSERT INTO ledger_owners(project,session_id,revision,next_number) VALUES (?,?,1,1)").run(nativeHub.project, LOCAL);
+      db.prepare("INSERT INTO ledger_report_causes(project,session_id,event_id,group_id) VALUES (?,?,?,?)")
+        .run(nativeHub.project, LOCAL, "report-cause", "report-group");
+      db.prepare(`INSERT INTO ledger_publications(publication_id,project,session_id,version,group_id,covered_revision,
+        published_at,headline,unresolved,paused_count,corrects) VALUES (?,?,?,1,?,1,?,'Published',0,0,NULL)`)
+        .run("report-publication", nativeHub.project, LOCAL, "report-group", stamp);
+    } finally { db.close(); }
   }
 
   vi.stubEnv("SPIDER_GLOBAL_ROOT", f.sources[0].globalRoot);
@@ -466,11 +489,12 @@ ${options.orphanBeforeCut ? `{
     runtimes.set(source.machine, runtime);
     onTestFinished(() => runtime.close());
   }
-  const hub = runtimes.get(HUB)!;
+  let hub = runtimes.get(HUB)!;
   expect(readUpgrade(hub.options.globalDb).kind).toBe("upgrade");
-  expect(readPlan(hub.options.globalDb).holders.some(pin => pin.key === WORK_KEY && pin.machine === OTHER)).toBe(false);
-  if (!options.orphanBeforeCut) {
+  expect(readPlan(hub.options.globalDb).holders.some(pin => pin.key === WORK_KEY && pin.machine === OTHER)).toBe(options.threeHolders === true);
+  if (!options.orphanBeforeCut && !options.parentRunBeforeCut) {
     expect((await hub.sync.sync(BOX)).filter(row => row.code)).toEqual([]);
+    if (options.threeHolders) expect((await hub.sync.sync(OTHER)).filter(row => row.code)).toEqual([]);
     expect(readRelease(hub.options.globalDb, WORK_KEY, PARENT)).toBeDefined();
   }
   calls.length = 0;
@@ -496,8 +520,8 @@ ${options.orphanBeforeCut ? `{
     owners.set(SIBLING, [{ machine: HUB, pid: 83006, cwd: nativeHub.project, file, epoch: 1 }]);
     return file;
   }
-  function freshFolder() {
-    const id = "after-upgrade" as SessionId, project = join(f.root, HUB, "workspaces", id), state = join(project, ".spider");
+  function freshFolder(name = "after-upgrade", parent = "workspaces") {
+    const id = "after-upgrade" as SessionId, project = join(f.root, HUB, parent, name), state = join(project, ".spider");
     mkdirSync(state, { recursive: true, mode: 0o700 });
     const projectFile = join(state, "project.db"), repoFile = join(state, "repo.db");
     const db = openDb(projectFile), repo = openDb(repoFile);
@@ -515,7 +539,14 @@ ${options.orphanBeforeCut ? `{
     owners.set(id, [{ machine: HUB, pid: 83005, cwd: project, file, epoch: 1 }]);
     return { id, project, projectFile, transcript: file };
   }
-  return { f, hub, runtimes, calls, dataCalls, joinCalls, offline, stores, owners, stops, launches, nativeHub, nativeBox, oldTranscript, addOldWork, addSibling, freshFolder,
+  return { f, get hub() { return hub; }, runtimes, calls, dataCalls, joinCalls, offline, stores, owners, stops, launches, nativeHub, nativeBox, oldTranscript, addOldWork, addSibling, freshFolder,
+    async restartHub() {
+      await hub.close();
+      hub = createV0Runtime(f.sources[0].globalRoot, { transport, liveHub: options.liveHub });
+      runtimes.set(HUB, hub);
+      setGlobalDbPathForTests(hub.options.globalDb.raw.name);
+      onTestFinished(() => hub.close());
+    },
     dropNextJoinReply: () => { loseJoinReply = true; },
     onStop: (hook: (id: string) => void) => { onStop = hook; }, onInstall: (hook: () => void) => { onInstall = hook; },
     onCall: hook => { onCall = hook; },
@@ -623,10 +654,20 @@ async function runCase(which: Case): Promise<void> {
   const filesBefore = nonDatabaseFiles(f.f.root), transcriptBefore = readFileSync(transcript, "utf8");
   expect(f.owners.get(id)?.map(owner => owner.machine)).toEqual([source]);
   const result = await f.hub.services.relocate({ sessionId: id, destinationMachine: destination });
-  // These sessions have pre-upgrade history the new receiver cannot obtain.
+  if (which === "C") {
+    expect(result, JSON.stringify(result)).toMatchObject({ ok: true, value: { home: { machineId: destination, state: "running" } } });
+    if (!result.ok || !("placement" in result.value)) throw new Error("Released session did not move");
+    const receiver = f.runtimes.get(destination)!.options.ledger!.open(WORK_KEY);
+    expect(sessionData(receiver.raw.name, id)).toEqual(expected);
+    expect(held(file)).toEqual(heldBefore.find(([path]) => path === file)?.[1]);
+    expect(f.owners.get(id)?.map(owner => owner.machine)).toEqual([destination]);
+    expect(readFileSync(result.value.placement.file, "utf8")).toContain(body);
+    return;
+  }
+  // A box-origin folder still requires its own separate admission path.
   expect(result).toMatchObject({ ok: false, step: "check", moveId: null, refusal: { code: "home-unavailable" } });
   if (result.ok) throw new Error("Unplanned store unexpectedly moved");
-  if (which === "C" || which === "E") expect(result.home).toMatchObject({ sessionId: id, machineId: source, epoch: 1, state: "running" });
+  if (which === "E") expect(result.home).toMatchObject({ sessionId: id, machineId: source, epoch: 1, state: "running" });
   else expect(result.home).toBeNull();
   expect(f.owners.get(id)?.map(owner => owner.machine)).toEqual([source]);
   expect(f.stops).toEqual([]); expect(f.launches).toEqual([]); expect(f.calls).toEqual([]);

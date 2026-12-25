@@ -8,13 +8,14 @@ import { ARTIFACT_PEER_SLOT_BUSY } from "../artifacts";
 import { acceptsConversationArtifact, boxConversationPaused, receiveConversationFeed } from "../conversation-feed-receive";
 import { conversationArtifactJournal, isConversationArtifact, parseConversationFeedRequest, type ConversationFeedRequest } from "../conversation-feed-protocol";
 import { resolveParticipantPi } from "../launcher";
+import { handleReadOnlyAgent, type ReadOnlyAgentRequest } from "./check-local";
 import { createLocalRuntime, relocationStopTimeout, requestLocalStop } from "./local";
 import { readinessDeadline } from "./local-stop";
 import { decodeManagedHome, sameManagedHome } from "./home";
 import { decodeStopBlocker, type StopMode, type StopObservation } from "./session-stop-types";
 import { captureContextSession, installContextArrival, readPreparedCapture, stageContextArrival, stagingRoot, stopContextSource } from "./transfer";
 import { fields, parseContextCapture, parseContextPlan, parseHome, parseMoveHome, parseMoveId, parseMoveTarget, parsePlacement, parseStartupRowsProof, parseStoreCuts, isStartupDigest, sessionArtifactForMove } from "./journal";
-import type { Operation, Outcome, Peer, Transport } from "../contracts";
+import type { Operation, Outcome, Peer, RoamConfig, Transport } from "../contracts";
 import { artifactId, conversationStagingRoot, kindLimit } from "../staging";
 import { bulkExportSpace, bulkOffer, bulkStagingCap, isStoreArtifactKind, parseBulkEncoding } from "../bulk-format";
 import { errorDiagnostic, object, text } from "./journal";
@@ -25,6 +26,7 @@ import { clearCheckoutConfigReview, isConfigReviewGeneration } from "./project-c
 import type { MoveTransportScope, StoreCut } from "../move-store-cuts";
 import { MoveRefusal, parseLogicalPath, type LogicalPath } from "./logical-path";
 import { admittedBoxPlan, assertBoxHub, authorizeContextDestination, checkMoveSpace, selectBoxDestination, selectBoxSource, withLocalMovePlacement } from "./context-placement";
+import { inspectBoxOrigin } from "./box-origin";
 import { observePreparedSource } from "./prepared-transcript";
 import type { MoveTargetRequest } from "./folder-registry";
 import { noteBoxDeparture } from "./box-departure";
@@ -33,7 +35,7 @@ import { SCOPED_PAGE_BYTES } from "@spider/db-core/roam/scoped-codec";
 import type { DeparturePriorityIssue } from "./box-departure-priority";
 import type { ContextCapturedSession, ContextRelocatePlan, RelocateId, V0RefusalCode, V0Result, RelocateAdapterOptions, SessionId, SessionPlacement, RunningHome, SettledHome, StoppedHome, StartupRowsProof } from "./types";
 
-import { v0RefusalCodes } from "./types";
+import { arrivalState, v0RefusalCodes } from "./types";
 
 export const dataKinds: ReadonlySet<string> = new Set(["ledger-proof", "join-unplanned", "stores", "inventory", "enable-capture", "export", "release-export", "split", "assemble", "cursor", "receipt", "import", "recheck-store"]);
 export function refusal<T = never>(code: V0RefusalCode, message: string, nextStep = "Retry spider roam relocate with the same session and target."): Extract<V0Result<T>, { ok: false }> {
@@ -44,19 +46,6 @@ export function parseDataOperation(value: unknown): Operation {
   if (!isMachineId(op.machineId) || op.expectedEpoch !== null || !dataKinds.has(op.kind as string)) throw new Error("Invalid v0 data operation");
   object(op.args);
   return value as Operation;
-}
-export async function callV0(transport: Transport, peer: Peer, input: unknown, limits: {controlMs:number;replyBytes:number}): Promise<V0Result<Record<string,unknown>>> {
-  const bytes = await transport.exec(peer,["roam","agent","--v0"],{stdin:Buffer.from(JSON.stringify(input)),timeoutMs:limits.controlMs,maxBytes:limits.replyBytes});
-  if (!Buffer.isBuffer(bytes) || bytes.length > limits.replyBytes) throw new Error("Invalid v0 reply size");
-  const reply = object(JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(bytes)));
-  if (reply.ok === false) {
-    const r = object(reply.refusal); text(r.code); text(r.message); text(r.nextStep);
-    return {ok:false,refusal:r as unknown as {code:V0RefusalCode;message:string;nextStep:string}};
-  }
-  if (reply.ok !== true) throw new Error("Invalid v0 reply");
-  const value = object(reply.value);
-  if (value.version !== 1) throw new Error("Peer does not support v0 version 1");
-  return {ok:true,value};
 }
 function exactFields(value: unknown, ...keys: string[]): Record<string, unknown> {
   const row = object(value);
@@ -107,9 +96,11 @@ export function decodeStopObservation(value: unknown, machineId: MachineId, expe
 type ContextPlanRequest = { version: 1; hubMachineId: MachineId; plan: ContextRelocatePlan };
 export type RelocateAgentRequest =
   | {version:1;kind:"data";operation:Operation;move?:MoveTransportScope}
-  | {version:1;kind:"hello"}
+  | {version:1;kind:"hello"|"check-hello"}
+  | ReadOnlyAgentRequest
   | ConversationFeedRequest
   | {version:1;kind:"locate"|"home"|"owner";sessionId:SessionId}
+  | {version:1;kind:"origin-find";hubMachineId:MachineId;sessionId:SessionId}
   | {version:1;kind:"source";hubMachineId:MachineId;moveId:RelocateId;source:SettledHome;logicalPath?:LogicalPath;preparedTail?:1}
   | {version:1;kind:"destination";hubMachineId:MachineId;target:MoveTargetRequest}
   | (ContextPlanRequest & {kind:"stop"|"capture"})
@@ -141,8 +132,47 @@ export function parseAgentRequest(input: unknown): RelocateAgentRequest {
   switch(r.kind) {
     case "data":parseDataOperation(r.operation);if(r.move!==undefined)parseMoveScope(r.move);break;
     case "hello":break;
+    case "check-hello":fields(r, "version", "kind");break;
+    case "check-source":
+      fields(r, "version", "kind", "hubMachineId", "sessionId", "home");
+      if (!isMachineId(r.hubMachineId)) throw new Error("Invalid check hub");
+      text(r.sessionId);
+      if (r.home !== null) {
+        const home = parseMoveHome(r.home);
+        if (home.state === "moving" || home.sessionId !== r.sessionId) throw new Error("Invalid check home");
+      }
+      break;
+    case "check-origin":
+      fields(r, "version", "kind", "hubMachineId", "sessionId");
+      if (!isMachineId(r.hubMachineId)) throw new Error("Invalid check hub");
+      text(r.sessionId); break;
+    case "check-policy":
+      fields(r, "version", "kind", "hubMachineId", "sessionId", "logicalPath");
+      if (!isMachineId(r.hubMachineId)) throw new Error("Invalid check hub");
+      text(r.sessionId); parseLogicalPath(r.logicalPath); break;
+    case "check-destination": {
+      fields(r, "version", "kind", "hubMachineId", "target", "pins", "unjoined");
+      if (!isMachineId(r.hubMachineId)) throw new Error("Invalid check hub");
+      const target = parseMoveTarget(r.target);
+      if (!Array.isArray(r.pins) || r.pins.length > 2 || !Array.isArray(r.unjoined) || r.unjoined.length > 2 ||
+          r.unjoined.some(key => typeof key !== "string" || !target.stores.includes(key as never)) ||
+          new Set(r.unjoined).size !== r.unjoined.length) throw new Error("Invalid check pins");
+      const seen = new Set<string>();
+      for (const value of r.pins) {
+        const pin = object(value); fields(pin, "key", "instance", "stream");
+        if (typeof pin.key !== "string" || !target.stores.includes(pin.key as never) || seen.has(pin.key) ||
+            typeof pin.instance !== "string" || !/^[a-f0-9]{64}$/.test(pin.instance) ||
+            typeof pin.stream !== "string" || pin.stream.length > 255 || !pin.stream) throw new Error("Invalid check pin");
+        seen.add(pin.key);
+      }
+      break;
+    }
     case "conversation-feed":return parseConversationFeedRequest(input);
     case "locate":case "home":case "owner":text(r.sessionId);break;
+    case "origin-find":
+      fields(r, "version", "kind", "hubMachineId", "sessionId");
+      if (!isMachineId(r.hubMachineId)) throw new Error("Invalid move hub");
+      text(r.sessionId); break;
     case "source":
       fields(r, "version", "kind", "hubMachineId", "moveId", "source", ...(Object.hasOwn(r, "logicalPath") ? ["logicalPath"] : []), ...(Object.hasOwn(r, "preparedTail") ? ["preparedTail"] : []));
       if (!isMachineId(r.hubMachineId) || parseMoveHome(r.source).state === "moving") throw new Error("Invalid source request");
@@ -157,6 +187,7 @@ export function parseAgentRequest(input: unknown): RelocateAgentRequest {
     case "startup-rows-begin":case "startup-rows-page":case "startup-rows-finish": {
       if (!isMachineId(r.hubMachineId)) throw new Error("Invalid move hub");
       const plan = parseContextPlan(r.plan);
+      if (plan.relay && plan.relay.via !== r.hubMachineId) throw new Error("Invalid relay hub");
       if (plan.preparedBase && (plan.destinationPlacement.machineId !== r.hubMachineId ||
           r.kind !== "stop" && r.kind !== "capture")) throw new Error("Prepared tails are for hub returns only");
       const startupProof = r.kind === "install" && Object.hasOwn(r, "startupRows");
@@ -168,7 +199,7 @@ export function parseAgentRequest(input: unknown): RelocateAgentRequest {
         ...(begin ? ["capture", "manifest"] : []), ...(page || finish ? ["offer"] : []), ...(page ? ["index", "bytes"] : []));
       if (r.kind === "stage-transcript" || r.kind === "install") parseContextCapture(r.captured, plan);
       if (cuts) parseStoreCuts(r.cuts, plan.destinationPlacement, plan.source.machineId);
-      if (r.kind === "install" && parseMoveHome(r.home).state !== plan.source.state) throw new Error("Invalid install home");
+      if (r.kind === "install" && parseMoveHome(r.home).state !== arrivalState(plan)) throw new Error("Invalid install home");
       if (startupProof) {
         if (!plan.startupRows) throw new Error("Startup proof without negotiation");
         parseStartupRowsProof(r.startupRows);
@@ -249,7 +280,7 @@ export async function dispatchRelocateAgent(r: RelocateAgentRequest, options: Re
   priorityIssue?: DeparturePriorityIssue): Promise<V0Result<unknown>> {
   const id = "sessionId" in r ? r.sessionId : "plan" in r ? r.plan.source.sessionId
     : "source" in r ? r.source.sessionId : "home" in r ? r.home.sessionId : "target" in r ? r.target.sessionId : undefined;
-  const moveTraffic = "plan" in r || r.kind === "source" || r.kind === "destination" ||
+  const moveTraffic = "plan" in r || r.kind === "origin-find" || r.kind === "source" || r.kind === "destination" ||
     (r.kind === "data" || r.kind === "artifact") && r.move !== undefined;
   if (id && options.cutover?.sessionBlockers[id] || moveTraffic && options.cutover?.globalBlockers.length)
     return refusal("legacy-record-unconverted", "The saved roaming records must be settled or converted first.");
@@ -264,7 +295,9 @@ export async function dispatchRelocateAgent(r: RelocateAgentRequest, options: Re
   try {
     switch(r.kind) {
       // The hello bulk cap is diagnostic. Sync negotiates from the store inventory and cursor.
-      case "hello":return {ok:true,value:{version:1,machineId:options.config.machineId,pi:!!resolveParticipantPi(),spider:true,sessionStopVersion:1,contextOnlyMove:1,projectConfigCheck:2,startupRows:1,startupRowPages:1,bulkStoreV1:options.limits.bulkMaxBytes,preparedTail:1,
+      case "check-hello":return checkHello(options.config);
+      case "check-source":case "check-origin":case "check-policy":case "check-destination":return await handleReadOnlyAgent(r, options);
+      case "hello":return {ok:true,value:{version:1,machineId:options.config.machineId,pi:!!resolveParticipantPi(),spider:true,sessionStopVersion:1,contextOnlyMove:1,relayMove:1,projectConfigCheck:2,startupRows:1,startupRowPages:1,bulkStoreV1:options.limits.bulkMaxBytes,preparedTail:1,sessionFilterV1:1,boxOrigin:1,
         ...(options.config.role === "box" && options.config.enabled && { conversationFeedV1: 1 })}};
       case "conversation-feed":
         if (options.config.role !== "box" || !enrolledSender(r.sourceMachine) || boxReplicationDisabled())
@@ -287,6 +320,11 @@ export async function dispatchRelocateAgent(r: RelocateAgentRequest, options: Re
         const queued = requestLocalStop(r.home, r.mode, options);
         return queued.ok ? { ok: true, value: { version: 1, pending: true } } : queued;
       }
+      case "origin-find":
+        if (options.config.role === "box" && r.hubMachineId === options.config.hubMachineId && boxReplicationDisabled())
+          return refusal("replication-disabled", "Roaming is disabled on this box.");
+        assertBoxHub(r.hubMachineId, options);
+        return { ok: true, value: { version: 1, candidate: await inspectBoxOrigin(r.sessionId, options) } };
       case "home":return {ok:true,value:{version:1,home:await options.homes.read(r.sessionId)}};
       case "source":return await receive(async () => {
         assertBoxHub(r.hubMachineId, options);
@@ -452,6 +490,12 @@ export async function dispatchRelocateAgent(r: RelocateAgentRequest, options: Re
       return relocationStopTimeout();
     return error instanceof MoveRefusal ? refusal(error.code as V0RefusalCode,error.message) : refusal("invalid-arguments","The private v0 operation could not be completed safely.");
   } finally { stopTime?.close(); }
+}
+export function checkHello(config: RoamConfig): V0Result<{ version: 1; machineId: MachineId; enabled: boolean; pi: boolean;
+  spider: true; checkReadOnly: 1; checkDetails: 3; contextOnlyMove: 1; relayMove: 1; sessionFilterV1: 1; boxOrigin: 1 }> {
+  return { ok: true as const, value: { version: 1, machineId: config.machineId, enabled: config.enabled,
+    pi: !!resolveParticipantPi(), spider: true, checkReadOnly: 1, checkDetails: 3, contextOnlyMove: 1, relayMove: 1,
+    sessionFilterV1: 1, boxOrigin: 1 } };
 }
 export function guardV0PeerTransport(create: () => Transport, authorize: (peer: Peer) => void): Transport {
   let transport: Transport | undefined;

@@ -117,8 +117,8 @@ export async function liveNativeSessions(root: string, sessionBytes: number, sel
   return sessions;
 }
 
-export async function hasNativeSessionTranscript(id: SessionId): Promise<boolean> {
-  try { return (await nativeTranscripts(id)).length === 1; }
+export async function hasNativeSessionTranscript(id: SessionId): Promise<boolean | "ambiguous"> {
+  try { const count = (await nativeTranscripts(id)).length; return count > 1 ? "ambiguous" : count === 1; }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
     throw error;
@@ -153,7 +153,9 @@ export function verifiedHubProjectPath(project: ProjectInfo): NativeMoveSource["
 type NativeCandidate = Pick<NativeMoveSource, "project" | "origin" | "logicalPath"> & { name: string | null };
 
 /** Resolve a unique canonical transcript and its current effective project. */
-async function nativeCandidate(id: SessionId, options: RelocateAdapterOptions): Promise<V0Result<NativeCandidate>> {
+type NativeInspectionOptions = Pick<RelocateAdapterOptions, "root" | "config" | "globalDb" | "limits">;
+
+async function nativeCandidate(id: SessionId, options: NativeInspectionOptions): Promise<V0Result<NativeCandidate>> {
   const { globalDb, config } = options;
   if (config.machineId !== config.hubMachineId || readRoamMachineRole(globalDb, options.root) !== "hub")
     return refusal("session-not-found", "No native hub source is available.");
@@ -220,7 +222,7 @@ export async function prepareNativeMoveSource(id: SessionId, options: RelocateAd
 }
 
 /** First contact proves the current effective binding, not merely a row found by scanning DBs. */
-export async function inspectNativeMoveSource(id: SessionId, options: RelocateAdapterOptions): Promise<V0Result<NativeMoveSource>> {
+export async function inspectNativeMoveSource(id: SessionId, options: NativeInspectionOptions): Promise<V0Result<NativeMoveSource>> {
   const candidate = await nativeCandidate(id, options);
   if (!candidate.ok) return candidate;
   const { project, origin, logicalPath } = candidate.value, { globalDb, config } = options;

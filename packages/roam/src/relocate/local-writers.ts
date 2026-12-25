@@ -59,7 +59,7 @@ function runWriterBlockers(db: Db, id: SessionId): string[] {
     : row.pid ? `PID ${row.pid} (pi; this session)` : `subagent run ${safeName(row.id)} (pi; no PID yet)`);
 }
 
-export async function localWriterBlockers(id: SessionId, checkout: string, stores: readonly StoreKey[], options: RelocateAdapterOptions, purpose?: "start"): Promise<readonly string[]> {
+export async function localWriterBlockers(id: SessionId, checkout: string, stores: readonly StoreKey[], options: Pick<RelocateAdapterOptions, "globalDb">, purpose?: "start"): Promise<readonly string[]> {
   // An ordinary local project's run rows need not exist in its replica yet.
   const files = new Set([join(checkout, ".spider", "project.db"), ...stores.filter(key => key.startsWith("worktree:")).map(key => roamStorePath(options.globalDb, key))]);
   const blockers: string[] = [];
@@ -74,7 +74,7 @@ export async function localWriterBlockers(id: SessionId, checkout: string, store
   return [...new Set(blockers)];
 }
 
-export async function contextWriterBlockers(placement: PlacementV1, options: RelocateAdapterOptions, purpose?: "start"): Promise<readonly string[]> {
+export async function contextWriterBlockers(placement: PlacementV1, options: Pick<RelocateAdapterOptions, "root" | "config" | "globalDb">, purpose?: "start"): Promise<readonly string[]> {
   const { project, links } = contextStoreLinks(placement, options), id = placement.sessionId;
   const db = openLinkedStore(options.globalDb, links[0], openDbReadOnly);
   let runs: string[];

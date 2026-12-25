@@ -15,6 +15,7 @@ import { parseLogicalPath, type FolderIdentity } from "./logical-path";
 import { decodeManagedHome, readManagedHome } from "./home";
 import { parseWorkspaceConfigChanges } from "./project-config";
 import { moveRowKinds } from "./ledger-gate";
+import { arrivalState } from "./types";
 import type { ArrivalStoreProof, CapturedSession, ContextCapturedSession, ContextInstalledSession, ContextRelocatePlan, InstalledSession, LegacyRelocatePlan, LegacySessionPlacement, PlacementV1, PreparedCaptureV1, RelocateCheckpoint, RelocateId, RelocateHome, RelocateJournal, RelocatePlan, RelocateStep, SessionId, SessionPlacement, SettledHome, StartupRowsProof } from "./types";
 
 function hasPrivateDiagnostic(text: string): boolean {
@@ -93,9 +94,11 @@ function pathSessionId(value: unknown): void {
 export function parseMoveTarget(value: unknown): MoveTargetRequest {
   const r = object(value);
   fields(value, "moveId", "sessionId", "sourceMachine", "expectedEpoch", "logicalPath", "stores",
-    ...(Object.hasOwn(r, "verifiedHubProject") ? ["verifiedHubProject"] : []), ...(Object.hasOwn(r, "requireLinks") ? ["requireLinks"] : []));
+    ...(Object.hasOwn(r, "verifiedHubProject") ? ["verifiedHubProject"] : []), ...(Object.hasOwn(r, "requireLinks") ? ["requireLinks"] : []),
+    ...(Object.hasOwn(r, "historyMachine") ? ["historyMachine"] : []));
   if (Object.hasOwn(r, "requireLinks") && r.requireLinks !== true) throw new Error("Invalid store link requirement");
   parseMoveId(r.moveId); pathSessionId(r.sessionId); machine(r.sourceMachine); integer(r.expectedEpoch, 1);
+  if (Object.hasOwn(r, "historyMachine")) machine(r.historyMachine);
   parseMoveStores(r.stores); parseLogicalPath(r.logicalPath);
   if (Object.hasOwn(r, "verifiedHubProject")) parseLogicalPath(r.verifiedHubProject);
   return value as MoveTargetRequest;
@@ -130,8 +133,9 @@ export function parseContextPlan(value: unknown): ContextRelocatePlan {
   const capability = Object.hasOwn(object(value), "startupRows");
   const prepared = Object.hasOwn(object(value), "preparedBase");
   const compare = Object.hasOwn(object(value), "compareRows");
+  const relay = Object.hasOwn(object(value), "relay");
   const p = fields(value, "version", "moveId", "source", "sourcePlacement", "destinationPlacement", "startedAt",
-    ...(capability ? ["startupRows"] : []), ...(prepared ? ["preparedBase"] : []), ...(compare ? ["compareRows"] : []));
+    ...(capability ? ["startupRows"] : []), ...(prepared ? ["preparedBase"] : []), ...(compare ? ["compareRows"] : []), ...(relay ? ["relay"] : []));
   if (p.version !== 1 || (capability && p.startupRows !== 1 && p.startupRows !== 2) || (compare && p.compareRows !== true)) throw new Error("Invalid context move version");
   parseMoveId(p.moveId); integer(p.startedAt);
   const h = parseMoveHome(p.source), s = parsePlacementV1(p.sourcePlacement), d = parsePlacementV1(p.destinationPlacement);
@@ -139,6 +143,15 @@ export function parseContextPlan(value: unknown): ContextRelocatePlan {
       h.machineId !== s.machineId || s.machineId === d.machineId || s.historyMachine !== d.historyMachine ||
       !s.logicalPath || !isDeepStrictEqual(s.logicalPath, d.logicalPath) || !isDeepStrictEqual(s.stores, d.stores))
     throw new Error("Invalid context move plan");
+  if (relay) {
+    const r = fields(p.relay, "via", "target", "first", "leg", "resume");
+    machine(r.via); machine(r.target); parseMoveId(r.first);
+    if (typeof r.resume !== "boolean" || r.via === r.target ||
+        (r.leg === 1 ? r.first !== p.moveId || s.machineId === r.via || d.machineId !== r.via ||
+          r.target === s.machineId || r.resume !== (h.state === "running") :
+          r.leg !== 2 || s.machineId !== r.via || d.machineId !== r.target || h.state !== "stopped" || h.moveId === null))
+      throw new Error("Invalid relay plan");
+  }
   if (prepared) {
     const base = fields(p.preparedBase, "kind", "scope", "generation", "bodyBytes", "bodySha256");
     const scope = fields(base.scope, "moveId", "departure", "sessionId", "historyMachine", "sourceMachine", "sourceEpoch", "destinationMachine", "route");
@@ -339,7 +352,7 @@ export function parseCheckpoint(value: unknown): RelocateCheckpoint {
     if (p.version === 1) {
       const final = r.disposition === "undone" ? p.sourcePlacement : p.destinationPlacement;
       if (r.moveId !== p.moveId || h.moveId !== p.moveId || h.epoch !== p.source.epoch + 2 || h.updatedAt !== p.startedAt ||
-          h.machineId !== final.machineId || h.state !== p.source.state || (h.state === "running" && !isDeepStrictEqual(r.placement, final)))
+          h.machineId !== final.machineId || h.state !== (r.disposition === "undone" ? p.source.state : arrivalState(p)) || (h.state === "running" && !isDeepStrictEqual(r.placement, final)))
         throw new Error("Context move result does not match the saved plan");
     }
     if (h.state === "stopped") {
@@ -393,7 +406,7 @@ export function readLocalArrival(journal: Pick<Journal, "read">, home: SettledHo
   const plan = parseContextPlan(incoming?.result.plan);
   if (plan.moveId !== home.moveId || home.sessionId !== placement.sessionId || home.machineId !== placement.machineId ||
       !isDeepStrictEqual(plan.destinationPlacement, placement) || home.epoch < plan.source.epoch + 2 ||
-      home.epoch === plan.source.epoch + 2 && (home.state !== plan.source.state || home.updatedAt !== plan.startedAt))
+      home.epoch === plan.source.epoch + 2 && (home.state !== arrivalState(plan) || home.updatedAt !== plan.startedAt))
     throw new Error("The local arrival does not match this home");
   const installed = parseContextInstalledSession(record?.result.installed, plan);
   if (receipt && !isDeepStrictEqual(receipt.result, arrivalReceipt(installed))) throw new Error("The arrival read-back differs from the install receipt");
@@ -577,6 +590,25 @@ export function* pendingRelocateCheckpoints(db: Db, hub: MachineId): Iterable<Re
       const checkpoint = parseCheckpoint(object(JSON.parse(row.result_json)).checkpoint);
       if (checkpoint.plan.moveId === row.operation_id) yield checkpoint;
     } catch { /* Missing or malformed evidence cannot identify a move. */ }
+  }
+}
+
+export function* landedRelayCheckpoints(db: Db, hub: MachineId): Iterable<RelocateCheckpoint> {
+  const rows = db.prepare(`SELECT op.operation_id, action.result_json
+    FROM roam_operations op JOIN roam_operation_actions action ON action.seq = (
+      SELECT seq FROM roam_operation_actions WHERE operation_id = op.operation_id
+        AND action = 'relocate-checkpoint' ORDER BY seq DESC LIMIT 1
+    )
+    WHERE op.machine_id = ? AND op.kind = 'relocate-v0' AND op.result_json IS NOT NULL
+      AND CASE WHEN json_valid(action.result_json) THEN json_extract(action.result_json, '$.checkpoint.plan.relay.leg') END IN (1, 2)
+    ORDER BY action.seq DESC`).iterate(hub) as Iterable<{operation_id: string; result_json: string}>;
+  for (const row of rows) {
+    try {
+      const checkpoint = parseCheckpoint(object(JSON.parse(row.result_json)).checkpoint);
+      const plan = checkpoint.plan;
+      if (plan.moveId === row.operation_id && plan.version === 1 && plan.relay?.resume &&
+          checkpoint.result?.disposition === (plan.relay.leg === 1 ? "relocated" : "undone") && checkpoint.result.home.state === "stopped") yield checkpoint;
+    } catch { /* Missing or malformed evidence cannot identify a relay. */ }
   }
 }
 

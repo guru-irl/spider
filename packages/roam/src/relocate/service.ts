@@ -4,7 +4,7 @@ import { V0_INTERCOM_BYTES, V0_INTERCOM_MS } from "@spider/intercom/roam-v0";
 import type { LinkDispatchOperation } from "./intercom";
 import { chmodSync, lstatSync, unlinkSync } from "node:fs";
 import { createConnection, createServer, type Socket } from "node:net";
-import { dirname } from "node:path";
+import { dirname, isAbsolute } from "node:path";
 import { isMoveProgress, type MoveProgress } from "../../../herdr/assets/shared/feed.js";
 import { assertTestConfigPath } from "@spider/db-core";
 import type { ApplyReceipt, MachineId } from "@spider/db-core/roam/types";
@@ -18,7 +18,7 @@ import { MOVE_PROGRESS_KIND, requestMoveProgress } from "./move-progress-client"
 import { MOVE_PRESENTATION_KIND, isPresentationMoveId, type ConfirmedMoveArrival, type MovePresentationRequest } from "./move-presentation-client";
 import { isConfigReviewGeneration, parseWorkspaceConfigHold } from "./project-config";
 import type { SettledRelocateOutcome } from "./relocate";
-import type { RelocateRequest, SessionId, SetHomeRequest, SettledHome, V0ControlServices, V0Result } from "./types";
+import type { RelocateCheckResult, RelocateRequest, SessionId, SetHomeRequest, SettledHome, V0ControlServices, V0Result } from "./types";
 import type { SessionOutcome, SessionStatus, StartRequest, StopRequest } from "./session-stop-types";
 
 export async function runV0Service(start: () => Promise<{ stop(): Promise<void> }>): Promise<void> {
@@ -41,6 +41,7 @@ type SyncRequest = { machineId?: MachineId };
 export type V0SyncOutcome = Outcome<{ outcomes: readonly Outcome<ApplyReceipt>[] }> & { timing?: SyncTiming };
 export type V0PlacementControlServices = Omit<V0ControlServices, "relocate" | "setHome"> & {
   relocate(request: RelocateRequest): Promise<SettledRelocateOutcome>;
+  relocateCheck?(request: RelocateRequest): Promise<V0Result<RelocateCheckResult>>;
   setHome(request: SetHomeRequest): Promise<V0Result<SettledHome>>;
 };
 export type V0HubControlServices = V0PlacementControlServices & { sync(request: SyncRequest): Promise<V0SyncOutcome> };
@@ -99,7 +100,8 @@ export async function probeV0Control(root: string, timeoutMs: number): Promise<b
   });
 }
 function decode(bytes: Buffer): unknown { return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); }
-type Request = { version: 1; kind: "relocate"; request: RelocateRequest } | { version: 1; kind: "set-home"; request: SetHomeRequest }
+type Request = { version: 1; kind: "relocate"; request: RelocateRequest } | { version: 1; kind: "relocate-check"; request: RelocateRequest }
+  | { version: 1; kind: "set-home"; request: SetHomeRequest }
   | { version: 1; kind: "sync"; request: SyncRequest } | { version: 1; kind: "stop"; request: StopRequest }
   | { version: 1; kind: "start"; request: StartRequest } | { version: 1; kind: "session-status"; request: { sessionId: SessionId } }
   | { version: 1; kind: typeof MOVE_PROGRESS_KIND; request: Record<string, never> }
@@ -154,9 +156,9 @@ function parse(bytes: Buffer): Request {
       throw new Error("Invalid session action request");
     return value as Request;
   }
-  if (value.kind !== "relocate" && value.kind !== "set-home") throw new Error("Invalid v0 control");
+  if (value.kind !== "relocate" && value.kind !== "relocate-check" && value.kind !== "set-home") throw new Error("Invalid v0 control");
   if (!sessionId(r.sessionId) || !isMachineId(r.destinationMachine)) throw new Error("Invalid v0 target");
-  if (value.kind === "relocate" ? Object.keys(r).length !== 2 : Object.keys(r).length !== 4 || r.force !== true || !text(r.confirmation)) throw new Error("Invalid v0 confirmation");
+  if (value.kind !== "set-home" ? !exactKeys(r, ["sessionId", "destinationMachine"]) : Object.keys(r).length !== 4 || r.force !== true || !text(r.confirmation)) throw new Error("Invalid v0 confirmation");
   return value as Request;
 }
 function isSyncOutcomeRecord(value: unknown): value is Record<string, unknown> & Pick<V0SyncOutcome, "code"> {
@@ -188,7 +190,8 @@ function checkRelocateSuccess(value: Record<string, unknown>, request: RelocateR
   const home = decodeManagedHome(value.home);
   const stop = value.stop;
   if (home.state !== "stopped" || home.sessionId !== request.sessionId || home.machineId !== request.destinationMachine ||
-      Object.keys(value).length !== 4 || Object.hasOwn(value, "terminal") || value.moveId !== home.moveId ||
+      !exactKeys(value, ["home", "moveId", "disposition", "stop", ...(Object.hasOwn(value, "resumeNotice") ? ["resumeNotice"] : [])]) ||
+      Object.hasOwn(value, "resumeNotice") && !text(value.resumeNotice) || value.moveId !== home.moveId ||
       (value.disposition !== "already-home" && value.disposition !== "relocated" && value.disposition !== "undone") ||
       !object(stop) || !exactKeys(stop, ["sessionId", "machineId", "homeEpoch", "homeState", "status", "reason", "observedAt",
         ...(Object.hasOwn(stop, "workspaceConfigHold") ? ["workspaceConfigHold"] : [])]) ||
@@ -318,6 +321,11 @@ export async function serveV0Control(root: string, services: V0HubControlService
           await send(timing ? { ...reply, result: { ...result, timing } } : reply, timing ? () => reply : undefined);
           return;
         }
+        if (request.kind === "relocate-check") {
+          if (!services.relocateCheck) { await send({ version: 1, error: "unsupported-control" }); return; }
+          await send({ version: 1, kind: request.kind, result: await services.relocateCheck(request.request) });
+          return;
+        }
         const result = request.kind === "relocate" ? await services.relocate(request.request) : await services.setHome(request.request);
         await send({ version: 1, kind: request.kind, result });
       })().catch(() => send({ version: 1, error: "home-unavailable" })).finally(() => requests.delete(task));
@@ -388,6 +396,31 @@ export function requestV0Services(root: string, syncTimeoutMs: number = CONTROL_
               (value.result.ok ? !object(value.result.value) : !object(value.result.refusal) || !text(value.result.refusal.code) || !text(value.result.refusal.message) || !text(value.result.refusal.nextStep))) throw new Error("Invalid v0 reply");
           if (request.kind === "relocate" && value.result.ok === true && object(value.result.value))
             checkRelocateSuccess(value.result.value, request.request);
+          if (request.kind === "relocate-check" && value.result.ok === true && object(value.result.value)) {
+            const result = value.result.value;
+            const messages = (value: unknown) => Array.isArray(value) && value.length > 0 && value.length <= 16 && value.every(text);
+            const optional = ["folder", "sourceState", "writers", "policy", "stores"].filter(key => Object.hasOwn(result, key));
+            if (!exactKeys(result, ["sessionId", "sourceMachine", "destinationMachine", "checked", "notChecked", ...optional]) ||
+                result.sessionId !== request.request.sessionId || result.destinationMachine !== request.request.destinationMachine ||
+                result.sourceMachine !== null && !isMachineId(result.sourceMachine) || !messages(result.checked) || !messages(result.notChecked) ||
+                Object.hasOwn(result, "folder") && result.folder !== null && (!text(result.folder) || !isAbsolute(result.folder)) ||
+                Object.hasOwn(result, "sourceState") && !["running", "not-running", "unknown"].includes(result.sourceState as string) ||
+                Object.hasOwn(result, "writers") && (!Array.isArray(result.writers) || result.writers.length > 1000 || !result.writers.every(text)))
+              throw new Error("Invalid v0 relocation check reply");
+            if (Object.hasOwn(result, "policy")) {
+              const policy = result.policy;
+              if (!object(policy) || !exactKeys(policy, ["freeBytes", "floorBytes"]) || typeof policy.freeBytes !== "string" ||
+                  !/^(0|[1-9][0-9]*)$/.test(policy.freeBytes) || policy.freeBytes.length > 32 ||
+                  typeof policy.floorBytes !== "number" || !Number.isSafeInteger(policy.floorBytes) || policy.floorBytes < 0 ||
+                  BigInt(policy.freeBytes) < BigInt(policy.floorBytes)) throw new Error("Invalid v0 relocation check policy");
+            }
+            if (Object.hasOwn(result, "stores")) {
+              const stores = result.stores;
+              if (!object(stores) || !exactKeys(stores, ["linked", "new"]) || typeof stores.linked !== "number" ||
+                  typeof stores.new !== "number" || !Number.isInteger(stores.linked) || !Number.isInteger(stores.new) ||
+                  stores.linked < 0 || stores.new < 0 || stores.linked + stores.new !== 2) throw new Error("Invalid v0 relocation check stores");
+            }
+          }
           finish(); done(value.result);
         } catch (error) { fail(error); }
       });
@@ -396,6 +429,7 @@ export function requestV0Services(root: string, syncTimeoutMs: number = CONTROL_
   return {
     async sync(request) { return await call({ version: 1, kind: "sync", request }) as V0SyncOutcome; },
     async relocate(request) { return await call({ version: 1, kind: "relocate", request }) as SettledRelocateOutcome; },
+    async relocateCheck(request) { return await call({ version: 1, kind: "relocate-check", request }) as V0Result<RelocateCheckResult>; },
     async setHome(request) { return await call({ version: 1, kind: "set-home", request }) as V0Result<SettledHome>; },
     async stop(request) { return await call({ version: 1, kind: "stop", request }) as SessionOutcome; },
     async start(request) { return await call({ version: 1, kind: "start", request }) as SessionOutcome; },

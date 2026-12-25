@@ -123,7 +123,7 @@ describe("relocate", () => {
       const notes = arrivalNotes(f.boxTranscript);
       expect(notes).toHaveLength(1);
       expect(notes[0]).toMatchObject({ parentId: "entry", details: { moveId: !result.ok && result.moveId, sessionId: id, epoch: 3 },
-        content: `Moved to ${alias} in ${f.arrival}. Only the session and Spider context moved. Workspace files stayed on the previous machine. See the box agent instructions before setting up the workspace. Open questions do not move with you. Run ask list and post again any question you still need answered.` });
+        content: `Moved to ${alias} in ${f.arrival}. Only the session and Spider context moved. Workspace files stayed on the previous machine. The destination folder may be empty or contain different files. See the box agent instructions before setting up the workspace. Open questions do not move with you. Run ask list and post again any question you still need answered.` });
       const bytes = fs.readFileSync(f.boxTranscript);
       const body = bytes.subarray(bytes.indexOf(10) + 1);
       expect(body.subarray(0, Buffer.byteLength(f.body))).toEqual(Buffer.from(f.body));

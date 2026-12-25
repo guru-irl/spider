@@ -35,6 +35,7 @@ import { isAbsolute, join, posix } from "node:path";
 import { roamingCliEntry } from "./package-layout";
 import { inspectLocalConsumers, isPendingLaunchDiagnostic, localHubServiceDiagnostics, localPendingMoveDiagnostics, localPendingLaunchDiagnostics, localStoreInventoryDiagnostics, localHostingWarningDiagnostics, localMoveSetupDiagnostics, localPublicationDiagnostics, localPrivateTransferDiagnostics, runLocalDoctor, runLocalStatus } from "./local-diagnostics";
 import { parseRoamJson, storeScope } from "@spider/db-core/roam/codec";
+import { openRoamPathReadOnly } from "@spider/db-core/roam/reads";
 import { mapRepository, RepoMapDirectoryError } from "@spider/db-core/roam/repo-map";
 import type { MachineId, StoreKey } from "@spider/db-core/roam/types";
 import { tagMemory } from "@spider/memory/tags";
@@ -92,7 +93,7 @@ const HELP = `Usage: spider <command>
   spider roam stores prune [--confirm]
   spider roam repo map <repo-key> <local-store>
   spider roam memory tag <store-key> <uuid> <machine|all>
-  spider roam relocate <session> <machine>
+  spider roam relocate <session> <machine> [--check]
   spider roam set-home <session> <machine> --force
 
 The collect source file is private JSON with all paths absolute and normalized:
@@ -305,7 +306,7 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { l
       const result = { ok: false, refusal: { code, message, nextStep } };
       if (json) io.out(`${JSON.stringify(result)}\n`); else io.err(`${message}\n${nextStep}\n`); return exit;
     };
-    if (!control) return refusal("invalid-arguments", "Invalid v0 command arguments.", "Use roam relocate <session> <machine> or roam set-home <session> <machine> --force.", 2);
+    if (!control) return refusal("invalid-arguments", "Invalid v0 command arguments.", "Use roam relocate <session> <machine> [--check], roam relocate <session> --check, or roam set-home <session> <machine> --force.", 2);
     let config: ReturnType<typeof readLocalIdentity>;
     try { config = readLocalIdentity(root); }
     catch { return refusal("home-unavailable", "The local roaming configuration could not be read.", "Run spider roam doctor to check the local configuration, then retry.", 1); }
@@ -318,7 +319,11 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { l
     let catalog = options?.v0?.catalog ?? [];
     if (!options?.v0?.catalog && config.role === "hub" && (config.enabled || control.kind === "set-home")) {
       try {
-        const core = openLocalCore(root);
+        const core = control.kind === "relocate" && control.check ? (() => {
+          const db = openRoamPathReadOnly(join(root, "spider.db"));
+          if (!db) throw new Error("Missing global catalog");
+          return { db, close: () => db.close() };
+        })() : openLocalCore(root);
         try {
           const { sessions, skippedProjectDbs } = v0SessionCatalog(core.db);
           catalog = sessions;

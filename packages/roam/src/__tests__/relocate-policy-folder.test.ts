@@ -1,0 +1,44 @@
+import { createHash } from "node:crypto";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { expect, it } from "vitest";
+import { HUB, BOX } from "../../../db-core/src/__tests__/fixtures/upgrade-plan";
+import { convertedFixture, sessionData } from "./relocate-converted-fixture";
+
+it("moves beside a policy-reserved folder and returns to the original folder", async () => {
+  const f = await convertedFixture({ liveHub: true });
+  const own = f.freshFolder("2XY", "src");
+  const parent = join(f.f.root, BOX, "src");
+  mkdirSync(parent, { mode: 0o700 });
+  const stat = lstatSync(parent, { bigint: true });
+  const global = f.f.sources.find(source => source.machine === BOX)!.globalRoot;
+  const policyFile = join(global, "roam", "move-policy.json");
+  const policy = JSON.parse(readFileSync(policyFile, "utf8"));
+  policy.approvedParents.push({ path: parent, dev: String(stat.dev), ino: String(stat.ino),
+    namePattern: "(?!2[xX][yY]$)[A-Za-z0-9][A-Za-z0-9._-]{0,254}" });
+  policy.requireOverride = [{ hubAnchor: ["src", "2XY"] }];
+  const serialized = JSON.stringify(policy);
+  writeFileSync(policyFile, serialized);
+  writeFileSync(join(global, "roam", "move-policy.sha256"), createHash("sha256").update(serialized).digest("hex") + "\n");
+  const before = sessionData(own.projectFile, own.id);
+  const out = await f.hub.services.relocate({ sessionId: own.id, destinationMachine: BOX });
+  expect(out, JSON.stringify(out)).toMatchObject({ ok: true, value: { home: { machineId: BOX, state: "running" } } });
+  if (!out.ok || !("placement" in out.value)) throw new Error("Move did not return a placement");
+  const placement = out.value.placement;
+  expect(placement.cwd).toMatch(new RegExp(`^${parent}/2XY-roam-[0-9a-f]{8}$`));
+  expect(existsSync(join(parent, "2XY"))).toBe(false);
+  expect(readdirSync(placement.cwd)).toEqual([]);
+  expect(f.owners.get(own.id)?.map(owner => owner.machine)).toEqual([BOX]);
+  expect(sessionData(f.runtimes.get(BOX)!.options.ledger!.open(placement.stores[0]).raw.name, own.id)).toEqual(before);
+  expect(readFileSync(placement.file, "utf8")).toContain("destination folder may be empty or contain different files");
+  for (let round = 0; round < 2; round++) expect((await f.hub.sync.sync(BOX)).filter(row => row.code)).toEqual([]);
+  process.env.HOME = join(f.f.root, HUB); process.env.PI_CODING_AGENT_DIR = f.f.root;
+  const back = await f.hub.services.relocate({ sessionId: own.id, destinationMachine: HUB });
+  expect(back, JSON.stringify(back)).toMatchObject({ ok: true, value: { home: { machineId: HUB, state: "running" } } });
+  if (!back.ok || !("placement" in back.value)) throw new Error("Return did not return a placement");
+  expect(back.value.placement.cwd).toBe(own.project);
+  expect(f.owners.get(own.id)?.map(owner => owner.machine)).toEqual([HUB]);
+  expect(existsSync(join(parent, "2XY"))).toBe(false);
+  for (let round = 0; round < 2; round++) expect((await f.hub.sync.sync(BOX)).filter(row => row.code)).toEqual([]);
+  expect(sessionData(own.projectFile, own.id)).toEqual(before);
+}, 90_000);

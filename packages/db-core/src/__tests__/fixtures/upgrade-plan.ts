@@ -83,7 +83,7 @@ export function archivedGlobalOnlySeed(exchange: string): readonly ArchiveFile[]
 }
 
 /** Creates real archived v14 exchange files, then binds them to synthetic local projects. */
-export function roamingInput(mode: "first" | "empty" | "unhomed" | "memory" | "globalOnly" | "globalOnlySynced" | "globalOnlyMemory" | "repoOnly" | "moved" | "mixed-runs" | "boxMove" | "returned" | "undo-return" | "late" | "lateSession" | "mixed" | "undone" | "revisit" | "revisit-return", adopted = false, legacyEpoch = 1, seed?: readonly ArchiveFile[]): FixtureInput {
+export function roamingInput(mode: "first" | "empty" | "unhomed" | "memory" | "globalOnly" | "globalOnlySynced" | "globalOnlyMemory" | "repoOnly" | "threeHolders" | "moved" | "mixed-runs" | "boxMove" | "returned" | "undo-return" | "late" | "lateSession" | "mixed" | "undone" | "revisit" | "revisit-return", adopted = false, legacyEpoch = 1, seed?: readonly ArchiveFile[]): FixtureInput {
   const archive = process.env.LEDGER_V14_SOURCE;
   if (!seed && !archive) throw new Error("LEDGER_V14_SOURCE is required for the archived fixture");
   if (seed && (!(["first", "unhomed", "globalOnlySynced"].includes(mode)) || adopted || legacyEpoch !== 1)) throw new Error("Unsupported archived seed");
@@ -99,7 +99,7 @@ export function roamingInput(mode: "first" | "empty" | "unhomed" | "memory" | "g
     files = JSON.parse(child.stdout) as ArchiveFile[];
   }
   const moving = ["moved", "mixed-runs", "boxMove", "returned", "undo-return", "late", "lateSession", "mixed", "undone", "revisit", "revisit-return"].includes(mode);
-  assert.equal(files.length, mode === "repoOnly" ? 9 : mode === "boxMove" ? 6 : moving ? 4 : mode.startsWith("globalOnly") ? 11 : 10);
+  assert.equal(files.length, mode === "repoOnly" || mode === "threeHolders" ? 9 : mode === "boxMove" ? 6 : moving ? 4 : mode.startsWith("globalOnly") ? 11 : 10);
   const sources: SourceList[] = [], workFiles: string[] = [];
   for (const { machineId: machine } of files.filter(entry => entry.scope === "global")) {
     const sourceFile = (kind: string) => {
@@ -127,9 +127,9 @@ export function roamingInput(mode: "first" | "empty" | "unhomed" | "memory" | "g
     if (privatePair) mkdirSync(join(roam, "stores"), { mode: 0o700 });
     copyFileSync(sourceFile(mode === "empty" ? "empty" : "first"), workFile);
     if (seed) chmodSync(workFile, 0o600);
-    const repoFile = mode === "repoOnly" ? join(project, ".spider", "repo.db")
+    const repoFile = mode === "repoOnly" || mode === "threeHolders" ? join(project, ".spider", "repo.db")
       : putRepo(project, machine, privatePair ? replicaPath(global, REPO_KEY) : undefined);
-    if (mode === "repoOnly") copyFileSync(sourceFile("repo"), repoFile);
+    if (mode === "repoOnly" || mode === "threeHolders") copyFileSync(sourceFile("repo"), repoFile);
     if (!privatePair) addRegistration(globalFile, project, workFile);
     const header = machine === HUB ? writeSession(root, project) : join(root, "sessions", "project", "2026-01-01T00-00-00-000Z_parent.jsonl");
     if (mode === "unhomed") {

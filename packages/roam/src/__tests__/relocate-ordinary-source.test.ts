@@ -381,13 +381,13 @@ describe("ordinary Mac source", () => {
     const f=fixture(), {plan:p,moving}=await plan(f);
     f.options.limits={...f.options.limits,hardBatchBytes:1024};
     const insert=f.project.prepare("INSERT INTO runs (id,session_id,agent,status,task) VALUES (?,?, 'worker','done',?)");
-    for(let i=0;i<66;i++)insert.run(`run-${i}`,sid,"x".repeat(1024));
+    for(let i=0;i<1026;i++)insert.run(`run-${i}`,sid,"x".repeat(1024));
     await f.homes.compareAndSwap(p.source,moving);
     expect(await f.adapters.ports.stopSource(p,moving)).toMatchObject({ok:false,refusal:{code:"session-busy"}});
     expect(f.project.prepare("SELECT state FROM roam_sessions WHERE session_id=?").get(sid)).toEqual({state:"active"});
     expect(await f.adapters.ports.stopSource(p,moving)).toEqual({ok:true,value:undefined});
     expect(f.project.prepare("SELECT state FROM roam_sessions WHERE session_id=?").get(sid)).toEqual({state:"frozen"});
-    expect(f.project.prepare("SELECT count(*) AS count FROM roam_changes WHERE entity='runs'").get()).toEqual({count:66});
+    expect(f.project.prepare("SELECT count(*) AS count FROM roam_changes WHERE entity='runs'").get()).toEqual({count:1026});
   });
   it("does not capture while source stop cannot prove terminal exit", async () => {
     const f = fixture(), { plan: p, moving } = await plan(f);

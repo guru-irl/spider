@@ -193,15 +193,18 @@ const token = (value: string | undefined): value is string => typeof value === "
 export function parseV0Control(argv: readonly string[]): V0PublicControl | null {
   const args = argv.at(-1) === "--json" ? argv.slice(0, -1) : argv;
   const [group, kind, session, machine, force] = args;
-  if (group !== "roam" || !token(session) || !token(machine)) return null;
+  if (group !== "roam" || !token(session)) return null;
+  if (kind === "relocate" && args.length === 4 && machine === "--check") return { kind, session, check: true };
+  if (!token(machine)) return null;
   if (kind === "relocate" && args.length === 4) return { kind, session, machine };
+  if (kind === "relocate" && args.length === 5 && force === "--check") return { kind, session, machine, check: true };
   if (kind === "set-home" && args.length === 5 && force === "--force") return { kind, session, machine, force: true, confirmation: null };
   return null;
 }
 
 export async function runV0Control(control: V0PublicControl, config: RoamConfig,
   catalog: readonly { id: string; name: string | null }[], services: V0PlacementControlServices,
-  io: V0CommandIO, options: { json?: boolean; isForgotten?: (machineId: string) => boolean; hasNativeSession?: (id: SessionId) => Promise<boolean>;
+  io: V0CommandIO, options: { json?: boolean; isForgotten?: (machineId: string) => boolean; hasNativeSession?: (id: SessionId) => Promise<boolean | "ambiguous">;
     liveSessions?: (selector: string) => Promise<readonly LiveSession[]> } = {}): Promise<number> {
   const emit = (result: V0Result<RelocateSuccess | StoppedRelocateSuccess | SettledHome>): number => {
     const nextStep = !config.intercom.enabled && result.ok && "disposition" in result.value && result.value.disposition === "already-home" &&
@@ -216,6 +219,7 @@ export async function runV0Control(control: V0PublicControl, config: RoamConfig,
       const status = stop.status === "stopped" ? "Stopped" : stop.status === "stopping" ? "Stopping" : "Stop pending";
       io.out(`Session is at ${home.machineId}; ${status}.\n`);
       if (stop.reason) io.out(`${stop.reason}\n`);
+      if (result.value.resumeNotice) io.out(`${result.value.resumeNotice}\n`);
       if (stop.workspaceConfigHold) io.out(workspaceConfigHoldText(stop));
     }
     else if ("home" in result.value) {
@@ -250,12 +254,13 @@ export async function runV0Control(control: V0PublicControl, config: RoamConfig,
   const effectiveCatalog = catalog.map(row => liveNames.has(row.id) ? { ...row, name: liveNames.get(row.id)! } : row);
   const candidates = [...effectiveCatalog, ...live];
   let resolved = resolveControlSession(control.session, candidates);
-  // Fresh native sessions have no project row yet. Only a full Pi UUID with
-  // one local transcript can bypass the catalog; the hub verifies it again.
-  if ("reason" in resolved && !resolved.candidates.length && control.kind === "relocate" && options.hasNativeSession &&
+  // A full UUID can be discovered on a box. The hub, not the CLI, proves its owner.
+  if ("reason" in resolved && !resolved.candidates.length && control.kind === "relocate" &&
       /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(control.session)) {
     try {
-      if (await options.hasNativeSession(control.session as SessionId)) resolved = { sessionId: control.session };
+      if (await options.hasNativeSession?.(control.session as SessionId) === "ambiguous")
+        return refuse({ code: "ambiguous-session", message: "More than one local transcript claims this session.", nextStep: "Resolve the duplicate transcripts, then retry." });
+      resolved = { sessionId: control.session };
     } catch { return refuse({ code: "home-unavailable", message: "The local session catalog could not be read safely.", nextStep: "Run spider roam doctor to check the local sessions, then retry." }); }
   }
   if ("reason" in resolved) return refuse({
@@ -283,9 +288,46 @@ export async function runV0Control(control: V0PublicControl, config: RoamConfig,
     code: "source-binding-unproved", message: "The selected live session could not be verified.",
     nextStep: "Restore the session transcript and its folder, then retry.",
   });
+  const sessionId = resolved.sessionId as SessionId;
+  if (control.kind === "relocate" && control.check) {
+    if (!services.relocateCheck) return refuse({ code: "home-unavailable", message: "This hub does not support relocation checks.",
+      nextStep: "Update Spider on the hub, then retry --check." });
+    const selected = control.machine === undefined ? undefined : resolveControlMachine(control.machine, config);
+    if (control.machine !== undefined && !selected) return refuse({ code: "machine-not-found", message: "The destination does not identify exactly one machine.", nextStep: "Use mac or one configured machine ID or alias." });
+    const peers = dispatchPeers(config);
+    const targets = selected ? [selected] : [config.machineId, ...config.peers.map(peer => peer.machineId)];
+    const results = await Promise.all(targets.map(async machine => {
+      const label = machine === config.machineId ? "mac" : config.peers.find(peer => peer.machineId === machine)?.alias ?? machine;
+      if (machine !== config.machineId && options.isForgotten?.(machine)) return { machine, label, result: { ok: false as const, refusal: forgottenDestinationRefusal } };
+      if (machine !== config.machineId && !peers.some(peer => peer.machineId === machine)) return { machine, label, result: { ok: false as const, refusal: {
+        code: "machine-not-found" as const, message: "The destination is not available for dispatch.", nextStep: "Choose an eligible machine." } } };
+      try { return { machine, label, result: await services.relocateCheck!({ sessionId, destinationMachine: machine }) }; }
+      catch { return { machine, label, result: { ok: false as const, refusal: { code: "home-unavailable" as const,
+        message: "The hub could not perform the relocation check.", nextStep: "Update Spider on the hub or start its roaming service, then retry --check." } } }; }
+    }));
+    const code = results.some(({ result }) => !result.ok || !result.value.folder) ? 1 : 0;
+    if (options.json) io.out(`${JSON.stringify(control.machine === undefined ? { results, code } : results[0].result)}\n`);
+    else {
+      for (const { label, result } of results) {
+        if (!result.ok) io.out(`${clean(label)}: ${clean(result.refusal.message)} ${clean(result.refusal.nextStep)}\n`);
+        else {
+          const { folder, sourceMachine, sourceState, writers = [], policy, stores } = result.value;
+          const source = sourceState ? `; source ${clean(sourceMachine ?? "unknown")} ${sourceState === "not-running" ? "not running" : sourceState}` : "";
+          const approval = policy ? `; policy approved, ${policy.freeBytes} bytes free (floor ${policy.floorBytes})` : "";
+          const identity = stores ? `; stores ${stores.linked} linked, ${stores.new} to join` : "";
+          const wait = writers.map(item => `; wait for ${clean(item)}`).join("");
+          io.out(folder ? `${result.value.sourceMachine === result.value.destinationMachine ? `already on ${clean(label)}` : `${clean(label)}: no obstacle found`}, folder ${clean(folder)}${source}${approval}${identity}${wait}\n`
+            : `${clean(label)}: folder cannot be predicted until the first move assigns store identities; move when ready, then recheck${source}${approval}${wait}\n`);
+        }
+      }
+      const unchecked = [...new Set(["Ledger proofs, store joins, synchronization, transfer size, install lock, Stop and Start.",
+        ...results.flatMap(({ result }) => result.ok ? result.value.notChecked : [])])];
+      io.out(`Not checked: ${unchecked.map(clean).join(" ")} Conditions can change.\n`);
+    }
+    return code;
+  }
   const destinationMachine = resolveControlMachine(control.machine, config);
   if (!destinationMachine) return refuse({ code: "machine-not-found", message: "The destination does not identify exactly one machine.", nextStep: "Use mac or one configured machine ID or alias." });
-  const sessionId = resolved.sessionId as SessionId;
   try {
     if (destinationMachine !== config.machineId && options.isForgotten?.(destinationMachine)) return refuse(forgottenDestinationRefusal);
     if (destinationMachine !== config.machineId && !dispatchPeers(config).some(peer => peer.machineId === destinationMachine))

@@ -57,7 +57,7 @@ it.each(["session", "link"] as const)("refuses a frozen root when its old %s and
   expect(f.stops).toEqual([]); expect(f.launches).toEqual([]);
 }, 90_000);
 
-it("refuses an unreleased native session that is in the frozen roots", async () => {
+it("accepts a verified native session in the frozen roots without a release", async () => {
   const f = await convertedFixture();
   const db = openDb(f.nativeHub.projectFile, { fileMustExist: true });
   try {
@@ -69,10 +69,23 @@ it("refuses an unreleased native session that is in the frozen roots", async () 
     linkVerifiedStore(f.hub.options.globalDb, { key: NATIVE_KEY, file: db.raw.name, storage: "native", machineId: HUB,
       streamId, dev: String(stat.dev), ino: String(stat.ino) });
     expect(readRelease(f.hub.options.globalDb, NATIVE_KEY, LOCAL)).toBeUndefined();
-    expect(await f.hub.adapters.ports.verifyLedger({ sessionId: LOCAL, destinationMachine: BOX }, null, "enter")).toMatchObject({ ok: false });
+    expect(await f.hub.adapters.ports.verifyLedger({ sessionId: LOCAL, destinationMachine: BOX }, null, "enter")).toEqual({ ok: true, value: undefined });
     expect(f.owners.get(LOCAL)?.map(owner => owner.machine)).toEqual([HUB]);
     expect(f.stops).toEqual([]);
   } finally { db.close(); }
+}, 90_000);
+
+it.each(["source", "destination"] as const)("refuses a %s stream that differs from its link before Stop", async side => {
+  const f = await convertedFixture();
+  const global = side === "source" ? f.hub.options.globalDb : f.runtimes.get(BOX)!.options.globalDb;
+  const before = await f.hub.homes.read(PARENT);
+  expect(global.prepare("UPDATE roam_store_links SET stream_id=? WHERE store_key=?").run("44444444-4444-4444-8444-444444444444", WORK_KEY).changes).toBe(1);
+  process.env.HOME = join(f.f.root, HUB); process.env.PI_CODING_AGENT_DIR = f.f.root;
+  const result = await f.hub.services.relocate({ sessionId: PARENT, destinationMachine: BOX });
+  expect(result).toMatchObject({ ok: false, step: "check" });
+  expect(await f.hub.homes.read(PARENT)).toEqual(before);
+  expect(f.owners.get(PARENT)?.map(owner => owner.machine)).toEqual([HUB]);
+  expect(f.stops).toEqual([]);
 }, 90_000);
 
 it("moves a seeded agent that has no upgrade release", async () => {

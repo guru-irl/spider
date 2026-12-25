@@ -8,7 +8,7 @@ import { CONVERSATION_PAGE_BYTES, CONVERSATION_WIRE_BYTES } from "@spider/db-cor
 import type { Db } from "@spider/db-core";
 import { InvalidBulkPayload, type RawBulkFile } from "@spider/db-core/roam/bulk-codec";
 import { openPrivateBatch } from "@spider/db-core/roam/codec";
-import { exportBatch, exportBulkRows } from "@spider/db-core/roam/export";
+import { exportBatch, exportBulkRows, type SessionStart } from "@spider/db-core/roam/export";
 import type { ExportPolicy } from "@spider/db-core/roam/types";
 import { BULK_MAX_RATIO, bulkExportSpace, bulkOffer, bulkStagingCap, bulkWireLimit, type BulkEncoding, type StoreBatchArtifact } from "./bulk-format";
 import type { ArtifactManifest, Limits } from "./contracts";
@@ -75,7 +75,8 @@ function hasSpoolSpace(db: Db, maxBytes: number): boolean {
   } catch { return false; }
 }
 
-type ExportRequest = { after: number; targetBytes: number; batchId: string; relayRefs?: true; bulkBytes?: number };
+type ExportRequest = { after: number; targetBytes: number; batchId: string; relayRefs?: true; bulkBytes?: number;
+  sessions?: Readonly<Record<string, SessionStart>> };
 export async function exportStoreBatch(db: Db, request: ExportRequest, policy: ExportPolicy, limits: Limits): Promise<StoreBatchArtifact> {
   const maxBytes = Math.min(request.bulkBytes ?? 0, bulkStagingCap(limits));
   const raw = maxBytes > limits.bulkCutoffBytes && hasSpoolSpace(db, maxBytes)

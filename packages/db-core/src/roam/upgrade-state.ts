@@ -193,7 +193,7 @@ function completionOrigin(value: Record<string, unknown>): Record<string, unknow
     epoch: value.epoch, history: value.history };
 }
 
-function validCompletion(value: unknown): value is Record<string, unknown> {
+function validCompletion(value: unknown, native = false): value is Record<string, unknown> {
   if (!object(value) || !fields(value, ["project", "root", "input", "home", "epoch", "history",
     "after", "through", "ids", "count", "envelopes", "rows", "result"]) || !validOrigin(completionOrigin(value)) ||
     typeof value.after !== "number" || !Number.isSafeInteger(value.after) || value.after < 0 ||
@@ -202,8 +202,9 @@ function validCompletion(value: unknown): value is Record<string, unknown> {
     !Array.isArray(value.ids) || !value.ids.every(text) || new Set(value.ids).size !== value.ids.length ||
     !Array.isArray(value.envelopes) || !value.envelopes.every(sha) || value.ids.length !== value.envelopes.length ||
     !sha(value.rows) || !sha(value.result)) return false;
-  return value.count === 0 ? value.ids.length === 0 && value.after === value.through &&
-    value.rows === "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945" : value.ids.length > 0;
+  // A native session can have reports without a work item.
+  return value.ids.length === 0 ? value.count === 0 && value.after === value.through &&
+    value.rows === "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945" : native || value.count > 0;
 }
 
 function validMapping(value: unknown): boolean {
@@ -270,7 +271,7 @@ export function readRoot(db: Db, key: string, root: string): RootProof {
     if (object(link) && Object.hasOwn(link, "native")) {
       if (!fields(link, ["version", "native", "project", "enrollment"]) || link.version !== 1 ||
           canonicalScopedJson(link) !== row.proof || !text(link.project) || !isAbsolute(link.project) ||
-          !validCompletion(link.enrollment) || link.enrollment.project !== key || link.enrollment.root !== root) {
+          !validCompletion(link.enrollment, true) || link.enrollment.project !== key || link.enrollment.root !== root) {
         throw new Error("Malformed native enrollment authority");
       }
       const original = readRoot(db, link.project, root);

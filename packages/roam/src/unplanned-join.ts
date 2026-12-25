@@ -1,7 +1,6 @@
 import { openDbReadOnly, type Db } from "@spider/db-core";
 import { isRoamUuid, parseRoamJson, storeScope } from "@spider/db-core/roam/codec";
 import { readScopedStoreIdentity } from "@spider/db-core/roam/scoped-prefix";
-import { homeHistory } from "@spider/db-core/roam/upgrade-history";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { openLinkedStore, readStoreLink } from "@spider/db-core/roam/store-links";
 import { assertPlannedStore, isPlanned, readBinding, readUpgrade } from "@spider/db-core/roam/upgrade-state";
@@ -105,12 +104,10 @@ function legacySessions(globalDb: Db, machine: MachineId, key: StoreKey, stream:
     const home = globalDb.prepare(`SELECT 1 FROM session_homes WHERE session_id=? AND machine_id=? UNION ALL
       SELECT 1 FROM roam_changes WHERE entity='session_homes' AND row_key=? AND op='put'
         AND json_extract(coalesce(wire_json,body_json),'$.machine_id')=? LIMIT 1`);
-    const hub = globalDb.prepare("SELECT machine_id FROM roam_meta WHERE id=1").pluck().get() as MachineId;
     const sessions: Record<string, SessionStart> = Object.create(null);
     for (const row of local.prepare(`SELECT id FROM sessions WHERE parent_session_id IS NULL UNION
       SELECT row_key AS id FROM roam_changes WHERE entity='sessions' ORDER BY id`).iterate() as IterableIterator<{ id: string }>) {
       if (home.get(row.id, machine, row.id, machine)) {
-        homeHistory(globalDb, hub, row.id);
         sessions[row.id] = { rows: 0, ledger: 0 };
       }
     }

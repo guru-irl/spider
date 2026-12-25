@@ -58,7 +58,7 @@ export function describeSeed(db: Db, cut: Extract<HomeCut, { kind: "home" }>, ra
   return describeRange(db, cut, range, items.size);
 }
 
-function describeRange(db: Db, cut: Origin, range: SeedRange, selectedCount: number): Completion {
+function describeRange(db: Db, cut: Origin, range: SeedRange, selectedCount: number, native = false): Completion {
   const identity = readSeedHomeIdentity(db);
   if (identity.store.storeKey !== cut.project || cut.home.key !== cut.project || identity.store.machineId !== cut.home.machine ||
       identity.store.stream !== cut.home.stream || identity.instance !== cut.home.instance ||
@@ -79,7 +79,7 @@ function describeRange(db: Db, cut: Origin, range: SeedRange, selectedCount: num
   const snapshot = seedRows(db, cut);
   const workCount = (db.prepare("SELECT count(*) AS count FROM ledger_work WHERE project=? AND session_id=?")
     .get(cut.project, cut.root) as { count: number }).count;
-  if (workCount !== selectedCount || (workCount === 0 && range.ids.length !== 0) || snapshot.length !== range.ids.length ||
+  if (workCount !== selectedCount || (!native && workCount === 0 && range.ids.length !== 0) || snapshot.length !== range.ids.length ||
       snapshot.some(entry => !range.ids.includes(entry.envelope.changeId))) throw new Error("Seed rows do not match range");
   const { project, root, input, home, epoch, history } = cut;
   const value = { project, root, input, home, epoch, history, ...range, count: workCount, envelopes, rows: digest(snapshot) };
@@ -122,7 +122,7 @@ export function describeNativeEnrollment(db: Db, project: string, root: string):
   const home = { machine, key, instance, stream, through: after, digest: hash.update("]").digest("hex") as Sha };
   const history = scopedHomeDigest([]) as Completion["history"];
   return describeRange(db, { project: key, root, input: original.owner.input, home, history, epoch },
-    { after, through, ids: changes.map(row => row.change_id) }, changes.filter(row => row.entity === "ledger_work").length);
+    { after, through, ids: changes.map(row => row.change_id) }, changes.filter(row => row.entity === "ledger_work").length, true);
 }
 
 export type SeedConflict = {
@@ -339,14 +339,14 @@ export function verifySeedHistory(db: Db, result: Completion): void {
       result.envelopes.some(digest => !/^[a-f0-9]{64}$/.test(digest))) {
     throw new SeedHistoryMismatch("Invalid seed result");
   }
-  if (result.count === 0) {
-    if (result.ids.length !== 0 || result.after !== result.through || result.after !== result.home.through ||
+  if (!result.count && result.ids.length && root.kind !== "native") throw new SeedHistoryMismatch("Invalid zero seed result");
+  if (!result.ids.length) {
+    if (result.count !== 0 || result.after !== result.through || result.after !== result.home.through ||
         result.rows !== "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945") {
       throw new SeedHistoryMismatch("Invalid zero seed result");
     }
     return;
   }
-  if (!result.ids.length) throw new SeedHistoryMismatch("Missing original seed IDs");
   const find = db.prepare(`SELECT seq,change_id,entity,row_key,op,hlc_ms,hlc_count,origin_machine,origin_stream,
     writer_session,writer_epoch,schema_version,coalesce(wire_json,body_json) AS portable_json
     FROM roam_changes WHERE change_id=?`);

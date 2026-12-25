@@ -14,7 +14,7 @@ import { refusal } from "./remote";
 import { callV0 } from "./peer-call";
 import { inspectCheckSource, type SourcePreview } from "./check-local";
 import { assertHubOriginFree, hubBoxOrigin, parseBoxOrigin, previewBoxOriginLanding, sameOrigin, type BoxOrigin } from "./box-origin";
-import { planBoxLanding } from "./box-landing";
+import { assertBoxLandingAvailable, planBoxLanding } from "./box-landing";
 import { parseMoveStores, type MoveTargetRequest } from "./folder-registry";
 import { parsePlacementV1, object } from "./journal";
 import { contextStoreLinks, nativeReturnPlacement } from "./context-placement";
@@ -128,7 +128,8 @@ export async function inspectRelocation(options: RelocateAdapterOptions, id: Ses
             if (!result.ok) return result;
             if (result.value.candidate !== null) {
               const candidate = parseBoxOrigin(result.value.candidate, id, configured.machineId), detail = parseSourcePreview(result.value.source);
-              if (candidate.birth && !supported.value.destination.boxFolders) throw new Error("Unnegotiated box birth");
+              if (candidate.birth && !supported.value.destination.boxFolders)
+                return refusal("source-upgrade-required", "The source box has to be updated before moving a new folder.");
               if (candidate.placement.cwd !== detail.cwd || !isDeepStrictEqual(candidate.placement.logicalPath, detail.logicalPath) ||
                   !isDeepStrictEqual(candidate.placement.stores, detail.stores)) throw new Error("Inconsistent box-origin preview");
               found.push({ candidate, detail });
@@ -159,11 +160,12 @@ export async function inspectRelocation(options: RelocateAdapterOptions, id: Ses
       throw new Error("Source placement identity changed");
     if (source !== target && detail.departureSpace === "low") return refusal("source-space-low",
       "The source box has insufficient or unknown free space.", "Free at least 2 GiB on its roaming filesystem, then retry --check.");
-    const unchecked = ["Ledger proofs, store joins, synchronization, transfer size, install lock, Stop and Start."];
+    const unchecked = ["Registered store contents, ledger proofs, store joins, synchronization, transfer size, install lock, Stop and Start."];
     const common = { sessionId: id, sourceMachine: source, destinationMachine: target,
       sourceState: detail.sourceState, writers: detail.writers, checked: ["Source and destination capabilities and source writers."], notChecked: unchecked };
     if (target === source) return { ok: true, value: { ...common, folder: detail.cwd } };
     const hubFolder = born && previewBoxOriginLanding(born, options);
+    if (born?.birth) assertBoxLandingAvailable(born, options, false);
     if (hubFolder) common.checked.push(born?.birth ? "Proposed hub landing and session directory." : "Linked hub landing and session directory.");
     if (hubFolder && target === options.config.hubMachineId) return { ok: true, value: { ...common, folder: hubFolder } };
     const landing = born && hubFolder ? { ...born.placement, machineId: options.config.hubMachineId, cwd: hubFolder,

@@ -24,6 +24,12 @@ describe("box-born origin wire proof", () => {
     const { birth: _, ...old } = value;
     expect(parseBoxOrigin(old, id, machine)).toEqual(old);
   });
+  it("accepts a new worktree beside an already linked legacy repository", () => {
+    const value = origin();
+    value.placement.stores = [`worktree:fixture-repo:${work}`, "repo:fixture-repo"];
+    delete (value.birth as { repo?: typeof proof }).repo;
+    expect(parseBoxOrigin(value, id, machine)).toEqual(value);
+  });
   it("rejects malformed, unrelated or extra birth evidence", () => {
     const values: unknown[] = [];
     for (const change of [

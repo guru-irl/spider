@@ -1,4 +1,4 @@
-import { mkdirSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readdirSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { createReplica } from "@spider/db-core/testutil";
@@ -38,12 +38,33 @@ it("selects a separate folder if the original exists, and refuses an occupied al
   expect(() => planBoxLanding(candidate, f.options)).toThrow(/fresh-roam-2543beea/);
   expect(readdirSync(join(f.parent, "fresh"))).toEqual(["mine"]);
 });
+it("refuses an occupied long name when the required alternate cannot fit", () => {
+  const f = fixture(), name = "a".repeat(250);
+  mkdirSync(join(f.parent, name));
+  const other = { ...candidate, birth: { ...candidate.birth!, project: ["workspaces", name] as [string, ...string[]] },
+    placement: { ...candidate.placement, logicalPath: ["workspaces", name] as [string, ...string[]] } };
+  expect(() => planBoxLanding(other, f.options)).toThrow(/alternate.*too long/i);
+  expect(readdirSync(f.parent)).toEqual([name]);
+});
 it("names a missing parent and does not create it", () => {
   const f = fixture();
   const other = { ...candidate, birth: { ...candidate.birth!, project: ["missing", "fresh"] as [string, ...string[]] },
     placement: { ...candidate.placement, logicalPath: ["missing", "fresh", "sub"] as [string, ...string[]] } };
   expect(() => planBoxLanding(other, f.options)).toThrow(join(f.home, "missing"));
   expect(readdirSync(f.home)).toEqual(["workspaces"]);
+});
+it("refuses an unsafe or symlinked parent", () => {
+  const f = fixture(); chmodSync(f.parent, 0o777);
+  expect(() => planBoxLanding(candidate, f.options)).toThrow(/not safe/i);
+  chmodSync(f.parent, 0o700); renameSync(f.parent, `${f.parent}-real`); symlinkSync(`${f.parent}-real`, f.parent);
+  expect(() => planBoxLanding(candidate, f.options)).toThrow(/not safe/i);
+});
+it("refuses a stale registration even when its folder is absent", () => {
+  const f = fixture(), project = join(f.parent, "fresh");
+  f.global.db.prepare("INSERT INTO projects(project_key,real_path,git_common_dir,repo_key,db_path,created_at,last_seen_at) VALUES (?,?,NULL,NULL,?,1,1)")
+    .run(project, project, join(project, ".spider", "project.db"));
+  expect(() => planBoxLanding(candidate, f.options)).toThrow(/stale project registration/i);
+  expect(readdirSync(f.parent)).toEqual([]);
 });
 it("refuses to create inside an existing Git root", () => {
   const f = fixture(); mkdirSync(join(f.home, ".git"));

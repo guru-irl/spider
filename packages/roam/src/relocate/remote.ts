@@ -410,8 +410,8 @@ export async function dispatchRelocateAgent(r: RelocateAgentRequest, options: Re
           try {
             const agent = createAgentPorts({ config: options.config, journal: options.journal, root: stagingRoot(options),
               openStore(requested) {
-                // A scoped import reads global only to authorize Ledger row owners.
-                if (scoped && op.kind === "import" && requested === "global") return stores.openStore(requested);
+                // Scoped imports check Ledger owners; inventories and exports check birth authorization.
+                if (scoped && ["import", "inventory", "export"].includes(op.kind) && requested === "global") return stores.openStore(requested);
                 if (scoped ? requested !== scoped.storeKey : !mappedKey(requested, options)) throw new Error("Unproved v0 store refused");
                 return stores.openStore(requested);
               },

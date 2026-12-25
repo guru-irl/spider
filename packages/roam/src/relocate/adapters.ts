@@ -17,7 +17,9 @@ import { loadHerdrConfig } from "../host-config";
 import { sameIntercomRoute } from "./intercom-routes";
 import { localEntries, readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { parseRoamJson } from "@spider/db-core/roam/codec";
-import { listStoreLinks, readStoreLink, verifyStoreLink } from "@spider/db-core/roam/store-links";
+import { listStoreLinks, openLinkedStore, readStoreLink, verifyStoreLink } from "@spider/db-core/roam/store-links";
+import { openDbReadOnly } from "@spider/db-core";
+import { readBoxLanding } from "@spider/db-core/roam/repo-map";
 import { readScopedStoreIdentity } from "@spider/db-core/roam/scoped-prefix";
 import { assertMoveBinding, isPlanned, isUnprovedSeed, nativeSeedProject, readPlan, readRelease, readRoot, readUpgrade } from "@spider/db-core/roam/upgrade-state";
 import { readSeedConflict, unresolvedDependencies } from "@spider/db-core/roam/upgrade-readback";
@@ -38,7 +40,8 @@ import { callV0 } from "./peer-call";
 import { createLocalRuntime, exactHome, requestLocalStop, SessionSeedBusy, seedBusyRefusal, seedLocalWorktree } from "./local";
 import { captureContextSession, installContextArrival, rebuildContextReturn, stageContextArrival, stagingRoot, stopContextSource } from "./transfer";
 import { inspectNativeMoveSource, prepareNativeMoveSource, bindNativeMoveSource, nativeOriginRecord, nativeReturnLogicalPath, verifiedHubProjectPath } from "./ordinary-source";
-import { assertHubOriginFree, hubBoxOrigin, parkBoxOrigin, parseBoxOrigin, type BoxOrigin } from "./box-origin";
+import { assertHubOriginFree, assertHubTranscriptFree, hubBoxOrigin, parkBoxOrigin, parseBoxOrigin, previewBoxOriginLanding, type BoxOrigin } from "./box-origin";
+import { assertBoxLandingAvailable, reserveBoxLanding } from "./box-landing";
 import { assertContextMoving, assertPinnedMoveLinks, contextMovingHome, contextStoreLinks, authorizeContextDestination, inspectContextSource, localContextPlacement, moveMachineRole, nativeReturnPlacement, wireContextPlan } from "./context-placement";
 import { assertParkedGeneration, assertParkedRoute, hasParkedDeparture, preparedRoute, selectParkedBase } from "./prepared-transcript";
 import { expectedStartupProof, packStartupPages, prepareStartupIndex, prepareStartupRows } from "./startup-rows";
@@ -198,7 +201,8 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
           return refusal("source-unreachable", `${name} changed while the session was being checked.`);
         if (result.value.candidate !== null) {
           const candidate = parseBoxOrigin(result.value.candidate, id, configured.machineId);
-          if (candidate.birth && hello.value.boxFoldersV1 !== 1) throw new Error("Unnegotiated box birth");
+          if (candidate.birth && hello.value.boxFoldersV1 !== 1)
+            return refusal("source-upgrade-required", `${name} has to be updated before moving a new folder.`);
           found.push({ name, candidate });
         }
       } catch { return refusal("source-unreachable", `Could not reach or verify ${name}.`, `Restore ${name} and retry relocation.`); }
@@ -306,6 +310,40 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
       const joined = await joinUnplannedStore({ config: options.config, globalDb: options.globalDb, peer: target, key, transport, operationId });
       if (joined.through > 0) process.stderr.write(`Roaming: ${joined.warning}\n`);
     }
+  }
+  async function joinBoxBirth(candidate: BoxOrigin): Promise<void> {
+    const birth = candidate.birth;
+    if (!birth) throw new Error("Missing box birth");
+    const [worktree, repo] = candidate.placement.stores, source = candidate.placement.machineId;
+    const landing = readBoxLanding(options.globalDb, worktree);
+    const target = dispatchPeers(options.config).find(peer => peer.machineId === source);
+    if (!landing || !target || landing.machine !== source || landing.session !== candidate.placement.sessionId)
+      throw new Error("Fresh landing or source changed");
+    const grants = [...(landing.files.repo && birth.repo ? [{ key: repo, birth: birth.repo }] : []), { key: worktree, birth: birth.worktree }];
+    if (landing.files.repo && !birth.repo) throw new Error("Fresh repo birth is missing");
+    const transport = createV0SyncTransport(options.transport);
+    for (const grant of grants) {
+      const saved = readLocal<{ id?: unknown }>(options.globalDb, "unplanned-join-operation", JSON.stringify([source, grant.key]));
+      if (!saved || typeof saved.id !== "string" || !/^v0-[A-Za-z0-9._-]{1,120}$/.test(saved.id)) throw new Error("Birth join operation is missing");
+      await joinUnplannedStore({ config: options.config, globalDb: options.globalDb, peer: target, transport,
+        key: grant.key, operationId: saved.id, birth: grant.birth });
+      const link = verifyStoreLink(options.globalDb, grant.key);
+      const pair = readLocal<{ receiver?: { stream: string; instance: string } }>(options.globalDb, "unplanned-pair", JSON.stringify([source, grant.key]));
+      if (!isJoinedPair(options.globalDb, source, grant.key, link.streamId) ||
+          !isDeepStrictEqual(pair?.receiver, { stream: grant.birth.stream, instance: grant.birth.instance }) ||
+          grant.key === worktree && !isDeepStrictEqual(admittedSessions(options.globalDb, source, worktree, link.streamId)?.[candidate.placement.sessionId], { rows: 0, ledger: 0 }))
+        throw new Error("Birth join did not pass read-back");
+    }
+  }
+  function verifyBoxBirthRoot(candidate: BoxOrigin): void {
+    const link = verifyStoreLink(options.globalDb, candidate.placement.stores[0]);
+    const db = openLinkedStore(options.globalDb, link, openDbReadOnly);
+    try {
+      const row = db.prepare("SELECT parent_session_id,origin_machine FROM sessions WHERE id=?").get(candidate.placement.sessionId) as
+        { parent_session_id: string | null; origin_machine: string } | undefined;
+      if (!row || row.parent_session_id !== null || row.origin_machine !== candidate.placement.machineId)
+        throw new Error("The imported box root is missing or changed");
+    } finally { db.close(); }
   }
   async function check(request: Parameters<RelocatePorts["check"]>[0], source: SettledHome, moveId: RelocateId,
     verifyStopped?: (home: StoppedHome) => Promise<V0Result<void>>): Promise<V0Result<ContextRelocatePlan>> {
@@ -611,13 +649,25 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
               if (target.value.boxFoldersV1 !== 1 || target.value.boxOrigin !== 1 || target.value.sessionFilterV1 !== 1 || target.value.relayMove !== 1)
                 return refusal("destination-upgrade-required", "The destination box has to be updated before moving a new folder.");
             }
+            try {
+              previewBoxOriginLanding(found.value, options);
+              assertBoxLandingAvailable(found.value, options);
+              await assertHubTranscriptFree(options, request.sessionId);
+            } catch (error) { return moveFailure(error, refusal("source-binding-unproved", "The proposed hub landing could not be verified.")); }
           }
           try { await removeStaleIdLock(join(options.root, "herdr"), request.sessionId, probeLocalProcess); await assertHubOriginFree(options, request.sessionId); }
           catch { return refusal("session-busy", "The session ID is occupied or cannot be checked on the Mac.", "Close the Mac owner, then retry the move."); }
-          try { parkBoxOrigin(found.value, options); }
-          catch (error) { return moveFailure(error, refusal("source-binding-unproved", "The linked hub landing could not be verified.")); }
+          try {
+            if (found.value.birth) reserveBoxLanding(found.value, options);
+            parkBoxOrigin(found.value, options);
+            if (found.value.birth) await joinBoxBirth(found.value);
+          } catch (error) { return moveFailure(error, refusal("source-binding-unproved", "The hub landing or its store joins could not be verified.")); }
           const synced = await sync(found.value.placement.machineId, false, found.value.placement.stores);
           if (!synced.ok) return synced;
+          if (found.value.birth) {
+            try { verifyBoxBirthRoot(found.value); }
+            catch { return refusal("sync-failed", "The selected box session has not arrived in the hub store. Nothing was stopped."); }
+          }
           return { ok: true, value: undefined };
         }
       } else {

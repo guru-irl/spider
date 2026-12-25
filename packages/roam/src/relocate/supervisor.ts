@@ -167,7 +167,7 @@ export function createHomeSupervisor(ports: StopSupervisorPorts, warn: (line: st
         const owner = await ports.owner(sessionId);
         if (ports.paused?.()) continue;
         if (owner.kind === "unknown") {
-          report(sessionId, { code: "start-pending", message: "The local session owner is unknown.", nextStep: "Check the local session owner before trying again." });
+          report(sessionId, { code: "start-pending", message: owner.blockers?.length ? `The local session cannot start: ${owner.blockers.join(", ")}.` : "The local session owner is unknown.", nextStep: "Check the local session owner before trying again." });
           continue;
         }
         if (placement.version === 1 && home.moveId) {

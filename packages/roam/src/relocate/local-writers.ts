@@ -55,11 +55,11 @@ function runWriterBlockers(db: Db, id: SessionId): string[] {
     AND ${localRunPredicate(db)} ORDER BY r.id`).all(id) as (RunWriterRow & { id: string })[];
   const now = Date.now(), bootCutoff = currentBootCutoff(now);
   return rows.filter(row => runBlocksMove(row, now, bootCutoff)).map(row => row.status === "waiting"
-    ? `subagent run ${safeName(row.id)} is waiting for a reply. Answer or stop it before moving.`
+    ? `subagent run ${safeName(row.id)} is waiting for a reply; answer or stop it first`
     : row.pid ? `PID ${row.pid} (pi; this session)` : `subagent run ${safeName(row.id)} (pi; no PID yet)`);
 }
 
-export async function localWriterBlockers(id: SessionId, checkout: string, stores: readonly StoreKey[], options: RelocateAdapterOptions): Promise<readonly string[]> {
+export async function localWriterBlockers(id: SessionId, checkout: string, stores: readonly StoreKey[], options: RelocateAdapterOptions, purpose?: "start"): Promise<readonly string[]> {
   // An ordinary local project's run rows need not exist in its replica yet.
   const files = new Set([join(checkout, ".spider", "project.db"), ...stores.filter(key => key.startsWith("worktree:")).map(key => roamStorePath(options.globalDb, key))]);
   const blockers: string[] = [];
@@ -70,16 +70,17 @@ export async function localWriterBlockers(id: SessionId, checkout: string, store
       blockers.push(...runWriterBlockers(db, id));
     } finally { db.close(); }
   }
-  blockers.push(...(await inspectLocalBackgroundJobs(id, checkout)).map(job => job.description));
+  if (purpose !== "start") blockers.push(...(await inspectLocalBackgroundJobs(id, checkout)).map(job => job.description));
   return [...new Set(blockers)];
 }
 
-export async function contextWriterBlockers(placement: PlacementV1, options: RelocateAdapterOptions): Promise<readonly string[]> {
+export async function contextWriterBlockers(placement: PlacementV1, options: RelocateAdapterOptions, purpose?: "start"): Promise<readonly string[]> {
   const { project, links } = contextStoreLinks(placement, options), id = placement.sessionId;
   const db = openLinkedStore(options.globalDb, links[0], openDbReadOnly);
   let runs: string[];
   try { runs = runWriterBlockers(db, id); }
   finally { db.close(); }
+  if (purpose === "start") return runs;
   const jobs = await inspectBackgroundScratch(id, paths.scratch("project", project), true);
   return [...runs, ...jobs.map(job => job.description)];
 }

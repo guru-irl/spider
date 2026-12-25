@@ -60,7 +60,7 @@ it("refuses departure when the sibling enrolled agent's transcript chain becomes
   const moved = await f.relocate();
   expect(moved).toMatchObject({ ok: true, value: { home: { machineId: destination } } });
   const before = readFileSync(f.boxTranscript), calls = f.calls.length;
-  chmodSync(join(f.boxAgent, "sessions"), 0o770);
+  chmodSync(join(f.boxAgent, "sessions"), 0o777);
   const returned = await f.relocate(mac);
   expect(returned, JSON.stringify(returned)).toMatchObject({ ok: false, step: "check", refusal: { code: "destination-not-provisioned" } });
   expect(await f.runtime.homes.read(id)).toEqual(moved.ok && moved.value.home);
@@ -181,12 +181,15 @@ it("requires exactly mode 0700 on the enrolled agent directory, not its parents"
   chmodSync(f.boxHome, 0o755);
   await f.onBox(async () => {
     expect(boxSessionFile(id, f.target.options)).toBe(f.boxTranscript);
-    chmodSync(f.boxAgent, 0o755);
-    expect(() => boxSessionFile(id, f.target.options)).toThrow(expect.objectContaining({
-      code: "destination-not-provisioned",
-      message: "Use the enrolled Pi agent directory, owned by this account and set to mode 0700. " +
-        "Its parent and session directories must be owned by this account and not writable by group or others.",
-    }));
+    const sessions = join(f.boxAgent, "sessions"), refuses = (folder: string) =>
+      expect(() => boxSessionFile(id, f.target.options)).toThrow(expect.objectContaining({
+        code: "destination-not-provisioned", message: expect.stringContaining(`${folder} `) }));
+    // Pi creates its session folders with the user's umask. Nobody else can reach them inside a 0700 folder.
+    chmodSync(sessions, 0o775);
+    expect(boxSessionFile(id, f.target.options)).toBe(f.boxTranscript);
+    chmodSync(sessions, 0o777); refuses(sessions); chmodSync(sessions, 0o700);
+    chmodSync(f.boxHome, 0o775); refuses(f.boxHome); chmodSync(f.boxHome, 0o755);
+    chmodSync(f.boxAgent, 0o755); refuses(f.boxAgent);
   });
 });
 
@@ -238,7 +241,7 @@ it("does not install when the enrolled agent changes after destination selection
 it("rechecks the enrolled agent's session directories before installing", async () => {
   const f = await contextRelocateFixture({ siblingAgent: true });
   f.hooks(async (input, run) => {
-    if (input.kind === "stage-transcript") chmodSync(join(f.boxAgent, "sessions"), 0o770);
+    if (input.kind === "stage-transcript") chmodSync(join(f.boxAgent, "sessions"), 0o777);
     return run();
   });
   const result = await f.relocate();

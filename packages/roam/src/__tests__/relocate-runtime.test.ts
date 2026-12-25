@@ -860,6 +860,26 @@ describe("v0 local runtime",()=>{
   runs.db.prepare("UPDATE runs SET status='done' WHERE id='run-a'").run();
   expect(await local.stop(id, moving)).toEqual({ok: true, value: undefined});
  });
+ it("looks again after Stop when one check could not be made, and names the reason if it stays", async () => {
+  const f = runtimeFixture(), {placement} = localCheckout(f); let failures = 2, blocked = false;
+  f.io.writerBlockers = async () => { if (failures-- > 0) throw new Error("fixture inventory"); return blocked ? ["background job job-a"] : []; };
+  const { repoKey: _repo, workspaceId: _workspace, repository: _repository, ...rest } = placement;
+  const capture = {...rest, version: 1 as const, logicalPath: null, nativeOrigin: null,
+   stores: ["worktree:repo:workspace", "repo:repo"] as unknown as PlacementV1["stores"]};
+  const local = createLocalRuntime(f.options, f.io), log = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+  try {
+   expect(await local.owner(id, capture)).toEqual({kind: "free"});
+   expect(log.mock.calls).toEqual([[expect.stringMatching(new RegExp(`${id}.*fixture inventory`))]]);
+  } finally { log.mockRestore(); }
+  // Named work of the session itself is an answer, not a failed check.
+  failures = 1; blocked = true;
+  expect(await local.owner(id, capture)).toEqual({kind: "unknown", blockers: ["background job job-a"]});
+  failures = Infinity;
+  expect(await local.owner(id, capture)).toEqual({kind: "unknown", blockers: [expect.stringContaining("fixture inventory")]});
+  // A Pi that takes the session during the wait is its owner, not a passing state.
+  f.io.pause = async () => { f.setLock({identity:{pid:42,startIdentity:"pi-42"},bootId:"boot",pendingOperationId:null,pendingFile:null,pendingCoreId:null,operationId:null}); f.setProbe({kind:"live",startIdentity:"pi-42",pi:true}); };
+  expect(await local.owner(id, capture)).toEqual({kind: "live", pid: 42, terminal: null});
+ });
  it("looks again when another pi is only starting or exiting in the same folder", async () => {
   const f = runtimeFixture(), {moving, placement} = localCheckout(f); let sightings = 2, looks = 0, blocker = "PID 4242 (pi)";
   f.io.writerBlockers = async () => { looks++; return sightings-- > 0 ? [blocker] : []; };

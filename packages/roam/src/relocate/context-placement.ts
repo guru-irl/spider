@@ -98,6 +98,7 @@ export async function inspectContextSource(placement: PlacementV1, home: Settled
 
 /** Recheck the enrollment and every existing directory used by a box transcript. */
 export function boxSessionFile(id: SessionId, options: Pick<RelocateAdapterOptions, "root" | "config">): string {
+  let current = "";
   try {
     const home = homedir(), agentDir = loadHerdrConfig(options.root).agentDirectory;
     const selected = process.env.PI_CODING_AGENT_DIR;
@@ -105,28 +106,31 @@ export function boxSessionFile(id: SessionId, options: Pick<RelocateAdapterOptio
         !isAbsolute(agentDir) || resolve(agentDir) !== agentDir || agentDir === home || agentDir === options.root ||
         !containsPath(home, agentDir) || selected !== undefined && selected !== agentDir || realpathSync(agentDir) !== agentDir)
       throw new Error("Unsafe enrolled agent path");
-    // Like enrollment, trust neither symlinks nor writable or foreign-owned parents.
-    const check = (path: string, agent = false) => {
+    // Like enrollment, trust neither symlinks nor writable or foreign-owned parents. The agent folder's
+    // own mode keeps the group out of the folders that Pi creates inside it with the user's umask.
+    const check = (path: string, place: "parent" | "agent" | "inside" = "parent") => {
       const stat = lstatSync(path);
       if (!stat.isDirectory() || stat.isSymbolicLink() || typeof process.getuid === "function" && stat.uid !== process.getuid() ||
-          (agent ? (stat.mode & 0o7777) !== 0o700 : (stat.mode & 0o022) !== 0)) throw new Error("Unsafe agent directory chain");
+          (place === "agent" ? (stat.mode & 0o7777) !== 0o700 : (stat.mode & (place === "inside" ? 0o002 : 0o022)) !== 0))
+        throw new Error("Unsafe agent directory chain");
     };
-    let current = home;
+    current = home;
     check(current);
     for (const component of relative(home, agentDir).split(sep)) {
       current = join(current, component);
-      check(current, current === agentDir);
+      check(current, current === agentDir ? "agent" : "parent");
     }
     // Pi may not have made these yet. Check existing suffixes before any move write.
     for (const component of ["sessions", "roaming"]) {
       current = join(current, component);
       if (!lstatSync(current, { throwIfNoEntry: false })) break;
-      check(current);
+      check(current, "inside");
     }
     return join(agentDir, "sessions", "roaming", `${id}.jsonl`);
   } catch {
-    throw new MoveRefusal("destination-not-provisioned", "Use the enrolled Pi agent directory, owned by this account and set to mode 0700. " +
-      "Its parent and session directories must be owned by this account and not writable by group or others.");
+    throw new MoveRefusal("destination-not-provisioned", `${current ? `The folder ${current} is not safe to use for a move. ` : ""}` +
+      "Use the enrolled Pi agent directory, owned by this account and set to mode 0700. Its parents must be owned by this account " +
+      "and not writable by group or others, and its session directories not writable by everyone.");
   }
 }
 

@@ -9,7 +9,7 @@ import { createReplicaEffects } from "@spider/db-core/roam/effects";
 import { createExportPolicy } from "@spider/db-core/roam/event-policy";
 import { storeArtifactKind, type StoreBatchArtifact } from "./bulk-format";
 import { bulkApplyLease, exportStoreBatch, receiveBulk } from "./bulk-transfer";
-import { localEntries, writeLocal } from "@spider/db-core/roam/local-state";
+import { localEntries, readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { openRoamPathReadOnly, openRoamStoreReadOnly, roamStorePath } from "@spider/db-core/roam/reads";
 import { listStoreLinks, openLinkedStore, readStoreLink, withStoreLinkFence, type StoreLink } from "@spider/db-core/roam/store-links";
 import { enforcePrivateSqliteMode, reserveSqliteFile } from "@spider/db-core/roam/sqlite-file";
@@ -96,12 +96,20 @@ export function createStorePort(config: RoamConfig, globalDb: Db, options: { all
   }
   const effects = createReplicaEffects(key => catalogReplica(globalDb, key, openStore(key).db));
   const policy = createExportPolicy((_file, machineId) => ({ machineId, reference: "unavailable" }));
+  function refuseLocalBirth(db: Db, key: StoreKey): void {
+    if (readLocal(db, "box-birth", key) !== undefined || readLocal(db, "box-birth-pending", key) !== undefined)
+      throw new Error("Local-only store has no verified hub admission");
+  }
   function openStore(key: StoreKey) {
     const scope = storeScope(key);
     assertStartupUpgradeSafe(globalDb, SCHEMA_VERSION, config.machineId, "global");
     assertPlannedStore(globalDb, "global", globalDb);
     if (key === "global") return { db: globalDb, effects, policy };
     const { db, link, reused } = withStoreLinkFence(globalDb, () => {
+      if (readLocal(globalDb, "box-birth", key) !== undefined ||
+          localEntries<{ keys?: { repo?: StoreKey; worktree?: StoreKey }; reusedRepo?: boolean }>(globalDb, "box-folder-create")
+            .some(row => row.value?.keys?.worktree === key || !row.value?.reusedRepo && row.value?.keys?.repo === key))
+        throw new Error("Local-only store has no verified hub admission");
       const link = readStoreLink(globalDb, key);
       if (!link && options.blockedStores?.includes(key)) throw new Error("legacy-record-unconverted: store mapping");
       if (!link) return { db: openLegacyStore(key, scope), link: null, reused: false };
@@ -115,6 +123,7 @@ export function createStorePort(config: RoamConfig, globalDb: Db, options: { all
       const reused = use;
       try {
         use = openLinkedStore(globalDb, link, file => reused ?? openDb(file, { fileMustExist: true, checkpointOnClose: false, maxCoreSchemaVersion: SCHEMA_VERSION }));
+        refuseLocalBirth(use, key);
         if (Number(use.pragma("user_version")) === SCHEMA_VERSION) {
           assertStartupUpgradeSafe(use, SCHEMA_VERSION, config.machineId, scope);
           assertPlannedStore(globalDb, key, use);
@@ -142,7 +151,7 @@ export function createStorePort(config: RoamConfig, globalDb: Db, options: { all
   function openLegacyStore(key: StoreKey, scope: ReturnType<typeof storeScope>): Db {
     let file: string | undefined;
     const mapped = openRoamStoreReadOnly(globalDb, key);
-    if (mapped) { file = mapped.raw.name; mapped.close(); }
+    if (mapped) { try { refuseLocalBirth(mapped, key); file = mapped.raw.name; } finally { mapped.close(); } }
     if (!file) file = registeredStore(key);
     // An empty repository has no replicated rows to create its database first.
     if (!file && scope === "repo" && globalDb.prepare("SELECT 1 FROM roam_repo_maps WHERE repo_key=?").get(key.slice(5))) file = roamStorePath(globalDb, key);
@@ -167,6 +176,7 @@ export function createStorePort(config: RoamConfig, globalDb: Db, options: { all
       db = openDb(file, { fileMustExist: true });
       try {
         if (Number(db.pragma("user_version")) === SCHEMA_VERSION) {
+          refuseLocalBirth(db, key);
           assertStartupUpgradeSafe(db, SCHEMA_VERSION, config.machineId, scope);
           assertPlannedStore(globalDb, key, db);
         } else assertStoreMayCreate(globalDb, key);

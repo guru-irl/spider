@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { lstatSync, realpathSync, statSync } from "node:fs";
-import { isAbsolute, join, resolve } from "node:path";
+import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { commandEnv } from "./command-env";
 
 interface GitResolution { root?: string; common?: string; checkedAt: number; fingerprint: string }
@@ -54,6 +54,36 @@ export function discoverGit(cwd: string): GitResolution {
   else gitResolutions.delete(absolute);
   return value;
 }
+/** A creation decision must not rely on the cached, best-effort resolver. */
+export function discoverGitForCreation(cwd: string): { root: string; common?: string } {
+  const absolute = resolve(cwd), physical = realpathSync(absolute);
+  if (absolute !== physical || !lstatSync(physical).isDirectory()) throw new Error("Unsafe folder for store creation");
+  const query = (argument: string): string => {
+    const result = execFileSync("git", ["rev-parse", argument], { cwd: physical, env: { ...commandEnv(), LC_ALL: "C" },
+      encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+    if (!result || result.includes("\n")) throw new Error("Ambiguous Git directory");
+    return realpathSync(isAbsolute(result) ? result : resolve(physical, result));
+  };
+  let root: string;
+  try { root = query("--show-toplevel"); }
+  catch (error) {
+    const failure = error as { status?: number | null; signal?: string | null; stderr?: string | Buffer };
+    if (failure.status === 128 && !failure.signal && /^fatal: not a git repository(?: \(or any of the parent directories\))?: \.git$/i.test(String(failure.stderr ?? "").trim())) {
+      if (process.env.GIT_DIR || process.env.GIT_WORK_TREE || process.env.GIT_COMMON_DIR) throw error;
+      const ceilings = (process.env.GIT_CEILING_DIRECTORIES ?? "").split(delimiter).filter(Boolean).map(dir => realpathSync(dir));
+      for (let at = physical; ; at = dirname(at)) {
+        if (lstatSync(join(at, ".git"), { throwIfNoEntry: false })) throw new Error("Unverified Git metadata");
+        if (ceilings.includes(at) || dirname(at) === at) break;
+      }
+      return { root: physical };
+    }
+    throw error;
+  }
+  const common = query("--git-common-dir");
+  if (!lstatSync(root).isDirectory() || !lstatSync(common).isDirectory()) throw new Error("Invalid Git directories");
+  return { root, common };
+}
+
 /** Test-only. Clear discovery after changing git's environment or fixture topology. */
 export function resetProjectResolutionCacheForTests(): void { gitResolutions.clear(); }
 export function gitCommonDir(cwd: string): string | undefined { return discoverGit(cwd).common; }

@@ -313,7 +313,9 @@ function resolveFolder(catalog: Db | undefined, cwd: string, discover: DiscoverG
       const verified = proveAssociation(catalog, folder, fromCommon, cwd, context.canonical, options);
       if (verified) {
         const { worktree, repo, realPath } = verified;
-        if (fromCommon && worktree.storage === "native") {
+        if (fromCommon && (worktree.storage === "native" || readRoamMachineRole(catalog, dirname(catalog.raw.name)) === "box")) {
+          // If local preparation fails, the sibling still needs its own
+          // native project; only the separately proved repo is shared.
           const { info } = nativeProject(cwd, context, discover);
           return { repo, info: { ...info, repoKey: repo.key.slice("repo:".length), repoDbPath: repo.file } };
         }

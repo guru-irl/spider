@@ -971,7 +971,8 @@ export function createAdmissionPorts(options: ParticipantLockOptions = {}, reque
   const dbVersion = (file: string) => `${fileVersion(file)}|${fileVersion(`${file}-wal`)}`;
   const cache = () => participantCache(paths.globalRoot);
   return {
-    ...productionParticipantAdmission(() => context?.cwd),
+    ...productionParticipantAdmission(() => context?.cwd, id => context?.mode === "tui" && context.hasUI &&
+      pinnedId?.root === join(paths.globalRoot, "herdr") && pinnedId.sessionId === id),
     async v0Lookup(id) {
       if (!cutoverBeforePiResolution(paths.globalRoot, id, HOME_LOOKUP_BUSY_TIMEOUT_MS)) return { kind: "legacy-record-unconverted" };
       const cwd = context?.cwd;

@@ -168,6 +168,12 @@ export async function selectBoxDestination(hubMachineId: MachineId, request: Mov
   if (observed && (observed.epoch > request.expectedEpoch || observed.epoch === request.expectedEpoch &&
       (observed.machineId !== request.sourceMachine || observed.state === "moving"))) throw conflict("The box has a newer or different home.");
   const file = boxSessionFile(request.sessionId, options);
+  if (readLocal(options.globalDb, decisions, request.moveId) !== undefined) {
+    const saved = readDecision(request.moveId, options);
+    if (!isDeepStrictEqual(saved.request, request)) throw conflict("This move already has a different local folder decision.");
+    await withBoxDecision(saved, options, 0n, async () => {});
+    return saved.placement;
+  }
   const home = homedir(), { policy, sha256 } = approvedPolicy(options, home);
   const folder = await claimMoveFolder({ root: options.root, box: options.config.machineId, home, request, policy,
     checkApproval() { approvedPolicy(options, home, sha256); },

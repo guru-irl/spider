@@ -61,6 +61,8 @@ To close a negotiated link, run `hc machine rm <box-alias> --json` on the hub's 
 
 ## Move a session onto a box
 
+Move one large conversation at a time per machine.
+
 1. Ask the box owner to prepare and approve a parent folder in the [box move policy](#approve-a-box-move-policy). Roam uses the same path relative to the account home on both machines when it can. For example, a session in `~/src/example` needs an approved `~/src` on the box. Roam never takes over an existing folder it did not create.
 2. From the hub, run `spider roam relocate <session> <alias>`. Roam moves the Pi transcript and eligible Spider context, including Ledger work, its evidence, published status, and repo memory. It does not move your checkout, Git index, or local file changes. Pi uses the box's own sign-in and agent settings.
 3. Read the box owner's instructions in the local Pi agent directory's `AGENTS.md` before cloning, installing dependencies, or building. Set up the workspace yourself. The box keeps the linked Spider databases outside the launch folder so cloning there does not change which stores Pi uses.

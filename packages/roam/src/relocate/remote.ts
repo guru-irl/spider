@@ -468,7 +468,8 @@ export async function dispatchRelocateAgent(r: RelocateAgentRequest, options: Re
         const plan = admittedBoxPlan(r.move, "destination", r.move.storeKey, options);
         const limit = kindLimit(storeKind ?? "session", options.limits);
         if ((args.byteLength as number) > limit) return refusal("invalid-arguments", "The move artifact exceeds its size limit.");
-        return await withLocalMovePlacement(plan, "destination", options, 2n * BigInt(args.byteLength as number), dispatch);
+        const lockWait = object(r.input).action === "chunk" ? Math.min(20_000, Math.max(1, options.limits.fileMs - 1)) : undefined;
+        return await withLocalMovePlacement(plan, "destination", options, 2n * BigInt(args.byteLength as number), dispatch, lockWait);
       }
       default:{
         const local=createLocalRuntime(options);

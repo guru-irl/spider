@@ -270,7 +270,7 @@ async function claimSelectedFolder(input: FolderRequest & { checkApproval?: () =
 }
 /** Effects may re-prove a claim, but must never create or adopt a new leaf. */
 export async function withProvedMoveFolder<T>(input: FolderRequest, folder: FolderIdentity, bytes: bigint,
-  checkApproval: () => void, run: () => Promise<T>): Promise<T> {
+  checkApproval: () => void, run: () => Promise<T>, timeoutMs?: number): Promise<T> {
   const { root, box, request, policy } = input;
   const { target, parent, leaf, foldedTarget, recordFile } = await folderSelection(input, folder.path);
   return withProcessLock(join(root, 'roam', 'move-folder-locks'), `${box}\0${foldedTarget}`, async () => {
@@ -292,7 +292,7 @@ export async function withProvedMoveFolder<T>(input: FolderRequest, folder: Fold
         });
       });
     } finally { await Promise.all(handles.reverse().map(h => h.close())); }
-  }, { reclaimReusedOwner: true });
+  }, { reclaimReusedOwner: true, ...(timeoutMs === undefined ? {} : { timeoutMs }) });
 }
 
 export function verifyNativeReturn(origin: NativeOrigin): FolderIdentity {

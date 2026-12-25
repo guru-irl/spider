@@ -1,4 +1,5 @@
 import { lstatSync, mkdirSync, realpathSync } from "node:fs";
+import { readdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -7,6 +8,7 @@ import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { containsPath, openLinkedStore, readFolderAssociation, verifyAssociatedFolder, verifyStoreLink } from "@spider/db-core/roam/store-links";
 import { claimIdLock, inspectIdLock, localBootId } from "@spider/herdr/sessions/id-lock";
 import { processStartIdentity } from "@spider/herdr/jobs/handoff";
+import { readSessionHeader } from "@spider/herdr/sessions/launcher";
 import { createSessionLeases } from "@spider/herdr/sessions/lease";
 import { loadHerdrConfig } from "../host-config";
 import { inspectSession } from "../session-file";
@@ -24,6 +26,41 @@ export type BoxOrigin = { placement: PlacementV1; folder: FolderIdentity; file: 
   owner: { pid: number; startIdentity: string } };
 const kind = "relocate-box-origin";
 const conflict = (message: string) => new MoveRefusal("source-binding-unproved", message);
+
+/** Inspect bounded headers, including files whose names do not contain the ID. */
+async function sessionHeaders(id: SessionId, options: RelocateAdapterOptions): Promise<string[]> {
+  const agent = loadHerdrConfig(options.root).agentDirectory, sessions = join(agent, "sessions");
+  if (!isAbsolute(agent) || realpathSync(agent) !== agent ||
+      process.env.PI_CODING_AGENT_DIR !== undefined && process.env.PI_CODING_AGENT_DIR !== agent)
+    throw conflict("The Pi session directory cannot be verified.");
+  const safeDirectory = (path: string) => {
+    const info = lstatSync(path);
+    if (!info.isDirectory() || info.isSymbolicLink() || realpathSync(path) !== path ||
+        typeof process.getuid === "function" && info.uid !== process.getuid() || (info.mode & 0o022) !== 0)
+      throw conflict("The Pi session directory cannot be checked safely.");
+  };
+  safeDirectory(agent);
+  let directories;
+  try { directories = await readdir(sessions, { withFileTypes: true }); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return []; throw error; }
+  safeDirectory(sessions);
+  const found: string[] = []; let visited = 0;
+  for (const directory of directories) {
+    if (++visited > 10_000 || directory.isSymbolicLink()) throw conflict("The Pi session directory cannot be checked safely.");
+    if (!directory.isDirectory()) continue;
+    safeDirectory(join(sessions, directory.name));
+    for (const entry of await readdir(join(sessions, directory.name), { withFileTypes: true })) {
+      if (++visited > 10_000 || entry.isSymbolicLink() && entry.name.endsWith(".jsonl"))
+        throw conflict("The Pi session directory cannot be checked safely.");
+      if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
+      const file = join(sessions, directory.name, entry.name);
+      let header: Awaited<ReturnType<typeof readSessionHeader>>;
+      try { header = await readSessionHeader(file); } catch { throw conflict("A Pi transcript header cannot be checked safely."); }
+      if (String(header.id) === id) found.push(file);
+    }
+  }
+  return found;
+}
 
 export function parseBoxOrigin(value: unknown, id: SessionId, machine: string): BoxOrigin {
   const row = object(value), placement = parsePlacementV1(row.placement), folder = parseFolderIdentity(row.folder), file = parseFolderIdentity(row.file);
@@ -44,7 +81,8 @@ export async function inspectBoxOrigin(id: SessionId, options: RelocateAdapterOp
   if (saved.ownCorrupt || saved.unattributable) throw conflict("The box's session origin record cannot be read safely.");
   if (!saved.own) {
     const location = globalDb.prepare("SELECT file,cwd FROM roam_locations WHERE session_id=?").get(id) as { file: string | null; cwd: string | null } | undefined;
-    if (lock || location?.file || location?.cwd) throw conflict("The box has an unverified local session owner or transcript.");
+    if (lock || location?.file || location?.cwd || (await sessionHeaders(id, options)).length)
+      throw conflict("The box has an unverified local session owner or transcript.");
     return null;
   }
   const origin = object(saved.value);
@@ -70,6 +108,8 @@ export async function inspectBoxOrigin(id: SessionId, options: RelocateAdapterOp
     throw conflict("The box's transcript or working folder is not locally owned.");
   const transcript = await inspectSession(file, id, undefined, options.limits);
   if (transcript.cwd !== cwd) throw conflict("The transcript header names a different working folder.");
+  const headers = await sessionHeaders(id, options);
+  if (headers.length !== 1 || headers[0] !== file) throw conflict("The box has multiple or unverified transcripts for this session.");
   const project = resolveProjectReadOnlyIn(globalDb, cwd, id), keys = project.storeKeys;
   if (!keys || project.storage !== "private") throw conflict("The box folder does not have a linked private store pair.");
   const stores = parseMoveStores([keys.worktree, keys.repo]);
@@ -180,7 +220,8 @@ export function parkBoxOrigin(candidate: BoxOrigin, options: RelocateAdapterOpti
 }
 
 export async function assertHubOriginFree(options: RelocateAdapterOptions, id: SessionId): Promise<void> {
-  if (await inspectIdLock(join(options.root, "herdr"), id)) throw new MacSessionOccupied(new Error("Hub ID lock occupied"));
+  if (await inspectIdLock(join(options.root, "herdr"), id) || (await sessionHeaders(id, options)).length)
+    throw new MacSessionOccupied(new Error("Hub session ID already present"));
 }
 
 /** Hold the hub's ID lock across the first-home write, including retries. */

@@ -1,6 +1,6 @@
 # ![SPIDER. Give pi a memory and a team.](docs/assets/readme/banner.png)
 
-Spider is an extension for the [pi coding agent](https://github.com/earendil-works/pi). It helps you keep project knowledge between sessions, split work among agents, and see what each one is doing. Use it in your terminal or add [Herdr](docs/guide/herdr.md) for a workspace that shows your agents side by side.
+Spider is an extension for the [pi coding agent](https://github.com/earendil-works/pi). It helps you keep project knowledge between sessions, split work among agents, and see what each one is doing. It also tracks commitments and picks models for workers. Use it in your terminal or add [Herdr](docs/guide/herdr.md) for a workspace that shows your agents side by side.
 
 ## Install
 
@@ -32,101 +32,105 @@ See the [full install, update, and removal instructions](docs/reference.md#insta
 
 ## What spider does
 
-### See your agents in Herdr
+### See your agents side by side
 
-[Herdr](docs/guide/herdr.md) is an optional terminal workspace for pi sessions on your machines. Its sidebar shows sessions, subagents, consoles, and commands. You can open a subagent's viewer to read its output or send a correction without stopping the run when you close the viewer.
+[Herdr](docs/guide/herdr.md) is an optional terminal workspace for your pi sessions. The sidebar lists live sessions with their subagents, consoles, and running commands. Open a subagent to read along or steer a running RPC child. The run continues when you close its viewer.
 
-The right rail opens Reports, Sessions, Machines, Notifications, Decisions, and Status updates. Sessions shows Ledger previews, triggers, and usage. Reports collects agent-posted files and published status reports. To set up the integration, run `/herdr-setup` in pi and follow the [Herdr setup guide](docs/guide/herdr.md#set-up-the-integration).
+The buttons on the right open Reports, Sessions, Machines, Notifications, Decisions, and Status. To set up Herdr, run `/herdr-setup` in pi and follow the [Herdr setup guide](docs/guide/herdr.md#set-up-the-integration).
 
-![Herdr shows a chat and Ledger in side-by-side panes, with sessions and a worker in the sidebar](docs/assets/readme/herdr.png)
+![Herdr shows a chat and the Ledger in side-by-side panes, with sessions and a worker in the sidebar](docs/assets/readme/herdr.png)
 
 ### Hand off work to subagents
 
-Give independent tasks to subagents. They run in the background and report back to the owning session. Use parallel tasks for independent work, a chain for sequential steps, or a pipeline when each stage needs a fresh child. A dedicated planner can write an implementation plan for the parent to review.
+Give independent tasks to subagents and keep working. They run in the background and report back when they finish. You can run tasks in parallel, one after another, or as a pipeline where every stage starts with a fresh subagent. For larger work, ask a planner to write a plan first.
 
-The dock shows active runs. Open `/agents` or press Option+Shift+Up on macOS to see the table, then select a run to read its transcript or steer a running RPC child. Use Alt instead of Option on other systems. See the [subagent guide](docs/guide/subagents.md).
-
-![A pi transcript shows three subagent tasks and the agent dock](docs/assets/readme/subagents.png)
+Run `/agents` to see every run. Select one to read its transcript, or type a message to steer a live RPC child. See the [subagent guide](docs/guide/subagents.md).
 
 ![The Agents table lists each subagent's role, name, turns, time, thinking level, and task](docs/assets/readme/agents-table.png)
 
-### Route workers by task
+![A worker's full-screen transcript with a message to steer it in the chat bar](docs/assets/readme/run-view.png)
 
-In a session using an authenticated GitHub Copilot model, Spider can choose a model and thinking level for each worker when you omit `model`, `thinking`, and `profile`. The default assignments are:
+### Let spider pick the model for each task
 
-| Work | Model and thinking |
+A small edit doesn't need the same model as an open-ended design. In an eligible GitHub Copilot session, if you don't choose a model, thinking level, or profile, spider normally sorts each worker task into one of five kinds:
+
+| Kind of task | Model and thinking level |
 | --- | --- |
-| Routine: small edit or focused test | `github-copilot/gpt-6.1-terra:xhigh` |
-| Intensive: extensive work following a known pattern | `github-copilot/gpt-6.1-terra:max` |
-| Integration: bounded feature or fix using known interfaces | `github-copilot/gpt-6.2-sol:high` |
-| Difficult: diagnosis or interacting constraints | `github-copilot/gpt-6.2-sol:xhigh` |
-| Architecture: open-ended design with conflicting constraints | `github-copilot/gpt-6.3-astra:medium` |
+| Routine: a small edit or a focused test | `gpt-6.1-terra`, xhigh |
+| Intensive: a lot of work that follows a known pattern | `gpt-6.1-terra`, max |
+| Integration: a feature or fix that uses known interfaces | `gpt-6.2-sol`, high |
+| Difficult: a diagnosis, or constraints that affect each other | `gpt-6.2-sol`, xhigh |
+| Architecture: an open-ended design with conflicting constraints | `gpt-6.3-astra`, medium |
 
-In an eligible automatic session, a fresh standalone planner using `writing-plans` gets the architecture assignment without classification. The classifier receives at most the first 2,048 Unicode code points of each task, with handoff placeholders removed. The excerpt can include names and paths. If the classifier is uncertain or unavailable, Spider reports a routine fallback. If the selected model or level is unavailable, dispatch is refused. Explicit `model`, `thinking`, or `profile` choices bypass routing. To turn it off, set `"models.workerRouting": false` in your global config, normally `~/.pi/agent/spider/config.json`. See [automatic worker routing](docs/guide/subagents.md#automatic-worker-routing) for eligibility, privacy, and limits.
+The launch card shows every pick. If unsure, spider reports a routine fallback when available. To choose yourself, name a `model`, a `thinking` level, or a `profile`. To turn routing off, set `"models.workerRouting": false` in your global config.
 
-![A parallel launch card shows routine, integration, and architecture worker selections with their models and thinking levels](docs/assets/readme/routing.png)
+In the same session, a fresh standalone `writing-plans` planner gets the architecture assignment by default. To sort a task, spider sends up to the first 2,048 Unicode code points of its text to a Copilot classifier, including any names and paths in it. See [automatic worker routing](docs/guide/subagents.md#automatic-worker-routing).
 
-### Track commitments in the Ledger
+![A launch card with three workers. Spider picked a different model and thinking level for each one.](docs/assets/readme/routing.png)
 
-A workstream records a goal, when it is done, the next action, required steps, and evidence. The owning session can record blocked or paused work. Spider attaches assigned subagents' results to a step. Only the owner can mark work delivered after checking it and recording verification. Compaction leaves the Ledger intact and reminds the parent to check outstanding work.
+### Track work in the Ledger
 
-Open `/ledger` to see the work list above the selected workstream's details. Use the Active, Paused, and Ended lists to find other work. See the [Ledger guide](docs/guide/using-spider.md#ledger) for assignments, evidence, and delivery.
+The Ledger lists what each session has committed to. Every piece of work has a goal, a condition for when it's done, and a next action. It can have steps and links to evidence. The list survives compaction, so a long session doesn't lose track of what it still owes you.
 
-![Ledger lists four active workstreams above the selected workstream's goal, next action, completion condition, steps, and link count](docs/assets/readme/ledger.png)
+Spider records assigned subagents' results against their steps. Only the session that owns the work can mark it as delivered, and it has to record how it checked the result. Open `/ledger` to see active work, including blocked work, and paused or ended work. See the [Ledger guide](docs/guide/using-spider.md#ledger).
 
-![The Ledger Links view lists two evidence links for the selected workstream](docs/assets/readme/ledger-links.png)
+![The Ledger lists four pieces of work. Below the list are the selected one's next action, latest result, completion condition, and steps.](docs/assets/readme/ledger.png)
 
-### Read a status report
+### Catch up with Status
 
-Spider normally uses a separate reporter with the [`status-report` skill](packages/pstack/skills/status-report/SKILL.md) to draft from a Ledger snapshot. The host checks the draft against the snapshot before publishing it. A report leads with where the work stands, then covers blockers, ongoing work, and recent deliveries. A receipt for a refresh is not proof that a report was published.
+Read one page instead of the whole chat. A separate reporter normally writes the report from the Ledger, and spider checks the draft against the Ledger before publishing it. Blocked work comes first, then ongoing and next work, then recent deliveries.
 
-Open `/status` or use the dock to read the latest report. Press `h` for history. You can set session-specific writing instructions and a table option for reports. A report can lag newer Ledger facts. See [status and report preferences](docs/guide/using-spider.md#customize-reports-for-one-session).
+Open `/status` to read the latest report. Press `h` for earlier reports or `r` to ask for a new one. You can also tell a session how to write its reports, or have it add a summary table. See [customize reports](docs/guide/using-spider.md#customize-reports-for-one-session).
 
-![Status shows a blocked release first, an ongoing workstream, a delivered workstream, and one decision waiting](docs/assets/readme/status.png)
+![Status shows a blocked release first, then ongoing work, a delivery, and one decision waiting for you](docs/assets/readme/status.png)
 
-### Ask for a decision without stopping work
+### Answer questions when you're ready
 
-An agent can post a question with context, options, trade-offs, and a recommendation. It keeps working unless the answer blocks its next step. Open `/decisions` or use the dock. On macOS, Option+Shift+D opens Decisions and Option+Shift+S opens Status. Use Alt instead of Option on other systems. Set `decisions.openKey` or `decisions.statusKey` to change or disable either shortcut, then reload. See the [command reference](docs/reference.md#spider-actions).
+When an agent needs a decision, it posts the question with the background, the options, what each one costs, and its recommendation. It keeps working unless your answer blocks the next step.
 
-![Decisions shows a cache policy question, two options, their trade-offs, and a recommendation](docs/assets/readme/decisions.png)
+Open `/decisions` to answer. On macOS, Option+Shift+D opens Decisions and Option+Shift+S opens Status. On other systems, use Alt instead of Option. You can [change both shortcuts](docs/guide/configuration.md#common-defaults).
 
-### Move sessions between machines (preview)
+![Decisions shows a question about a cache policy with its background, two options, and a recommendation](docs/assets/readme/decisions.png)
 
-From the Mac hub, use `spider roam relocate <session> <machine>` to move an eligible session between the hub and an enrolled machine, or between enrolled machines through the hub. You can bring it back with `mac` as the destination. Herdr shows the move's progress and reopens the session in its saved tab when possible.
+### Move a session to another machine (preview)
 
-The move carries the conversation and eligible Spider context, including Ledger work, evidence, status, and repo memory. It does not copy your checkout, Git index, or local file changes. Roaming needs Herdr and coordinated upgrades across machines. See the [roaming guide](docs/guide/roaming.md#move-a-session-onto-a-box) for enrollment, destination policy, and workspace setup.
+Start a session on your Mac and continue it on another machine without opening a new chat. Run `spider roam relocate <session> <machine>` on your Mac. The conversation moves with its Ledger, status reports, and project memory. Use `mac` as the machine to bring it back. Add `--check` to see what would block a move without starting one.
 
-![Herdr shows a session moving to build-box, with progress in the sidebar, machine pill, and popup](docs/assets/readme/roaming.png)
+Herdr shows the progress and reopens the session, in the same tab when it can. Subagents and background jobs must finish before a session can move. Your checkout and uncommitted changes stay where they are, on both machines.
+
+Roaming is off by default. Every machine needs Herdr, and your Mac's Herdr must reach each one over SSH. Upgrade all of them together. To set it up, follow the [roaming guide](docs/guide/roaming.md). If you have an older setup, start with the [upgrade guide](docs/guide/roaming-upgrade.md). The [roaming reference](docs/reference.md#roaming-preview) lists every command.
+
+![Herdr shows a session moving to build-box, with its progress in the sidebar, the machine label, and a popup](docs/assets/readme/roaming.png)
 
 ### Keep what pi learns
 
-Save project conventions and preferences so a new session does not have to rediscover them. Spider can propose memories and skills from session activity. Background proposals wait for approval before they take effect. See [memory and learning](docs/guide/memory-and-learning.md).
+Save project conventions and preferences so that a new session doesn't have to rediscover them. Spider can also suggest memories and skills based on what happens in a session. Background suggestions wait for your approval. See [memory and learning](docs/guide/memory-and-learning.md).
 
 ![A pi transcript shows memory search results, a completed subagent, and a command result](docs/assets/readme/transcript.png)
 
-### Search and run commands
+### Find answers and run commands
 
-Search memory, indexed files and web pages, past sessions, Ledger work, published status, and indexed conversations. Ask the agent to use `spider exec` for noisy commands and return only the output it needs. Conversation search excludes tool output, private reasoning, images, and subagent sessions. See [search](docs/reference.md#conversation-search) and [execution](docs/guide/using-spider.md#execution).
+Search your notes, indexed files and web pages, the Ledger, status reports, and past conversations in one place. For commands with a lot of output, the agent can use `spider exec` and return only the lines it needs. See [execution](docs/guide/using-spider.md#execution) and [conversation search](docs/reference.md#conversation-search).
 
-In Herdr, use `on` to run a command or read and edit files on a configured machine, or copy a file between machines. A detached remote background job reports its result back to its owning session. A remote request never falls back to local execution. See [remote commands and files](docs/guide/herdr.md#run-commands-on-a-remote-machine).
+With Herdr, the agent can also run commands, edit files, and copy files on your other machines. Long jobs report back when they finish. See [remote commands and files](docs/guide/herdr.md#run-commands-on-a-remote-machine).
 
-### See usage by account
+### See what your agents use
 
-Open `/usage` for the dashboard's account balances and usage by model, session, and role. Filter calls by account or view unattributed calls. The terminal footer shows context use, session credits, billing-month percentage when available, cache hits, and tokens. Prices and account assignments are estimates, not an exact bill. See the [usage guide](docs/guide/usage.md).
+Open `/usage` for a dashboard of credits and tokens by model, session, and role. If you use more than one GitHub Copilot account, it shows available balances and lets you filter by account. The terminal footer shows context use, credits, cache hits, and tokens. Prices and past account matches are estimates, not a bill. See the [usage guide](docs/guide/usage.md).
 
-![The usage dashboard shows two synthetic account balances and a daily credits chart](docs/assets/readme/usage.png)
+![The usage dashboard shows two account balances, daily credits, and a breakdown by model](docs/assets/readme/usage.png)
 
-### Keep long sessions moving
+### Keep long sessions going
 
-Set an optional per-model compaction threshold to checkpoint work during a long tool run. For a 30% threshold, Spider asks the agent to record progress at 30%, warns at 35%, and compacts at the first safe completed tool batch at 40%. Pi continues after compaction, and the Ledger retains outstanding work. See [compaction](docs/guide/compaction.md#during-a-tool-run).
+Spider can compact a session in the middle of a long task instead of waiting for the end of the turn. You can set a threshold per model. At 30%, for example, spider asks the agent to save its progress, at 35% it gets a warning, and at 40% spider compacts after a safe tool batch. Pi then continues the task. See [compaction](docs/guide/compaction.md#during-a-tool-run).
 
-Use `/loop` or a named schedule to check external work such as CI. Timers survive reload and resuming the same session, but do not fire while pi is closed or the machine sleeps. Subagent completion notices arrive on their own, so do not poll them. See [loops and scheduled wakeups](docs/guide/loop-and-schedule.md).
+Use `/loop` or a scheduled wakeup to have an agent check on something later, such as a CI run. See [loops and schedules](docs/guide/loop-and-schedule.md).
 
 ### Use skills
 
-Spider includes [superpowers](packages/superpowers/README.md) workflow skills and [pstack](packages/pstack/README.md) skills for explanations, writing, and engineering decisions. Run a skill with `/skill:<name>` or ask the agent to find one. Spider also ships [`release-notes`](packages/superpowers/spider-skills/release-notes/SKILL.md), [`security-review`](packages/superpowers/spider-skills/security-review/SKILL.md), and [`simplify-code`](packages/superpowers/spider-skills/simplify-code/SKILL.md). Proposed skills need approval before activation. See [skills first](docs/guide/using-spider.md#skills-first).
+Spider includes the [superpowers](packages/superpowers/README.md) workflow skills and the [pstack](packages/pstack/README.md) skills for explanations, writing, and engineering decisions. It adds its own skills for [release notes](packages/superpowers/spider-skills/release-notes/SKILL.md), [security reviews](packages/superpowers/spider-skills/security-review/SKILL.md), and [simpler code](packages/superpowers/spider-skills/simplify-code/SKILL.md). Agents can load a matching skill before they start, and you can run one yourself with `/skill:<name>`. See [skills first](docs/guide/using-spider.md#skills-first).
 
-![The why skill investigates stock alert paging and answers with commit and issue citations](docs/assets/readme/skills.png)
+![The why skill investigates stock alert paging and answers with a commit and an issue](docs/assets/readme/skills.png)
 
 ## Documentation
 

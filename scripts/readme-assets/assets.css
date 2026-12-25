@@ -32,19 +32,14 @@ main { overflow: hidden; }
   justify-content: center; color: var(--muted); font-size: 14px; letter-spacing: .01em;
   background: var(--canvas); border-bottom: 1px solid var(--pane-border);
 }
-.window.pi { background: var(--canvas); }
-.window:not(.herdr) .chrome .controls { position: absolute; left: 16px; display: flex; gap: 6px; }
-.window:not(.herdr) .controls i { width: 7px; height: 7px; border-radius: 50%; background: #5e5e62; }
 .terminal {
   --size: 16px; --leading: 19px;
   font: var(--size)/var(--leading) "README Mono", monospace;
   font-variant-ligatures: none; font-feature-settings: "calt" 0;
 }
-.terminal-frame { padding: 15px 20px; }
 .row { display: flex; align-items: stretch; height: var(--leading); white-space: pre; }
 .cell { flex: 0 0 calc(var(--cells) * 1ch); min-width: 0; }
 .cell.edge { color: transparent !important; }
-.terminal-frame .composer { margin-top: 7px; }
 .footer { color: var(--dim); }
 
 /* Geometry and native mod trees are projected by render.mjs. */
@@ -55,7 +50,7 @@ main { overflow: hidden; }
 .herdr.herdr .panes:not(.grid) { grid-template-columns: minmax(0, .9fr) minmax(0, 1.1fr); }
 .herdr.feature .panes.single { grid-template-columns: minmax(0, 1fr); }
 .herdr.feature .pane-body { --size: 16px; --leading: 18px; }
-.herdr, .move-outcomes { background: var(--herdr-backdrop) center / cover no-repeat; }
+.herdr { background: var(--herdr-backdrop) center / cover no-repeat; }
 .sidebar { display: flex; flex-direction: column; min-width: 0; overflow: hidden; border-right: 1px solid var(--pane-border); }
 .brand { height: 46px; flex: none; }
 .mod-svg > svg { display: block; width: 100%; height: 100%; }
@@ -90,12 +85,6 @@ main { overflow: hidden; }
 .machine-menu { position: absolute; z-index: 2; top: 31px; left: 98px; width: 310px; border: 1px solid var(--pane-border);
   background: var(--popover); font: 13px/1.4 "README Mono", monospace; }
 .work-body > .move-toast { position: absolute; z-index: 2; right: 16px; bottom: 114px; }
-.move-outcomes { display: grid; grid-template-columns: repeat(2, 336px); gap: 24px; padding: 15px;
-  font: 13px/1.35 "README Mono", monospace; }
-.outcome-row { display: flex; align-items: center; margin-bottom: 8px; min-height: 28px;
-  background: var(--pane-bg); border: 1px solid var(--pane-border); }
-.outcome-agent { flex: 1; min-width: 0; }
-.outcome-row [data-mod-id="spider-machine-pill"] { flex: none; margin-right: 5px; }
 .notice-panel { min-width: 0; min-height: 0; overflow: hidden; padding: var(--geo-panelPadding); border: 1px solid var(--pane-border); background: var(--pane-bg); }
 .notice-panel > div { height: 100%; }
 .notice-panel svg { display: block; width: 100%; height: 100%; }

@@ -66,8 +66,8 @@ const template = (html, fields) => html.replace(/{{(\w+)}}/g, (_, field) => fiel
 const readText = path => readFile(path, 'utf8');
 const readJson = async path => JSON.parse(await readText(path));
 const font = async path => `url(data:font/ttf;base64,${(await readFile(path)).toString('base64')}) format('truetype')`;
-const [css, bannerTemplate, windowTemplate, mark, herdrTheme, look, mono, display] = await Promise.all([
-  readText(join(src, 'assets.css')), readText(join(src, 'banner.html')), readText(join(src, 'window.html')),
+const [css, bannerTemplate, mark, herdrTheme, look, mono, display] = await Promise.all([
+  readText(join(src, 'assets.css')), readText(join(src, 'banner.html')),
   readText(join(docs, 'spider-mark-dark.svg')), readJson(join(assets, 'themes/spider-glass.json')),
   readJson(join(assets, 'look/layout-edits.json')),
   font(values['terminal-font'] ?? join(process.env.HOME, 'Library/Fonts/CaskaydiaCoveNerdFont-Regular.ttf')),
@@ -177,15 +177,13 @@ const peerAccent = '#82aaff';
 const guideAccent = '#c792ea';
 const now = 86_400_000;
 const moveSession = 'shop-session'; // Fixture key, distinct from the visible owner name.
-const scout = { name: 'route map', agent: 'scout', status: 'done', token_count: 1900, task: 'Find the stock routes and their paging contract.' };
-const worker = { name: 'stock limits', agent: 'worker', status: 'running', task: 'Cover low, zero, and ample stock.' };
-const reviewer = { name: 'response check', agent: 'reviewer', status: 'failed', task: 'Check the response shape against the API guide.', result: 'Could not read the API guide.' };
+const scout = { name: 'route map', agent: 'scout', status: 'done', token_count: 1900, task: 'Map stock routes and paging.' };
+const worker = { name: 'stock limits', agent: 'worker', status: 'running', task: 'Test low, zero, and ample stock.' };
+const reviewer = { name: 'response check', agent: 'reviewer', status: 'failed', task: 'Check the API response shape.', result: 'Could not read the API guide.' };
 const assistant = text => ({ role: 'assistant', content: [{ type: 'text', text }], stopReason: 'stop', timestamp: 2 });
 const userMessage = text => new pi.UserMessageComponent(text, markdown, 1);
 const reply = text => new pi.AssistantMessageComponent(assistant(text), true, markdown, undefined, 1);
-const runArgs = { action: 'run', tasks: [scout, worker, reviewer].map(({ name, agent, task }) => ({ name, agent, task })) };
-
-async function renderFrames(paneColumns = { herdr: [40, 40], roaming: [46, 46], 'herdr-grid': [49, 49, 49, 49], feature: [84] }) {
+async function renderFrames(paneColumns = { herdr: [40, 40], roaming: [46, 46], 'herdr-grid': [49, 49, 49, 49], feature: [84], wide: [102] }) {
   const vite = await createServer({ root, cacheDir: join(work, 'vite'), configFile: false,
     server: { middlewareMode: true, hmr: false }, appType: 'custom' });
   const load = path => vite.ssrLoadModule(`/${path}`);
@@ -223,11 +221,10 @@ async function renderFrames(paneColumns = { herdr: [40, 40], roaming: [46, 46], 
       { kind: 'memory', title: 'insight', source: 'repo', snippet: 'Paging stays stable when stock changes.' },
     ]);
     const demoAgents = [scout, worker, reviewer].map(agent => hasAgentTable ? { ...agent, status: 'running' } : agent);
-    const run = () => tool('run', runArgs, { runs: demoAgents });
     const exec = (command, stdout) => tool('exec', { action: 'exec', code: command }, { stdout, stderr: '', exitCode: 0, outcome: 'exited' });
     const execRunning = command => tool('exec', { action: 'exec', code: command }, undefined, '');
     const done = () => cards.renderSubagentDone({ details: {
-      name: scout.name, agent: scout.agent, status: 'done', tokenCount: scout.token_count,
+      name: scout.name, agent: scout.agent, status: 'done', tokenCount: scout.token_count, model: 'example/cedar', thinking: 'low',
       output: 'The stock routes already share a cursor helper.',
     } }, {}, theme, 'nerd');
     const frame = (columns, children) => {
@@ -259,14 +256,15 @@ async function renderFrames(paneColumns = { herdr: [40, 40], roaming: [46, 46], 
         return [withoutFooterModel(heading, placeholder), ...stats];
       } finally { component.dispose(); }
     };
+    const wideWidth = paneColumns.wide[0];
     const intro = new introUI.StartupHeader(theme, {
       iconStyle: 'nerd', version: '1.6.0', cwd, branch: 'stock-alerts',
-      session: { compactions: 0, turns: 2, ageMs: 180_000, runs: undefined,
+      session: { compactions: 0, turns: 2, ageMs: 180_000, runs: { total: 3, active: 1 },
         ledger: { active: 4, paused: 1, ended: 1, due: 0, review: 0, staleReport: false } },
       resources: { context: 1, skills: 12, extensions: 4, prompts: 2, promptTokens: 1400 },
     }, { requestRender() {}, openResources() {}, reducedMotion: true });
     intro.showUpdateNotice({ kind: 'packages', names: ['spider'] });
-    const transcript = frame(97, [
+    const transcript = frame(wideWidth, [
       intro, new tui.Spacer(1), userMessage('Add a low-stock endpoint. Keep the existing paging rules.'),
       search(), done(),
       exec('npm test -- stock', '8 tests passed'),
@@ -283,14 +281,6 @@ async function renderFrames(paneColumns = { herdr: [40, 40], roaming: [46, 46], 
     assert.match(plain(transcript), /8 tests passed/);
     const execTitle = transcript.find(row => tui.stripTerminalSequences(row).includes(' exec'));
     assert.match(ansiRow(execTitle ?? ''), /background:rgb\(80,250,123\)/, 'The exec success pill must be green');
-    const subagents = frame(97, [
-      userMessage('Split the stock endpoint work and start the checks in parallel.'),
-      reply(hasAgentTable ? 'The route map, stock tests, and response check are running in parallel.'
-        : 'The route map is done. Tests are running; the review could not read the API guide.'),
-      run(),
-    ]);
-    assert.match(plain(subagents), /parallel · 3 started/);
-    assert.ok(demoAgents.every(agent => plain(subagents).includes(agent.name)));
     const now = () => 30_000;
     const runs = demoAgents.map((run, i) => ({
       id: `demo-${i}`, session_id: owner, ...run, started_at: 1_000,
@@ -303,21 +293,15 @@ async function renderFrames(paneColumns = { herdr: [40, 40], roaming: [46, 46], 
     const terminalTheme = agentTheme.piTheme(theme, 'nerd');
     const store = makeStore(runs);
     store.start();
-    const agentsFooter = new agentFooter.AgentFooter(store, terminalTheme, { now }).render(97);
     const agentsTable = tableUI && new tableUI.AgentsTable(store, {
-      theme: terminalTheme, now, height: () => 13, requestRender() {}, drill() {}, close() {},
-    }).render(116);
+      theme: terminalTheme, now, height: () => 10, requestRender() {}, drill() {}, close() {},
+    }).render(wideWidth);
     store.stop();
     if (agentsTable) {
-      assert.equal(agentsFooter.length, 1);
-      assert.match(plain(agentsFooter), /1 reviewer.*1 worker.*1 other/);
-      assert.ok(demoAgents.every(agent => !plain(agentsFooter).includes(agent.name)));
       const table = plain(agentsTable);
       assert.match(table, /role\s+name\s+turns\s+time\s+thinking\s+task/i);
       assert.doesNotMatch(table, /\b(?:model|aic)\b/i);
-      assert.ok(demoAgents.every(agent => table.includes(agent.name)));
-    } else {
-      assert.ok(demoAgents.every(agent => plain(agentsFooter).includes(agent.name)));
+      assert.ok(demoAgents.every(agent => table.includes(agent.name) && table.includes(agent.task)));
     }
 
     // Pi renders an explicit /skill:why invocation before its accompanying user message.
@@ -329,14 +313,15 @@ async function renderFrames(paneColumns = { herdr: [40, 40], roaming: [46, 46], 
       { name: 'past sessions', agent: 'scout', status: 'done', task: 'Check earlier discussions.' },
     ];
     const synthesis = { name: 'synthesizer', agent: 'scout', status: 'done', task: 'Cross-check the evidence and explain why.' };
-    const skillRun = runs => tool('run', { action: 'run', tasks: runs.map(({ name, agent, task }) => ({ name, agent, task })) }, { runs });
-    const synthRun = () => tool('run', { action: 'run', agent: synthesis.agent, task: synthesis.task, name: synthesis.name }, { run: synthesis });
+    const withModel = run => ({ ...run, model: 'example/cedar', thinking: 'low', token_count: 1900 });
+    const skillRun = runs => tool('run', { action: 'run', tasks: runs.map(({ name, agent, task }) => ({ name, agent, task })) }, { runs: runs.map(withModel) });
+    const synthRun = () => tool('run', { action: 'run', agent: synthesis.agent, task: synthesis.task, name: synthesis.name }, { run: withModel(synthesis) });
     const { KeybindingsManager } = await import(new URL('./core/keybindings.js', import.meta.resolve('@earendil-works/pi-coding-agent')));
     const priorKeys = tui.getKeybindings();
     tui.setKeybindings(KeybindingsManager.create(piDir));
     const invocation = new pi.SkillInvocationMessageComponent(skillBlock, markdown, 1);
     tui.setKeybindings(priorKeys);
-    const skills = frame(97, [
+    const skills = frame(wideWidth, [
       invocation, new tui.Spacer(1), userMessage(skillBlock.userMessage),
       skillRun(investigators), synthRun(),
       reply('Cursor paging avoids duplicate alerts when stock changes between pages. Commit `7c4e2a1` adds the cursor; issue #42 records the duplicate-alert bug.'),
@@ -388,13 +373,17 @@ async function renderFrames(paneColumns = { herdr: [40, 40], roaming: [46, 46], 
       const [{ createRunViewOverlay }, { RUN_VIEW_PROTOCOL }] = await Promise.all([
         load(runViewPath), load('packages/herdr/src/contracts.ts'),
       ]);
-      const columns = 97, rows = 22;
+      const columns = wideWidth, rows = 18;
       const runId = 'demo-run';
       const sessionFile = join(work, 'stock-limits.jsonl');
       await writeFile(sessionFile, [
         { type: 'session', cwd: '/demo/shop-api' },
         { type: 'message', message: { role: 'user', content: worker.task, timestamp: 1 } },
         { type: 'message', message: { ...assistant('The low and zero cases pass. I am checking ample stock next.'),
+          provider: 'example', model: 'demo-model', usage: { input: 10_400, output: 736, cacheRead: 0, cacheWrite: 0, totalTokens: 11_136,
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } } },
+        { type: 'message', message: { role: 'user', content: 'Check paging while stock changes too.', timestamp: 3 } },
+        { type: 'message', message: { ...assistant('Paging stays stable. The cursor test passes for every stock level.'), timestamp: 4,
           provider: 'example', model: 'demo-model', usage: { input: 10_400, output: 736, cacheRead: 0, cacheWrite: 0, totalTokens: 11_136,
             cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } } },
       ].map(entry => JSON.stringify(entry)).join('\n') + '\n');
@@ -426,7 +415,7 @@ async function renderFrames(paneColumns = { herdr: [40, 40], roaming: [46, 46], 
         assert.match(rendered, /8\.7%\/128k/, 'Run view must show known context usage');
         assert.match(tui.stripTerminalSequences(fullRun[1]).trim(), /^Run demo-run$/, 'Run view header must not show token counts or cost');
         assert.doesNotMatch(rendered, /\b(?:aic|credits?|budget|demo-model)\b|\$/i, 'Run view must not show costs, credits, or the demo model');
-        for (const text of [worker.name, 'The low and zero cases pass.', 'Check the threshold edge.', 'Esc clear draft', 'Alt+X stop']) {
+        for (const text of [worker.name, 'The low and zero cases pass.', 'Paging stays stable.', 'Check the threshold edge.', 'Esc clear draft', 'Alt+X stop']) {
           assert.ok(rendered.includes(text), `Run view is missing ${text}`);
         }
       } finally { screen.dispose(); }
@@ -460,11 +449,6 @@ async function renderFrames(paneColumns = { herdr: [40, 40], roaming: [46, 46], 
     const ledgerPage = { owner, kind: 'active', counts: { active: 4, paused: 1, ended: 1, due: 0 }, staleReport: false,
       now: clock, incomplete: false, hiddenBefore: 0, hiddenAfter: 0, rows: active, selected: detail };
     const ledger = (columns, height) => ({ rows: ledgerUI.renderLedger(ledgerPage, 0, columns, height, screenPorts.theme, 0).lines });
-    const evidencePage = { ...ledgerPage, kind: 'evidence', workId: active[0].id, goal: active[0].goal,
-      rows: [{ id: 'tests', label: 'Stock and paging tests', reference: 'https://example.com/shop-api/tests' },
-        { id: 'review', label: 'Alert review', reference: 'https://example.com/shop-api/review' }] };
-    const ledgerLinks = { rows: ledgerUI.renderLedger(evidencePage, 0, featureWidth, 13, screenPorts.theme, 0).lines };
-    assert.match(plain(ledgerLinks.rows), /https:\/\/example\.com\/shop-api\/tests/);
     const report = { title: 'Status', at: clock - 3 * 60_000, overview: 'The stock API release is blocked on a cache decision.', openDecisions: 1,
       warnings: [], items: [
         { lines: ['The endpoint is ready for release.'], work: { state: 'Blocked', goal: 'Release the stock API', blocker: 'Cache policy decision', next: 'Apply the chosen policy', links: 1 } },
@@ -518,9 +502,8 @@ async function renderFrames(paneColumns = { herdr: [40, 40], roaming: [46, 46], 
     assert.match(plain(herdrLead.rows), /running…/);
     assert.doesNotMatch(plain(herdrLead.rows), /exit 0/);
     return {
-      ledger: ledger(featureWidth, 25), 'ledger-links': ledgerLinks, status: featureStatus, decisions: featureDecision, routing,
-      transcript: { rows: transcript, editor: composer(97), footer: usage(97) },
-      subagents: { rows: subagents, widget: agentsFooter, editor: composer(97) },
+      ledger: ledger(featureWidth, 25), status: featureStatus, decisions: featureDecision, routing,
+      transcript: { rows: transcript, editor: composer(wideWidth), footer: usage(wideWidth) },
       agentsTable: agentsTable && { rows: agentsTable },
       fullRun: fullRun && { rows: fullRun },
       skills: { rows: skills },
@@ -691,9 +674,8 @@ const notices = projectSpaceNotifications({ feeds: [feed], space, now, read: 're
 assert.deepEqual(notices.rows.map(row => `${row.name} ${row.action}`), [`${owner} is waiting on 1 decision`, `${owner} posted a status update`]);
 
 async function moveScenes() {
-  const [progressSource, rowSource, toastSource] = await Promise.all(moveModPaths.map(source));
+  const [progressSource, toastSource] = await Promise.all([moveModPaths[0], moveModPaths[2]].map(source));
   const progress = modExport(progressSource, { cleanDisplayName }, '{ createMoveDisplays, MOVE_DISPLAYS_KEY, MOVE_POPUPS_KEY, dismissMoveToast }');
-  const row = modExport(rowSource, { div, h_flex, v_flex }, '{ renderMoveStatus, renderMoveRow }');
   const sessionId = moveSession;
   const moveLabels = { ...labels, 'spider.session': sessionId };
   const record = {
@@ -719,17 +701,10 @@ async function moveScenes() {
     return {
       pill: machinePill(changes.availability?.machineLabel ?? local, { ...herdrHost, shared }, moveLabels),
       views: model.value(),
-      row: modHtml(row.renderMoveRow(view, fixtureTheme, false, 268)),
       toast: `<div class="move-toast" style="width:${popup.width}px;height:${popup.height}px">${modHtml(toast)}</div>`,
     };
   }
-  return {
-    active: scene({}),
-    arrival: scene({ state: 'settled', outcome: 'relocated', finishedAt: now, elapsedMs: 18_000,
-      availability: { state: 'running', machineLabel: remote, homeEpoch: 2 } }),
-    failed: scene({ state: 'settled', outcome: 'failed', finishedAt: now, reasonCode: 'transfer-failed',
-      recoveryActions: ['retry-same-route'] }),
-  };
+  return { active: scene({}) };
 }
 const moves = hasMove ? await moveScenes() : null;
 const sidebarVite = await createServer({ root, cacheDir: join(work, 'vite'), configFile: false,
@@ -804,12 +779,6 @@ function shell(scene) {
 function featureShell(name) {
   return `<main class="window herdr feature"><div class="work"><div class="work-body no-panel"><div class="panes single">${pane(owner, frames[name], { focused: true, accent: ownerAccent })}</div></div></div>${rail(false)}</main>${geometryStyle}`;
 }
-const outcomes = moves && `<main class="window move-outcomes">${[moves.arrival, moves.failed].map(move => `<section>
-  <div class="outcome-row"><div class="outcome-agent">${move.row}</div>${move.pill}</div>${move.toast}</section>`).join('')}</main>`;
-const piWindow = (frame, name) => template(windowTemplate, {
-  kind: 'pi', chrome: `<div class="controls" aria-hidden="true"><i></i><i></i><i></i></div><span>pi · ${name} · shop-api</span>`,
-  workspace: `<div class="terminal terminal-frame">${frameHtml(frame)}</div>`,
-});
 const webs = {
   orbit: `<svg viewBox="0 0 1280 360" fill="none" aria-hidden="true"><g transform="translate(1110 180)" stroke="#343438">
     <path d="M-440 0H280M0-280V280M-290-290 290 290M-290 290 290-290"/>
@@ -823,10 +792,7 @@ const banners = Object.fromEntries(directions.map(direction => [direction, templ
   direction, mark, web: webs[direction], tagline: escape(values.tagline.trim()),
 })]));
 
-const terminalHeight = frame => 38 + 2 + 30 + (frame.editor ? 7 : 0) +
-  19 * (frame.rows.length + (frame.widget?.length ?? 0) + (frame.editor?.length ?? 0) + (frame.footer?.length ?? 0));
-assert.ok(terminalHeight(frames.skills) <= terminalHeight(frames.transcript),
-  `Skills image exceeds transcript height (${terminalHeight(frames.skills)} > ${terminalHeight(frames.transcript)}):\n${plain(frames.skills.rows)}`);
+const paneHeight = frame => Math.max(260, 56 + 18 * (frame.rows.length + (frame.widget?.length ?? 0) + (frame.editor?.length ?? 0) + (frame.footer?.length ?? 0)) + (frame.editor && frame.footer ? 3 : 0));
 const context = await chromium.launchPersistentContext(join(work, 'edge'), {
   channel: 'msedge', headless: true, deviceScaleFactor: 2, reducedMotion: 'reduce',
   // Use software rasterization to avoid differences between GPU compositor runs.
@@ -837,7 +803,7 @@ try {
   await context.route('**/*', route => route.abort()); // Capture is entirely offline.
   const page = context.pages()[0] ?? await context.newPage();
   const scenes = [['herdr', 1160, 536], ['roaming', 1200, 486], ['herdr-grid', 1260, 784]];
-  const features = [['ledger', 900, 520], ['ledger-links', 900, 320], ['status', 900, 520], ['decisions', 900, 520], ['routing', 900, 460]];
+  const features = [['ledger', 900, 520], ['status', 900, 520], ['decisions', 900, 520], ['routing', 900, 460]];
   if (!values['banner-only']) {
     const paneColumns = {};
     for (const [name, width, height] of scenes) {
@@ -861,6 +827,14 @@ try {
       const cellWidth = ruler.getBoundingClientRect().width; ruler.remove();
       return Math.floor(pane.querySelector('.row').getBoundingClientRect().width / cellWidth);
     }));
+    await page.setViewportSize({ width: 1080, height: 520 });
+    await page.setContent(doc('wide feature', featureShell('ledger')));
+    await page.evaluate(() => document.fonts.ready);
+    paneColumns.wide = await page.locator('.pane-body').evaluateAll(panes => panes.map(pane => {
+      const ruler = document.createElement('span'); ruler.style.cssText = 'display:inline-block;width:1ch'; pane.append(ruler);
+      const cellWidth = ruler.getBoundingClientRect().width; ruler.remove();
+      return Math.floor(pane.querySelector('.row').getBoundingClientRect().width / cellWidth);
+    }));
     console.log(`Pane columns: ${JSON.stringify(paneColumns)}`);
     frames = await renderFrames(paneColumns);
   }
@@ -871,15 +845,11 @@ try {
       'herdr-grid': 'Four Herdr panes with the Agents sidebar and no open panel',
     }[name]]),
     ...features.map(([name, width, height]) => [name, featureShell(name), width, height, `${name} in a Herdr session pane`]),
-    ...(outcomes ? [['move-outcomes', outcomes, 728, 166, 'Move popups after a session arrives and after a copy fails']] : []),
-    ['transcript', piWindow(frames.transcript, owner), 984, terminalHeight(frames.transcript), 'Pi transcript with memory search results, a completed subagent, and shell output'],
-    ['subagents', piWindow(frames.subagents, owner), 984, terminalHeight(frames.subagents), hasAgentTable
-      ? 'Pi transcript with a one-row agent dock above the chat bar' : 'Pi transcript and agents footer with running, completed, and failed subagents'],
-    ...(frames.agentsTable ? [['agents-table', piWindow(frames.agentsTable, owner), 1168, terminalHeight(frames.agentsTable),
-      'Full-screen agents table with one row per subagent']] : []),
-    ...(frames.fullRun ? [['run-view', piWindow(frames.fullRun, owner), 984, terminalHeight(frames.fullRun),
-      'A full-screen agent transcript with a steering draft in the chat bar']] : []),
-    ['skills', piWindow(frames.skills, owner), 984, terminalHeight(frames.skills), 'Pi skill invocation with parallel investigators, a synthesizer, and a cited answer'],
+    ...[['transcript', 'transcript', 'Pi transcript with memory search results, a completed subagent, and shell output'],
+      ['agents-table', 'agentsTable', 'Full-screen agents table with one row per subagent'],
+      ['run-view', 'fullRun', 'A full-screen agent transcript with a steering draft in the chat bar'],
+      ['skills', 'skills', 'Pi skill invocation with parallel investigators, a synthesizer, and a cited answer']]
+      .filter(([, key]) => frames[key]).map(([name, key, alt]) => [name, featureShell(key), 1080, paneHeight(frames[key]), alt]),
   ];
   async function capture(title, html, width, height, file, style, save = true) {
     await page.setViewportSize({ width, height });
@@ -899,12 +869,6 @@ try {
         for (const label of ['This computer', 'Current home', `Move agent to ${remote}`, 'Stop now']) assert.ok((await page.locator('.machine-menu').innerText()).includes(label));
       }
     }
-    if (title === 'move-outcomes') {
-      assert.match(await page.locator('.outcome-row').first().innerText(), new RegExp(`Now on ${remote}`));
-      assert.match(await page.locator('.move-toast').first().innerText(), new RegExp(`is now on ${remote}`));
-      assert.match(await page.locator('.move-toast').last().innerText(), new RegExp(`Copy to ${remote} failed`));
-      assert.match(await page.locator('.move-toast').last().innerText(), /Retry the move/);
-    }
     await page.evaluate(() => document.fonts.ready);
     const loadedFonts = await page.evaluate(() => [...document.fonts].filter(font => font.status === 'loaded').map(font => font.family));
     if (title.startsWith('Banner:')) {
@@ -916,9 +880,6 @@ try {
       assert.equal(await page.locator('.banner').evaluate(el => getComputedStyle(el).borderRadius), '0px');
     } else {
       if (html.includes('window')) assert.ok(loadedFonts.includes('README Mono'), 'CaskaydiaCove did not load');
-      if (html.includes('window pi')) {
-        assert.equal(await page.locator('.window').evaluate(el => getComputedStyle(el).backgroundColor), 'rgb(16, 16, 18)');
-      }
     }
     if (html.includes('window')) assert.equal(await page.locator('.window').evaluate(el => getComputedStyle(el).borderRadius), '0px');
     if (scenes.some(([scene]) => scene === title)) {
@@ -976,7 +937,12 @@ try {
       assert.match(await page.locator('.pane').last().innerText(), /Ledger/);
     }
     const text = await page.locator('main').innerText();
-    if (scenes.some(([scene]) => scene === title) || title === 'move-outcomes') {
+    if (['agents-table', 'run-view', 'transcript', 'skills'].includes(title)) {
+      assert.doesNotMatch(text, /—|…/, `${title} has a missing or truncated value`);
+      assert.match(await page.locator('.pane-header').innerText(), /atlas/);
+      assert.equal(await page.locator('.rail').count(), 1);
+    }
+    if (scenes.some(([scene]) => scene === title)) {
       assert.ok(!text.includes(moveSession), 'The move session key must not be visible');
       assert.doesNotMatch(text, /\bdemo-(?:child|peer|move|transfer)[-\w]*\b/);
     }
@@ -1039,7 +1005,7 @@ try {
   for (const [name, html, w, h, alt] of values['banner-only'] ? [] : captures) {
     const grid = name === 'herdr-grid';
     const png = await capture(name, html, w, h, join(grid ? review : output, `${name}.png`));
-    if (['herdr', 'roaming', 'move-outcomes'].includes(name)) await writeFile(join(review, `${name}.png`), png);
+    if (['herdr', 'roaming'].includes(name)) await writeFile(join(review, `${name}.png`), png);
     if (!grid) sheet.push([name, alt, png]);
   }
   if (!values['banner-only']) {

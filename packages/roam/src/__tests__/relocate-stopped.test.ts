@@ -543,12 +543,12 @@ describe("visited box", () => {
     expect(readFileSync(join(f.cwd, "source-only.txt"), "utf8")).toBe("local edit\n");
   });
 
-  it("refuses a revisit covered by a required native project override", async () => {
+  it("refuses a revisit when the required override's fallback name is disallowed", async () => {
     const f = await contextRelocateFixture({ baseline: visited.home });
     const returned = await f.runtime.homes.read(id);
     expect(returned).toMatchObject({ machineId: mac, epoch: 5 });
     f.approve({ requireOverride: [{ hubAnchor: ["bound-context"] }] });
-    expect(await f.relocate()).toMatchObject({ ok: false, step: "check", refusal: { code: "destination-override-required" } });
+    expect(await f.relocate()).toMatchObject({ ok: false, step: "check", refusal: { code: "destination-name-unsafe" } });
     expect(await f.runtime.homes.read(id)).toEqual(returned);
     expect(f.membership(false)).toEqual({ epoch: 5, state: "active" });
     expect(f.launches).toEqual([]);
@@ -570,8 +570,8 @@ describe("visited box", () => {
   ];
   const policyFile = (f: Awaited<ReturnType<typeof contextRelocateFixture>>) => join(f.box.root, "roam", "move-policy.json");
   it.each([
-    ["required override", "destination-override-required"],
-    ["protected folder", "destination-folder-exists"],
+    ["required override", "destination-name-unsafe"],
+    ["protected folder", "destination-name-unsafe"],
     ["blocked window", "destination-window-blocked"],
     ["raised floor", "destination-space-low"],
     ["missing policy", "destination-policy-missing"],

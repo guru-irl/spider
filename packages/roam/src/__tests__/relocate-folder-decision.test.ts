@@ -17,7 +17,7 @@ it("moves beside a real existing checkout and returns without changing it", asyn
   const result = await f.relocate();
   expect(result, JSON.stringify(result)).toMatchObject({ ok: true, value: { home: { machineId: destination, state: "running" } } });
   if (!result.ok || !("placement" in result.value)) throw new Error("Move did not return a placement");
-  expect(result.value.placement.cwd).toMatch(new RegExp(`^${parent}/roam-[0-9a-f]{16}$`));
+  expect(result.value.placement.cwd).toMatch(new RegExp(`^${parent}/arrival-roam-[0-9a-f]{8}$`));
   expect(readFileSync(join(f.arrival, "untracked.txt"), "utf8")).toBe("keep existing work");
   expect((await f.git(f.arrival, "rev-parse", "HEAD")).toString()).toBe(originalHead);
   expect(readFileSync(f.boxTranscript, "utf8")).toContain("destination folder may be empty or contain different files");
@@ -35,7 +35,7 @@ it("re-proves a saved sibling decision instead of selecting a changed checkout o
   writeFileSync(join(f.arrival, "keep"), "original");
   const plan = await f.prepare("v0-11111111-1111-4111-8111-111111111111" as RelocateId);
   const selected = plan.destinationPlacement.cwd;
-  expect(selected).toMatch(new RegExp(`^${parent}/roam-[0-9a-f]{16}$`));
+  expect(selected).toMatch(new RegExp(`^${parent}/arrival-roam-[0-9a-f]{8}$`));
   const request = f.calls.find(call => call.input.kind === "destination")?.input;
   if (!request || request.kind !== "destination") throw new Error("Missing destination request");
   renameSync(f.arrival, `${f.arrival}-original`); mkdirSync(f.arrival);

@@ -57,9 +57,11 @@ it("passes an uncataloged full session ID to the hub for native source verificat
     { hasNativeSession: async id => id === fresh })).toBe(0);
   expect(f.services.relocate).toHaveBeenCalledExactlyOnceWith({ sessionId: fresh, destinationMachine: box });
   const missing = fixture();
+  missing.services.relocate = vi.fn(async () => ({ ok: false as const, step: "check" as const, home: null, moveId: null, refusal: { code: "session-not-found" as const,
+    message: "The session was not found on box-a.invalid.", nextStep: "Choose an existing session." } }));
   expect(await runV0Control({ kind: "relocate", session: fresh, machine: "box-a.invalid" }, config, [], missing.services, missing.io,
     { hasNativeSession: async () => false })).toBe(1);
-  expect(missing.services.relocate).not.toHaveBeenCalled();
+  expect(missing.services.relocate).toHaveBeenCalledExactlyOnceWith({ sessionId: fresh, destinationMachine: box });
   expect(missing.err.join("")).toContain("The session was not found");
   const partial = fixture();
   expect(await runV0Control({ kind: "relocate", session: "aaaaaaaa", machine: "box-a.invalid" }, config, [], partial.services, partial.io)).toBe(1);

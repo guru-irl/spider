@@ -72,6 +72,8 @@ export function notePairCursor(globalDb: Db, machine: MachineId, key: StoreKey, 
 export function startReusable({ globalDb, machine, key, stream }: { globalDb: Db; machine: MachineId; key: StoreKey; stream: string }): (start: SessionStart) => boolean {
   return start => {
     if (!start || !natural(start.rows) || !natural(start.ledger)) return false;
+    const existing = pair(globalDb, machine, key);
+    if (existing && existing.sessions === undefined) return false;
     if (admittedSessions(globalDb, machine, key, stream) === null) return true;
     const saved = pair(globalDb, machine, key)!;
     const before = Math.min(start.rows, start.ledger);

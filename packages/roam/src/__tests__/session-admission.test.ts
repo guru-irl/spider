@@ -32,6 +32,7 @@ it("keeps admissions on a repeat join, preserves old pairs, and resets a replace
   writeLocal(db, "unplanned-pair", name, { stream });
   recordJoinedPair(db, box, key, stream, 0);
   expect(admittedSessions(db, box, key, stream)).toBeNull();
+  expect(startReusable({ globalDb: db, machine: box, key, stream })({ rows: 4, ledger: 5 })).toBe(false);
 });
 
 it("refuses reuse or admission when a cursor or saved push batch consumed the start", () => {

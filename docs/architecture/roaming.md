@@ -225,7 +225,17 @@ This name is diagnostic only. The supervisor has no dependency on the core's
 systemd unit. Reprovisioning an enrolled box doesn't rewrite the recorded name,
 and a transient unit's name can change after the core stops and starts.
 
-When a peer omits `coreUnit`, the destination discovers existing `herdr`, `herdr-core`, `hc`, or `hc-core` services, including their instance names, and `hc-serve-<hex>.service` units. A candidate must have the same systemd main PID as the peer's configured `core` reports. The reported core identity must also match the transport's identity. Discovery includes persistent user unit files and transient units. A transient unit must report `Transient=yes`, and its `FragmentPath` must be exactly `/run/user/<uid>/systemd/transient/<name>`. That file must be regular, owned by the user, and not a symlink. Explicit persistent and transient `coreUnit` values must also match the reported PID; transient units pass the same file checks as discovered units. Malformed or conflicting systemd properties fail closed. Doctor reports the observed unit and whether it is transient.
+When a peer omits `coreUnit`, the destination discovers existing `herdr`,
+`herdr-core`, `hc`, or `hc-core` services, including their instance names, and
+`hc-serve-<hex>.service` units. A candidate must have the same systemd main PID
+as the peer's configured `core` reports. The reported core identity must also
+match the transport's identity. Discovery includes persistent user unit files
+and transient units. A transient unit must report `Transient=yes`, and its
+`FragmentPath` must be exactly `/run/user/<uid>/systemd/transient/<name>`.
+That file must be regular, owned by the user, and not a symlink. Its systemd
+`MainPID` must match the core's reported PID. Explicit transient `coreUnit`
+values pass the same checks. Malformed or conflicting systemd properties fail
+closed. Doctor reports the observed unit and whether it is transient.
 
 Discovery requires exactly one match and keeps the unit-name and safe-directory
 checks. No match returns `peer-core-unit-required`. Several matches return

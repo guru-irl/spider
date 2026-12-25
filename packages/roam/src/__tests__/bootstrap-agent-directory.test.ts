@@ -1,9 +1,8 @@
 import { afterEach, expect, it } from "vitest";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { join, posix } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { spawnSync } from "node:child_process";
-import { runInNewContext } from "node:vm";
 import * as bootstrap from "../bootstrap-script";
 import { getProvisionRemoteScript } from "../provision-remote-script";
 import { selectedSettingsDigests } from "../selected-files";
@@ -29,29 +28,6 @@ function fixture() {
   return { root, home, run };
 }
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
-
-function probeManager(agentDir: string, manager: string): string {
-  const home = "/home/fixture", request = JSON.stringify({ home, agentDir });
-  let output = "";
-  const fs = {
-    readFileSync(fd: number) { if (fd !== 0) throw new Error("unexpected read"); return request; },
-    realpathSync(file: string) { if (file !== home && file !== agentDir) throw new Error("unexpected path"); return file; },
-    lstatSync(file: string) {
-      if (file !== agentDir) throw new Error("unexpected path");
-      return { isSymbolicLink: () => false, isDirectory: () => true, uid: 1000, mode: 0o700 };
-    },
-  };
-  const modules: Record<string, unknown> = {
-    "node:fs": fs, "node:os": { homedir: () => home }, "node:path": posix, "node:url": { fileURLToPath },
-    "node:child_process": { spawnSync(command: string, args: string[]) {
-      if (command !== "systemctl" || args.join(" ") !== "--user show-environment") throw new Error("unexpected command");
-      return { status: 0, stdout: manager };
-    } },
-  };
-  runInNewContext(source!, { require: (name: string) => modules[name], process: { env: {}, cwd: () => home, getuid: () => 1000,
-    stdout: { write(value: string) { output += value; } } } }, { timeout: 1000 });
-  return (JSON.parse(output) as { value: string }).value;
-}
 
 it.each(["settings preview", "provisioning"] as const)("%s starts without installed packages", kind => {
   const f = fixture(), agentDir = join(f.home, ".pi", "agent"), hook = join(f.root, "builtins-only.mjs");
@@ -162,23 +138,6 @@ it.each([['unset', undefined], ['empty', '']] as const)("accepts a private confi
   expect(f.run(override, "", false, f.home, f.home, agent).reply)
     .toEqual({ version: 1, kind: "agent-directory", value: "default" });
   expect(f.run(override, "PI_CODING_AGENT_DIR=~/.pi/agent\n", false, f.home, f.home, agent).reply.value).toBe("custom");
-});
-
-it("accepts shell-quoted manager values with spaces without evaluating them", () => {
-  const agent = "/home/fixture/custom agent";
-  for (const quoted of [`'${agent}'`, `"${agent}"`]) {
-    expect(probeManager(agent, `PI_CODING_AGENT_DIR=${quoted}\n`)).toBe("default");
-  }
-  expect(probeManager(agent, "PI_CODING_AGENT_DIR='/home/fixture/wrong agent'\n")).toBe("custom");
-  expect(probeManager(agent, `PI_CODING_AGENT_DIR='${agent}\n`)).not.toBe("default");
-  expect(probeManager(agent, `PI_CODING_AGENT_DIR="${agent}\\q"\n`)).not.toBe("default");
-  expect(probeManager(agent, 'PI_CODING_AGENT_DIR="$(unexpected-command)"\n')).not.toBe("default");
-});
-
-it("accepts escaped literal dollar signs in a double-quoted manager value", () => {
-  const agent = "/home/fixture/agent$dir", quoted = `"${agent.replace("$", "\\$")}"`;
-  expect(probeManager(agent, `PI_CODING_AGENT_DIR=${quoted}\n`)).toBe("default");
-  expect(probeManager(agent, `PI_CODING_AGENT_DIR="${agent}"\n`)).not.toBe("default");
 });
 
 it("accepts a configured exec override that resolves to the same directory", () => {

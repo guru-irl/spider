@@ -516,16 +516,6 @@ it("checks the explicitly configured core unit without returning its file path",
   expect(JSON.stringify(reply)).not.toContain("/.config/systemd/user");
 });
 
-it.each(["wrong PID", "unavailable core", "changed core identity"])("does not attribute an explicit persistent unit to the core with %s", condition => {
-  const system = fakeSystem(), unit = "session-host.service";
-  system.entries.set(`/home/fixture/.config/systemd/user/${unit}`, { kind: "file", mode: 0o600 });
-  system.setInput({ pi: bootstrapPeer.pi, cli: bootstrapPeer.cli, checks: [], coreUnit: unit });
-  if (condition === "wrong PID") system.commands.set(`systemctl --user show --property=MainPID --value ${unit}`, { status: 0, stdout: "5432\n" });
-  if (condition === "unavailable core") system.commands.delete(`${bootstrapPeer.core} server status --json`);
-  if (condition === "changed core identity") system.commands.set(`${bootstrapPeer.core} server status --json`, { status: 0, stdout: JSON.stringify({ core: { id: "other-core" }, pid: 4321 }) });
-  expect(system.run(bootstrap.BOOTSTRAP_SCRIPT).value.core).toMatchObject({ unit: null, unitExists: false, unitOwned: false, transient: null, socketOwned: true });
-});
-
 it.each(["alias", "resolved"] as const)("does not claim ownership of a persistent unit alias with %s fragment", fragment => {
   const system = fakeSystem(), unit = "hc.service", directory = "/home/fixture/.config/systemd/user";
   system.entries.set(`${directory}/${unit}`, { kind: "symlink", target: `${directory}/actual.service` });

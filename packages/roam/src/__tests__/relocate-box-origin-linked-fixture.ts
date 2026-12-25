@@ -14,11 +14,16 @@ import type { SessionId } from "../relocate/types";
 export type BoxBornFixture = { f: Fixture; id: SessionId; box: Fixture["hub"]; project: string; work: Db; file: string;
   pid: number; startIdentity: string; bootId: string; before: ReturnType<typeof sessionData> };
 
-export async function boxBorn(options: { filenameId?: string; stopped?: boolean; liveHub?: boolean } = {}): Promise<BoxBornFixture> {
+export async function boxBorn(options: { filenameId?: string; stopped?: boolean; liveHub?: boolean; subfolder?: boolean } = {}): Promise<BoxBornFixture> {
   const f = await convertedFixture({ liveHub: options.liveHub });
   const id = "ac14a867-7941-4717-8111-f8cfbf092ce0" as SessionId;
   const box = f.runtimes.get(BOX)!;
-  const project = f.f.sources.find(source => source.machine === BOX)!.projects[0].project;
+  const root = f.f.sources.find(source => source.machine === BOX)!.projects[0].project;
+  const project = options.subfolder ? join(root, "packages") : root;
+  if (options.subfolder) {
+    mkdirSync(project, { recursive: true });
+    mkdirSync(join(f.f.sources.find(source => source.machine === HUB)!.projects[0].project, "packages"), { recursive: true });
+  }
   const work = box.options.ledger!.open(WORK_KEY);
   const dir = join(f.f.root, BOX, "agent", "sessions", "native");
   mkdirSync(dir, { recursive: true, mode: 0o700 });

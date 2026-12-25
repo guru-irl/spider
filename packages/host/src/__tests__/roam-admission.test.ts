@@ -722,7 +722,7 @@ it('does not register a run without a terminal when it ends', async () => {
   expect(tries).toBe(0); expect(f.gate.inspect().kind).toBe('ordinary');
 });
 
-it.each([['quit', 'ready'], ['reload', 'ready'], ['quit', 'diagnostic']])('records a new session as stopped only if it ends while registering (%s during %s)', async (reason, during) => {
+it.each([['quit', 'ready'], ['reload', 'ready'], ['quit', 'diagnostic'], ['SIGTERM', 'ready']])('records a new session as stopped only if it is closed while registering (%s during %s)', async (reason, during) => {
   vi.stubEnv('PI_SUBAGENT_CHILD', '0');
   const f = fixture(snapshot({ home: null, states: [], participating: false }));
   let written = false, enter!: () => void, finish!: () => void; const order: string[] = [];
@@ -731,8 +731,15 @@ it.each([['quit', 'ready'], ['reload', 'ready'], ['quit', 'diagnostic']])('recor
     prepare: async () => { if (!written) return 'pending-file'; f.setSnapshot(snapshot({ home: null, states: [{ ...active, epoch: 1 }] })); },
     ready: async () => { if (during === 'ready') { enter(); await waiting; } order.push('running'); },
     setupDiagnostic: async () => { if (order.length && during === 'diagnostic') { enter(); await waiting; } }, stopped: async (id: string) => { order.push(`stopped ${id}`); } });
+  const before = new Set(process.listeners('SIGTERM'));
   await f.emit('session_start'); written = true; await f.emit('agent_end'); await entered;
-  const ending = f.emit('session_shutdown', { reason }); finish(); await ending; await f.gate.close();
+  const added = process.listeners('SIGTERM').filter(listener => !before.has(listener));
+  expect(added).toHaveLength(1);
+  // Pi starts the shutdown from its own signal listener and reports a quit.
+  const ending = f.emit('session_shutdown', { reason: reason === 'SIGTERM' ? 'quit' : reason });
+  if (reason === 'SIGTERM') added[0]('SIGTERM');
+  await ending; finish(); await f.gate.close();
+  expect(process.listeners('SIGTERM').every(listener => before.has(listener))).toBe(true);
   expect(order).toEqual(reason === 'quit' ? ['running', `stopped ${sessionId}`] : ['running']);
 });
 

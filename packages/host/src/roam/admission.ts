@@ -511,6 +511,7 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
           }
           ownershipVerified = true;
           stage = "readiness";
+          if (registering) watchSignals();
           if (ports.ready) await guarded(() => ports.ready!(id, file, epoch!, home));
           if (ticket === generation) {
             if (reopening) freeze = undefined;
@@ -519,8 +520,8 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
             if (!setupFailure) await recordDiagnostic(null);
           }
           if (ticket !== generation) {
-            // The session ended meanwhile. Its new record must not say that it still runs.
-            if (registering && ending) await ports.stopped?.(id);
+            // The user closed the session meanwhile. Its new record must not say that it still runs.
+            if (registering && ending && !signalled) await ports.stopped?.(id);
             return;
           }
           publishResult("ordinary", home, setupFailure ? moveSetupMessage(setupFailure) : undefined);

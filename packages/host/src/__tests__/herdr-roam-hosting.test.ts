@@ -41,6 +41,20 @@ it("new box admission seeds before startup work", () => {
   expect(assignInitialHome(hub.db, "new-session", BOX, HUB)).toMatchObject({ epoch: 1, machineId: BOX });
 });
 
+it("a box session whose readiness cannot be saved leaves no running origin", async () => {
+  const { global, config, input } = fixture();
+  writeFileSync(input.file, JSON.stringify({ type: "session", version: 3, id: input.sessionId, cwd: input.cwd }) + "\n", { mode: 0o600 });
+  const journal = openJournal(join(global.root, "roam", "journal.db"));
+  const ports = createParticipantAdmission({
+    async open() { return { config, db: global.db, journal, authority: createRunningIntentAuthority(global.db), async stores() { return input.stores; }, close() {} }; },
+    cwd: () => input.cwd, async terminal() { return { core: "core-1", terminal: "term-1", operationId: null, owner: { pid: process.pid, startIdentity: "fixture-owner" } }; },
+  });
+  await ports.prepare!(input.sessionId, input.file);
+  global.db.exec(`CREATE TEMP TRIGGER no_readiness BEFORE INSERT ON main.roam_cursors WHEN new.peer_stream LIKE 'spider-local:participant-ready:%' BEGIN SELECT RAISE(ABORT,'disk full'); END`);
+  await expect(ports.ready!(input.sessionId, input.file, 1, null)).rejects.toThrow("disk full");
+  expect(readLocal(global.db, "participant-origin", input.sessionId)).toBeUndefined();
+});
+
 it("box-origin admission before first sync records local provenance without hub intent", async () => {
   const { global, worktree, config, input } = fixture();
   writeFileSync(input.file, JSON.stringify({ type: "session", version: 3, id: input.sessionId, cwd: input.cwd }) + "\n", { mode: 0o600 });

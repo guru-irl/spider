@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { afterEach, expect, it, onTestFinished, vi } from 'vitest';
 import * as processIdentity from '../../../subagents/src/process-identity';
-import { claimMoveFolder, verifyNativeReturn, type MoveTargetRequest } from '../relocate/folder-registry.js';
+import { claimMoveFolder, verifyNativeReturn, withProvedMoveFolder, type MoveTargetRequest } from '../relocate/folder-registry.js';
 import { MoveRefusal } from '../relocate/logical-path.js';
 import type { MovePolicyV1 } from '../relocate/move-policy.js';
 import type { RelocateId, SessionId } from '../relocate/types.js';
@@ -62,7 +62,18 @@ vi.mock('node:fs/promises', async importOriginal => {
       return h;
     },
     lstat: async (path: any, ...args: any[]) => {
-      const p = translate(path); const st = await (real.lstat as any)(p, ...args);
+      let p = translate(path);
+      const checkoutFd = typeof path === 'string' ? /^\/proc\/self\/fd\/(\d+)\/\.git$/.exec(path) : null;
+      if (checkoutFd && fake.fault === 'swap-on-git-stat') {
+        fake.fault = '';
+        const checkout = fake.fds.get(Number(checkoutFd[1]));
+        if (!checkout) throw new Error('unknown fixture checkout fd');
+        await real.rename(checkout, checkout + '-old');
+        await real.mkdir(checkout); await real.mkdir(join(checkout, '.git'));
+        for (const [fd, held] of fake.fds) if (resolve(held) === resolve(checkout)) fake.fds.set(fd, checkout + '-old');
+        p = translate(path);
+      }
+      const st = await (real.lstat as any)(p, ...args);
       if (typeof path === 'string' && /^\/proc\/self\/fd\/\d+\/[^/]+$/.test(path) && fake.fault === 'swap-after-stat') {
         fake.fault = ''; await real.rename(p, p + '-old'); await real.mkdir(p, { mode: 0o700 });
       }
@@ -145,6 +156,90 @@ function fixture() {
   return { input, leaf, parent, record };
 }
 const code = (code: string) => expect.objectContaining({ code });
+
+it('creates a separate claimed child when the source works in the approved parent', async () => {
+  const f = fixture();
+  const sentinel = join(f.parent, 'existing');
+  mkdirSync(sentinel); writeFileSync(join(sentinel, 'keep'), 'unchanged');
+  const request = { ...f.input.request, sourceMachine: 'hub.fixture.invalid', logicalPath: ['src'] as const };
+  const policy = { ...f.input.policy, approvedParents: [{ ...f.input.policy.approvedParents[0], namePattern: '[a-z0-9-]+' }] };
+  const input = { ...f.input, box: 'box.fixture.invalid', request, policy };
+  const folder = await claimMoveFolder(input);
+  expect(folder.path).toMatch(new RegExp(`^${f.parent}/roam-[0-9a-f]{16}$`));
+  expect(folder.path).not.toBe(f.parent);
+  expect(readdirSync(folder.path)).toEqual([]);
+  expect(readFileSync(join(sentinel, 'keep'), 'utf8')).toBe('unchanged');
+  expect(await claimMoveFolder(input)).toEqual(folder);
+  expect(await withProvedMoveFolder(input, folder, 0n, () => {}, async () => 'verified')).toBe('verified');
+  renameSync(folder.path, folder.path + '-old'); mkdirSync(folder.path);
+  await expect(withProvedMoveFolder(input, folder, 0n, () => {}, async () => 'incorrect')).rejects.toMatchObject({ code: 'destination-folder-exists' });
+  expect(readFileSync(join(sentinel, 'keep'), 'utf8')).toBe('unchanged');
+});
+
+it('does not bypass naming or protection policy for the selected parent child', async () => {
+  const f = fixture();
+  const request = { ...f.input.request, sourceMachine: 'hub.fixture.invalid', logicalPath: ['src'] as const };
+  const input = { ...f.input, box: 'box.fixture.invalid', request };
+  await expect(claimMoveFolder(input)).rejects.toMatchObject({ code: 'destination-name-unsafe' });
+  const policy = { ...input.policy, approvedParents: [{ ...input.policy.approvedParents[0], namePattern: '[a-z0-9-]+' }], protectedEntries: [f.parent] };
+  await expect(claimMoveFolder({ ...input, policy })).rejects.toMatchObject({ code: 'destination-folder-exists' });
+  expect(readdirSync(f.parent)).toEqual([]);
+});
+
+it('claims a separate sibling when an existing checkout cannot be adopted', async () => {
+  const f = fixture();
+  mkdirSync(join(f.leaf, '.git'), { recursive: true });
+  mkdirSync(join(f.leaf, '.spider'));
+  writeFileSync(join(f.leaf, '.spider', 'project.db'), 'foreign fixture database');
+  writeFileSync(join(f.leaf, 'tracked.txt'), 'existing work');
+  const request = { ...f.input.request, sourceMachine: 'hub.fixture.invalid' };
+  const policy = { ...f.input.policy, approvedParents: [{ ...f.input.policy.approvedParents[0], namePattern: '[a-z0-9-]+' }] };
+  const input = { ...f.input, box: 'box.fixture.invalid', request, policy };
+  const folder = await claimMoveFolder(input);
+  expect(folder.path).toMatch(new RegExp(`^${f.parent}/roam-[0-9a-f]{16}$`));
+  expect(folder.path).not.toBe(f.leaf);
+  expect(readdirSync(folder.path)).toEqual([]);
+  expect(readFileSync(join(f.leaf, '.spider', 'project.db'), 'utf8')).toBe('foreign fixture database');
+  expect(readFileSync(join(f.leaf, 'tracked.txt'), 'utf8')).toBe('existing work');
+  expect(await claimMoveFolder(input)).toEqual(folder);
+  expect(await withProvedMoveFolder(input, folder, 0n, () => {}, async () => 'verified')).toBe('verified');
+});
+
+it('refuses a checkout replaced while inspecting its identity', async () => {
+  const f = fixture(); mkdirSync(join(f.leaf, '.git'), { recursive: true });
+  const policy = { ...f.input.policy, approvedParents: [{ ...f.input.policy.approvedParents[0], namePattern: '[a-z0-9-]+' }] };
+  fake.fault = 'swap-on-git-stat';
+  await expect(claimMoveFolder({ ...f.input, policy })).rejects.toMatchObject({ code: 'destination-folder-exists' });
+  expect(readdirSync(f.parent).some(name => name.startsWith('roam-'))).toBe(false);
+});
+
+it('re-proves an interrupted sibling claim when the checkout disappears', async () => {
+  const f = fixture(); mkdirSync(join(f.leaf, '.git'), { recursive: true });
+  const policy = { ...f.input.policy, approvedParents: [{ ...f.input.policy.approvedParents[0], namePattern: '[a-z0-9-]+' }] };
+  const input = { ...f.input, box: 'box.fixture.invalid', policy };
+  const folder = await claimMoveFolder(input);
+  renameSync(f.leaf, `${f.leaf}-old`);
+  expect(await claimMoveFolder(input)).toEqual(folder);
+  renameSync(folder.path, `${folder.path}-old`);
+  await expect(claimMoveFolder(input)).rejects.toMatchObject({ code: 'destination-folder-exists' });
+});
+
+it('never switches to a sibling when an earlier claimed folder is replaced by a checkout', async () => {
+  const f = fixture(); await claimMoveFolder(f.input);
+  renameSync(f.leaf, `${f.leaf}-old`); mkdirSync(join(f.leaf, '.git'), { recursive: true });
+  const policy = { ...f.input.policy, approvedParents: [{ ...f.input.policy.approvedParents[0], namePattern: '[a-z0-9-]+' }] };
+  await expect(claimMoveFolder({ ...f.input, policy })).rejects.toMatchObject({ code: 'destination-folder-exists' });
+  expect(readdirSync(f.parent).sort()).toEqual(['fixture', 'fixture-old']);
+});
+
+it('refuses an occupied sibling rather than adopting it', async () => {
+  const f = fixture(); mkdirSync(join(f.leaf, '.git'), { recursive: true });
+  const policy = { ...f.input.policy, approvedParents: [{ ...f.input.policy.approvedParents[0], namePattern: '[a-z0-9-]+' }] };
+  const name = `roam-${createHash('sha256').update(JSON.stringify(f.input.request.stores)).digest('hex').slice(0, 16)}`;
+  const neighbor = join(f.parent, name); mkdirSync(neighbor); writeFileSync(join(neighbor, 'foreign'), 'keep');
+  await expect(claimMoveFolder({ ...f.input, policy })).rejects.toMatchObject({ code: 'destination-folder-exists' });
+  expect(readFileSync(join(neighbor, 'foreign'), 'utf8')).toBe('keep');
+});
 
 it('does not adopt a competing mkdir after reservation', async () => {
   const f = fixture(); fake.fault = 'compete';

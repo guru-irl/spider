@@ -70,14 +70,14 @@ async function recheckParent(parent: FolderIdentity, handle: FileHandle, box: Ma
 async function leafStat(path: string) {
   try { return await lstat(path, { bigint: true }); } catch (error) { if (isMissing(error)) return null; throw error; }
 }
-async function withPinnedLeaf<T>(descriptorPath: string, expected: BigIntStats, target: string, box: MachineId, run: () => Promise<T>): Promise<T> {
+async function withPinnedLeaf<T>(descriptorPath: string, expected: BigIntStats, target: string, box: MachineId, run: (leaf: FileHandle) => Promise<T>): Promise<T> {
   let leaf: FileHandle;
   try { leaf = await open(descriptorPath, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW); }
   catch { throw folderExists(target, box); }
   try {
     const pinned = await leaf.stat({ bigint: true }); const named = await leafStat(descriptorPath);
     if (!named || !named.isDirectory() || named.isSymbolicLink() || pinned.dev !== expected.dev || pinned.ino !== expected.ino || named.dev !== expected.dev || named.ino !== expected.ino) throw folderExists(target, box);
-    return await run();
+    return await run(leaf);
   } finally { await leaf.close(); }
 }
 async function assertNoSimilar(handle: FileHandle, name: string, target: string, box: MachineId): Promise<void> {
@@ -90,7 +90,10 @@ async function assertNoSimilar(handle: FileHandle, name: string, target: string,
   }
 }
 type FolderRequest = { root: string; box: MachineId; home: string; request: MoveTargetRequest; policy: MovePolicyV1 };
-async function folderSelection(input: FolderRequest) {
+function siblingTarget(target: string, stores: MoveStores): string {
+  return join(dirname(target), `roam-${hash(JSON.stringify(stores)).slice(0, 16)}`);
+}
+async function folderSelection(input: FolderRequest, selected?: string) {
   const { root, box, request, policy } = input;
   const logical = parseLogicalPath(request.logicalPath);
   try {
@@ -98,7 +101,12 @@ async function folderSelection(input: FolderRequest) {
     parseMoveStores(request.stores);
   } catch { throw refusal('store-link-conflict', 'The move request does not identify a valid folder claim and store pair.'); }
   if (policy.overrides.some(r => matches(r.match, request)) || policy.requireOverride.some(r => matches(r, request))) throw refusal('destination-override-required', `The move to ${box} requires an approved folder override.`);
-  const home = await realpath(input.home); const target = join(home, ...logical);
+  const home = await realpath(input.home); const requested = join(home, ...logical);
+  const parentTarget = policy.approvedParents.find(p => p.path === requested);
+  const primary = parentTarget ? join(requested, `roam-${hash(JSON.stringify(request.stores)).slice(0, 16)}`) : requested;
+  const alternate = siblingTarget(primary, request.stores);
+  if (selected !== undefined && selected !== primary && (parentTarget || selected !== alternate)) throw folderExists(selected, box);
+  const target = selected ?? primary;
   const parents = policy.approvedParents.filter(p => below(target, p.path)).sort((a, b) => b.path.length - a.path.length);
   const parent = parents[0];
   if (!parent || !below(parent.path, home)) throw parentMissing(dirname(target), box);
@@ -106,18 +114,29 @@ async function folderSelection(input: FolderRequest) {
   if (pieces.length !== 1) throw refusal('destination-parent-missing', `The folder ${target} on ${box} exceeds the allowed depth.`);
   if (!compileNamePattern(parent.namePattern).test(pieces[0])) throw refusal('destination-name-unsafe', `The folder ${target} on ${box} does not match the approved name pattern.`);
   const foldedTarget = folded(target);
-  if (policy.protectedEntries.some(p => foldedTarget === folded(p) || below(foldedTarget, folded(p)))) throw refusal('destination-folder-exists', `The folder ${target} on ${box} is protected by the local move policy.`);
+  if (policy.protectedEntries.some(p => [requested, target].some(candidate => folded(candidate) === folded(p) || below(folded(candidate), folded(p)))))
+    throw refusal('destination-folder-exists', `The folder ${target} on ${box} is protected by the local move policy.`);
   for (const dir of [root, join(root, 'roam')]) {
     try { const st = await lstat(dir); if (!st.isDirectory() || st.isSymbolicLink() || st.uid !== process.getuid!() || (st.mode & 0o077) !== 0 || await realpath(dir) !== resolve(dir)) throw new Error(); }
     catch { throw policyMissing(); }
   }
   const recordFile = join(root, 'roam', 'move-folders', `${hash(`${box}\0${target}`)}.json`);
-  return { target, parent, leaf: pieces[0], foldedTarget, recordFile };
+  return { target, parent, leaf: pieces[0], foldedTarget, recordFile, alternate, primary };
 }
 
+type Selection = Awaited<ReturnType<typeof folderSelection>>;
 export async function claimMoveFolder(input: FolderRequest & { checkApproval?: () => void }): Promise<FolderIdentity> {
+  const primary = await folderSelection(input);
+  const claimed = await claimSelectedFolder(input, primary, primary.target !== primary.alternate);
+  if (claimed) return claimed;
+  const alternate = await folderSelection(input, primary.alternate);
+  const fallback = await claimSelectedFolder(input, alternate, false);
+  if (!fallback) throw folderExists(alternate.target, input.box);
+  return fallback;
+}
+async function claimSelectedFolder(input: FolderRequest & { checkApproval?: () => void }, selection: Selection, allowAlternate: boolean): Promise<FolderIdentity | null> {
   const { root, box, request, policy, checkApproval } = input;
-  const { target, parent, leaf, foldedTarget, recordFile } = await folderSelection(input);
+  const { target, parent, leaf, foldedTarget, recordFile, alternate } = selection;
   return withProcessLock(join(root, 'roam', 'move-folder-locks'), `${box}\0${foldedTarget}`, async () => {
     const { handle, handles } = await pinnedParent(parent, box);
     try {
@@ -129,12 +148,35 @@ export async function claimMoveFolder(input: FolderRequest & { checkApproval?: (
         const old = validateRecord(await readPrivateJson(recordFile), box, target);
         if (st) {
           if (old && !sameStores(old.stores, request.stores)) throw refusal('store-link-conflict', `The folder ${target} on ${box} is linked to different stores.`);
+          if (!old && allowAlternate && st.isDirectory() && !st.isSymbolicLink() && st.uid === BigInt(process.getuid!()) &&
+              await realpath(target) === target) {
+            // We never open or adopt this checkout or its databases. A new
+            // sibling must independently pass the same claim and policy checks.
+            const checkout = await withPinnedLeaf(descriptorPath, st, target, box, async leaf => {
+              await recheckParent(parent, handle, box);
+              const git = await leafStat(`/proc/self/fd/${leaf.fd}/.git`);
+              const named = await leafStat(descriptorPath);
+              await recheckParent(parent, handle, box);
+              if (!named?.isDirectory() || named.dev !== st.dev || named.ino !== st.ino) throw folderExists(target, box);
+              return !!git && !git.isSymbolicLink() && git.uid === st.uid && (git.isFile() || git.isDirectory());
+            });
+            if (checkout) return null;
+          }
           if (!old || old.state !== 'proven' || !st.isDirectory() || st.isSymbolicLink() || String(st.dev) !== old.dev || String(st.ino) !== old.ino || String(st.dev) !== parent.dev) throw folderExists(target, box);
           return await withPinnedLeaf(descriptorPath, st, target, box, async () => {
             await recheckParent(parent, handle, box);
             return { path: target, dev: old.dev!, ino: old.ino! };
           });
         }
+        if (!st && !old && allowAlternate) {
+          const alternateFile = join(root, 'roam', 'move-folders', `${hash(`${box}\0${alternate}`)}.json`);
+          const saved = validateRecord(await readPrivateJson(alternateFile), box, alternate);
+          if (saved?.moveId === request.moveId && saved.sessionId === request.sessionId) {
+            if (!sameStores(saved.stores, request.stores)) throw refusal('store-link-conflict', `The folder ${alternate} on ${box} is linked to different stores.`);
+            return null;
+          }
+        }
+        if (!st && target !== selection.primary && old?.state === 'proven') throw folderExists(target, box);
         const retired = old?.retired ?? [];
         if (old?.state === 'proven') retired.push({ ...old, state: 'retired', retired: [] });
         const record: RecordState = { version: 1, box, path: target, moveId: request.moveId, sessionId: request.sessionId, stores: request.stores, createdAt: new Date().toISOString(), state: 'reserved', retired };
@@ -188,8 +230,7 @@ export async function claimMoveFolder(input: FolderRequest & { checkApproval?: (
 export async function withProvedMoveFolder<T>(input: FolderRequest, folder: FolderIdentity, bytes: bigint,
   checkApproval: () => void, run: () => Promise<T>): Promise<T> {
   const { root, box, request, policy } = input;
-  const { target, parent, leaf, foldedTarget, recordFile } = await folderSelection(input);
-  if (folder.path !== target) throw folderExists(target, box);
+  const { target, parent, leaf, foldedTarget, recordFile } = await folderSelection(input, folder.path);
   return withProcessLock(join(root, 'roam', 'move-folder-locks'), `${box}\0${foldedTarget}`, async () => {
     const { handle, handles } = await pinnedParent(parent, box);
     try {

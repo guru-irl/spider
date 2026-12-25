@@ -156,11 +156,14 @@ function writer(db: Db, input: Input, meta: Meta) {
 
 function writeHead(db: Db, input: Input, meta: Meta): void {
   const append = writer(db, input, meta);
-  for (const entity of ["sessions", "runs"] as const) {
+  // A machine without this session may have passed its questions, reports and pull requests as withheld.
+  const optional: readonly string[] = sessionRowsActive(db) ? SESSION_ROW_ENTITIES : [];
+  for (const entity of ["sessions", "runs", ...(optional as typeof SESSION_ROW_ENTITIES)] as const) {
     const d = DESCRIPTORS[entity];
     let cursor: string | null = null;
     for (;;) {
-      const predicate = `source.${d.sessionColumn}=?` + (cursor === null ? "" : " AND source.rowid>CAST(? AS INTEGER)");
+      const predicate = `source.${d.sessionColumn}=?` + (cursor === null ? "" : " AND source.rowid>CAST(? AS INTEGER)") +
+        (optional.includes(entity) ? " AND v.change_id IS NOT NULL" : "");
       const query = selection(d, entity, predicate, "source.rowid") + ` LIMIT ${PAGE_ROWS}`;
       const page = db.prepare(query).all(...(cursor === null ? [input.root] : [input.root, cursor])) as Candidate[];
       if (!page.length) break;

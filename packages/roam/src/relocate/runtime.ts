@@ -487,9 +487,9 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
           relay = saved?.plan.version === 1 ? saved.plan.relay : undefined;
         }
         if (initial?.state === "running" && initial.machineId === config.hubMachineId && request.destinationMachine === config.hubMachineId &&
-            saved?.result?.disposition === "relocated" && saved.result.home.state === "stopped" &&
+            saved?.result?.home.state === "stopped" && saved.result.home.machineId === initial.machineId &&
             saved.result.home.moveId === initial.moveId && saved.result.home.epoch + 1 === initial.epoch &&
-            relay?.leg === 1 && relay.resume && cachedStatus(initial, request.sessionId).status !== "running")
+            relay?.resume && cachedStatus(initial, request.sessionId).status !== "running")
           return { ...refusal("start-pending", "The hub has not confirmed the restarted agent.",
             `Check spider roam status ${request.sessionId} before retrying Start.`), step: "check" as const, home: initial, moveId: initial.moveId };
         const landedRunningRelay = !!initial && !!relay?.resume && (initial.state === "moving" ||

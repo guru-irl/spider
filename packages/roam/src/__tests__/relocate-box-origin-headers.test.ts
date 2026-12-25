@@ -14,6 +14,17 @@ it("moves a box-born session while another box has an unrelated file without a h
   expect(result, JSON.stringify(result)).toMatchObject({ ok: true });
 }, 90_000);
 
+it.each([["a blank first line", (header: object) => "\n" + JSON.stringify(header)], ["no folder", (header: object) => JSON.stringify({ ...header, cwd: undefined })]] as const)(
+  "refuses a renamed hub copy of the transcript with %s", async (_name, write) => {
+  const { f, id, project } = await boxBorn({});
+  const directory = join(f.f.root, "sessions", "renamed");
+  mkdirSync(directory, { recursive: true });
+  writeFileSync(join(directory, "copy.jsonl"), write({ type: "session", version: 3, id, timestamp: "2026-01-01T00:00:00.000Z", cwd: project }) + "\n");
+  const result = await f.hub.services.relocate({ sessionId: id, destinationMachine: HUB });
+  expect(result).toMatchObject({ ok: false, step: "check", home: null });
+  expect(f.stops).toEqual([]);
+}, 90_000);
+
 it("checks and moves a session whose Pi restarted after a lost first attempt", async () => {
   const { f, id } = await boxBorn({});
   process.env.HOME = join(f.f.root, HUB); process.env.PI_CODING_AGENT_DIR = f.f.root;

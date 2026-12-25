@@ -1,4 +1,4 @@
-import { lstatSync, mkdirSync, realpathSync } from "node:fs";
+import { closeSync, constants, lstatSync, mkdirSync, openSync, readSync, realpathSync } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
@@ -33,6 +33,11 @@ const conflict = (message: string) => new MoveRefusal("source-binding-unproved",
 export const sameOrigin = (a: BoxOrigin, b: BoxOrigin): boolean => isDeepStrictEqual(a.placement, b.placement) &&
   isDeepStrictEqual(a.folder, b.folder) && isDeepStrictEqual(a.file, b.file);
 
+function readStart(file: string): Buffer {
+  const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW), start = Buffer.alloc(65_536);
+  try { return start.subarray(0, readSync(fd, start, 0, start.length, 0)); } finally { closeSync(fd); }
+}
+
 /** Inspect bounded headers, including files whose names do not contain the ID. */
 async function sessionHeaders(id: SessionId, options: Pick<RelocateAdapterOptions, "root">): Promise<string[]> {
   const agent = loadHerdrConfig(options.root).agentDirectory, sessions = join(agent, "sessions");
@@ -59,8 +64,9 @@ async function sessionHeaders(id: SessionId, options: Pick<RelocateAdapterOption
       if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
       let header: Awaited<ReturnType<typeof readSessionHeader>>;
       try { header = await readSessionHeader(file); } catch {
-        if (entry.name.includes(id)) throw conflict(`The Pi transcript ${file} has no readable header.`);
-        continue; // Pi cannot open a file without a header as this session.
+        // Pi also opens a transcript with broken lines before its header, whatever the file is called.
+        if (entry.name.includes(id) || readStart(file).includes(id)) throw conflict(`The Pi transcript ${file} has no readable header.`);
+        continue;
       }
       if (String(header.id) === id) found.push(file);
     }

@@ -35,7 +35,7 @@ it("does not make an open question appear on the receiver through a session star
   expect(received.list().filter(row => row.state === "open")).toEqual([]);
 });
 
-it("does not rewrite session rows even when their optional capture is active", async () => {
+it("repeats captured session rows for a machine that has already passed them", async () => {
   const source = replica("worktree", A), receiver = replica("worktree", B), global = replica("global", A);
   source.db.prepare("INSERT INTO sessions(id,started_at) VALUES (?,1)").run(SESSION);
   expect(seedSession(source.db, SESSION, 1, source.storeKey, 65536).complete).toBe(true);
@@ -52,5 +52,6 @@ it("does not rewrite session rows even when their optional capture is active", a
   expect(openDecisionStore(receiver.db, SESSION).list().map(row => row.state)).toEqual(["open"]);
   const before = source.db.prepare("SELECT max(seq) FROM roam_changes").pluck().get();
   await writeSessionStart(source.db, { root: SESSION, key: source.storeKey, epoch: 1, machine: B, globalDb: global.db, reusable: () => true });
-  expect(source.db.prepare("SELECT entity FROM roam_changes WHERE seq>? AND entity IN ('decisions','status_reports','status_pull_requests')").all(before)).toEqual([]);
+  expect(source.db.prepare(`SELECT entity FROM roam_changes WHERE seq>? AND entity IN ('decisions','status_reports','status_pull_requests')
+    ORDER BY entity`).pluck().all(before)).toEqual(["decisions", "status_pull_requests", "status_reports"]);
 });

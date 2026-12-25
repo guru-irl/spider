@@ -16,7 +16,10 @@ it(`does not leave a running agent off silently after an undone second leg, then
   const b = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: dest });
   expect.soft(progress.length, "listed after restart").toBeGreaterThan(0);
   // The fixture launches no hub Pi, so the attempted start stays unconfirmed.
-  if (dest === HUB) return expect(b).toMatchObject({ ok: false, refusal: { code: "start-pending" } });
+  if (dest === HUB) {
+    expect(b).toMatchObject({ ok: false, refusal: { code: "start-pending" } });
+    return expect(await f.hub.services.relocate({ sessionId: OLD, destinationMachine: HUB })).toMatchObject({ ok: false, refusal: { code: "start-pending" } });
+  }
   if (!b.ok) throw new Error(JSON.stringify(b));
   expect(b.value).toMatchObject({ home: { machineId: BOX, state: "stopped" }, resumeNotice: expect.stringContaining("spider roam start") });
 }, 90_000);

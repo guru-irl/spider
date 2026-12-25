@@ -173,7 +173,7 @@ async function claimSelectedFolder(input: FolderRequest & { checkApproval?: () =
             return null;
           }
         }
-        if (!st && target !== selection.primary && old?.state === 'proven') throw folderExists(target, box);
+        if (!st && target !== selection.primary && old?.state === 'proven' && old.moveId === request.moveId) throw folderExists(target, box);
         const retired = old?.retired ?? [];
         if (old?.state === 'proven') retired.push({ ...old, state: 'retired', retired: [] });
         const record: RecordState = { version: 1, box, path: target, moveId: request.moveId, sessionId: request.sessionId, stores: request.stores, createdAt: new Date().toISOString(), state: 'reserved', retired };

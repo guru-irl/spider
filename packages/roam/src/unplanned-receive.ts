@@ -56,11 +56,16 @@ function receiveBirth(globalDb: Db, config: RoamConfig, key: StoreKey, join: Joi
   const old = readLocal(globalDb, "unplanned-join", key), oldGrant = readLocal(globalDb, "box-birth-grant", key);
   if (old !== undefined) {
     if (!isDeepStrictEqual(old, receipt) || !isDeepStrictEqual(oldGrant, grant)) throw new Error("Conflicting birth receipt");
-    const db = openLinkedStore(globalDb, verifyStoreLink(globalDb, key), openDbReadOnly);
+    const db = openLinkedStore(globalDb, verifyStoreLink(globalDb, key), file => openDb(file, { fileMustExist: true }));
     try {
       assertPlannedStore(globalDb, key, db);
-      const cursor = db.prepare("SELECT last_seq FROM roam_cursors WHERE peer_machine=? AND peer_stream=?").pluck().get(join.sourceMachine, join.stream);
-      if (typeof cursor !== "number" || !Number.isSafeInteger(cursor) || cursor < 0) throw new Error("Birth cursor is missing");
+      db.raw.transaction(() => {
+        const cursor = db.prepare("SELECT last_seq FROM roam_cursors WHERE peer_machine=? AND peer_stream=?").pluck().get(join.sourceMachine, join.stream);
+        const local = readLocal(db, "unplanned-join", key);
+        if (typeof cursor !== "number" || !Number.isSafeInteger(cursor) || cursor < 0 || local !== undefined && !isDeepStrictEqual(local, receipt))
+          throw new Error("Birth cursor or local receipt changed");
+        if (local === undefined) writeLocal(db, "unplanned-join", key, receipt);
+      }).immediate();
     } finally { db.close(); }
     return;
   }
@@ -73,10 +78,13 @@ function receiveBirth(globalDb: Db, config: RoamConfig, key: StoreKey, join: Joi
     db.raw.transaction(() => {
       const cursors = db.prepare("SELECT peer_machine,peer_stream,last_seq FROM roam_cursors WHERE peer_machine<>''").all() as
         { peer_machine: string; peer_stream: string; last_seq: number }[];
+      const local = readLocal(db, "unplanned-join", key);
       if (cursors.some(cursor => cursor.peer_machine !== join.sourceMachine || cursor.peer_stream !== join.stream || cursor.last_seq !== 0) ||
-          db.prepare("SELECT 1 FROM roam_receipts LIMIT 1").get()) throw new Error("Box birth already has remote history");
+          db.prepare("SELECT 1 FROM roam_receipts LIMIT 1").get() || local !== undefined && !isDeepStrictEqual(local, receipt))
+        throw new Error("Box birth already has remote history");
       db.prepare("INSERT INTO roam_cursors(peer_machine,peer_stream,last_seq) VALUES (?,?,0) ON CONFLICT DO NOTHING")
         .run(join.sourceMachine, join.stream);
+      writeLocal(db, "unplanned-join", key, receipt);
     }).immediate();
     if (storeScope(key) === "repo") enableMemoryCapture(db, key);
   } finally { db.close(); }

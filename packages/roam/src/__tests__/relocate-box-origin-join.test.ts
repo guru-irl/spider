@@ -8,9 +8,11 @@ import { replicaPath } from "@spider/db-core/roam/catalog";
 import { assignStoreKey } from "@spider/db-core/roam/ledger-seed";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { readBinding, readUpgrade } from "@spider/db-core/roam/upgrade-state";
+import { prepareBoxFolder, publishFreshLink, readBoxBirth } from "@spider/db-core/roam/repo-map";
+import { listStoreKeys } from "../store-inventory";
 import { scopedFileIdentity } from "@spider/db-core/roam/scoped-prefix";
 import { expect, it, onTestFinished } from "vitest";
-import { associateFolder, linkVerifiedStore, readStoreLink } from "@spider/db-core/roam/store-links";
+import { associateFolder, linkVerifiedStore, openLinkedStore, readStoreLink } from "@spider/db-core/roam/store-links";
 import type { StoreKey } from "@spider/db-core/roam/types";
 import { BOX, HUB, WORK_KEY } from "../../../db-core/src/__tests__/fixtures/upgrade-plan";
 import { createV0SyncTransport } from "../relocate/remote";
@@ -53,7 +55,10 @@ async function freshBirth() {
   associateFolder(boxGlobal, { path: boxFolder, dev: String(stat.dev), ino: String(stat.ino), worktreeKey: workKey, repoKey: repo });
   const hubStat = lstatSync(hubFolder, { bigint: true }), stateDir = join(hubFolder, ".spider"), stateStat = lstatSync(stateDir, { bigint: true });
   associateFolder(global, { path: hubFolder, dev: String(hubStat.dev), ino: String(hubStat.ino), worktreeKey: workKey, repoKey: repo });
-  writeLocal(global, "box-landing", workKey, { machine: BOX, session: root, nonce: "19f9ab22-3148-4219-8103-e0d041192e11",
+  const landingNonce = "19f9ab22-3148-4219-8103-e0d041192e11";
+  writeLocal(hubWork, "native-birth-pending", workKey, { machine: HUB, key: workKey, nonce: landingNonce });
+  writeLocal(hubRepo, "native-birth-pending", repo, { machine: HUB, key: repo, nonce: landingNonce });
+  writeLocal(global, "box-landing", workKey, { machine: BOX, session: root, nonce: landingNonce,
     stores: [workKey, repo], folder: { path: hubFolder, dev: String(hubStat.dev), ino: String(hubStat.ino) },
     state: { path: stateDir, dev: String(stateStat.dev), ino: String(stateStat.ino) },
     files: { worktree: hubWork.raw.name, repo: hubRepo.raw.name } });
@@ -133,6 +138,23 @@ it("resumes a cursor-only interruption and replays after a home exists", async (
   expect(sessionData(boxWork.raw.name, root)).toEqual(before);
 }, 90_000);
 
+it("repairs a missing local birth receipt but refuses a conflicting one", async () => {
+  const { box, boxGlobal, boxWork, global, peer, birth, operationId, joinInput } = await freshBirth();
+  admitBoxBirth(global, peer.machineId, workKey, birth, operationId);
+  await joinUnplannedStore(joinInput);
+  const receipt = readLocal<{ id: string; join: JsonObject }>(boxGlobal, "unplanned-join", workKey)!;
+  const operation = { id: receipt.id, kind: "join-unplanned", machineId: BOX, expectedEpoch: null, args: receipt.join };
+  writeLocal(boxWork, "unplanned-join", workKey, undefined);
+  expect(listStoreKeys(boxGlobal)).not.toContain(workKey);
+  expect(receiveUnplannedJoin(boxGlobal, box.options.config, operation).storeKey).toBe(workKey);
+  expect(listStoreKeys(boxGlobal)).toContain(workKey);
+  const other = { ...receipt, join: { ...receipt.join, birth: { ...birth, root: sibling } } };
+  writeLocal(boxWork, "unplanned-join", workKey, other);
+  expect(listStoreKeys(boxGlobal)).not.toContain(workKey);
+  expect(() => receiveUnplannedJoin(boxGlobal, box.options.config, operation)).toThrow();
+  expect(readLocal(boxWork, "unplanned-join", workKey)).toEqual(other);
+}, 90_000);
+
 it("does not publish a pair after a different receiver identity is returned", async () => {
   const { f, global, hubWork, peer, birth, operationId, joinInput } = await freshBirth();
   const stream = hubWork.prepare("SELECT stream_id FROM roam_meta").pluck().get() as string;
@@ -194,6 +216,13 @@ it("refuses a landing reserved for a different source session", async () => {
   expect(readLocal(global, "box-birth-admission", JSON.stringify([BOX, workKey]))).toBeUndefined();
 }, 90_000);
 
+it("refuses an unproved native landing even when it is empty", async () => {
+  const { global, hubWork, peer, birth, operationId } = await freshBirth();
+  writeLocal(hubWork, "native-birth-pending", workKey, undefined);
+  expect(() => admitBoxBirth(global, peer.machineId, workKey, birth, operationId)).toThrow();
+  expect(readLocal(global, "box-birth-admission", JSON.stringify([BOX, workKey]))).toBeUndefined();
+}, 90_000);
+
 it("does not replace a different saved admission or operation", async () => {
   const { global, peer, birth, operationId } = await freshBirth();
   admitBoxBirth(global, peer.machineId, workKey, birth, operationId);
@@ -244,6 +273,27 @@ it("joins a born repository and captures its existing memory without resetting i
   writeLocal(global, "box-landing", secondWork, { ...landing, session: sibling, stores: [secondWork, repo] });
   await expect(joinUnplannedStore({ ...joinInput, key: repo, birth, operationId })).resolves.toMatchObject({ through: 0 });
   expect(peer.machineId).toBe(BOX);
+}, 90_000);
+
+it("shares repo memory without admitting its originating sibling session", async () => {
+  const { f, global, boxRepo, hubRepo, hubWork, birth: workBirth, operationId: workId, joinInput } = await freshBirth();
+  boxRepo.prepare("INSERT INTO memory(uuid,category,content,status,source,session_id,created_at) VALUES (?,?,?,'active','agent',?,1)")
+    .run("private-memory", "insight", "private sibling memory", sibling);
+  const birth = { root, stream: boxRepo.prepare("SELECT stream_id FROM roam_meta").pluck().get() as string,
+    instance: scopedFileIdentity(boxRepo.raw.name).instance, nonce };
+  const operationId = "v0-test-sibling-memory";
+  admitBoxBirth(global, BOX, repo, birth, operationId);
+  await joinUnplannedStore({ ...joinInput, key: repo, birth, operationId });
+  admitBoxBirth(global, BOX, workKey, workBirth, workId);
+  await joinUnplannedStore(joinInput);
+  expect((await f.hub.sync.sync(BOX)).filter(row => row.code !== 0)).toEqual([]);
+  expect(hubRepo.prepare("SELECT content,session_id FROM memory WHERE uuid='private-memory'").get())
+    .toEqual({ content: "private sibling memory", session_id: sibling });
+  expect(hubWork.prepare("SELECT id FROM sessions WHERE id=?").pluck().get(root)).toBe(root);
+  expect(hubWork.prepare("SELECT id FROM sessions WHERE id=?").pluck().get(sibling)).toBeUndefined();
+  expect(global.prepare("SELECT 1 FROM session_homes WHERE session_id=?").get(sibling)).toBeUndefined();
+  expect(global.prepare("SELECT 1 FROM session_bindings WHERE session_id=?").get(sibling)).toBeUndefined();
+  expect(boxRepo.prepare("SELECT content FROM memory WHERE uuid='private-memory'").pluck().get()).toBe("private sibling memory");
 }, 90_000);
 
 it("withholds sibling rows from inventory and both wire encodings", async () => {
@@ -303,6 +353,73 @@ it("refuses inventory and saved exports if birth permission disappears", async (
   expect((await invoke("inventory", "permission-loss-inventory", { storeKey: workKey })).code).not.toBe(0);
   expect((await invoke("export", "before-permission-loss", args)).code).not.toBe(0);
   expect((await invoke("export", "after-permission-loss", { ...args, batchId: "after-permission-loss" })).code).not.toBe(0);
+}, 90_000);
+
+it("joins a real locally created pair through its reserved native landing", async () => {
+  const f = await convertedFixture({ liveHub: true });
+  const box = f.runtimes.get(BOX)!, boxGlobal = box.options.globalDb, global = f.hub.options.globalDb;
+  const folder = join(f.f.root, BOX, "workspaces", "real-born");
+  mkdirSync(folder, { mode: 0o700 });
+  const project = prepareBoxFolder(boxGlobal, folder, root, BOX);
+  const keys = project.storeKeys! as { worktree: `worktree:${string}:${string}`; repo: `repo:${string}` };
+  const localWork = openLinkedStore(boxGlobal, readStoreLink(boxGlobal, keys.worktree)!, file => openDb(file, { fileMustExist: true }));
+  onTestFinished(() => localWork.close());
+  const input = { globalDb: boxGlobal, machineId: BOX, file: join(folder, "session.jsonl"), cwd: folder,
+    stores: [{ key: keys.worktree, db: localWork }], limit: 65536 };
+  seedNewParticipant({ ...input, sessionId: root });
+  seedNewParticipant({ ...input, sessionId: sibling });
+  commitChange(localWork, { project: keys.worktree, sessionId: root }, { op: "add", operationId: "real-root",
+    goal: "Real root", doneWhen: "Done", next: "Check" });
+  commitChange(localWork, { project: keys.worktree, sessionId: sibling }, { op: "add", operationId: "real-sibling",
+    goal: "Real sibling private", doneWhen: "Done", next: "Check" });
+  const original = sessionData(localWork.raw.name, root), privateRows = sessionData(localWork.raw.name, sibling);
+  expect(listStoreKeys(boxGlobal)).not.toContain(keys.worktree);
+  const hubFolder = join(f.f.root, HUB, "workspaces", "real-born"), state = join(hubFolder, ".spider");
+  mkdirSync(state, { recursive: true, mode: 0o700 });
+  const folderStat = lstatSync(hubFolder, { bigint: true }), stateStat = lstatSync(state, { bigint: true });
+  const nonce = "9f4f73fc-9e05-4d82-b414-36d8e6d2571d";
+  writeLocal(global, "box-landing", keys.worktree, { machine: BOX, session: root, nonce, stores: [keys.worktree, keys.repo],
+    folder: { path: hubFolder, dev: String(folderStat.dev), ino: String(folderStat.ino) },
+    state: { path: state, dev: String(stateStat.dev), ino: String(stateStat.ino) },
+    files: { worktree: join(state, "project.db"), repo: join(state, "repo.db") } });
+  publishFreshLink(global, keys.repo, join(state, "repo.db"), "native", nonce);
+  publishFreshLink(global, keys.worktree, join(state, "project.db"), "native", nonce);
+  associateFolder(global, { path: hubFolder, dev: String(folderStat.dev), ino: String(folderStat.ino), worktreeKey: keys.worktree, repoKey: keys.repo });
+  const peer = f.hub.options.config.peers.find(p => p.machineId === BOX)!;
+  const transport = createV0SyncTransport(f.hub.options.transport);
+  for (const [key, id] of [[keys.repo, "v0-real-repo"], [keys.worktree, "v0-real-worktree"]] as const) {
+    const source = readBoxBirth(boxGlobal, key)!;
+    const birth = { root, stream: source.stream, instance: source.instance, nonce: source.nonce };
+    admitBoxBirth(global, BOX, key, birth, id);
+    await joinUnplannedStore({ config: f.hub.options.config, globalDb: global, peer, key, transport, operationId: id, birth });
+  }
+  expect(listStoreKeys(boxGlobal)).toContain(keys.worktree);
+  expect((await f.hub.sync.sync(BOX)).filter(row => row.code !== 0)).toEqual([]);
+  const arrived = openDb(join(state, "project.db"), { fileMustExist: true });
+  try {
+    expect(arrived.prepare("SELECT goal FROM ledger_work WHERE session_id=?").pluck().all(root)).toEqual(["Real root"]);
+    expect(arrived.prepare("SELECT id FROM sessions WHERE id=?").pluck().get(sibling)).toBeUndefined();
+  } finally { arrived.close(); }
+  expect(sessionData(localWork.raw.name, root)).toEqual(original);
+  expect(sessionData(localWork.raw.name, sibling)).toEqual(privateRows);
+}, 90_000);
+
+it("keeps hub siblings private when syncing back to the born store", async () => {
+  const { f, global, boxWork, hubWork, peer, birth, operationId, joinInput } = await freshBirth();
+  admitBoxBirth(global, peer.machineId, workKey, birth, operationId);
+  await joinUnplannedStore(joinInput);
+  expect((await f.hub.sync.sync(BOX)).filter(row => row.code !== 0)).toEqual([]);
+  const hubSibling = "b222a867-7941-4717-8111-f8cfbf092ce0", folder = dirname(dirname(hubWork.raw.name));
+  seedNewParticipant({ globalDb: global, machineId: HUB, sessionId: hubSibling, file: join(folder, "session.jsonl"), cwd: folder,
+    stores: [{ key: workKey, db: hubWork }], limit: 65536 });
+  hubWork.prepare("INSERT INTO run_events(uuid,session_id,ts,type,summary) VALUES (?,?,1,'note','hub-only')").run("hub-sibling-event", hubSibling);
+  const seq = hubWork.prepare("SELECT seq FROM roam_changes WHERE entity='run_events' AND row_key='hub-sibling-event'").pluck().get() as number;
+  expect(seq).toBeGreaterThan(0);
+  expect((await f.hub.sync.sync(BOX)).filter(row => row.code !== 0)).toEqual([]);
+  const stream = hubWork.prepare("SELECT stream_id FROM roam_meta").pluck().get();
+  expect(boxWork.prepare("SELECT last_seq FROM roam_cursors WHERE peer_machine=? AND peer_stream=?").pluck().get(HUB, stream)).toBeGreaterThanOrEqual(seq);
+  expect(boxWork.prepare("SELECT id FROM sessions WHERE id=?").pluck().get(hubSibling)).toBeUndefined();
+  expect(boxWork.prepare("SELECT summary FROM run_events WHERE uuid='hub-sibling-event'").pluck().get()).toBeUndefined();
 }, 90_000);
 
 it("rejects withheld records if the hub's birth receiver proof changes", async () => {

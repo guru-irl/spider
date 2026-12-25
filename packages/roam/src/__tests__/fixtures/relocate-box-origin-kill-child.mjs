@@ -28,7 +28,7 @@ const [{ relocate }, { createRelocateJournal, sessionArtifactForMove }, { openJo
 ]);
 const [root, pauseAt] = process.argv.slice(2);
 const HUB = "11111111-1111-4111-8111-111111111111", BOX = "22222222-2222-4222-8222-222222222222";
-const MOVE = "v0-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", ID = "disposable";
+const MOVE = pauseAt === "retry" ? "v0-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" : "v0-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", ID = "disposable";
 const keys = ["worktree:fixture:workspace", "repo:fixture"], digest = "a".repeat(64);
 const stateFile = join(root, "state.json"), journal = createRelocateJournal(openJournal(join(root, "journal.db")), HUB);
 const read = () => JSON.parse(readFileSync(stateFile, "utf8"));

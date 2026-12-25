@@ -1,6 +1,7 @@
 import { expect, it, vi } from "vitest";
 import { boxBorn, BOX, HUB, WORK_KEY, sessionData } from "./relocate-box-origin-linked-fixture";
 import * as placement from "../relocate/context-placement";
+import { isUnprovedSeed, readUpgrade } from "@spider/db-core/roam/upgrade-state";
 
 it("retries after the first home is written but before the box is stopped", async () => {
   const { f, id, work, before } = await boxBorn();
@@ -14,14 +15,16 @@ it("retries after the first home is written but before the box is stopped", asyn
   expect(await f.hub.homes.read(id)).toMatchObject({ machineId: BOX, epoch: 1, state: "running", moveId: null });
   expect(f.stops).toEqual([]); expect(f.launches).toEqual([]);
   expect(f.owners.get(id)?.map(owner => owner.machine)).toEqual([BOX]);
-  let atCapture: unknown;
+  const upgrade = () => work.prepare("SELECT * FROM roam_ledger_upgrade WHERE k LIKE ? ORDER BY k").all(`%${id}%`);
+  const beforeRetryUpgrade = { rows: upgrade(), proof: readUpgrade(work), unproved: isUnprovedSeed(work, WORK_KEY, id) };
+  let atCapture: unknown, captureUpgrade: unknown;
   const withPlacement = placement.withLocalMovePlacement;
   vi.spyOn(placement, "withLocalMovePlacement").mockImplementation((async (...args: Parameters<typeof withPlacement>) => {
     try { return await withPlacement(...args); } catch (error) { console.error("fixture placement diagnostic", error); throw error; }
   }) as typeof withPlacement);
-  f.onCall(kind => { if (kind === "capture") atCapture = work.prepare("SELECT * FROM roam_sessions WHERE session_id=?").get(id); });
+  f.onCall(kind => { if (kind === "capture") { atCapture = work.prepare("SELECT * FROM roam_sessions WHERE session_id=?").get(id); captureUpgrade = { rows: upgrade(), proof: readUpgrade(work), unproved: isUnprovedSeed(work, WORK_KEY, id) }; } });
   const retry = await f.hub.services.relocate({ sessionId: id, destinationMachine: HUB });
-  const diagnostics = { retry, atCapture, sourceHome: await f.runtimes.get(BOX)!.homes.read(id),
+  const diagnostics = { retry, atCapture, beforeRetryUpgrade, captureUpgrade, sourceHome: await f.runtimes.get(BOX)!.homes.read(id),
     membership: work.prepare("SELECT * FROM roam_sessions WHERE session_id=?").get(id),
     sourceJournal: !retry.ok && retry.moveId ? f.runtimes.get(BOX)!.options.journal.read(retry.moveId) : [] };
   expect(retry, JSON.stringify(diagnostics)).toMatchObject({ ok: true, value: { home: { machineId: HUB, state: "running" } } });

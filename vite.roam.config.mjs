@@ -32,7 +32,7 @@ export default defineConfig(({ mode }) => {
       minify: false, sourcemap: false, ssr: entry,
       rollupOptions: {
         external: id => builtins.has(id) || native.some(name => id === name || id.startsWith(`${name}/`)) ||
-          mode === "cli" && (id === "./cli-main.mjs" || id === "./intercom-helper.mjs" || id === "./agent-main.mjs"),
+          mode === "cli" && (id === "./cli-main.mjs" || id === "./intercom-helper.mjs"),
         output: {
           format: "es", entryFileNames: `${mode}.mjs`, codeSplitting: false,
           banner: "#!/usr/bin/env node",

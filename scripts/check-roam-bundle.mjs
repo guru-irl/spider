@@ -94,8 +94,7 @@ export function assertRoamBundle(root, options = {}) {
       }
     }
     if (entry === "intercom-helper.mjs") checkHelper(code, path);
-    if (entry === "cli.mjs" && entries === current && (!code.includes('import("./intercom-helper.mjs")') || !code.includes('import("./cli-main.mjs")') ||
-        !code.includes('import("./agent-main.mjs")') || /better-sqlite3|sqlite-vec/i.test(code))) {
+    if (entry === "cli.mjs" && entries === current && (!code.includes('import("./intercom-helper.mjs")') || !code.includes('import("./cli-main.mjs")') || /better-sqlite3|sqlite-vec/i.test(code))) {
       throw new Error(`invalid roaming helper dispatcher: ${path}`);
     }
   }

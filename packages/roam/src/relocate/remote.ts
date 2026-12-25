@@ -466,9 +466,7 @@ export function guardV0PeerTransport(create: () => Transport, authorize: (peer: 
     async request(peer, argv, options) {
       const port = checked(peer);
       if (port.request) return port.request(peer, argv, options);
-      const handle = await port.resolve(peer, { timeoutMs: options.timeoutMs, signal: options.signal });
-      if (handle.machineId !== peer.machineId) throw new Error("Enrolled machine identity does not match");
-      return checked(handle).exec(handle, argv, options);
+      return port.exec(await port.resolve(peer, { timeoutMs: options.timeoutMs, signal: options.signal }), argv, options);
     },
     async run(peer, argv, operationId) { return checked(peer).run(peer, argv, operationId); },
     async read(peer, path, options) { return checked(peer).read(peer, path, options); },

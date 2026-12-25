@@ -1,7 +1,6 @@
 {
   "cli": "packages/roam/src/cli-entry.ts",
   "cli-main": "packages/host/src/roam/cli-main.ts",
-  "agent-main": "packages/host/src/roam/agent-main.ts",
   "intercom-helper": "packages/roam/src/intercom-helper.ts",
   "supervisor": "packages/roam/src/supervisor-main.ts"
 }

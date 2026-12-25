@@ -171,7 +171,7 @@ function verifyPreparedBackup(file: CheckedFile, path: string, cutover?: string,
   return { file, path, sha256 };
 }
 
-const RELEASE_ENTRIES = ["dist/roam/agent-main.mjs", "dist/roam/cli-main.mjs", "dist/roam/cli.mjs"] as const;
+const RELEASE_ENTRIES = ["dist/roam/cli-main.mjs", "dist/roam/cli.mjs"] as const;
 
 function releaseFile(file: string, limit: bigint, capture = false): { sha256: string; bytes: Buffer } {
   const link = lstatSync(file, { bigint: true });

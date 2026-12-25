@@ -1,16 +1,18 @@
 import { setImmediate } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import type { Db } from "../db";
+import { SESSION_ROW_ENTITIES } from "../session-row-keys";
 import { SCHEMA_VERSION } from "../schema-version";
 import { HARD_BATCH_BYTES, isRoamUuid, storeScope } from "./codec";
 import { DESCRIPTORS } from "./descriptors";
 import { validUnicode } from "./hlc";
 import { LEDGER_DESCRIPTORS, LEDGER_ENTITIES, ledgerOwnerSql } from "./ledger-descriptors";
 import { LEDGER_SEED_ORDER } from "./ledger-seed";
-import { validateRoamLayout } from "./layout";
+import { sessionRowsActive, validateRoamLayout } from "./layout";
 import { localEntries, readLocal, writeLocal } from "./local-state";
 import { seedSession } from "./seed";
 import { readSeedConflict } from "./upgrade-readback";
+import { assertLocalUnprovedRows } from "./upgrade-state";
 import type { Descriptor, MachineId, StoreKey } from "./types";
 
 export interface SessionStart { rows: number; ledger: number }
@@ -175,6 +177,31 @@ function seedNeeded(db: Db, root: string): boolean {
     (entity IN ('sessions','runs','run_events') OR entity LIKE 'ledger_%') LIMIT 1`).get(root);
 }
 
+// Activation can commit membership before its first seed. A row with old
+// history but no winner is damaged, not an unseeded local row.
+function interruptedActivation(db: Db, input: Input, meta: Meta): boolean {
+  const root = input.root;
+  if (input.epoch !== 1 || !db.prepare(`SELECT 1 FROM sessions s JOIN roam_sessions r ON r.session_id=s.id
+    WHERE s.id=? AND s.origin_machine=? AND r.epoch=1 AND r.state='active' AND r.move_id IS NULL AND r.freeze_seq IS NULL`)
+      .get(root, meta.machine_id) || db.prepare("SELECT 1 FROM roam_seed_progress WHERE session_id=?").get(root) ||
+      db.prepare("SELECT 1 FROM roam_versions WHERE entity='sessions' AND row_key=?").get(root) ||
+      db.prepare("SELECT 1 FROM roam_changes WHERE entity='sessions' AND row_key=?").get(root)) return false;
+  assertLocalUnprovedRows(db, root, meta.machine_id);
+  for (const entity of ["runs", "run_events", ...(sessionRowsActive(db) ? SESSION_ROW_ENTITIES : [])] as const) {
+    const d = DESCRIPTORS[entity];
+    if (db.prepare(`SELECT 1 FROM ${d.table} source WHERE source.${d.sessionColumn}=? AND NOT EXISTS
+      (SELECT 1 FROM roam_versions v WHERE v.entity=? AND v.row_key=source.${d.key} AND v.deleted=0) AND EXISTS
+      (SELECT 1 FROM roam_changes c WHERE c.entity=? AND c.row_key=source.${d.key}) LIMIT 1`).get(root, entity, entity)) return false;
+  }
+  for (const entity of LEDGER_ENTITIES) {
+    const d = LEDGER_DESCRIPTORS[entity];
+    if (db.prepare(`SELECT 1 FROM ${d.table} source WHERE ${ledgerOwnerSql(d.owner, "source", "session_id")}=? AND NOT EXISTS
+      (SELECT 1 FROM roam_versions v WHERE v.entity=? AND v.row_key=source.${d.key} AND v.deleted=0) AND EXISTS
+      (SELECT 1 FROM roam_changes c WHERE c.entity=? AND c.row_key=source.${d.key}) LIMIT 1`).get(root, entity, entity)) return false;
+  }
+  return true;
+}
+
 /** Writes a start without changing the source rows or exposing an incomplete checkpoint. */
 export async function writeSessionStart(db: Db, input: Input): Promise<SessionStart> {
   if (db.raw === input.globalDb.raw || db.raw.inTransaction || input.globalDb.raw.inTransaction || !validUnicode(input.root) || !input.root ||
@@ -214,8 +241,9 @@ async function runStart(db: Db, input: Input, manageCheckpoint: boolean): Promis
     const membership = db.prepare("SELECT state FROM roam_sessions WHERE session_id=?").get(input.root) as { state: string } | undefined;
     const first = membership?.state !== "frozen" && seedNeeded(db, input.root);
     const incomplete = membership?.state !== "frozen" && !!db.prepare("SELECT 1 FROM roam_seed_progress WHERE session_id=? AND complete=0 LIMIT 1").get(input.root);
+    const interrupted = !first && !incomplete && interruptedActivation(db, input, meta);
     const next: Progress = { version: 1, key: input.key, root: input.root, epoch: input.epoch, machine: input.machine,
-      stream: meta.stream_id, phase: first ? "seed" : incomplete ? "preseed" : "events", rows: head, cursor: null, ledger: null, layout };
+      stream: meta.stream_id, phase: first ? "seed" : incomplete || interrupted ? "preseed" : "events", rows: head, cursor: null, ledger: null, layout };
     if (next.phase === "events") { writeHead(db, input, authority(db, input, false)); wroteHead = true; }
     writeLocal(db, KIND, key, next);
     return next;

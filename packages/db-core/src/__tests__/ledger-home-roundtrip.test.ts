@@ -14,6 +14,7 @@ import { claimMachineIdentity } from "../roam/machine";
 import { releaseDigest, upgradeLocal } from "../../../roam/src/ledger-upgrade";
 import { readScopedStoreIdentity, scopedFileIdentity } from "../roam/scoped-prefix";
 import { linkVerifiedStore } from "../roam/store-links";
+import { writeRoamMachineRole } from "../roam/machine-role";
 import { seedSession } from "../roam/seed";
 import { exportBatch } from "../roam/export";
 import { validateBatch } from "../roam/codec";
@@ -323,6 +324,7 @@ it.each(["home first", "replica first"] as const)("converts, imports and acknowl
         expect(get(globalDb, "ack", project, pin(db).machine)).toEqual(ack);
       }
       for (const [catalog, db, machine] of [[globalDb, source, hub], [remoteGlobal, receiver, box]] as const) {
+        writeRoamMachineRole(catalog, { version: 1, role: machine === hub ? "hub" : "box", machineId: machine, hubMachineId: hub });
         const stat = lstatSync(db.raw.name, { bigint: true });
         linkVerifiedStore(catalog, { key: project, file: db.raw.name, storage: machine === hub ? "native" : "private", machineId: machine,
           streamId: readScopedStoreIdentity(db).store.stream, dev: String(stat.dev), ino: String(stat.ino) });

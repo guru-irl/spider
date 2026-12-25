@@ -15,7 +15,8 @@ import { createReplica as legacyReplica } from "../../../db-core/src/__tests__/r
 import { recordUnresolved } from "@spider/db-core/roam/upgrade-readback";
 import { homeHistory } from "@spider/db-core/roam/upgrade-history";
 import { writeLocal } from "@spider/db-core/roam/local-state";
-import { linkVerifiedStore, readStoreLink } from "@spider/db-core/roam/store-links";
+import { associateFolder, linkVerifiedStore, readStoreLink } from "@spider/db-core/roam/store-links";
+import { writeRoamMachineRole } from "@spider/db-core/roam/machine-role";
 import { claimMachineIdentity } from "@spider/db-core/roam/machine";
 import { checkDelivery, checkedCut, confirmedCut, evidenceDigest, type ReplayedCut } from "@spider/db-core/roam/upgrade-evidence";
 import { inspectLegacyFile } from "@spider/db-core/roam/upgrade-input";
@@ -110,20 +111,36 @@ function cohort(mode: string) {
       limits: { retryDelaysMs: [] } }), { mode: 0o600 });
     const common = join(source.projects[0].project, ".git");
     mkdirSync(join(common, "spider"), { recursive: true });
-    const repoPath = join(common, "spider", "repo.db");
+    const repoPath = machine === box
+      ? join(globalRoot, "roam", "stores", `${createHash("sha256").update("repo:fixture-repo").digest("hex")}.db`)
+      : join(common, "spider", "repo.db");
     renameSync(source.repos[0].path, repoPath);
     source.repos[0].path = repoPath;
     const repo = openDb(source.repos[0].path, { fileMustExist: true });
     try { repo.exec("UPDATE roam_meta SET store_key='repo:fixture-repo',capture_enabled=1"); } finally { repo.close(); }
     const global = openDb(join(globalRoot, "spider.db"), { fileMustExist: true });
     try {
-      global.prepare("UPDATE projects SET git_common_dir=?,db_path=? WHERE project_key=?").run(common, source.projects[0].path, source.projects[0].project);
+      global.prepare("UPDATE projects SET git_common_dir=?,db_path=?,repo_key='fixture-repo' WHERE project_key=?").run(common, source.projects[0].path, source.projects[0].project);
+      writeRoamMachineRole(global, { version: 1, role: machine === hub ? "hub" : "box", machineId: machine, hubMachineId: hub });
       writeLocal(global, "mapping-redirect", key, source.projects[0].path);
       writeLocal(global, "mapping-redirect", "repo:fixture-repo", repoPath);
       global.prepare("INSERT INTO roam_workspace_maps(repo_key,workspace_id,path) VALUES ('fixture-repo','fixture-workspace',?)")
         .run(source.projects[0].project);
       global.prepare("INSERT INTO roam_repo_maps(repo_key,path,worktree_command_json) VALUES ('fixture-repo',?,NULL)")
         .run(source.projects[0].project);
+      if (machine === box) {
+        for (const [storeKey, file] of [[key, source.projects[0].path], ["repo:fixture-repo", repoPath]] as const) {
+          const store = openDb(file, { fileMustExist: true });
+          const streamId = store.prepare("SELECT stream_id FROM roam_meta").pluck().get() as string;
+          store.close();
+          const stat = lstatSync(file, { bigint: true });
+          linkVerifiedStore(global, { key: storeKey, file, storage: "private", machineId: machine, streamId,
+            dev: String(stat.dev), ino: String(stat.ino) });
+        }
+        const folder = lstatSync(source.projects[0].project, { bigint: true });
+        associateFolder(global, { path: source.projects[0].project, dev: String(folder.dev), ino: String(folder.ino),
+          gitCommonDir: common, worktreeKey: key, repoKey: "repo:fixture-repo" });
+      }
     } finally { global.close(); }
     const content = collectOffline(source, { cohort, scratchRoot: f.control });
     expect(content.errors).toEqual([]);
@@ -765,6 +782,7 @@ function enrollNative(globalDb: Db, db: Db, directory: string, projectKey: strin
   expect(readRoot(db, projectKey, root)).toEqual(original);
   expect(readRoot(db, key, root)).toMatchObject({ kind: "native", enrollment: { count: empty ? 0 : 1 } });
   const stat = lstatSync(db.raw.name, { bigint: true });
+  writeRoamMachineRole(globalDb, { version: 1, role: "hub", machineId: hub, hubMachineId: hub });
   linkVerifiedStore(globalDb, { key, file: db.raw.name, storage: "native", machineId: hub,
     streamId: readScopedStoreIdentity(db).store.stream, dev: String(stat.dev), ino: String(stat.ino) });
   const holders = [globalDb, db].map(file => {

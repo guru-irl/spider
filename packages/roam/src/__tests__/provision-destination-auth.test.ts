@@ -73,6 +73,16 @@ it.each([0, 17, 1_000_000])("shows a path-free permission count %i in provision 
   expect(err).toContain(message);
 });
 
+it("reports an unavailable permission count without implying a fresh operation was saved", async () => {
+  const f = fixture();
+  vi.spyOn(provisionModule, "provision").mockImplementation(async request => ({ code: 0, reason: "installed", operationId: request.operation.id,
+    home: null, epoch: null, repairCommand: null, value: { hostingReady: true, permissionTightenings: null } }));
+  const args = ["roam", "provision", "box-1.invalid", "--use-destination-auth", "--yes", "--release", f.release];
+  expect(await main(args, f.io), f.errors()).toBe(0);
+  expect(f.output()).toContain("Installer permission tightenings: unavailable.\n");
+  expect(f.output()).not.toContain("saved operation");
+});
+
 it("replays a historical completed operation with an unavailable permission count", async () => {
   const f = fixture(), configFile = join(f.root, "roam", "config.json"), config = JSON.parse(fs.readFileSync(configFile, "utf8"));
   config.enabled = true; writeFileSync(configFile, JSON.stringify(config), { mode: 0o600 });
@@ -90,7 +100,7 @@ it("replays a historical completed operation with an unavailable permission coun
   out = ""; err = "";
   expect(await main([...args, "--json"], io)).toBe(0);
   expect(JSON.parse(out)).toMatchObject({ value: { hostingReady: true, permissionTightenings: null } });
-  expect(err).toContain("Installer permission tightenings: unavailable for this saved operation.");
+  expect(err).toContain("Installer permission tightenings: unavailable.\n");
   expect(out).not.toContain("permission-tightening.json");
 });
 

@@ -91,6 +91,24 @@ it("refuses a changed released-session row before committing the destination", a
   expect(f.launches.filter(item => item.id === PARENT && item.machine === BOX)).toEqual([]);
 }, 90_000);
 
+it("refuses an unresolved destination gap before committing the home", async () => {
+  const f = await convertedFixture();
+  const source = f.hub.options.ledger!.open(WORK_KEY), target = f.runtimes.get(BOX)!.options.ledger!.open(WORK_KEY);
+  const stream = readScopedStoreIdentity(source).store.stream;
+  let damaged = false;
+  f.onInstall(() => {
+    if (damaged) return;
+    const gap = { version: 1, sender: HUB, stream, seq: 100, id: "missing-predecessor", digest: "a".repeat(64), root: PARENT, reason: "unresolved" };
+    target.prepare("INSERT INTO roam_ledger_upgrade(k,proof) VALUES (?,?)")
+      .run(canonicalScopedJson(["gap", HUB, stream, 100]), canonicalScopedJson(gap));
+    damaged = true;
+  });
+  const result = await f.hub.services.relocate({ sessionId: PARENT, destinationMachine: BOX });
+  expect(damaged).toBe(true);
+  expect(result).toMatchObject({ ok: false, step: "install-destination" });
+  expect(f.launches.filter(item => item.id === PARENT && item.machine === BOX)).toEqual([]);
+}, 90_000);
+
 it("undoes an old moving checkpoint that has no row comparison", async () => {
   const f = await convertedFixture();
   const check = f.hub.adapters.ports.check.bind(f.hub.adapters.ports);

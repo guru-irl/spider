@@ -7,7 +7,8 @@ import { storeScope } from "@spider/db-core/roam/codec";
 import { ensureNativeStoreLinks } from "@spider/db-core/roam/repo-map";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { matchesSavedInodeAtSamePath } from "@spider/db-core/roam/store-links";
-import { inspectSession, inspectSessionWithName } from "../session-file";
+import { inspectSession } from "../session-file";
+import { inspectLiveSession } from "./live-session";
 import { processStartIdentity } from "@spider/herdr/jobs/handoff";
 import { bootIdChanged, inspectIdLock, listIdLockOwners, localBootId } from "@spider/herdr/sessions/id-lock";
 import { readSessionMetadata } from "@spider/herdr/spaces/discovery";
@@ -170,7 +171,7 @@ async function nativeCandidate(id: SessionId, options: NativeInspectionOptions):
     if (await realpath(file) !== file) return bindingUnproved();
     const stat = await lstat(file);
     if (stat.isFile() && stat.size > options.limits.sessionBytes) return oversizedTranscript(stat.size, options.limits.sessionBytes);
-    const { session, name } = inspectSessionWithName(file, id, options.limits);
+    const { session, name } = inspectLiveSession(file, id, options.limits);
     const cwd = await realpath(session.cwd);
     const folder = await lstat(cwd, { bigint: true });
     if (session.cwd !== cwd || !folder.isDirectory() || folder.ino === 0n) return bindingUnproved();
@@ -185,14 +186,14 @@ async function nativeCandidate(id: SessionId, options: NativeInspectionOptions):
   }
 }
 
-/** A relocation is a durable write, but never initializes linked or unproved sources. */
-export async function prepareNativeMoveSource(id: SessionId, options: RelocateAdapterOptions): Promise<V0Result<void>> {
+/** What a move may create or complete in the session's own folder, checked without writing. */
+async function preparableSource(id: SessionId, options: NativeInspectionOptions): Promise<V0Result<NativeCandidate>> {
   const candidate = await nativeCandidate(id, options);
   if (!candidate.ok) return candidate;
   const { project } = candidate.value, { globalDb, config } = options;
   try {
     if (!config.enabled) return bindingUnproved();
-    if (project.storeKeys) return { ok: true, value: undefined };
+    if (project.storeKeys) return candidate;
     const registered = globalDb.prepare("SELECT db_path FROM projects WHERE project_key=?").pluck().get(project.projectKey);
     const binding = getBinding(globalDb, id);
     if (registered !== undefined && registered !== project.dbPath || binding && registered !== project.dbPath) return bindingUnproved();
@@ -213,13 +214,34 @@ export async function prepareNativeMoveSource(id: SessionId, options: RelocateAd
       if (scope === "worktree" && registered === undefined) return refusal("source-binding-unproved",
         "The source project database is not registered.", "Make a durable write in this session, such as indexing content, then retry relocation.");
     }
-    const db = openForWrite(project, "worktree", id, undefined, candidate.value.name);
+    return candidate;
+  } catch { return bindingUnproved(); }
+}
+
+/** A relocation is a durable write, but never initializes linked or unproved sources. */
+export async function prepareNativeMoveSource(id: SessionId, options: RelocateAdapterOptions): Promise<V0Result<void>> {
+  const candidate = await preparableSource(id, options);
+  if (!candidate.ok) return candidate;
+  const { project, name } = candidate.value;
+  if (project.storeKeys) return { ok: true, value: undefined };
+  try {
+    const db = openForWrite(project, "worktree", id, undefined, name);
     try {
-      db.prepare("INSERT OR IGNORE INTO sessions(id,name,reason,started_at) VALUES (?,?,?,?)").run(id, candidate.value.name, "first-write", Date.now());
+      db.prepare("INSERT OR IGNORE INTO sessions(id,name,reason,started_at) VALUES (?,?,?,?)").run(id, name, "first-write", Date.now());
     } finally { db.close(); }
     openForWrite(project, "repo", id).close();
     return { ok: true, value: undefined };
   } catch { return bindingUnproved(); }
+}
+
+/** A session that never saved anything has no stores yet; the move creates them first. */
+export async function previewNativeMoveSource(id: SessionId, options: NativeInspectionOptions): Promise<V0Result<NativeMoveSource>> {
+  const native = await inspectNativeMoveSource(id, options);
+  if (native.ok || native.refusal.code !== "source-binding-unproved") return native;
+  const candidate = await preparableSource(id, options);
+  if (!candidate.ok || candidate.value.project.storeKeys) return native;
+  const { project, origin, logicalPath } = candidate.value;
+  return { ok: true, value: { project, origin, logicalPath, verifiedHubProject: verifiedHubProjectPath(project), member: undefined } };
 }
 
 /** First contact proves the current effective binding, not merely a row found by scanning DBs. */

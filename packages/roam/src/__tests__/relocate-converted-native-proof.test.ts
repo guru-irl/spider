@@ -1,6 +1,8 @@
+import { existsSync, mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
+import { migrate, openDb } from "@spider/db-core";
 import { seedSession } from "@spider/db-core/roam/seed";
 import { nativeSeedProject, readRelease, readRoot } from "@spider/db-core/roam/upgrade-state";
 import { verifySeedHistory } from "@spider/db-core/roam/upgrade-readback";
@@ -74,6 +76,28 @@ it("binds a first move that was interrupted before the Mac renumbered its volume
     writeLocal(db, "relocate-native-origin", LOCAL, saved({ ino: String(BigInt(origin.folder.ino) + 1n) }));
     expect(() => bindNativeMoveSource(native.value, home, f.hub.options)).toThrow("no longer matches");
   } finally { Object.defineProperty(process, "platform", descriptor); }
+}, 90_000);
+
+it.each(["a new folder", "a folder another session uses"])("moves a session that never saved anything in %s", async folder => {
+  const f = await convertedFixture(), agent = f.freshFolder("unsaved"), db = f.hub.options.globalDb;
+  db.prepare("DELETE FROM session_bindings WHERE session_id=?").run(agent.id);
+  rmSync(join(agent.project, ".spider"), { recursive: true });
+  if (folder === "a new folder") db.prepare("DELETE FROM projects WHERE project_key=?").run(agent.project);
+  else for (const [name, scope] of [["project", "worktree"], ["repo", "repo"]] as const) {
+    mkdirSync(join(agent.project, ".spider"), { recursive: true, mode: 0o700 });
+    const store = openDb(join(agent.project, ".spider", `${name}.db`));
+    try {
+      migrate(store, scope, { machineId: HUB, globalRoot: f.f.sources[0].globalRoot });
+      if (scope === "worktree") store.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES ('someone-else',1,?)").run(HUB);
+    } finally { store.close(); }
+  }
+  const files = () => existsSync(join(agent.project, ".spider")), before = files();
+  const check = await f.hub.services.relocateCheck!({ sessionId: agent.id, destinationMachine: BOX });
+  expect(check, JSON.stringify(check)).toMatchObject({ ok: true });
+  expect(files()).toBe(before);
+  const moved = await f.hub.services.relocate({ sessionId: agent.id, destinationMachine: BOX });
+  expect(moved, JSON.stringify(moved)).toMatchObject({ ok: true, value: { home: { machineId: BOX, state: "running" } } });
+  expect(f.owners.get(agent.id)?.map(owner => owner.machine)).toEqual([BOX]);
 }, 90_000);
 
 it("enrolls and moves a native session with reports but no work", async () => {

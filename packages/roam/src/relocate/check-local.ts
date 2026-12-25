@@ -16,7 +16,7 @@ import { contextWriterBlockers, localWriterBlockers } from "./local-writers";
 import { probeLocalProcess } from "./local";
 import { MoveRefusal, type LogicalPath } from "./logical-path";
 import { assertMovePolicy, readMovePolicy, type MovePolicyV1 } from "./move-policy";
-import { inspectNativeMoveSource } from "./ordinary-source";
+import { previewNativeMoveSource } from "./ordinary-source";
 import { refusal } from "./remote";
 import type { PlacementV1, RelocateAdapterOptions, SessionId, SettledHome, V0RefusalCode, V0Result } from "./types";
 
@@ -112,7 +112,7 @@ export async function inspectCheckSource(id: SessionId, home: SettledHome | null
         sourceState: await sourceState(options.root, id), departureSpace: departureSpace(options),
         writers: await contextWriterBlockers(placement, options) } };
     }
-    const native = await inspectNativeMoveSource(id, options);
+    const native = await previewNativeMoveSource(id, options);
     if (!native.ok) return native;
     const { project, logicalPath, verifiedHubProject } = native.value;
     const stores = project.storeKeys ? parseMoveStores([project.storeKeys.worktree, project.storeKeys.repo]) : null;

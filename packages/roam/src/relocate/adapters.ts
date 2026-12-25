@@ -631,6 +631,10 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
         });
         let candidates = candidatesFor();
         if (!candidates.length) {
+          if (!home) {
+            const prepared = await prepareNativeMoveSource(root, options);
+            if (!prepared.ok) return prepared;
+          }
           const native = await inspectNativeMoveSource(root, options);
           if (!native.ok) return native;
           const source = home ?? { sessionId: root, machineId: sourceMachine, epoch: 1, state: "running" as const,

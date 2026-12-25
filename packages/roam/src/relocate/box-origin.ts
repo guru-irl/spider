@@ -11,7 +11,6 @@ import { processStartIdentity } from "@spider/herdr/jobs/handoff";
 import { readSessionHeader } from "@spider/herdr/sessions/launcher";
 import { createSessionLeases } from "@spider/herdr/sessions/lease";
 import { loadHerdrConfig } from "../host-config";
-import { inspectSession } from "../session-file";
 import { contextStoreLinks } from "./context-placement";
 import { parseMoveStores } from "./folder-registry";
 import { readExactHome } from "./home";
@@ -21,6 +20,7 @@ import { probeLocalProcess } from "./local";
 import { locklessPiInCheckout } from "./local-process";
 import { contextWriterBlockers } from "./local-writers";
 import { nativeOriginRecord, readLocalRecord, readManagedPlacementValue, writeLocalRecord } from "./local-records";
+import { inspectLiveSession } from "./live-session";
 import { MoveRefusal, nativeLogicalPath, type FolderIdentity } from "./logical-path";
 import type { PlacementV1, RelocateAdapterOptions, RunningHome, SessionId } from "./types";
 
@@ -118,7 +118,7 @@ export async function inspectBoxOrigin(id: SessionId, options: Pick<RelocateAdap
       fileStat.ino === 0n || dirStat.ino === 0n || typeof process.getuid === "function" &&
       (fileStat.uid !== BigInt(process.getuid()) || dirStat.uid !== BigInt(process.getuid())))
     throw conflict("The box's transcript or working folder is not locally owned.");
-  const transcript = await inspectSession(file, id, undefined, options.limits);
+  const transcript = inspectLiveSession(file, id, options.limits).session;
   if (transcript.cwd !== cwd) throw conflict("The transcript header names a different working folder.");
   const headers = await sessionHeaders(id, options);
   if (headers.length !== 1 || headers[0] !== file) throw conflict("The box has multiple or unverified transcripts for this session.");

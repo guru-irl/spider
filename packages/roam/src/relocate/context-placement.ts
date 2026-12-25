@@ -10,12 +10,12 @@ import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { isUnprovedSeed, readRelease, readUpgrade } from "@spider/db-core/roam/upgrade-state";
 import { assertMoveRowRoot, assertSeeded } from "./ledger-gate";
 import type { MachineId, StoreKey } from "@spider/db-core/roam/types";
-import { inspectSession } from "../session-file";
 import { loadHerdrConfig } from "../host-config";
 import type { MoveSyncFence } from "../move-store-cuts";
 import { claimMoveFolder, verifyNativeReturn, withProvedMoveFolder, type MoveTargetRequest } from "./folder-registry";
 import { readManagedHome, sameManagedHome } from "./home";
 import { incomingMoveAction, json, parseContextPlan, parseFolderIdentity, parseMoveTarget, parseNativeOrigin, parsePlacementV1, readLocalArrival, object } from "./journal";
+import { inspectLiveSession } from "./live-session";
 import { MoveRefusal, nativeLogicalPath, type FolderIdentity, type LogicalPath } from "./logical-path";
 import { assertMoveSpace, readMovePolicy, readMoveSpaceFloor, policyMissing, withPolicyWrite } from "./move-policy";
 import { convertedLegacyArrival, isConvertedLegacyPlacement, recoverBoxLegacyLogicalPath } from "./context-cutover";
@@ -82,7 +82,7 @@ export async function inspectContextSource(placement: PlacementV1, home: Settled
   const file = lstatSync(placement.file);
   if (file.isFile() && file.size > options.limits.sessionBytes)
     throw new MoveRefusal("source-binding-unproved", oversizedTranscript(file.size, options.limits.sessionBytes).refusal.message);
-  const transcript = await inspectSession(placement.file, home.sessionId, undefined, options.limits);
+  const transcript = inspectLiveSession(placement.file, home.sessionId, options.limits).session;
   if (realpathSync(placement.cwd) !== placement.cwd || realpathSync(placement.file) !== placement.file || transcript.cwd !== placement.cwd)
     throw conflict("The source transcript or working folder changed.");
   const { project, links } = contextStoreLinks(placement, options);

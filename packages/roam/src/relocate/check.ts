@@ -12,7 +12,7 @@ import { resolveParticipantPi } from "../launcher";
 import { refusal } from "./remote";
 import { callV0 } from "./peer-call";
 import { inspectCheckSource, type SourcePreview } from "./check-local";
-import { assertHubOriginFree, hubBoxOrigin, parseBoxOrigin, previewBoxOriginLanding, type BoxOrigin } from "./box-origin";
+import { assertHubOriginFree, hubBoxOrigin, parseBoxOrigin, previewBoxOriginLanding, sameOrigin, type BoxOrigin } from "./box-origin";
 import { parseMoveStores, type MoveTargetRequest } from "./folder-registry";
 import { parsePlacementV1, object } from "./journal";
 import { contextStoreLinks, nativeReturnPlacement } from "./context-placement";
@@ -130,9 +130,8 @@ export async function inspectRelocation(options: RelocateAdapterOptions, id: Ses
           if (!found.length) return refusal("session-not-found", "No box claimed the session.", "Check the session ID and its machine, then retry.");
           if (found.length !== 1) return refusal("ambiguous-session", "More than one box claimed the session.", "Resolve the duplicate session before retrying.");
           born = found[0].candidate; preview = found[0].detail; source = born.placement.machineId;
-          if (saved && !isDeepStrictEqual(saved, born)) return refusal("home-conflict", "The saved box origin changed.", "Run spider roam doctor before retrying.");
+          if (saved && !sameOrigin(saved, born)) return refusal("home-conflict", "The saved box origin changed.", "Run spider roam doctor before retrying.");
           if (born.stopped) return refusal("home-unavailable", "This box-born session is stopped.", "Start it on the box, then retry the move.");
-          if (target !== options.config.hubMachineId) return refusal("home-conflict", "A box-born session must first move to its hub folder.", "Relocate the session to mac first.");
         }
       }
     }
@@ -153,13 +152,15 @@ export async function inspectRelocation(options: RelocateAdapterOptions, id: Ses
       throw new Error("Source placement identity changed");
     if (source !== target && detail.departureSpace === "low") return refusal("source-space-low",
       "The source box has insufficient or unknown free space.", "Free at least 2 GiB on its roaming filesystem, then retry --check.");
-    const unchecked = ["Store joins, synchronization, transfer size, install lock, Stop and Start."];
+    const unchecked = ["Ledger proofs, store joins, synchronization, transfer size, install lock, Stop and Start."];
     const common = { sessionId: id, sourceMachine: source, destinationMachine: target,
       sourceState: detail.sourceState, writers: detail.writers, checked: ["Source and destination capabilities and source writers."], notChecked: unchecked };
-    if (born) return { ok: true, value: { ...common, folder: previewBoxOriginLanding(born, options),
-      checked: [...common.checked, "Linked hub landing and session directory."] } };
     if (target === source) return { ok: true, value: { ...common, folder: detail.cwd } };
-    const landing = source === options.config.hubMachineId ? detail.placement : detail.placement && nativeReturnPlacement(detail.placement, options);
+    const hubFolder = born && previewBoxOriginLanding(born, options);
+    if (hubFolder) common.checked.push("Linked hub landing and session directory.");
+    if (hubFolder && target === options.config.hubMachineId) return { ok: true, value: { ...common, folder: hubFolder } };
+    const landing = born && hubFolder ? { ...born.placement, machineId: options.config.hubMachineId, cwd: hubFolder }
+      : source === options.config.hubMachineId ? detail.placement : detail.placement && nativeReturnPlacement(detail.placement, options);
     if (source !== options.config.hubMachineId && !landing)
       return refusal("source-binding-unproved", "The source placement is missing, so the hub landing cannot be checked.");
     if (target === options.config.hubMachineId) {

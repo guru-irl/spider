@@ -316,11 +316,11 @@ export async function runV0Control(control: V0PublicControl, config: RoamConfig,
           const approval = policy ? `; policy approved, ${policy.freeBytes} bytes free (floor ${policy.floorBytes})` : "";
           const identity = stores ? `; stores ${stores.linked} linked, ${stores.new} to join` : "";
           const wait = writers.map(item => `; wait for ${clean(item)}`).join("");
-          io.out(folder ? `${result.value.sourceMachine === result.value.destinationMachine ? "already on" : "can move to"} ${clean(label)}, folder ${clean(folder)}${source}${approval}${identity}${wait}\n`
+          io.out(folder ? `${result.value.sourceMachine === result.value.destinationMachine ? `already on ${clean(label)}` : `${clean(label)}: no obstacle found`}, folder ${clean(folder)}${source}${approval}${identity}${wait}\n`
             : `${clean(label)}: folder cannot be predicted until the first move assigns store identities; move when ready, then recheck${source}${approval}${wait}\n`);
         }
       }
-      const unchecked = [...new Set(["Store joins, synchronization, transfer size, install lock, Stop and Start.",
+      const unchecked = [...new Set(["Ledger proofs, store joins, synchronization, transfer size, install lock, Stop and Start.",
         ...results.flatMap(({ result }) => result.ok ? result.value.notChecked : [])])];
       io.out(`Not checked: ${unchecked.map(clean).join(" ")} Conditions can change.\n`);
     }

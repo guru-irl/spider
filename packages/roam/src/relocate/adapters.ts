@@ -1,3 +1,5 @@
+import { removeStaleIdLock } from "@spider/herdr/sessions/id-lock";
+import { probeLocalProcess } from "./local";
 import { setImmediate } from "node:timers/promises";
 import { dispatchPeers } from "../peer-policy";
 import { assertMoveRowRoot, createLedgerGate, withLedgerOperation } from "./ledger-gate";
@@ -582,7 +584,7 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
       if (!home) {
         const native = await inspectNativeMoveSource(request.sessionId, options);
         if (!native.ok && native.refusal.code === "session-not-found") {
-          try { await assertHubOriginFree(options, request.sessionId); }
+          try { await removeStaleIdLock(join(options.root, "herdr"), request.sessionId, probeLocalProcess); await assertHubOriginFree(options, request.sessionId); }
           catch { return refusal("session-busy", "The session ID is occupied or cannot be checked on the Mac.", "Close the Mac owner, then retry the move."); }
           const found = await findBoxOrigin(request.sessionId);
           if (!found.ok) return found;

@@ -40,7 +40,7 @@ it("does not join stores or claim a final folder when checking a relay", async (
     writers: expect.arrayContaining([expect.stringContaining("check-writer"), expect.stringContaining("check-job")]),
     policy: { freeBytes: expect.stringMatching(/^\d+$/), floorBytes: expect.any(Number) },
     stores: { linked: expect.any(Number), new: expect.any(Number) },
-    notChecked: expect.arrayContaining([expect.stringContaining("Store joins")]) } });
+    notChecked: expect.arrayContaining([expect.stringContaining("Ledger proofs, store joins")]) } });
   expect(await f.hub.homes.read(OLD)).toEqual(home);
   expect(links()).toEqual(beforeLinks);
   expect(claims()).toEqual(beforeClaims);

@@ -19,8 +19,13 @@ it("checks a box-born agent without assigning its first home or stopping it", as
   expect(f.hub.options.globalDb.prepare("SELECT * FROM session_homes ORDER BY session_id").all()).toEqual(before);
   expect(f.stops).toEqual(stops); expect(f.launches).toEqual(launches);
   const other = await f.hub.services.relocateCheck!({ sessionId: id, destinationMachine: OTHER });
-  expect(other).toMatchObject({ ok: false, refusal: { code: "home-conflict", nextStep: expect.stringMatching(/mac/i) } });
+  expect(other, JSON.stringify(other)).toMatchObject({ ok: true, value: { sourceMachine: BOX, destinationMachine: OTHER } });
+  const here = await f.hub.services.relocateCheck!({ sessionId: id, destinationMachine: BOX });
+  expect(here, JSON.stringify(here)).toMatchObject({ ok: true, value: { folder: expect.any(String) } });
   expect(await f.hub.homes.read(id)).toBeNull();
   expect(databases()).toEqual(beforeDatabases);
   expect(applicationTree(f.f.root)).toEqual(beforeFiles);
+  const moved = await f.hub.services.relocate({ sessionId: id, destinationMachine: OTHER });
+  expect(moved, JSON.stringify(moved)).toMatchObject({ ok: true, value: { home: { machineId: OTHER, state: "running" },
+    placement: { cwd: other.ok ? other.value.folder : null } } });
 }, 90_000);

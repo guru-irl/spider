@@ -20,7 +20,7 @@ it("reports a partial check without changing the home, stores, or destination fo
   const result = await f.runtime.services.relocateCheck!({ sessionId: id, destinationMachine: destination });
   expect(result).toMatchObject({ ok: true, value: { sessionId: id, sourceMachine: mac, destinationMachine: destination, folder: null,
     policy: { freeBytes: expect.stringMatching(/^\d+$/), floorBytes: expect.any(Number) },
-    notChecked: expect.arrayContaining([expect.stringContaining("folder"), expect.stringContaining("Store joins")]) } });
+    notChecked: expect.arrayContaining([expect.stringContaining("folder"), expect.stringContaining("Ledger proofs, store joins")]) } });
   expect(await f.runtime.homes.read(id)).toEqual(home);
   expect(rows()).toEqual(before);
   expect(folders()).toEqual(folderBefore);

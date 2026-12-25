@@ -600,14 +600,14 @@ export function* landedRelayCheckpoints(db: Db, hub: MachineId): Iterable<Reloca
         AND action = 'relocate-checkpoint' ORDER BY seq DESC LIMIT 1
     )
     WHERE op.machine_id = ? AND op.kind = 'relocate-v0' AND op.result_json IS NOT NULL
-      AND CASE WHEN json_valid(action.result_json) THEN json_extract(action.result_json, '$.checkpoint.plan.relay.leg') END = 1
+      AND CASE WHEN json_valid(action.result_json) THEN json_extract(action.result_json, '$.checkpoint.plan.relay.leg') END IN (1, 2)
     ORDER BY action.seq DESC`).iterate(hub) as Iterable<{operation_id: string; result_json: string}>;
   for (const row of rows) {
     try {
       const checkpoint = parseCheckpoint(object(JSON.parse(row.result_json)).checkpoint);
       const plan = checkpoint.plan;
-      if (plan.moveId === row.operation_id && plan.version === 1 && plan.relay?.leg === 1 && plan.relay.resume &&
-          checkpoint.result?.disposition === "relocated" && checkpoint.result.home.state === "stopped") yield checkpoint;
+      if (plan.moveId === row.operation_id && plan.version === 1 && plan.relay?.resume &&
+          checkpoint.result?.disposition === (plan.relay.leg === 1 ? "relocated" : "undone") && checkpoint.result.home.state === "stopped") yield checkpoint;
     } catch { /* Missing or malformed evidence cannot identify a relay. */ }
   }
 }

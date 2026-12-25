@@ -492,10 +492,9 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
             relay?.leg === 1 && relay.resume && cachedStatus(initial, request.sessionId).status !== "running")
           return { ...refusal("start-pending", "The hub has not confirmed the restarted agent.",
             `Check spider roam status ${request.sessionId} before retrying Start.`), step: "check" as const, home: initial, moveId: initial.moveId };
-        const landedRunningRelay = initial?.state === "stopped" && initial.machineId === config.hubMachineId &&
-          saved?.result?.disposition === "relocated" && saved.result.home.moveId === initial.moveId &&
-          saved.result.home.epoch === initial.epoch && relay?.leg === 1 && relay.resume;
-        if (initial && landedRunningRelay && request.destinationMachine === config.hubMachineId) {
+        const landedRunningRelay = !!initial && !!relay?.resume && (initial.state === "moving" ||
+          initial.state === "stopped" && !!saved?.result && sameManagedHome(saved.result.home, initial));
+        if (initial?.state === "stopped" && initial.machineId === config.hubMachineId && landedRunningRelay && request.destinationMachine === config.hubMachineId) {
           if (!start) return { ...refusal("start-pending", "Start is unavailable on the hub.",
             `Confirm Stop, then run spider roam start ${request.sessionId}.`), step: "check" as const, home: initial, moveId: initial.moveId };
           const started = await start({ operationId: randomUUID(), sessionId: request.sessionId,
@@ -522,7 +521,11 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
         let landing = initial;
         if (newRelay || returning && relay?.leg === 1) {
           const result = await runLeg(initial ? firstRequest : request, newRelay ? { kind: "first", expected: initial } : undefined);
-          if (!result.ok) return withRecovery(result);
+          if (!result.ok) {
+            // A first move from the hub is not a relay; its own advice is more specific.
+            const failed = initial || !result.moveId ? null : await adapters.ports.journal.load(result.moveId).catch(() => null);
+            return initial || failed?.plan.version === 1 && failed.plan.relay ? withRecovery(result) : result;
+          }
           if (!initial && result.value.home.machineId === request.destinationMachine) return result;
           landing = result.value.home;
           if (landing.state !== "stopped" || landing.machineId !== config.hubMachineId || !landing.moveId)

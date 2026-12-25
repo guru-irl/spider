@@ -30,7 +30,7 @@ export const sameBoxPlacement = (actual: PlacementV1, selected: PlacementV1): bo
   isDeepStrictEqual({ ...actual, logicalPath: selected.logicalPath }, selected);
 const kind = "relocate-box-origin";
 const conflict = (message: string) => new MoveRefusal("source-binding-unproved", message);
-const sameOrigin = (a: BoxOrigin, b: BoxOrigin) => isDeepStrictEqual(a.placement, b.placement) &&
+export const sameOrigin = (a: BoxOrigin, b: BoxOrigin): boolean => isDeepStrictEqual(a.placement, b.placement) &&
   isDeepStrictEqual(a.folder, b.folder) && isDeepStrictEqual(a.file, b.file);
 
 /** Inspect bounded headers, including files whose names do not contain the ID. */
@@ -58,7 +58,10 @@ async function sessionHeaders(id: SessionId, options: Pick<RelocateAdapterOption
       if (entry.isDirectory()) { directories.push(file); continue; }
       if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
       let header: Awaited<ReturnType<typeof readSessionHeader>>;
-      try { header = await readSessionHeader(file); } catch { throw conflict("A Pi transcript header cannot be checked safely."); }
+      try { header = await readSessionHeader(file); } catch {
+        if (entry.name.includes(id)) throw conflict(`The Pi transcript ${file} has no readable header.`);
+        continue; // Pi cannot open a file without a header as this session.
+      }
       if (String(header.id) === id) found.push(file);
     }
   }
@@ -210,7 +213,7 @@ export function previewBoxOriginLanding(candidate: BoxOrigin, options: LandingOp
   if (old !== undefined) {
     const record = object(old), previous = parseBoxOrigin(record.candidate, id, candidate.placement.machineId);
     const parked = parsePlacementV1(record.parked);
-    if (!isDeepStrictEqual(previous, candidate) || parked.cwd !== cwd || parked.machineId !== options.config.machineId ||
+    if (!sameOrigin(previous, candidate) || parked.cwd !== cwd || parked.machineId !== options.config.machineId ||
         dirname(parked.file) !== directory || !isDeepStrictEqual(parked.stores, candidate.placement.stores) ||
         lstatSync(parked.file, { throwIfNoEntry: false })) throw conflict("The saved first-home proof changed.");
   } else if (readManagedPlacementValue(options.globalDb, id) !== undefined || readLocal(options.globalDb, nativeOriginRecord, id) !== undefined)

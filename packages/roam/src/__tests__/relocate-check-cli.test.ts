@@ -57,7 +57,7 @@ it("checks every configured machine, including a refusal, without starting a mov
   expect(result).toBe(1);
   expect(check.mock.calls.map(([r]) => r.destinationMachine)).toEqual([hub, box]);
   expect(relocate).not.toHaveBeenCalled();
-  expect(out.join("")).toMatch(/can move to mac, folder \/home\/me\/project.*running.*wait for subagent run worker/i);
+  expect(out.join("")).toMatch(/mac: no obstacle found, folder \/home\/me\/project.*running.*wait for subagent run worker/i);
   expect(out.join("")).toMatch(/box\.invalid:.*offline.*Connect the box/i);
   expect(out.join("")).toMatch(/not checked.*Transfers/i);
   expect(err).toEqual([]);

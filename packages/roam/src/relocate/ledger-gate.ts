@@ -171,7 +171,7 @@ export function moveRows(db: Db, key: StoreKey, root: string): MoveRows {
   const read = () => {
     assertMoveRowRoot(db, key, root);
     const gaps = unresolvedDependencies(db, key);
-    requireProof(!gaps.all && !gaps.roots.has(root) && !localEntries(db, "bulk-apply").length);
+    requireProof(!gaps.all && !gaps.roots.has(root));
     return Object.fromEntries(moveRowKinds.map(kind => {
       const ledger = kind.startsWith("ledger_");
       const d = ledger ? LEDGER_DESCRIPTORS[kind as typeof LEDGER_ENTITIES[number]] : DESCRIPTORS[kind as "sessions" | "runs" | "run_events"];

@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { spawn } from "node:child_process";
 import { scratchDbPath } from "@spider/db-core/testutil";
+import { HerdrError } from "@spider/herdr/client/parse";
 import { ARTIFACT_PEER_SLOT_BUSY, createManifestPages, handleArtifactRequest, pullArtifact, retryMoveArtifact, stageArtifact, transferArtifact } from "../artifacts";
 import { DEFAULT_LIMITS, type CallOptions, type Peer, type Transport } from "../contracts";
 import { openJournal } from "../journal";
@@ -363,4 +364,77 @@ it("waiting for a move peer slot does not consume the chunk inactivity budget", 
     expect(result.code).toBe(0);
     expect(seen).toEqual([150, 150]);
   } finally { vi.restoreAllMocks(); }
+});
+
+
+it.each(["push", "pull"] as const)("%s reconstructs correctly when chunks finish out of order", async direction => {
+  const root = mkdtempSync(join(dirname(scratchDbPath("artifact-order")), "order-")); roots.push(root);
+  const source = join(root, "source"), peerRoot = join(root, "peer");
+  const bytes = Buffer.from("abcdefghijklmnop"); writeFileSync(source, bytes);
+  const limits = { ...DEFAULT_LIMITS, chunkBytes: 1, retryDelaysMs: [] };
+  const outgoing = direction === "push" ? join(root, "outgoing") : join(peerRoot, "roam", "staging");
+  const manifest = await stageArtifact(source, "session", limits, { root: outgoing });
+  const peer: Peer = { machineId: boxId, alias: "peer.invalid", node: "/node", pi: "/pi", cli: "/cli", core: "/core", globalRoot: peerRoot };
+  const store = openStaging(join(peerRoot, "roam", "staging"), hubId, limits);
+  const journal = openJournal(join(root, "remote-journal.db")), gates: (() => void)[] = [];
+  const wait = () => new Promise<void>(resolve => gates.push(resolve));
+  const transport: Transport = {
+    bootstrapProbe: unexpectedBootstrapProbe,
+    async resolve(value) { return value; },
+    async exec(_peer, argv, options: CallOptions) {
+      const request = JSON.parse(argv[argv.length - 1]) as { action: string };
+      if (request.action === "chunk") await wait();
+      return handleArtifactRequest(request, options.stdin, { store, journal, machineId: boxId, limits });
+    },
+    async read(_peer, file) { await wait(); return readFileSync(file); },
+    async run() { throw new Error("unexpected run"); },
+    async write() { throw new Error("unexpected write"); },
+  };
+  const ports = { transport, journal: openJournal(join(root, "local-journal.db")), limits,
+    root: direction === "push" ? outgoing : join(root, "incoming"), movePriority: true };
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const transfer = direction === "push" ? transferArtifact(peer, manifest, ports) : pullArtifact(peer, manifest, ports);
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    expect(gates).toHaveLength(8);
+    for (const release of gates.slice(0, 8).reverse()) release();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(gates).toHaveLength(16);
+    for (const release of gates.slice(8).reverse()) release();
+    const result = await transfer;
+    expect(result.code).toBe(0);
+    expect(readFileSync(result.value!.file)).toEqual(bytes);
+  } finally { for (const release of gates) release(); await transfer; store.close(); }
+});
+
+
+it("reports a failed peer command correctly when other pull chunks finish", async () => {
+  const root = mkdtempSync(join(dirname(scratchDbPath("artifact-peer-failure")), "peer-")); roots.push(root);
+  const source = join(root, "source"), peerRoot = join(root, "peer");
+  writeFileSync(source, "abcdefgh");
+  const limits = { ...DEFAULT_LIMITS, chunkBytes: 1, retryDelaysMs: [] };
+  const manifest = await stageArtifact(source, "session", limits, { root: join(peerRoot, "roam", "staging") });
+  const peer: Peer = { machineId: boxId, alias: "peer.invalid", node: "/node", pi: "/pi", cli: "/cli", core: "/core", globalRoot: peerRoot };
+  const gates: ((fail: boolean) => void)[] = [];
+  const transport: Transport = {
+    bootstrapProbe: unexpectedBootstrapProbe,
+    async resolve(value) { return value; },
+    async read(_peer, file) { return new Promise<Buffer>((resolve, reject) => gates.push(fail => {
+      if (fail) reject(new HerdrError("cli-exit", "private peer diagnostic", { exitCode: 124 }));
+      else resolve(readFileSync(file));
+    })); },
+    async exec() { throw new Error("unexpected exec"); },
+    async run() { throw new Error("unexpected run"); },
+    async write() { throw new Error("unexpected write"); },
+  };
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const task = pullArtifact(peer, manifest, { transport, journal: openJournal(join(root, "journal.db")), limits,
+    root: join(root, "incoming"), movePriority: true });
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    expect(gates).toHaveLength(8);
+    gates[0](true);
+    for (const release of gates.slice(1)) release(false);
+    expect(await task).toMatchObject({ code: 1, reason: "Peer command failed (exit 124)" });
+  } finally { for (const release of gates) release(false); await task; }
 });

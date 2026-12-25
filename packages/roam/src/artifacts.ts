@@ -782,13 +782,19 @@ export async function pullArtifact(peer: Peer, manifest: ArtifactManifest, ports
         const remaining = Math.floor(sliceDeadline - performance.now());
         if (remaining <= 0) throw new TransferPending(sliced && received ? BULK_SLICE_PENDING : "Artifact transfer deadline expired");
         phase = "remote";
-        const call = inFlight.track(ports.transport.read(resolved, remoteFile, { timeoutMs: Math.min(remaining, ports.limits.fileMs), maxBytes: chunk.rawLength }));
+        const call = inFlight.track(Promise.resolve().then(() => ports.transport.read(resolved, remoteFile,
+          { timeoutMs: Math.min(remaining, ports.limits.fileMs), maxBytes: chunk.rawLength })));
         try {
           bytes = await bounded(call, Math.min(remaining, ports.limits.fileMs));
           break;
         } catch (error) {
           if (window > 1 && !retryOwner) retryOwner = stop();
-          if (!retryOwner || sliced || peerFailureReason(error) || inFlight.has(call) || attempt === ports.limits.retryDelaysMs.length) throw error;
+          const peerFailure = peerFailureReason(error);
+          if (peerFailure) throw new TransferRefused(peerFailure, 1);
+          if (!retryOwner || sliced || inFlight.has(call) || attempt === ports.limits.retryDelaysMs.length) {
+            if (error instanceof TransferPending || error instanceof TransferRefused) throw error;
+            throw new TransferPending(error instanceof Error ? error.message : "Artifact pull failed");
+          }
           const delay = ports.limits.retryDelaysMs[attempt];
           if (deadline - performance.now() <= delay) throw new TransferPending("Artifact transfer deadline expired");
           await bounded(new Promise<void>(resolve => setTimeout(resolve, delay)), deadline - performance.now());
@@ -798,10 +804,12 @@ export async function pullArtifact(peer: Peer, manifest: ArtifactManifest, ports
       if (!Buffer.isBuffer(bytes) || bytes.length !== chunk.rawLength || hash(bytes) !== chunk.sha256) {
         throw new TransferRefused("Corrupt or incomplete peer artifact chunk", 1);
       }
-      receiving.receive(manifest, index, bytes);
+      try { receiving.receive(manifest, index, bytes); }
+      catch (error) { throw new TransferRefused(error instanceof Error ? error.message : "Artifact pull failed", 1); }
       received += chunk.rawLength;
       if (ports.movePriority) sliceDeadline = deadline = performance.now() + ports.limits.transferMs;
-      ports.onProgress?.();
+      try { ports.onProgress?.(); }
+      catch (error) { throw new TransferPending(error instanceof Error ? error.message : "Artifact pull failed"); }
     });
     if (!completed) throw new TransferPending("Artifact chunks need reconciliation");
     if (bulk && releaseLease) { releaseLease(); releaseLease = null; }

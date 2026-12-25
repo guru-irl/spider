@@ -24,7 +24,7 @@ import type { PlacementV1, RelocateAdapterOptions, RunningHome, SessionId } from
 
 export type BoxOrigin = { placement: PlacementV1; folder: FolderIdentity; file: FolderIdentity; stopped: boolean;
   owner: { pid: number; startIdentity: string } };
-export const sameBoxPlacement = (actual: PlacementV1, selected: PlacementV1) =>
+export const sameBoxPlacement = (actual: PlacementV1, selected: PlacementV1): boolean =>
   isDeepStrictEqual({ ...actual, logicalPath: selected.logicalPath }, selected);
 const kind = "relocate-box-origin";
 const conflict = (message: string) => new MoveRefusal("source-binding-unproved", message);

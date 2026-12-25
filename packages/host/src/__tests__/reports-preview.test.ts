@@ -23,9 +23,9 @@ function fixture() {
   });
   const session = { root, cwd: root, sessionId: 'session', toolCallId: 'call', agent: 'Writer', remote: false,
     space: async (): Promise<string | null> => 'studio' };
-  async function post(name: string, contents: string, call: string) {
+  async function post(name: string, contents: string, call: string, accent?: string) {
     writeFileSync(join(root, name), contents);
-    return postReport({ action: 'report', op: 'post', title: name, path: name }, { ...session, toolCallId: call });
+    return postReport({ action: 'report', op: 'post', title: name, path: name }, { ...session, toolCallId: call, accent });
   }
   async function listen(accept: (socket: Socket) => void) {
     server = createServer(socket => {
@@ -41,7 +41,7 @@ function fixture() {
 
 it('takes the actual Reports client through CLI parsing, catalog and adapters', async () => {
   const { root, post } = fixture();
-  const text = await post('notes.md', 'text snapshot', 'text');
+  const text = await post('notes.md', 'text snapshot', 'text', '#8b2020');
   const html = await post('page.html', '<p>snapshot</p>', 'html');
   const launch = vi.fn(async (_file: string) => {});
   const openPreview = vi.fn<NonNullable<ReportAdapters['openPreview']>>()
@@ -63,8 +63,10 @@ it('takes the actual Reports client through CLI parsing, catalog and adapters', 
   const client = createReportClient({ nodePath: '/fixture/node', cliPath: '/fixture/cli.mjs', exec });
   const rows = await client.list();
   const byId = (id: string) => rows.find(row => row.id === id);
-  expect(byId(text.id)).toEqual({ id: text.id, title: 'notes.md', agent: 'Writer', spaceId: 'studio', createdAt: expect.any(Number), unread: true, app: 'Zed' });
-  expect(byId(html.id)).toEqual({ id: html.id, title: 'page.html', agent: 'Writer', spaceId: 'studio', createdAt: expect.any(Number), unread: true, app: 'Firefox' });
+  expect(byId(text.id)).toEqual({ id: text.id, title: 'notes.md', agent: 'Writer', sessionId: 'session', accent: '#8b2020',
+    spaceId: 'studio', createdAt: expect.any(Number), unread: true, app: 'Zed' });
+  expect(byId(html.id)).toEqual({ id: html.id, title: 'page.html', agent: 'Writer', sessionId: 'session', spaceId: 'studio',
+    createdAt: expect.any(Number), unread: true, app: 'Firefox' });
   expect(JSON.parse(outputs[0]!.stdout)).toEqual(rows);
   expect(openPreview).not.toHaveBeenCalled();
   expect(launch).not.toHaveBeenCalled();

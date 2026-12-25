@@ -10,7 +10,7 @@ import { dispatch, type ActionCtx, type ActionHandler } from '../dispatch.js';
 import { SPIDER_PARAMETERS } from '../extension.js';
 import { runHerdrCli } from '@spider/herdr/setup/cli';
 import { createProductionHerdrCliPorts } from '../herdr/ports.js';
-import { postReport, reportCatalog, type ReportAdapters } from '../reports.js';
+import { postReport, postStatusFile, reportCatalog, type ReportAdapters } from '../reports.js';
 
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), 'reports-'));
@@ -40,7 +40,7 @@ it('lists only session metadata and opens the original private snapshot after re
   unlinkSync(source);
   expect(await postReport(args, session)).toMatchObject({ id });
   const [row] = JSON.parse((await cli(['list'])).out);
-  expect(row).toEqual({ id, title: args.title, agent: 'Writer', spaceId: 'space-id', createdAt: expect.any(Number), unread: true, app: 'Zed' });
+  expect(row).toEqual({ id, title: args.title, agent: 'Writer', sessionId: 'session', spaceId: 'space-id', createdAt: expect.any(Number), unread: true, app: 'Zed' });
   expect(row.createdAt).toBeGreaterThan(1_000_000_000_000);
   expect(launch).not.toHaveBeenCalled();
   launch.mockRejectedValueOnce(new Error('private failure'));
@@ -53,6 +53,24 @@ it('lists only session metadata and opens the original private snapshot after re
   expect(readFileSync(snapshot, 'utf8')).toBe('private text');
   expect(statSync(snapshot).mode & 0o077).toBe(0);
   expect(JSON.parse((await cli(['list'])).out)).toEqual([{ ...row, unread: false }]);
+});
+
+it('lists the original local accent after file and status report retries', async () => {
+  const { args, session, cli } = fixture();
+  const author = { ...session, accent: '#8b2020' };
+  const file = { sessionId: session.sessionId, publicationId: 'publication', version: 1, publishedAt: '2026-01-02T00:00:00Z', text: 'Status' };
+  const { id } = await postReport(args, author);
+  await postStatusFile(file, author, {});
+  await postReport(args, { ...author, accent: '#bd93f9' });
+  await postStatusFile(file, { ...author, accent: '#bd93f9' }, {});
+  const result = await cli(['list']);
+  expect(result.code).toBe(0);
+  const rows = JSON.parse(result.out);
+  expect(rows).toHaveLength(2);
+  expect(rows).toEqual(expect.arrayContaining([
+    expect.objectContaining({ id, sessionId: session.sessionId, accent: '#8b2020' }),
+    expect.objectContaining({ title: 'Ledger status v1', sessionId: session.sessionId, accent: '#8b2020' }),
+  ]));
 });
 
 it('keeps the catalog available when one report has an invalid read marker', async () => {
@@ -108,8 +126,9 @@ it('requires acknowledged remote delivery and never falls back to a local post',
   await expect(postReport(args, session)).rejects.toThrow(/remote.*unavailable/i);
   const deliver = vi.fn<NonNullable<ReportAdapters['deliver']>>().mockResolvedValueOnce('unavailable').mockResolvedValueOnce('published');
   await expect(postReport(args, session, { deliver })).rejects.toThrow(/unavailable/i);
-  const { id } = await postReport(args, session, { deliver });
-  expect(deliver).toHaveBeenCalledWith(expect.objectContaining({ id, bytes: Buffer.from('private text'), extension: '.md' }));
+  const { id } = await postReport(args, { ...session, accent: '#8b2020' }, { deliver });
+  expect(deliver).toHaveBeenCalledWith({ id, title: args.title, agent: 'Writer', spaceId: null, createdAt: expect.any(Number),
+    bytes: Buffer.from('private text'), extension: '.md', sha256: createHash('sha256').update('private text').digest('hex') });
   expect(JSON.parse((await cli(['list'])).out)).toEqual([]);
 });
 

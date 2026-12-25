@@ -77,7 +77,7 @@ it('groups a batch by current verified space without changing metadata or exposi
   const first = add({ sessionId, generation }, {}), second = add({ sessionId, generation }, {});
   const rows = await catalog.list();
   expect(resolveSpaces).toHaveBeenCalledTimes(1);
-  expect(rows).toEqual([first, second].map(({ id }) => ({ id, title: 'Title', agent: 'Same name', spaceId: 'here', createdAt: 1, unread: true, app: 'Zed' })));
+  expect(rows).toEqual([first, second].map(({ id }) => ({ id, title: 'Title', agent: 'Same name', sessionId, spaceId: 'here', createdAt: 1, unread: true, app: 'Zed' })));
   const slot = state.presentations[0].slot!;
   state.layout.spaces[0].id = slot.space = 'moved' as typeof slot.space;
   expect((await catalog.list()).map(row => row.spaceId)).toEqual(['moved', 'moved']);
@@ -96,10 +96,19 @@ it('keeps local placement but never trusts a remote space, partial pair, or inva
   chmodSync(add(pair, {}).file, 0o644);
   const linked = add(pair, {}).file;
   renameSync(linked, `${linked}.other`); symlinkSync(`${linked}.other`, linked);
+  const badAccent = add({ localAuthor: { sessionId, accent: '#8b2020; color:red' } });
+  const remoteAuthor = add({ localAuthor: { sessionId, accent: '#8b2020' }, spaceId: 'spoof' }, {});
   const rows = await catalog.list();
-  expect(rows).toHaveLength(16);
+  expect(rows).toHaveLength(18);
   expect(rows[0].spaceId).toBe('local');
   expect(rows.slice(1).every(row => row.spaceId === null)).toBe(true);
+  expect(rows.slice(0, 16).every(row => row.sessionId === undefined)).toBe(true);
+  const badRow = rows.find(row => row.id === badAccent.id)!;
+  const remoteRow = rows.find(row => row.id === remoteAuthor.id)!;
+  expect(badRow.sessionId).toBe(sessionId);
+  expect(badRow.accent).toBeUndefined();
+  expect(remoteRow.sessionId).toBeUndefined();
+  expect(remoteRow.accent).toBeUndefined();
   expect(resolveSpaces).not.toHaveBeenCalled();
 });
 

@@ -2,11 +2,11 @@
 // Copyright (c) 2026 Gurupungav Narayanan
 import { View, div, svg } from 'gpui-kit';
 import { v_flex, h_flex, TextView } from 'gpui-base';
-import { exec, layout, props, run, spaces, theme } from 'herdr';
+import { exec, layout, panes, props, run, spaces, terminals, theme } from 'herdr';
 import * as herdr from 'herdr';
 import { createReportClient } from './backend.js';
 import { panelIsShown, selectedSpace } from './data.js';
-import { identityPill } from './shared/look.js';
+import { accentPill, DEFAULT_SESSION_ACCENT, sessionAccent } from './shared/look.js';
 import { italicName } from './shared/italic.js';
 
 const EDGE = '#58585b', MUTED = '#b4b4b5', SELECTED = '#ffffff1a';
@@ -24,6 +24,33 @@ function dateGroups(rows, now) {
     groups.get(key).entries.push({ row, time: `${pad(at.getHours())}:${pad(at.getMinutes())}` });
   }
   return [...groups.values()];
+}
+
+function reportAuthors(spaces) {
+  const owners = terminals().filter(t => !t.labels?.['spider.kind'] || t.labels['spider.kind'] === 'session');
+  const live = new Map(owners.filter(t => t.state === 'live').map(t => [t.address, t]));
+  const tabs = new Map(spaces.flatMap(space => space.tabs.map(tab => [tab.id, space.id])));
+  const placed = panes().flatMap(pane => {
+    const owner = live.get(pane.terminal);
+    // Pi's native title has the same session name the pane header displays.
+    const name = /^π - (.+) - [^/]*$/.exec(pane.title ?? '')?.[1];
+    return owner && name ? [{ ...owner, name, spaceId: tabs.get(pane.tab) }] : [];
+  });
+  return { owners, placed };
+}
+
+function reportAccent(row, { owners, placed }) {
+  const matches = row.sessionId
+    ? owners.filter(({ labels }) => sessionAccent({ labels, sessionId: row.sessionId }))
+    : placed.filter(pane => pane.name === row.agent);
+  const preferred = matches.filter(match => row.sessionId ? match.state === 'live' : match.spaceId === row.spaceId);
+  const colors = new Set();
+  for (const { labels, state } of preferred.length ? preferred : matches) {
+    const accent = sessionAccent({ labels, sessionId: row.sessionId ?? labels?.['spider.session'] });
+    if (accent || state === 'live') colors.add(accent?.toLowerCase() ?? DEFAULT_SESSION_ACCENT);
+  }
+  if (colors.size === 1) return colors.values().next().value;
+  return row.accent || DEFAULT_SESSION_ACCENT;
 }
 
 function control(element, label, press) {
@@ -84,8 +111,8 @@ export default class Reports extends View {
       if (!this.closed) next.notify();
     });
   }
-  report({ row, time }) {
-    const t = theme(), pill = identityPill(row.agent, t), pending = this.opening.has(row.id);
+  report({ row, time }, accent) {
+    const t = theme(), pill = accentPill(accent, t), pending = this.opening.has(row.id);
     const failure = this.failed.has(row.id) ? row.app === 'Firefox'
       ? 'Preview unavailable or expired. Confirm a fresh preview and try again.'
       : `Could not open in ${row.app}. Try again.` : '';
@@ -112,8 +139,9 @@ export default class Reports extends View {
     // launching a new list command on every redraw.
     const now = Date.now();
     if (this.read === 'pending' || now - this.lastRefresh >= 1000) this.refresh(cx);
-    const t = theme(), space = selectedSpace(spaces());
+    const t = theme(), allSpaces = spaces(), space = selectedSpace(allSpaces);
     const rows = this.all ? this.rows : this.rows.filter(row => space && row.spaceId === space.id);
+    const authors = rows.length ? reportAuthors(allSpaces) : null;
     const unread = rows.filter(row => row.unread).length;
     const scope = this.all ? 'All spaces' : space?.name ?? 'Current space';
     const tip = this.read === 'pending' ? 'Loading reports…' : this.read === 'failed' ? 'Could not load reports.'
@@ -136,7 +164,7 @@ export default class Reports extends View {
         .children(dateGroups(rows, now).flatMap(({ label, entries }) => [
           h_flex().flex_none().px(6).mt(15).mb(6).text_color(MUTED)
             .child(div().flex_1().font_semibold().child(label)).child(String(entries.length)),
-          ...entries.map(entry => this.report(entry)),
+          ...entries.map(entry => this.report(entry, reportAccent(entry.row, authors))),
         ])));
   }
 }

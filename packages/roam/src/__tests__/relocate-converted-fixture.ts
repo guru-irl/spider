@@ -97,7 +97,7 @@ type Fixture = {
   oldTranscript: string;
   addOldWork(): void;
   addSibling(): string;
-  freshFolder(): { id: SessionId; project: string; projectFile: string; transcript: string };
+  freshFolder(name?: string, parent?: string): { id: SessionId; project: string; projectFile: string; transcript: string };
   restartHub(): Promise<void>;
   dropNextJoinReply(): void;
   onStop(hook: (id: string) => void): void;
@@ -498,8 +498,8 @@ ${options.orphanBeforeCut ? `{
     owners.set(SIBLING, [{ machine: HUB, pid: 83006, cwd: nativeHub.project, file, epoch: 1 }]);
     return file;
   }
-  function freshFolder() {
-    const id = "after-upgrade" as SessionId, project = join(f.root, HUB, "workspaces", id), state = join(project, ".spider");
+  function freshFolder(name = "after-upgrade", parent = "workspaces") {
+    const id = "after-upgrade" as SessionId, project = join(f.root, HUB, parent, name), state = join(project, ".spider");
     mkdirSync(state, { recursive: true, mode: 0o700 });
     const projectFile = join(state, "project.db"), repoFile = join(state, "repo.db");
     const db = openDb(projectFile), repo = openDb(repoFile);

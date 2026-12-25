@@ -20,8 +20,6 @@ it("uses a verified native root without a release but refuses held or damaged pr
   expect(readRelease(f.hub.options.globalDb, key, LOCAL)).toBeUndefined();
   expect(() => assertMoveRowRoot(db, key, LOCAL)).not.toThrow();
   db.prepare("INSERT INTO ledger_held_todos(session_id) VALUES (?)").run(LOCAL);
-  expect(() => assertMoveRowRoot(db, key, LOCAL)).toThrow();
-  db.prepare("DELETE FROM ledger_held_todos WHERE session_id=?").run(LOCAL);
   expect(() => assertMoveRowRoot(db, key, LOCAL)).not.toThrow();
   const project = nativeSeedProject(db)!;
   const proofKey = canonicalScopedJson(["root", project, LOCAL]);

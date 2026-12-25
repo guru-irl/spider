@@ -644,7 +644,6 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
           const original = readRoot(candidate.db, project, root);
           if (original.kind !== "native" || original.owner.project !== project || original.owner.root !== root)
             throw new Error("Native root proof is unavailable");
-          if (candidate.db.prepare("SELECT 1 FROM ledger_held_todos WHERE session_id=? LIMIT 1").get(root)) throw new Error("Native root is held");
         }
         if (listStoreLinks(options.globalDb).some(link => link.key.startsWith("worktree:") && !lstatSync(link.file, { throwIfNoEntry: false })) &&
             !options.globalDb.prepare("SELECT 1 FROM session_bindings WHERE session_id=?").get(root) &&

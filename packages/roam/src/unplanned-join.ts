@@ -1,6 +1,7 @@
 import { openDbReadOnly, type Db } from "@spider/db-core";
 import { isRoamUuid, parseRoamJson, storeScope } from "@spider/db-core/roam/codec";
 import { readScopedStoreIdentity } from "@spider/db-core/roam/scoped-prefix";
+import { homeHistory } from "@spider/db-core/roam/upgrade-history";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { openLinkedStore, readStoreLink } from "@spider/db-core/roam/store-links";
 import { assertPlannedStore, isPlanned, readBinding, readUpgrade } from "@spider/db-core/roam/upgrade-state";
@@ -12,6 +13,7 @@ import { assertPeerAdmitted, sealedThrough, upgradePlan } from "./ledger-upgrade
 import { MoveRefusal } from "./relocate/logical-path";
 import { callV0 } from "./relocate/remote";
 import type { Operation, Peer, RoamConfig, Transport } from "./contracts";
+import type { PeerState, PendingBatch } from "./peer-state";
 
 const pairName = (machine: MachineId, key: StoreKey) => JSON.stringify([machine, key]);
 
@@ -69,35 +71,88 @@ export function notePairCursor(globalDb: Db, machine: MachineId, key: StoreKey, 
   });
 }
 
+function pendingBefore(globalDb: Db, machine: MachineId, key: StoreKey, stream: string, before: number): boolean {
+  const state = readLocal<{ pending?: Record<string, { after?: unknown; batch?: { header?: { senderStream?: unknown; through?: unknown } } | null }> }>(globalDb, "sync-peer", machine);
+  if (state && (!state.pending || typeof state.pending !== "object" || Array.isArray(state.pending))) return false;
+  const pending = state?.pending?.[`push:${key}`];
+  if (!pending) return true;
+  const header = pending.batch?.header;
+  return !!header && header.senderStream === stream && natural(pending.after) && natural(header.through) &&
+    pending.after <= header.through && header.through <= before;
+}
+
 export function startReusable({ globalDb, machine, key, stream }: { globalDb: Db; machine: MachineId; key: StoreKey; stream: string }): (start: SessionStart) => boolean {
   return start => {
     if (!start || !natural(start.rows) || !natural(start.ledger)) return false;
-    const existing = pair(globalDb, machine, key);
-    if (existing && existing.sessions === undefined) return false;
+    const saved = pair(globalDb, machine, key);
+    if (saved && saved.sessions === undefined) return false;
     if (admittedSessions(globalDb, machine, key, stream) === null) return true;
-    const saved = pair(globalDb, machine, key)!;
+    if (!saved) throw new Error("Joined pair disappeared");
     const before = Math.min(start.rows, start.ledger);
     if (!natural(saved.cursor) || saved.cursor > before) return false;
-    const state = readLocal<{ pending?: Record<string, { after?: unknown; batch?: { header?: { senderStream?: unknown; through?: unknown } } | null }> }>(globalDb, "sync-peer", machine);
-    if (state && (!state.pending || typeof state.pending !== "object" || Array.isArray(state.pending))) return false;
-    const pending = state?.pending?.[`push:${key}`];
-    if (!pending) return true;
-    const header = pending.batch?.header;
-    return !!header && header.senderStream === stream && natural(pending.after) && natural(header.through) &&
-      pending.after <= header.through && header.through <= before;
+    return pendingBefore(globalDb, machine, key, stream, before);
   };
 }
 
-export function admitSession(globalDb: Db, machine: MachineId, key: StoreKey, stream: string, root: string, start: SessionStart): void {
+function legacySessions(globalDb: Db, machine: MachineId, key: StoreKey, stream: string): Record<string, SessionStart> {
+  const link = readStoreLink(globalDb, key);
+  if (!link || link.streamId !== stream) throw new Error("Joined source identity changed");
+  const local = openLinkedStore(globalDb, link, openDbReadOnly);
+  try {
+    const identity = readScopedStoreIdentity(local);
+    if (identity.store.stream !== stream || identity.store.storeKey !== key || identity.store.machineId !== link.machineId)
+      throw new Error("Joined source identity changed");
+    const home = globalDb.prepare(`SELECT 1 FROM session_homes WHERE session_id=? AND machine_id=? UNION ALL
+      SELECT 1 FROM roam_changes WHERE entity='session_homes' AND row_key=? AND op='put'
+        AND json_extract(coalesce(wire_json,body_json),'$.machine_id')=? LIMIT 1`);
+    const hub = globalDb.prepare("SELECT machine_id FROM roam_meta WHERE id=1").pluck().get() as MachineId;
+    const sessions: Record<string, SessionStart> = Object.create(null);
+    for (const row of local.prepare(`SELECT id FROM sessions WHERE parent_session_id IS NULL UNION
+      SELECT row_key AS id FROM roam_changes WHERE entity='sessions' ORDER BY id`).iterate() as IterableIterator<{ id: string }>) {
+      if (home.get(row.id, machine, row.id, machine)) {
+        homeHistory(globalDb, hub, row.id);
+        sessions[row.id] = { rows: 0, ledger: 0 };
+      }
+    }
+    return sessions;
+  } finally { local.close(); }
+}
+
+/** Run while the peer's sync queue is held, so an old active push has settled. */
+export function convertLegacyPair(globalDb: Db, machine: MachineId, key: StoreKey, stream: string): PendingBatch | null {
+  return transaction(globalDb, () => {
+    const saved = pair(globalDb, machine, key);
+    const plan = upgradePlan(globalDb);
+    if (!saved || plan && isPlanned(plan, machine, key)) return null;
+    if (saved.stream !== stream) throw new Error("Joined sender stream changed");
+    if (saved.sessions !== undefined) return null;
+    if (saved.cursor !== undefined && !natural(saved.cursor)) throw new Error("Invalid joined cursor");
+    const sessions = legacySessions(globalDb, machine, key, stream);
+    const state = readLocal<PeerState>(globalDb, "sync-peer", machine);
+    if (state && (!state.pending || typeof state.pending !== "object" || Array.isArray(state.pending))) throw new Error("Invalid peer sync state");
+    const name = `push:${key}`, pending = state?.pending[name] ?? null;
+    writeLocal(globalDb, "unplanned-pair", pairName(machine, key), { ...saved, sessions, cursor: saved.cursor ?? 0 });
+    if (state && pending) {
+      delete state.pending[name];
+      writeLocal(globalDb, "sync-peer", machine, state);
+    }
+    return pending;
+  });
+}
+
+export function admitSession(globalDb: Db, machine: MachineId, key: StoreKey, stream: string, root: string, start: SessionStart): "admitted" | "consumed" {
   if (!root || !natural(start.rows) || !natural(start.ledger)) throw new Error("Invalid session admission");
-  transaction(globalDb, () => {
+  return transaction(globalDb, () => {
+    const saved = pair(globalDb, machine, key);
+    const plan = upgradePlan(globalDb);
+    if (!saved || plan && isPlanned(plan, machine, key)) return "admitted";
+    if (saved.stream !== stream) throw new Error("Joined sender stream changed");
+    if (saved.sessions === undefined) throw new Error("Legacy pair must be converted before the start");
     const sessions = admittedSessions(globalDb, machine, key, stream);
-    if (sessions === null) return;
-    // Once admitted, the old boundary must not move forward on retry.
-    if (Object.hasOwn(sessions, root)) return;
-    if (!startReusable({ globalDb, machine, key, stream })(start)) throw new Error("Session start was already consumed");
-    const saved = pair(globalDb, machine, key)!;
+    if (sessions === null || Object.hasOwn(sessions, root)) return "admitted";
+    if (!startReusable({ globalDb, machine, key, stream })(start)) return "consumed";
     writeLocal(globalDb, "unplanned-pair", pairName(machine, key), { ...saved, sessions: { ...sessions, [root]: start } });
+    return "admitted";
   });
 }
 

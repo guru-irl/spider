@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { beginPhase, SyncTimings, type PeerSyncTiming, type SyncTiming } from "./sync-timing";
 import { isPlanned, readUpgrade } from "@spider/db-core/roam/upgrade-state";
 import { assertDispatch, dispatchPeers } from "./peer-policy";
-import { admittedSessions, isJoinedPair, notePairCursor, sessionFilterIdentity } from "./unplanned-join";
+import { admittedSessions, convertLegacyPair, isJoinedPair, notePairCursor, sessionFilterIdentity } from "./unplanned-join";
 import { assertPeerAdmitted, checkHub, checkReply, checkStep, checkDelivery, checkPrefixReady, GlobalProofFailures, HistoryRequired, proofFrameBytes, proveStore, sealedThrough, upgradePlan } from "./ledger-upgrade-sync";
 import type { Pin, Plan } from "@spider/db-core/roam/upgrade-contracts";
 import type { ExchangeSeed } from "./ledger-upgrade-contracts";
@@ -64,6 +64,7 @@ export interface SyncAdapter extends SyncService {
   syncBackground(machine?: string, reportTiming?: (timing: SyncTiming) => void): Promise<readonly SyncOutcome[]>;
   /** Exchange the saved streams until the receiving cursors cover their cuts. */
   syncMoveCuts(peer: Peer, direction: "pull" | "push", cuts: readonly StoreCut[], move?: MoveSyncOptions): Promise<readonly StoreCut[]>;
+  prepareJoinedSession(peer: Peer, key: StoreKey, stream: string): Promise<void>;
   syncGlobal(peer: Peer): Promise<void>;
   /** Schedule an enrolled peer now, or just after its current batch. */
   requestPeerSync(machineId: string): void;
@@ -1256,6 +1257,18 @@ export function createSync(ports: SyncPorts): SyncAdapter {
         await pull(peer, "global", results, publication);
         await push(peer, "global", results, () => {}, publication);
       }, { machineId: peer.machineId }));
+    },
+    async prepareJoinedSession(peer, key, stream) {
+      if (!config.enabled || config.role !== "hub" || storeScope(key) === "global" || !isRoamUuid(stream))
+        throw new SyncFailure(1, "Joined store admission is unavailable");
+      const enrolled = dispatchPeers(config).find(candidate => candidate.machineId === peer.machineId);
+      if (!enrolled || !isDeepStrictEqual(enrolled, peer)) throw new SyncFailure(1, "Machine is not enrolled");
+      return trackScopedSync(queueSync(globalDb, async () => {
+        assertNotRevoked(enrolled);
+        if (!isJoinedPair(globalDb, enrolled.machineId, key, stream)) throw new SyncFailure(1, "Joined store is unavailable");
+        const pending = convertLegacyPair(globalDb, enrolled.machineId, key, stream);
+        if (pending) discardPending(enrolled, pending, true);
+      }, { machineId: enrolled.machineId }));
     },
     async syncMoveCuts(peer, direction, cuts, move) {
       if (!config.enabled || config.role !== "hub") throw new SyncFailure(1, "Hub synchronization is disabled");

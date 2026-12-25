@@ -634,10 +634,20 @@ async function runCase(which: Case): Promise<void> {
   const filesBefore = nonDatabaseFiles(f.f.root), transcriptBefore = readFileSync(transcript, "utf8");
   expect(f.owners.get(id)?.map(owner => owner.machine)).toEqual([source]);
   const result = await f.hub.services.relocate({ sessionId: id, destinationMachine: destination });
-  // These sessions have pre-upgrade history the new receiver cannot obtain.
+  if (which === "C") {
+    expect(result, JSON.stringify(result)).toMatchObject({ ok: true, value: { home: { machineId: destination, state: "running" } } });
+    if (!result.ok || !("placement" in result.value)) throw new Error("Released session did not move");
+    const receiver = f.runtimes.get(destination)!.options.ledger!.open(WORK_KEY);
+    expect(sessionData(receiver.raw.name, id)).toEqual(expected);
+    expect(held(file)).toEqual(heldBefore.find(([path]) => path === file)?.[1]);
+    expect(f.owners.get(id)?.map(owner => owner.machine)).toEqual([destination]);
+    expect(readFileSync(result.value.placement.file, "utf8")).toContain(body);
+    return;
+  }
+  // A box-origin folder still requires its own separate admission path.
   expect(result).toMatchObject({ ok: false, step: "check", moveId: null, refusal: { code: "home-unavailable" } });
   if (result.ok) throw new Error("Unplanned store unexpectedly moved");
-  if (which === "C" || which === "E") expect(result.home).toMatchObject({ sessionId: id, machineId: source, epoch: 1, state: "running" });
+  if (which === "E") expect(result.home).toMatchObject({ sessionId: id, machineId: source, epoch: 1, state: "running" });
   else expect(result.home).toBeNull();
   expect(f.owners.get(id)?.map(owner => owner.machine)).toEqual([source]);
   expect(f.stops).toEqual([]); expect(f.launches).toEqual([]); expect(f.calls).toEqual([]);

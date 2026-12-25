@@ -91,7 +91,7 @@ it("blocks a return for its own store failure but not another project's failure"
   process.env.HOME = join(f.f.root, HUB); process.env.PI_CODING_AGENT_DIR = f.f.root;
   const offline = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: HUB });
   expect(failures).toBeGreaterThan(0);
-  expect(offline, JSON.stringify(offline)).toMatchObject({ ok: false, step: "check", refusal: { code: "home-unavailable" } });
+  expect(offline, JSON.stringify(offline)).toMatchObject({ ok: false, step: "check", refusal: { code: "source-unreachable" } });
   expect(f.stops).toHaveLength(stops);
   disconnected = false; failures = 0;
   process.env.HOME = join(f.f.root, HUB); process.env.PI_CODING_AGENT_DIR = f.f.root;
@@ -400,9 +400,9 @@ it.each([["before commit", "stage-transcript"], ["after commit", "finalize-arriv
 it("refuses an unavailable first sync while the source keeps running", async () => {
   const f = await convertedFixture();
   f.addOldWork();
-  vi.spyOn(f.hub.sync, "sync").mockRejectedValueOnce(new Error("fixture link unavailable"));
+  vi.spyOn(f.hub.sync, "syncGlobal").mockRejectedValueOnce(new Error("fixture link unavailable"));
   const result = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: BOX });
-  expect(result).toMatchObject({ ok: false, step: "check", refusal: { code: "sync-failed" } });
+  expect(result).toMatchObject({ ok: false, step: "check", refusal: { code: "home-unavailable" } });
   expect(f.owners.get(OLD)?.map(owner => owner.machine)).toEqual([HUB]);
   expect(f.stops).toEqual([]); expect(f.launches).toEqual([]);
 }, 90_000);
@@ -418,17 +418,19 @@ it("refuses foreign rows during first-move preparation without stopping", async 
   expect(f.stops).toEqual([]); expect(f.launches).toEqual([]);
 }, 90_000);
 
-it("C: refuses pre-cut history to a box that never held the planned folder", () => runCase("C"), 60_000);
+it("C: moves pre-cut history to a box that never held the planned folder", () => runCase("C"), 60_000);
 it("E: refuses an unplanned box folder that existed at upgrade", () => runCase("E"), 60_000);
 
-it("A/F: refuses the old unplanned agent and moves its new sibling out and back", async () => {
+it("A/F: moves the old unplanned agent and its new sibling without mixing them", async () => {
   const f = await convertedFixture(), transcript = f.addSibling();
   const original = sessionData(f.nativeHub.projectFile, SIBLING), originalHeld = held(f.nativeHub.projectFile);
   const oldData = sessionData(f.nativeHub.projectFile, LOCAL);
   const old = await f.hub.services.relocate({ sessionId: LOCAL, destinationMachine: BOX });
-  expect(old).toMatchObject({ ok: false, step: "check", refusal: { message: expect.stringMatching(/before.*upgrade/i) } });
-  expect(f.stops).toEqual([]); expect(f.launches).toEqual([]);
-  expect(f.owners.get(LOCAL)?.map(owner => owner.machine)).toEqual([HUB]);
+  expect(old, JSON.stringify(old)).toMatchObject({ ok: true, value: { home: { machineId: BOX, state: "running" } } });
+  if (!old.ok || !("placement" in old.value)) throw new Error("Old agent did not move");
+  const oldTarget = f.runtimes.get(BOX)!.options.ledger!.open(old.value.placement.stores[0]);
+  expect(sessionData(oldTarget.raw.name, LOCAL)).toEqual(oldData);
+  expect(f.owners.get(LOCAL)?.map(owner => owner.machine)).toEqual([BOX]);
   expect(f.owners.get(SIBLING)?.map(owner => owner.machine)).toEqual([HUB]);
   expect(sessionData(f.nativeHub.projectFile, LOCAL)).toEqual(oldData);
   expect(original.session).toHaveLength(1);
@@ -440,8 +442,8 @@ it("A/F: refuses the old unplanned agent and moves its new sibling out and back"
   if (!out.ok || !("placement" in out.value)) throw new Error("Sibling was not relocated");
   const target = f.runtimes.get(BOX)!.options.ledger!.open(out.value.placement.stores[0]);
   expect(sessionData(target.raw.name, SIBLING)).toEqual(original);
-  expect(target.prepare("SELECT id FROM sessions WHERE id=?").get(LOCAL)).toBeUndefined();
-  expect(f.owners.get(LOCAL)?.map(owner => owner.machine)).toEqual([HUB]);
+  expect(sessionData(target.raw.name, LOCAL)).toEqual(oldData);
+  expect(f.owners.get(LOCAL)?.map(owner => owner.machine)).toEqual([BOX]);
   expect(f.owners.get(SIBLING)?.map(owner => owner.machine)).toEqual([BOX]);
   process.env.HOME = join(f.f.root, HUB); process.env.PI_CODING_AGENT_DIR = f.f.root;
   const back = await f.hub.services.relocate({ sessionId: SIBLING, destinationMachine: HUB });

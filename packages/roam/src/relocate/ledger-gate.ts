@@ -17,9 +17,10 @@ import { listStoreLinks, openLinkedStore, readFolderAssociation, verifyStoreLink
 import { SESSION_ROW_ENTITIES } from "../../../db-core/src/session-row-keys";
 import { sessionRowsActive } from "@spider/db-core/roam/layout";
 import { readSeedConflict, unresolvedDependencies, verifySeedHistory } from "@spider/db-core/roam/upgrade-readback";
-import { assertMoveBinding, assertPlannedStore, isPlanned, isUnprovedSeed, readAck, readPlan, readRelease, readRoot, readUpgrade, saveRelease } from "@spider/db-core/roam/upgrade-state";
+import { assertMoveBinding, assertPlannedStore, isPlanned, isUnprovedSeed, nativeSeedProject, readAck, readPlan, readRelease, readRoot, readUpgrade, saveRelease } from "@spider/db-core/roam/upgrade-state";
 import type { Completion, Cut, HomeHistory, Pin, RootProof, Sha, StoreAck } from "@spider/db-core/roam/upgrade-contracts";
 import { assertPeerAdmitted, assertReleased, releaseNativeHolder, sealedThrough } from "../ledger-upgrade-sync";
+import { admittedSessions } from "../unplanned-join";
 import type { ExchangeSeed, GateStage, VerifyLedger } from "../ledger-upgrade-contracts";
 import { readPeerReservationDatabase } from "../journal";
 import type { Journal, Peer } from "../contracts";
@@ -157,6 +158,8 @@ export function assertMoveRowRoot(db: Db, key: StoreKey, root: string): void {
   if (isUnprovedSeed(db, key, root)) return;
   const receiver = readScopedStoreIdentity(db), store = readUpgrade(db), proof = readRoot(db, key, root);
   const value = completion(proof), ack = readAck(db, key, receiver.store.machineId);
+  if (store.kind === "native") requireProof(proof.kind === "native" && nativeSeedProject(db) === proof.owner.project &&
+    !db.prepare("SELECT 1 FROM ledger_held_todos WHERE session_id=? LIMIT 1").get(root));
   requireProof(value && value.root === root && value.home.key === key && "manifest" in store &&
     !readSeedConflict(db, key, receiver.store.machineId, root) && ack && same(ack.receiver, receiver) &&
     ack.manifest === store.manifest && ack.entries.some(entry => entry.root === root && entry.kind === "verified" &&
@@ -366,10 +369,19 @@ function inspect(db: Db, access: LedgerAccess | undefined, request: RelocateRequ
         { parent_session_id: string | null; origin_machine: string } | undefined;
       const proof = readUpgrade(local);
       if (!row) { if ("manifest" in proof) requireProof(isUnprovedSeed(local, link.key, root)); return []; }
-      if (!isPlanned(plan, plan.hub, link.key) && "manifest" in proof && proof.sessions?.includes(root)) throw new OldUnplannedSession();
+      const participant = request.destinationMachine === plan.hub ? current?.machineId : request.destinationMachine;
+      const receiver = readScopedStoreIdentity(local);
+      const admitted = participant && participant !== plan.hub ? admittedSessions(db, participant, link.key, receiver.store.stream) : null;
+      const hasStart = admitted !== null && Object.hasOwn(admitted, root);
+      const nativeOriginal = proof.kind === "native" && !plan.holders.some(pin => pin.key === link.key) && proof.sessions?.includes(root) === true;
+      if (!isPlanned(plan, plan.hub, link.key) && "manifest" in proof && proof.sessions?.includes(root) && !nativeOriginal)
+        throw new OldUnplannedSession();
       requireProof(row.parent_session_id === null);
-      requireProof(isUnprovedSeed(local, link.key, root));
-      if (request.destinationMachine !== plan.hub && !isPlanned(plan, request.destinationMachine, link.key) &&
+      if (nativeOriginal) {
+        assertPlannedStore(db, link.key, local);
+        assertMoveRowRoot(local, link.key, root);
+      } else requireProof(isUnprovedSeed(local, link.key, root));
+      if (!hasStart && request.destinationMachine !== plan.hub && !isPlanned(plan, request.destinationMachine, link.key) &&
           local.prepare(`SELECT 1 FROM roam_versions v JOIN roam_changes c ON c.change_id=v.change_id
             AND c.entity=v.entity AND c.row_key=v.row_key WHERE c.seq<=? AND (c.writer_session=? OR
               (c.entity='sessions' AND c.row_key=?) OR json_extract(coalesce(c.wire_json,c.body_json),'$.session_id')=?) LIMIT 1`)
@@ -377,7 +389,7 @@ function inspect(db: Db, access: LedgerAccess | undefined, request: RelocateRequ
       assertSeeded(local, root, row.origin_machine !== plan.hub);
       const gaps = unresolvedDependencies(local, link.key);
       requireProof(!gaps.all && !gaps.roots.has(root) && !localEntries(local, "bulk-apply").length);
-      return [{ key: link.key, receiver: readScopedStoreIdentity(local), origin: row.origin_machine }];
+      return [{ key: link.key, receiver, origin: row.origin_machine }];
     });
     requireProof(candidates.length === 1 && (!expected || candidates[0].key === expected) && (current || !home || home.machineId === candidates[0].origin) &&
       (current?.state !== "moving" || access.movement(current.moveId).compareRows === true));

@@ -46,7 +46,7 @@ it("refuses reuse or admission when a cursor or saved push batch consumed the st
     batch: { header: { senderStream: stream, through: 6 } } };
   writeLocal(db, "sync-peer", box, { failures: 0, pulled: true, targetBytes: 1024, pending: { [`push:${key}`]: pending } });
   expect(reusable(start)).toBe(false);
-  expect(() => admitSession(db, box, key, stream, "root", start)).toThrow();
+  expect(admitSession(db, box, key, stream, "root", start)).toBe("consumed");
   pending.after = 6;
   pending.batch.header.through = 5;
   writeLocal(db, "sync-peer", box, { failures: 0, pulled: true, targetBytes: 1024, pending: { [`push:${key}`]: pending } });
@@ -57,7 +57,7 @@ it("refuses reuse or admission when a cursor or saved push batch consumed the st
   writeLocal(db, "sync-peer", box, { failures: 0, pulled: true, targetBytes: 1024, pending: {} });
   notePairCursor(db, box, key, stream, 6);
   expect(reusable(start)).toBe(false);
-  expect(() => admitSession(db, box, key, stream, "root", start)).toThrow();
+  expect(admitSession(db, box, key, stream, "root", start)).toBe("consumed");
   expect(admittedSessions(db, box, key, stream)).toEqual({});
 });
 

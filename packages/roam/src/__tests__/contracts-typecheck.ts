@@ -76,6 +76,7 @@ type _SyncService = Assert<Equal<SyncService, {
   start(): void; stop(): void; sync(peer?: MachineId): Promise<readonly (Outcome<ApplyReceipt> & { storeKey?: StoreKey })[]>;
   barriers(peer: MachineId, required: readonly StoreBarrier[]): Promise<boolean>;
   syncMoveCuts?(peer: Peer, direction: "pull" | "push", cuts: readonly StoreCut[], move?: MoveSyncOptions): Promise<readonly StoreCut[]>;
+  prepareJoinedSession?(peer: Peer, key: StoreKey, stream: string): Promise<void>;
   syncGlobal?(peer: Peer): Promise<void>;
 }>>;
 type _PlacementPort = Assert<Equal<PlacementPort, { reconcile(rows: readonly Readiness[]): Promise<{ pending: readonly string[] }> }>>;

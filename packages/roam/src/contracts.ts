@@ -153,6 +153,8 @@ export interface SyncService {
   sync(peer?: MachineId): Promise<readonly SyncOutcome[]>;
   barriers(peer: MachineId, required: readonly StoreBarrier[]): Promise<boolean>;
   syncMoveCuts?(peer: Peer, direction: "pull" | "push", cuts: readonly StoreCut[], move?: MoveSyncOptions): Promise<readonly StoreCut[]>;
+  /** Settle this peer's active push, convert an old pair, and discard its saved unfiltered batch. */
+  prepareJoinedSession?(peer: Peer, key: StoreKey, stream: string): Promise<void>;
   /** Home publication is ordinary global replication, not a move-store operation. */
   syncGlobal?(peer: Peer): Promise<void>;
 }

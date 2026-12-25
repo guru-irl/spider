@@ -1,5 +1,5 @@
 import { dispatchPeers } from "../peer-policy";
-import { createLedgerGate, withLedgerOperation } from "./ledger-gate";
+import { assertMoveRowRoot, createLedgerGate, withLedgerOperation } from "./ledger-gate";
 import { createHash, randomUUID } from "node:crypto";
 import { lstatSync, realpathSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
@@ -14,12 +14,12 @@ import { loadHerdrConfig } from "../host-config";
 import { sameIntercomRoute } from "./intercom-routes";
 import { localEntries, readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { parseRoamJson } from "@spider/db-core/roam/codec";
-import { openDbReadOnly } from "@spider/db-core";
 import { listStoreLinks, readStoreLink, verifyStoreLink } from "@spider/db-core/roam/store-links";
 import { readScopedStoreIdentity } from "@spider/db-core/roam/scoped-prefix";
-import { assertMoveBinding, isPlanned, isUnprovedSeed, readPlan, readRelease, readUpgrade } from "@spider/db-core/roam/upgrade-state";
+import { assertMoveBinding, isPlanned, isUnprovedSeed, nativeSeedProject, readPlan, readRelease, readRoot, readUpgrade } from "@spider/db-core/roam/upgrade-state";
 import { readSeedConflict, unresolvedDependencies } from "@spider/db-core/roam/upgrade-readback";
-import { joinUnplannedStore } from "../unplanned-join";
+import { admittedSessions, admitSession, assertPeerFiltersSessions, isJoinedPair, joinUnplannedStore } from "../unplanned-join";
+import { writeSessionStart } from "@spider/db-core/roam/session-start";
 import { assertPeerAdmitted } from "../ledger-upgrade-sync";
 import type { MachineId, StoreKey } from "@spider/db-core/roam/types";
 import { resolveParticipantPi } from "../launcher";
@@ -227,6 +227,7 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
     assertPeerAdmitted(options.globalDb, machineId);
     const target = dispatchPeers(options.config).find(candidate => candidate.machineId === machineId);
     if (!target) throw new Error("Unplanned destination is not enrolled");
+    await assertPeerFiltersSessions(target, options.transport, options.config);
     const links = Object.fromEntries(keys.map(key => {
       const link = readStoreLink(options.globalDb, key);
       if (!link) throw new Error("Unplanned source store is not linked");
@@ -262,9 +263,6 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
       const joined = await joinUnplannedStore({ config: options.config, globalDb: options.globalDb, peer: target, key, transport, operationId });
       if (joined.through > 0) process.stderr.write(`Roaming: ${joined.warning}\n`);
     }
-    if ((await options.sync.sync(machineId)).some(result => result.code !== 0 &&
-        (!result.storeKey || result.storeKey === "global" || placement.stores.includes(result.storeKey))))
-      throw new MoveRefusal("home-unavailable", "The new receiver could not synchronize its history before the move.");
   }
   async function check(request: Parameters<RelocatePorts["check"]>[0], source: SettledHome, moveId: RelocateId,
     verifyStopped?: (home: StoppedHome) => Promise<V0Result<void>>): Promise<V0Result<ContextRelocatePlan>> {
@@ -547,8 +545,7 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
           "Keep the agent on the box and run spider roam doctor on the hub."); }
       }
       if (request.destinationMachine === sourceMachine || home &&
-          (home.machineId !== sourceMachine || home.state !== "running" || home.epoch !== 1 || home.moveId))
-        return { ok: true, value: undefined };
+          (home.machineId !== sourceMachine || home.state === "moving")) return { ok: true, value: undefined };
       try {
         if (!("manifest" in readUpgrade(options.globalDb))) return { ok: true, value: undefined };
         const plan = readPlan(options.globalDb), root = request.sessionId;
@@ -562,21 +559,24 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
         if (!candidates.length) {
           const native = await inspectNativeMoveSource(root, options);
           if (!native.ok) return native;
-          const local = openDbReadOnly(native.value.project.dbPath);
-          if (!local) throw new Error("Native source store is unavailable");
-          try {
-            const proof = readUpgrade(local);
-            if ("manifest" in proof && proof.sessions?.includes(root)) return refusal("home-unavailable",
-              "This session was in an unplanned folder before the upgrade.",
-              "Keep the session on its current machine; moving this history to an unplanned store is not supported yet.");
-          } finally { local.close(); }
           const source = home ?? { sessionId: root, machineId: sourceMachine, epoch: 1, state: "running" as const,
             destination: null, moveId: null, updatedAt: 0 };
           bindNativeMoveSource(native.value, source, options);
           candidates = candidatesFor();
         }
-        if (candidates.length !== 1 || !released && !isUnprovedSeed(candidates[0].db, candidates[0].key, root))
-          return { ok: true, value: undefined };
+        if (candidates.length !== 1) return { ok: true, value: undefined };
+        const candidate = candidates[0], candidateProof = readUpgrade(candidate.db);
+        const nativeOriginal = candidateProof.kind === "native" && !plan.holders.some(pin => pin.key === candidate.key) &&
+          candidateProof.sessions?.includes(root) === true;
+        if (!released && !nativeOriginal && !isUnprovedSeed(candidate.db, candidate.key, root)) return { ok: true, value: undefined };
+        if (nativeOriginal) {
+          const project = nativeSeedProject(candidate.db);
+          if (!project) throw new Error("Native conversion proof is unavailable");
+          const original = readRoot(candidate.db, project, root);
+          if (original.kind !== "native" || original.owner.project !== project || original.owner.root !== root)
+            throw new Error("Native root proof is unavailable");
+          if (candidate.db.prepare("SELECT 1 FROM ledger_held_todos WHERE session_id=? LIMIT 1").get(root)) throw new Error("Native root is held");
+        }
         if (listStoreLinks(options.globalDb).some(link => link.key.startsWith("worktree:") && !lstatSync(link.file, { throwIfNoEntry: false })) &&
             !options.globalDb.prepare("SELECT 1 FROM session_bindings WHERE session_id=?").get(root) &&
             readLocal(options.globalDb, nativeOriginRecord, root) === undefined) {
@@ -587,10 +587,13 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
           if (bindNativeMoveSource(native.value, source, options).stores[0] !== candidates[0].key)
             return refusal("home-unavailable", "The source store could not be checked. Nothing was stopped.");
         }
-        if (released) {
+        if (released || nativeOriginal) {
           const { db, key } = candidates[0];
-          if (!readRelease(options.globalDb, key, root) || readSeedConflict(db, key, sourceMachine, root)) throw new Error("Unverified converted root");
-          assertMoveBinding(options.globalDb, db, root);
+          if (readSeedConflict(db, key, sourceMachine, root)) throw new Error("Unverified converted root");
+          if (released) {
+            if (!readRelease(options.globalDb, key, root)) throw new Error("Unverified converted root");
+            assertMoveBinding(options.globalDb, db, root);
+          }
           for (const [store, storeKey] of [[options.globalDb, "global"], [db, key]] as const) {
             const gaps = unresolvedDependencies(store, storeKey);
             if (gaps.all || gaps.roots.has(root) || localEntries(store, "bulk-apply").length) throw new Error("Unresolved delivery");
@@ -600,12 +603,55 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
           if (!isDeepStrictEqual(await options.homes.read(root), home)) throw new Error("Session home changed during preparation");
         };
         await checkHome();
-        await seedLocalWorktree(candidates[0].db, candidates[0].key, root, 1, options, checkHome);
+        let placement = localContextPlacement(root, options);
+        if (!placement) {
+          const native = await inspectNativeMoveSource(root, options);
+          if (!native.ok) return native;
+          const source = home ?? { sessionId: root, machineId: sourceMachine, epoch: 1, state: "running" as const,
+            destination: null, moveId: null, updatedAt: 0 };
+          placement = bindNativeMoveSource(native.value, source, options);
+        }
+        if (placement.stores[0] !== candidates[0].key) throw new Error("Session store changed during preparation");
+        await checkHome();
+        await joinMissingStores(placement, request.destinationMachine, `v0-${randomUUID()}` as RelocateId);
+        await checkHome();
+        if (nativeOriginal) {
+          if (!home || home.state === "running" && home.epoch === 1 && !home.moveId)
+            await seedLocalWorktree(candidate.db, candidate.key, root, 1, options, checkHome);
+          assertMoveRowRoot(candidate.db, candidate.key, root);
+        }
+        const link = verifyStoreLink(options.globalDb, candidates[0].key);
+        const joined = !isPlanned(plan, request.destinationMachine, link.key) &&
+          isJoinedPair(options.globalDb, request.destinationMachine, link.key, link.streamId);
+        if (joined) {
+          if (!options.sync.prepareJoinedSession) throw new Error("Joined store admission is unavailable");
+          await options.sync.prepareJoinedSession(await peer(request.destinationMachine), link.key, link.streamId);
+          await checkHome();
+        }
+        const sessions = admittedSessions(options.globalDb, request.destinationMachine, link.key, link.streamId);
+        if (joined && sessions === null) throw new Error("Joined store admission is unavailable");
+        if (sessions !== null && !Object.hasOwn(sessions, root)) {
+          let admitted = false;
+          for (let attempt = 0; attempt < 3; attempt++) {
+            const start = await writeSessionStart(candidates[0].db, { globalDb: options.globalDb, key: link.key, root,
+              epoch: home?.epoch ?? 1, machine: request.destinationMachine, reusable: () => false, pause: checkHome });
+            await checkHome();
+            if (admitSession(options.globalDb, request.destinationMachine, link.key, link.streamId, root, start) === "admitted") {
+              admitted = true;
+              break;
+            }
+          }
+          if (!admitted) return refusal("home-unavailable", "The session changed while preparing the move. Please retry.");
+        } else if (sessions === null && (!home || home.state === "running" && home.epoch === 1 && !home.moveId)) {
+          await seedLocalWorktree(candidates[0].db, candidates[0].key, root, 1, options, checkHome);
+        }
         await checkHome();
         return { ok: true, value: undefined };
       } catch (error) {
-        return error instanceof SessionSeedBusy ? seedBusyRefusal(error) : refusal("home-unavailable",
-          "The session could not be prepared for its first move.", "Run spider roam doctor on the hub before retrying.");
+        if (error instanceof SessionSeedBusy) return seedBusyRefusal(error);
+        if (error instanceof MoveRefusal) return refusal(error.code as V0RefusalCode, error.message);
+        return refusal("home-unavailable", "The session could not be prepared for its first move.",
+          "Run spider roam doctor on the hub before retrying.");
       }
     },
     publishHome: (home, machine) => machines.publishHome(home, machine, true, true),

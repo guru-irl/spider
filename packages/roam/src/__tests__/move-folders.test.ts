@@ -676,6 +676,18 @@ it('refuses a symlink substituted for the approved parent', async () => {
   await expect(claimMoveFolder(f.input)).rejects.toMatchObject({ code: 'destination-parent-missing' });
   expect(readdirSync(f.parent + '-old')).toEqual([]);
 });
+it.each([['darwin', true], ['linux', false]] as const)('compares a return folder saved before a restart on %s', (platform, accepted) => {
+  const f = fixture(), st = statSync(f.parent, { bigint: true });
+  // macOS can number the same volume differently after a restart.
+  const origin = { machineId: 'hub', folder: { path: f.parent, dev: String(st.dev + 1n), ino: String(st.ino) }, file: 'session' };
+  const descriptor = Object.getOwnPropertyDescriptor(process, 'platform')!;
+  Object.defineProperty(process, 'platform', { ...descriptor, value: platform });
+  try {
+    if (accepted) expect(verifyNativeReturn(origin)).toEqual(origin.folder);
+    else expect(() => verifyNativeReturn(origin)).toThrow('no longer matches');
+    expect(() => verifyNativeReturn({ ...origin, folder: { ...origin.folder, ino: String(st.ino + 1n) } })).toThrow('no longer matches');
+  } finally { Object.defineProperty(process, 'platform', descriptor); }
+});
 it('rejects a missing or replaced native return folder', () => {
   const f = fixture(); const st = statSync(f.parent, { bigint: true });
   const origin = { machineId: 'hub', folder: { path: f.parent, dev: String(st.dev), ino: String(st.ino) }, file: 'session' };

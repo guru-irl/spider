@@ -19,7 +19,7 @@ import { createStorePort } from "../stores";
 import { arrivalNoteBytes, checkArrivalNote, finalizeArrivalNote, inspectSession, stageSession, installSession, SessionNoteError } from "../session-file";
 import { openOutgoingStaging, openStaging, readPrivate, sourceChunk, validateManifest, verifyStagedFile } from "../staging";
 import { sameManagedHome } from "./home";
-import { createLocalRuntime, probeLocalProcess, relocationStopTimeout, seedLocalPlacement, type LocalRuntime } from "./local";
+import { busy, createLocalRuntime, probeLocalProcess, relocationStopTimeout, seedLocalPlacement, type LocalRuntime } from "./local";
 import { arrivalNoteTarget, errorDiagnostic, json, parseContextCapture, parseLegacyPlan, parsePreparedCapture, parseStoreCuts,
   readArrivalInstall, readLocalArrival, recordFinalizedArrival, recordInstalledSession, sessionArtifactForMove, startupCaptureDigest, transcriptReadyAction } from "./journal";
 import { writeLocalRecord } from "./local-records";
@@ -130,7 +130,9 @@ export async function captureContextSession(plan: ContextRelocatePlan, options: 
   try {
     return await withLocalMovePlacement(plan, "source", options, 0n, async () => {
       assertPinnedMoveLinks(plan, "source", options);
-      if ((await local.owner(placement.sessionId, placement)).kind !== "free")
+      const owner = await local.owner(placement.sessionId, placement);
+      if (owner.kind === "unknown" && owner.blockers) return busy(owner.blockers);
+      if (owner.kind !== "free")
         return refusal("session-busy", "The source ID lock and its session writers must be clear before capture.");
       return withPhysicalLocks(options, placement.file, placement.sessionId, async () => {
         assertContextMoving(plan, options);

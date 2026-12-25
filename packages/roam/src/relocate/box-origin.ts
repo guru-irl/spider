@@ -5,13 +5,12 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { openDbReadOnly, resolveProjectReadOnlyIn } from "@spider/db-core";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
-import { containsPath, openLinkedStore, readFolderAssociation, verifyAssociatedFolder, verifyStoreLink } from "@spider/db-core/roam/store-links";
+import { containsPath, matchesSavedInodeAtSamePath, openLinkedStore, readFolderAssociation, verifyAssociatedFolder, verifyStoreLink } from "@spider/db-core/roam/store-links";
 import { claimIdLock, inspectIdLock, localBootId } from "@spider/herdr/sessions/id-lock";
 import { processStartIdentity } from "@spider/herdr/jobs/handoff";
 import { readSessionHeader } from "@spider/herdr/sessions/launcher";
 import { createSessionLeases } from "@spider/herdr/sessions/lease";
 import { loadHerdrConfig } from "../host-config";
-import { inspectSession } from "../session-file";
 import { contextStoreLinks } from "./context-placement";
 import { parseMoveStores } from "./folder-registry";
 import { readExactHome } from "./home";
@@ -21,6 +20,7 @@ import { probeLocalProcess } from "./local";
 import { locklessPiInCheckout } from "./local-process";
 import { contextWriterBlockers } from "./local-writers";
 import { nativeOriginRecord, readLocalRecord, readManagedPlacementValue, writeLocalRecord } from "./local-records";
+import { inspectLiveSession } from "./live-session";
 import { MoveRefusal, nativeLogicalPath, type FolderIdentity } from "./logical-path";
 import type { PlacementV1, RelocateAdapterOptions, RunningHome, SessionId } from "./types";
 
@@ -118,7 +118,7 @@ export async function inspectBoxOrigin(id: SessionId, options: Pick<RelocateAdap
       fileStat.ino === 0n || dirStat.ino === 0n || typeof process.getuid === "function" &&
       (fileStat.uid !== BigInt(process.getuid()) || dirStat.uid !== BigInt(process.getuid())))
     throw conflict("The box's transcript or working folder is not locally owned.");
-  const transcript = await inspectSession(file, id, undefined, options.limits);
+  const transcript = inspectLiveSession(file, id, options.limits).session;
   if (transcript.cwd !== cwd) throw conflict("The transcript header names a different working folder.");
   const headers = await sessionHeaders(id, options);
   if (headers.length !== 1 || headers[0] !== file) throw conflict("The box has multiple or unverified transcripts for this session.");
@@ -221,7 +221,7 @@ export function previewBoxOriginLanding(candidate: BoxOrigin, options: LandingOp
     const parked = parsePlacementV1(record.parked);
     const folder = parked.nativeOrigin?.folder;
     if (!sameOrigin(previous, candidate) || parked.cwd !== cwd || parked.machineId !== options.config.machineId ||
-        folder?.path !== cwd || folder.dev !== String(stat.dev) || folder.ino !== String(stat.ino) ||
+        folder?.path !== cwd || !matchesSavedInodeAtSamePath(folder, stat) ||
         dirname(parked.file) !== directory || !isDeepStrictEqual(parked.stores, candidate.placement.stores) ||
         lstatSync(parked.file, { throwIfNoEntry: false })) throw conflict("The saved first-home proof changed.");
   } else if (readManagedPlacementValue(options.globalDb, id) !== undefined || readLocal(options.globalDb, nativeOriginRecord, id) !== undefined)

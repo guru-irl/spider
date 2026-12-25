@@ -9,7 +9,7 @@ import { readMachineIdentity } from "@spider/db-core/roam/machine";
 import { roamMachineRoleMatches, writeRoamMachineRole } from "@spider/db-core/roam/machine-role";
 import { openRoamPathReadOnly, type RoamCatalogSource } from "@spider/db-core/roam/reads";
 import { legacyCutoverLocator, linkLegacyCutoverStore } from "@spider/db-core/roam/repo-map";
-import { associateFolder, containsPath, listStoreLinks, openLinkedStore, readStoreLink } from "@spider/db-core/roam/store-links";
+import { associateFolder, containsPath, listStoreLinks, matchesSavedInodeAtSamePath, openLinkedStore, readStoreLink } from "@spider/db-core/roam/store-links";
 import { storeScope } from "@spider/db-core/roam/codec";
 import type { StoreKey } from "@spider/db-core/roam/types";
 import type { RoamConfig } from "../contracts";
@@ -179,7 +179,8 @@ function provedNativeOrigin(db: Db, config: RoamConfig, old: LegacySessionPlacem
         !isDeepStrictEqual(legacyPlacementStores(native), legacyPlacementStores(old)))) return null;
     if (saved === undefined && !native) return null;
     const proof = saved === undefined ? { machineId: old.machineId, folder, file: old.file } : parseNativeOrigin(saved);
-    if (proof.machineId !== old.machineId || proof.file !== old.file || !isDeepStrictEqual(folder, proof.folder)) return null;
+    if (proof.machineId !== old.machineId || proof.file !== old.file || folder.path !== proof.folder.path ||
+        !matchesSavedInodeAtSamePath(proof.folder, folder)) return null;
     return { nativeOrigin: proof, logicalPath: nativeLogicalPath(old.cwd, homedir()) };
   } catch { return null; }
 }
@@ -341,7 +342,7 @@ function parkLegacyNativeReturn(db: Db, root: string, config: RoamConfig, home: 
     // The local session row and both native files must still match. The local
     // membership epoch, unlike the parked transcript, belongs to the old home.
     const { stores, folder } = proveLegacyPlacement(root, db, config, null, native, pending);
-    if (!isDeepStrictEqual(folder, origin.nativeOrigin.folder)) return;
+    if (folder.path !== origin.nativeOrigin.folder.path || !matchesSavedInodeAtSamePath(origin.nativeOrigin.folder, folder)) return;
     for (const key of stores) if (linkLegacyCutoverStore(db, key, "hub", pending.get(key))?.storage !== "native")
       throw new Error("Missing native return store");
     const placement = parsePlacementV1({ version: 1, sessionId: native.sessionId, machineId: native.machineId, historyMachine: native.historyMachine,

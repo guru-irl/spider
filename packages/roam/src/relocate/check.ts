@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { homedir } from "node:os";
 import { isAbsolute } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { readLocal } from "@spider/db-core/roam/local-state";
@@ -16,7 +17,7 @@ import { assertHubOriginFree, hubBoxOrigin, parseBoxOrigin, previewBoxOriginLand
 import { parseMoveStores, type MoveTargetRequest } from "./folder-registry";
 import { parsePlacementV1, object } from "./journal";
 import { contextStoreLinks, nativeReturnPlacement } from "./context-placement";
-import { MoveRefusal, parseLogicalPath } from "./logical-path";
+import { MoveRefusal, nativeLogicalPath, parseLogicalPath } from "./logical-path";
 import { verifiedHubProjectPath } from "./ordinary-source";
 import type { RelocateAdapterOptions, RelocateCheckResult, RelocateId, SessionId, SettledHome, V0RefusalCode, V0Result } from "./types";
 
@@ -159,7 +160,7 @@ export async function inspectRelocation(options: RelocateAdapterOptions, id: Ses
     const hubFolder = born && previewBoxOriginLanding(born, options);
     if (hubFolder) common.checked.push("Linked hub landing and session directory.");
     if (hubFolder && target === options.config.hubMachineId) return { ok: true, value: { ...common, folder: hubFolder } };
-    const landing = born && hubFolder ? { ...born.placement, machineId: options.config.hubMachineId, cwd: hubFolder }
+    const landing = born && hubFolder ? { ...born.placement, machineId: options.config.hubMachineId, cwd: hubFolder, logicalPath: nativeLogicalPath(hubFolder, homedir()) }
       : source === options.config.hubMachineId ? detail.placement : detail.placement && nativeReturnPlacement(detail.placement, options);
     if (source !== options.config.hubMachineId && !landing)
       return refusal("source-binding-unproved", "The source placement is missing, so the hub landing cannot be checked.");
@@ -181,7 +182,8 @@ export async function inspectRelocation(options: RelocateAdapterOptions, id: Ses
     const verifiedHubProject = landing ? verifiedHubProjectPath(contextStoreLinks(landing, options).project) : detail.verifiedHubProject;
     const targetRequest: MoveTargetRequest = { moveId: `v0-${randomUUID()}` as RelocateId, sessionId: id,
       sourceMachine: options.config.hubMachineId, expectedEpoch: (home?.epoch ?? 1) + (source === options.config.hubMachineId ? 0 : 2),
-      logicalPath: detail.logicalPath, stores: detail.stores, ...(verifiedHubProject && { verifiedHubProject }) };
+      // The hub sends the folder it lands in, which can have another name than the box's own.
+      logicalPath: born && landing?.logicalPath || detail.logicalPath, stores: detail.stores, ...(verifiedHubProject && { verifiedHubProject }) };
     const hasPlan = options.globalDb.prepare("SELECT 1 FROM roam_ledger_upgrade WHERE k='[\"plan\"]'").get();
     const pins = hasPlan ? readPlan(options.globalDb).holders.filter(pin => pin.machine === target && detail.stores!.includes(pin.key as never))
       .map(({ key, instance, stream }) => ({ key, instance, stream })) : [];

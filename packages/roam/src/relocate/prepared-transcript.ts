@@ -12,15 +12,20 @@ import { MoveRefusal } from "./logical-path";
 import { sameManagedHome } from "./home";
 import type { ContextCapturedSession, ContextRelocatePlan, PreparedCaptureV1, PreparedRefV1, RelocateAdapterOptions, RelocateId, SettledHome } from "./types";
 
-function generation(stat: BigIntStats): string {
-  return createHash("sha256").update([stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":")).digest("hex");
-}
+const digest = (stat: BigIntStats, dev: bigint | "") =>
+  createHash("sha256").update([dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":")).digest("hex");
+/** macOS renumbers its volumes at restart, so a device number would make every parked transcript look changed. */
+const generation = (stat: BigIntStats) => digest(stat, process.platform === "darwin" ? "" : stat.dev);
+/** Generations saved by earlier releases still include the device number. */
+const isGeneration = (stat: BigIntStats, saved: string) => saved === generation(stat) || saved === digest(stat, stat.dev);
 
-export function parkedGeneration(file: string): string {
+function parkedStat(file: string): BigIntStats {
   const stat = lstatSync(file, { bigint: true });
   if (!stat.isFile() || realpathSync(file) !== file) throw new Error("Parked transcript is not a canonical regular file");
-  return generation(stat);
+  return stat;
 }
+
+export const parkedGeneration = (file: string): string => generation(parkedStat(file));
 
 function readAt(fd: number, start: number, length: number): Buffer {
   const bytes = Buffer.allocUnsafe(length);
@@ -55,7 +60,7 @@ function openTranscript(file: string) {
   try {
     const stat = fstatSync(fd, { bigint: true });
     if (!stat.isFile() || generation(stat) !== expected) throw new Error("Prepared transcript changed while opening");
-    return { fd, size: Number(stat.size), generation: expected, check() {
+    return { fd, stat, size: Number(stat.size), generation: expected, check() {
       if (parkedGeneration(file) !== expected || generation(fstatSync(fd, { bigint: true })) !== expected)
         throw new Error("Prepared transcript changed while reading");
     }, close() { closeSync(fd); } };
@@ -63,19 +68,19 @@ function openTranscript(file: string) {
 }
 
 function parkedBody(file: ReturnType<typeof openTranscript>, base: PreparedRefV1): number {
-  if (file.generation !== base.generation) throw new Error("Parked transcript generation changed");
+  if (!isGeneration(file.stat, base.generation)) throw new Error("Parked transcript generation changed");
   const start = headerEnd(file.fd, file.size);
   if (file.size - start !== base.bodyBytes || readAt(file.fd, file.size - 1, 1)[0] !== 10)
     throw new Error("Parked transcript body length changed");
-  const digest = createHash("sha256");
-  scanRange(file.fd, start, file.size, bytes => digest.update(bytes));
-  if (digest.digest("hex") !== base.bodySha256) throw new Error("Parked transcript body digest changed");
+  const body = createHash("sha256");
+  scanRange(file.fd, start, file.size, bytes => body.update(bytes));
+  if (body.digest("hex") !== base.bodySha256) throw new Error("Parked transcript body digest changed");
   file.check();
   return start;
 }
 
 export function assertParkedGeneration(file: string, base: PreparedRefV1): void {
-  if (parkedGeneration(file) !== base.generation) throw new Error("Parked transcript generation changed");
+  if (!isGeneration(parkedStat(file), base.generation)) throw new Error("Parked transcript generation changed");
 }
 
 export function assertParkedBody(file: string, base: PreparedRefV1): void {

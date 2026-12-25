@@ -312,13 +312,22 @@ export function createLocalIO(options: RelocateAdapterOptions, shellInspection: 
 }
 
 type StopRetryCommand = "relocate" | "set-home --force";
-function busy<T>(blockers: readonly string[], retry: StopRetryCommand = "relocate", scope: "session" | "checkout" = "session"): V0Result<T> {
+export function busy<T>(blockers: readonly string[], retry: StopRetryCommand = "relocate", scope: "session" | "checkout" = "session"): V0Result<T> {
   const unique = new Set(blockers);
   const list = [...unique].filter(item => !item.endsWith(" (pi)") || !unique.has(`${item.slice(0,-1)}; this session)`));
   const shown = list.slice(0,12);
   const more = list.length > shown.length ? `, and ${list.length-shown.length} more` : "";
   const note = scope === "checkout" ? " Close or /reload each listed pi." : "";
   return refusal("session-busy",`Local processes or jobs are still present: ${shown.join(", ")}${more}.${note}`,`Close these, then rerun ${retry}.`);
+}
+const onlyOtherPis = (blockers: readonly string[] | undefined): boolean =>
+  !!blockers?.length && blockers.every(name => /^PID \d+ \(pi(; working folder unavailable)?\)$/.test(name));
+/** Another agent's Pi can be starting or exiting in the same folder. Look again for up to ten seconds before refusing a move. */
+async function settled<T>(io: LocalIO, clock: Clock, read: () => Promise<T>, blocked: (value: T) => boolean): Promise<T> {
+  const until = clock.now() + 10_000;
+  let value = await read();
+  for (let left = 20; left && blocked(value) && clock.now() < until; left--) { await io.pause(500); value = await read(); }
+  return value;
 }
 function unverifiedStop(retry: StopRetryCommand = "relocate"): V0Result<void> {
   return refusal("stop-check-failed","The local session or its jobs could not be checked safely.",`Close the local pi session and its jobs, then rerun ${retry}.`);
@@ -543,9 +552,10 @@ export async function stopLocalSession(sessionId: SessionId, moving: MovingHome 
     }
     target = null;
     substep = "writer-blockers";
-    const blockers = await io.writerBlockers(sessionId, placement, moving !== null);
-    if (expired()) return timedOut();
+    const blockers = await settled(io, clock, () => io.writerBlockers(sessionId, placement, moving !== null),
+      found => moving !== null && onlyOtherPis(found) && !expired());
     if (blockers.length) return busy(blockers, "relocate", placement ? "session" : "checkout");
+    if (expired()) return timedOut();
     substep = "inspect-lock";
     const held = await io.inspect(sessionId);
     if (expired()) return timedOut();
@@ -836,6 +846,10 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
     } catch { return {owner:{kind:"unknown",blockers:["The local lock, terminal or session writers could not be checked"]}}; }
   }
   async function owner(id: SessionId, placement?: SessionPlacement, purpose?: "start"): Promise<SessionOwner> {
+    if (placement && purpose !== "start") {
+      const found = await settled(io, options.clock, () => inspectOwner(id,placement), value => onlyOtherPis(value.blockers));
+      return found.owner.kind === "unknown" && !found.blockers ? {kind:"unknown"} : found.owner;
+    }
     const result = (await inspectOwner(id,placement,purpose)).owner;
     return purpose !== "start" && result.kind === "unknown" ? {kind:"unknown"} : result;
   }

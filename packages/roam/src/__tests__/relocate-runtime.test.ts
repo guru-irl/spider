@@ -26,7 +26,7 @@ import { exportBatch } from "@spider/db-core/roam/export";
 import { recordLocation } from "@spider/db-core/roam/catalog";
 import * as seedApi from "@spider/db-core/roam/seed";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
-import type { InstalledSession, RelocateAdapterOptions, RelocateHome, RelocatePlan, RunningHome, SessionId, LegacySessionPlacement as SessionPlacement } from "../relocate/types";
+import type { InstalledSession, RelocateAdapterOptions, RelocateHome, PlacementV1, RelocatePlan, RunningHome, SessionId, LegacySessionPlacement as SessionPlacement } from "../relocate/types";
 import type { Peer, RoamConfig } from "../contracts";
 import { DEFAULT_LIMITS, disabledIntercom } from "../contracts";
 import { readLocalIdentity } from "../runtime";
@@ -812,7 +812,7 @@ describe("v0 local runtime",()=>{
     otherLock = await claimIdLock(join(f.options.root,"herdr"),"other-session",{pid,startIdentity:handoff.processStartIdentity(pid)!},async()=>({kind:"unknown"}));
    }
    const native = createLocalIO(f.options);
-   const local = createLocalRuntime(f.options, otherLock ? {...native, launch: f.io.launch} : native);
+   const local = createLocalRuntime(f.options, otherLock ? {...native, launch: f.io.launch} : {...native, pause: f.io.pause});
    const stopped = await local.stop(id, moving);
    expect(child.exitCode).toBeNull();
    if (otherLock) {
@@ -859,6 +859,26 @@ describe("v0 local runtime",()=>{
   f.options.homes.read = async () => moving;
   runs.db.prepare("UPDATE runs SET status='done' WHERE id='run-a'").run();
   expect(await local.stop(id, moving)).toEqual({ok: true, value: undefined});
+ });
+ it("looks again when another pi is only starting or exiting in the same folder", async () => {
+  const f = runtimeFixture(), {moving, placement} = localCheckout(f); let sightings = 2, looks = 0, blocker = "PID 4242 (pi)";
+  f.io.writerBlockers = async () => { looks++; return sightings-- > 0 ? [blocker] : []; };
+  const local = createLocalRuntime(f.options, f.io);
+  const { repoKey: _repo, workspaceId: _workspace, repository: _repository, ...rest } = placement;
+  const capture = {...rest, version: 1 as const, logicalPath: null, nativeOrigin: null,
+   stores: ["worktree:repo:workspace", "repo:repo"] as unknown as PlacementV1["stores"]};
+  expect(await local.stop(id, moving)).toEqual({ok: true, value: undefined});
+  sightings = 2;
+  expect(await local.owner(id, capture)).toEqual({kind: "free"});
+  sightings = Infinity;
+  expect(await local.owner(id, capture)).toEqual({kind: "unknown", blockers: ["PID 4242 (pi)"]});
+  expect(await local.stop(id, moving)).toMatchObject({ok: false, refusal: {code: "session-busy", message: expect.stringContaining("PID 4242 (pi)")}});
+  const looksFor = async (name: string, run: () => Promise<unknown>) => { looks = 0; blocker = name; await run(); return looks; };
+  expect(await looksFor("background job job-a", () => local.stop(id, moving))).toBe(1);
+  expect(await looksFor("PID 4242 (pi; working folder unavailable)", () => local.stop(id, moving))).toBeGreaterThan(1);
+  // The supervisor stops sessions that moved away again on every sweep, so it must not wait.
+  f.options.homes.read = async () => ({...f.home, machineId: hub});
+  expect(await looksFor("PID 4242 (pi)", () => local.stop(id))).toBe(1);
  });
  it("starts locally with its live detached job but still refuses to move it away", async () => {
   const f = runtimeFixture(), {moving, placement} = localCheckout(f);

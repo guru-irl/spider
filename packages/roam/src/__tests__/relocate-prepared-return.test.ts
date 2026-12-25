@@ -1,6 +1,6 @@
 import { arrivalNotes, contextRelocateFixture, mac as fixtureHub, destination as fixtureBox, id as fixtureId } from "./fixtures/stopped-relocate";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pullArtifact, stageArtifact } from "../artifacts";
@@ -11,6 +11,7 @@ import { finalizeArrivalNote, inspectSession, installSession, stageSession } fro
 import * as preparedReturn from "../relocate/prepared-transcript";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { parseAgentRequest } from "../relocate/remote";
+import type { PreparedRefV1 } from "../relocate/types";
 
 const hub = "11111111-1111-4111-8111-111111111111";
 const box = "22222222-2222-4222-8222-222222222222";
@@ -297,6 +298,17 @@ it("uses the legacy request and full artifact when the source has no prepared ca
   expect(requests.findLast(input => input.kind === "source")).not.toHaveProperty("preparedTail");
   expect(requests.findLast(input => input.kind === "capture")).not.toHaveProperty("plan.preparedBase");
   expect(arrivalNotes(f.file)).toHaveLength(2);
+});
+
+it("still accepts a parked transcript recorded with its device number", () => {
+  const { file } = files(onTestFinished).destination;
+  const { dev, ino, size, mtimeNs, ctimeNs } = lstatSync(file, { bigint: true });
+  const saved = { ...base, generation: sha([dev, ino, size, mtimeNs, ctimeNs].join(":")), bodyBytes: Buffer.byteLength(body), bodySha256: sha(body) } as PreparedRefV1;
+  preparedReturn.assertParkedGeneration(file, saved);
+  preparedReturn.assertParkedBody(file, saved);
+  writeFileSync(file, header("/changed") + body);
+  expect(() => preparedReturn.assertParkedGeneration(file, saved)).toThrow("generation changed");
+  expect(() => preparedReturn.assertParkedBody(file, saved)).toThrow("generation changed");
 });
 
 it("never sends Stop after a pinned parked generation changes and still permits undo", async () => {

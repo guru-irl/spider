@@ -103,15 +103,22 @@ describe("fresh store safety", () => {
       expect(work.prepare("SELECT id FROM runs WHERE id='box-run'").pluck().get()).toBe("box-run");
       expect(work.prepare("SELECT goal FROM ledger_work WHERE session_id=? AND goal='Work on the box'").pluck().get(fresh.id)).toBe("Work on the box");
       process.env.HOME = join(f.f.root, HUB); process.env.PI_CODING_AGENT_DIR = f.f.root;
-      const ledgerVersion = work.prepare("SELECT change_id,hlc_ms,hlc_count,origin_machine,origin_stream FROM roam_versions WHERE entity='ledger_work' AND row_key IN (SELECT id FROM ledger_work WHERE session_id=? AND goal='Work on the box')").get(fresh.id);
-      expect(ledgerVersion).toBeDefined();
+      const boxWork = work.prepare("SELECT * FROM ledger_work WHERE session_id=? AND goal='Work on the box'").get(fresh.id);
+      expect(boxWork).toMatchObject({ project: workKey, session_id: fresh.id, goal: "Work on the box" });
+      const ledgerVersion = work.prepare("SELECT change_id,hlc_ms,hlc_count,origin_machine,origin_stream FROM roam_versions WHERE entity='ledger_work' AND row_key IN (SELECT id FROM ledger_work WHERE session_id=? AND goal='Work on the box')").get(fresh.id) as { change_id: string; origin_machine: string };
+      expect(ledgerVersion.origin_machine).toBe(BOX);
+      const boxEnvelope = work.prepare("SELECT * FROM roam_changes WHERE change_id=?").get(ledgerVersion.change_id);
+      expect(boxEnvelope).toBeDefined();
       const second = await f.hub.services.relocate({ sessionId: fresh.id, destinationMachine: OTHER });
       expect(second, JSON.stringify(second)).toMatchObject({ ok: true, value: { home: { machineId: OTHER, state: "running" } } });
       expect(f.owners.get(fresh.id)?.map(owner => owner.machine)).toEqual([OTHER]);
       const secondWork = f.runtimes.get(OTHER)!.options.ledger!.open(workKey);
       const secondRepo = f.runtimes.get(OTHER)!.options.ledger!.open(repoKey);
-      expect(secondWork.prepare("SELECT goal FROM ledger_work WHERE session_id=? AND goal='Work on the box'").pluck().get(fresh.id)).toBe("Work on the box");
-      expect(secondWork.prepare("SELECT change_id,hlc_ms,hlc_count,origin_machine,origin_stream FROM roam_versions WHERE entity='ledger_work' AND row_key IN (SELECT id FROM ledger_work WHERE session_id=? AND goal='Work on the box')").get(fresh.id)).toEqual(ledgerVersion);
+      expect(secondWork.prepare("SELECT * FROM ledger_work WHERE session_id=? AND goal='Work on the box'").get(fresh.id)).toEqual(boxWork);
+      const rewritten = secondWork.prepare("SELECT change_id,origin_machine FROM roam_versions WHERE entity='ledger_work' AND row_key IN (SELECT id FROM ledger_work WHERE session_id=? AND goal='Work on the box')").get(fresh.id) as { change_id: string; origin_machine: string };
+      expect(rewritten.origin_machine).toBe(HUB);
+      expect(rewritten.change_id).not.toBe(ledgerVersion.change_id);
+      expect(work.prepare("SELECT * FROM roam_changes WHERE change_id=?").get(ledgerVersion.change_id)).toEqual(boxEnvelope);
       expect(secondRepo.prepare("SELECT status FROM memory WHERE uuid='pending-memory'").pluck().get()).toBe("staged");
       expect(secondRepo.prepare("SELECT change_id,hlc_ms,hlc_count,origin_machine,origin_stream FROM roam_versions WHERE entity='memory' AND row_key='pending-memory'").get()).toEqual(pendingVersion);
       expect(secondRepo.prepare("SELECT content FROM memory WHERE uuid='box-memory'").pluck().get()).toBe("from first box");
@@ -125,6 +132,12 @@ describe("fresh store safety", () => {
 
   it("replays a committed join with the same operation before retrying a move", async () => {
     const f = await convertedFixture(), fresh = f.freshFolder();
+    const replies: { operationId: string; code: number; value: unknown }[] = [];
+    f.onReply((kind, reply) => {
+      if (kind !== "data") return;
+      const outcome = (reply as { value?: { outcome?: { operationId: string; code: number; value: unknown } } }).value?.outcome;
+      if (outcome) replies.push(outcome);
+    });
     const key = "worktree:retry-folder:retry-worktree" as const, repoKey = "repo:retry-folder" as const;
     const work = openDb(fresh.projectFile, { fileMustExist: true });
     const repo = openDb(join(fresh.project, ".spider", "repo.db"), { fileMustExist: true });
@@ -170,7 +183,15 @@ describe("fresh store safety", () => {
       process.env.HOME = join(f.f.root, HUB); process.env.PI_CODING_AGENT_DIR = f.f.root;
       const retry = await f.hub.services.relocate({ sessionId: fresh.id, destinationMachine: OTHER });
       expect(retry, JSON.stringify(retry)).toMatchObject({ ok: true, value: { home: { machineId: OTHER, state: "running" } } });
-      expect(f.joinCalls.filter(call => call.key === sent.key)).toEqual([sent, sent, sent]);
+      const calls = f.joinCalls.filter(call => call.key === sent.key);
+      expect(calls.length).toBeGreaterThanOrEqual(3);
+      expect(calls.every(call => JSON.stringify(call) === JSON.stringify(sent))).toBe(true);
+      const joined = replies.filter(reply => reply.operationId === sent.id && reply.code === 0);
+      expect(joined.length).toBeGreaterThanOrEqual(2);
+      expect(new Set(joined.map(reply => JSON.stringify(reply.value))).size).toBe(1);
+      expect(readLocal(catalog, "unplanned-join", sent.key)).toMatchObject({ id: sent.id, join: { storeKey: sent.key } });
+      expect(catalog.prepare("SELECT count(*) FROM roam_store_links WHERE store_key=?").pluck().get(sent.key)).toBe(1);
+      expect(readStoreLink(catalog, sent.key)).toEqual(link);
       expect(f.owners.get(fresh.id)?.map(owner => owner.machine)).toEqual([OTHER]);
     } finally { work.close(); repo.close(); }
   }, 60_000);

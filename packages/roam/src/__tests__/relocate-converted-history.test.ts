@@ -8,7 +8,7 @@ import { seedSession } from "@spider/db-core/roam/seed";
 import { readRelease } from "@spider/db-core/roam/upgrade-state";
 import { HUB, BOX, WORK_KEY } from "../../../db-core/src/__tests__/fixtures/upgrade-plan";
 
-it("refuses a planned receiver with a lagging cursor before stopping the source", async () => {
+it("refuses an unreachable lagging planned receiver before stopping the source", async () => {
   const f = await convertedFixture();
   f.addOldWork();
   const source = f.hub.options.ledger!.open(WORK_KEY), target = f.runtimes.get(BOX)!.options.ledger!.open(WORK_KEY);
@@ -19,10 +19,12 @@ it("refuses a planned receiver with a lagging cursor before stopping the source"
   const through = source.prepare("SELECT max(seq) FROM roam_changes").pluck().get() as number;
   const cursor = target.prepare("SELECT last_seq FROM roam_cursors WHERE peer_machine=? AND peer_stream=?").pluck().get(HUB, stream) as number;
   expect(cursor).toBeLessThan(through);
+  f.offline.add(BOX);
   const before = await f.hub.homes.read(PARENT);
   const result = await f.hub.services.relocate({ sessionId: PARENT, destinationMachine: BOX });
   expect(result).toMatchObject({ ok: false, step: "check", refusal: { code: "home-unavailable" } });
   expect(await f.hub.homes.read(PARENT)).toEqual(before);
+  expect(target.prepare("SELECT last_seq FROM roam_cursors WHERE peer_machine=? AND peer_stream=?").pluck().get(HUB, stream)).toBe(cursor);
   expect(f.owners.get(PARENT)?.map(owner => owner.machine)).toEqual([HUB]);
   expect(f.stops).toEqual([]); expect(f.launches).toEqual([]);
 }, 60_000);

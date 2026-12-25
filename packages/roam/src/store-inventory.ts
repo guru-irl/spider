@@ -113,9 +113,10 @@ function keyAt(file: string, machine: string, open: (file: string) => Db | undef
     const db = open(file);
     try {
       if (!db) return null;
-      if (replica && basename(file) === `${createHash("sha256").update(row.store_key).digest("hex")}.db` && readPendingUnplannedStore(db, row.store_key)) return null;
-      try { boxBirthAuthorization("raw" in source ? source : undefined, undefined, row.store_key, db); }
+      let born;
+      try { born = boxBirthAuthorization("raw" in source ? source : undefined, undefined, row.store_key, db); }
       catch { return null; }
+      if (!born && replica && basename(file) === `${createHash("sha256").update(row.store_key).digest("hex")}.db` && readPendingUnplannedStore(db, row.store_key)) return null;
     } finally { db?.close(); }
     return row.store_key;
   } catch (error) { problem(error, (error as NodeJS.ErrnoException).code !== "STORE_PATH_SYMLINK"); return null; }

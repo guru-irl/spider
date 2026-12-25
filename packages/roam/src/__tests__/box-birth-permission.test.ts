@@ -29,16 +29,19 @@ it("exposes each birth only for its own exact hub grant and receipt", async () =
   const hubStream = "7842bb6e-bfc2-4c03-9026-cdd3ef2e6e98";
   function grant(key: StoreKey, id: string) {
     const source = readBoxBirth(global, key)!;
-    const db = openLinkedStore(global, readStoreLink(global, key)!, file => openDb(file, { fileMustExist: true }));
-    try { db.prepare("INSERT INTO roam_cursors(peer_machine,peer_stream,last_seq) VALUES (?,?,0)").run(HUB, hubStream); }
-    finally { db.close(); }
     const birth = { root: "chosen-root", stream: source.stream, instance: source.instance, nonce: source.nonce };
     const join = { storeKey: key, sourceMachine: HUB, stream: hubStream, instance: "a".repeat(64), through: 0,
       generation: binding.generation, manifest };
+    const receipt = { id, join: { ...join, birth } };
+    const db = openLinkedStore(global, readStoreLink(global, key)!, file => openDb(file, { fileMustExist: true }));
+    try {
+      db.prepare("INSERT INTO roam_cursors(peer_machine,peer_stream,last_seq) VALUES (?,?,0)").run(HUB, hubStream);
+      writeLocal(db, "unplanned-join", key, receipt);
+    } finally { db.close(); }
     const permission = { hub: HUB, generation: binding.generation, manifest, id, birth };
     global.raw.transaction(() => {
       recordHubUnplanned(global, key, { hub: HUB, instance: source.instance, stream: source.stream, file: source.file });
-      writeLocal(global, "unplanned-join", key, { id, join: { ...join, birth } });
+      writeLocal(global, "unplanned-join", key, receipt);
       writeLocal(global, "box-birth-grant", key, permission);
     }).immediate();
     return permission;

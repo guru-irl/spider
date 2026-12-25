@@ -55,6 +55,7 @@ export function boxBirthAuthorization(globalDb: Db | undefined, config: Config |
   const checked = store ?? openLinkedStore(globalDb, link, openDbReadOnly);
   try {
     assertPlannedStore(globalDb, key, checked);
+    if (!isDeepStrictEqual(readLocal(checked, "unplanned-join", key), receipt)) throw new Error("Box birth local receipt changed");
     const cursor = checked.prepare("SELECT last_seq FROM roam_cursors WHERE peer_machine=? AND peer_stream=?").pluck().get(join.sourceMachine, join.stream);
     if (typeof cursor !== "number" || !Number.isSafeInteger(cursor) || cursor < 0) throw new Error("Box birth cursor is missing");
   } finally { if (!store) checked.close(); }

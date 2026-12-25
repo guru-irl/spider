@@ -39,6 +39,11 @@ function emptyBirthSource(db: Db): void {
     throw new Error("Birth landing is not empty");
 }
 
+function checkLandingStamp(store: Db, key: StoreKey, machine: MachineId, nonce: string): void {
+  if (!isDeepStrictEqual(readLocal(store, "native-birth-pending", key), { machine, key, nonce }))
+    throw new Error("Native birth publication is unproved");
+}
+
 function birthLanding(db: Db, peer: MachineId, key: StoreKey, birth: BirthGrant, link: StoreLink, saved?: BoxLanding): BoxLanding {
   const scope = storeScope(key);
   const reservations = (scope === "worktree" ? [readBoxLanding(db, key)] : localEntries(db, "box-landing")
@@ -99,6 +104,7 @@ export function admitBoxBirth(db: Db, peer: MachineId, key: StoreKey, birth: Bir
     let admission: BirthAdmission;
     try {
       assertPlannedStore(db, key, source);
+      checkLandingStamp(source, key, binding.hub, landing.nonce);
       const identity = readScopedStoreIdentity(source);
       admission = { peer, key, birth, operationId, hub: binding.hub, hubStream: identity.store.stream,
         hubInstance: identity.instance, generation: binding.generation, manifest: proof.manifest, landing };
@@ -363,7 +369,7 @@ export async function joinUnplannedStore(input: { config: RoamConfig; globalDb: 
       if (!existing) {
         noPriorBirthState(globalDb, peer.machineId, key);
         const source = openLinkedStore(globalDb, link, openDbReadOnly);
-        try { emptyBirthSource(source); } finally { source.close(); }
+        try { checkLandingStamp(source, key, savedBirth!.hub, savedBirth!.landing.nonce); emptyBirthSource(source); } finally { source.close(); }
       }
       recordJoinedPair(globalDb, peer.machineId, key, args.stream as string, 0, receiver);
       if (storeScope(key) === "worktree" && admitSession(globalDb, peer.machineId, key, args.stream as string, birth.root, { rows: 0, ledger: 0 }) !== "admitted")

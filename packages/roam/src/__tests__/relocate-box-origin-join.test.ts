@@ -275,6 +275,27 @@ it("joins a born repository and captures its existing memory without resetting i
   expect(peer.machineId).toBe(BOX);
 }, 90_000);
 
+it("shares repo memory without admitting its originating sibling session", async () => {
+  const { f, global, boxRepo, hubRepo, hubWork, birth: workBirth, operationId: workId, joinInput } = await freshBirth();
+  boxRepo.prepare("INSERT INTO memory(uuid,category,content,status,source,session_id,created_at) VALUES (?,?,?,'active','agent',?,1)")
+    .run("private-memory", "insight", "private sibling memory", sibling);
+  const birth = { root, stream: boxRepo.prepare("SELECT stream_id FROM roam_meta").pluck().get() as string,
+    instance: scopedFileIdentity(boxRepo.raw.name).instance, nonce };
+  const operationId = "v0-test-sibling-memory";
+  admitBoxBirth(global, BOX, repo, birth, operationId);
+  await joinUnplannedStore({ ...joinInput, key: repo, birth, operationId });
+  admitBoxBirth(global, BOX, workKey, workBirth, workId);
+  await joinUnplannedStore(joinInput);
+  expect((await f.hub.sync.sync(BOX)).filter(row => row.code !== 0)).toEqual([]);
+  expect(hubRepo.prepare("SELECT content,session_id FROM memory WHERE uuid='private-memory'").get())
+    .toEqual({ content: "private sibling memory", session_id: sibling });
+  expect(hubWork.prepare("SELECT id FROM sessions WHERE id=?").pluck().get(root)).toBe(root);
+  expect(hubWork.prepare("SELECT id FROM sessions WHERE id=?").pluck().get(sibling)).toBeUndefined();
+  expect(global.prepare("SELECT 1 FROM session_homes WHERE session_id=?").get(sibling)).toBeUndefined();
+  expect(global.prepare("SELECT 1 FROM session_bindings WHERE session_id=?").get(sibling)).toBeUndefined();
+  expect(boxRepo.prepare("SELECT content FROM memory WHERE uuid='private-memory'").pluck().get()).toBe("private sibling memory");
+}, 90_000);
+
 it("withholds sibling rows from inventory and both wire encodings", async () => {
   const { box, boxGlobal, boxWork, global, peer, birth, operationId, joinInput } = await freshBirth();
   admitBoxBirth(global, peer.machineId, workKey, birth, operationId);

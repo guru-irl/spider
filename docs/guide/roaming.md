@@ -71,7 +71,19 @@ Ask an agent running on the Mac to move itself. The agent calls the `spider` too
 
 If the session has never moved before, interactive Pi must be the program Herdr started in the pane. A Pi you started from a shell in the pane does not qualify. If your session does not qualify, close Pi and run `spider roam relocate <session> <machine>` from the Mac. Use the same command from the Mac to move a session that is already on a box.
 
-A session started directly on a box joins roaming as a participant when its folder's stores were linked by an earlier arrival. In any other folder, the session runs locally outside roaming and cannot move. For that local session, Pi shows one notice per start. To roam from an unlinked folder, start the session on the hub and move it to the box.
+A session started directly on a box joins roaming as a participant when its folder's stores were linked by an earlier arrival. Move that session to the Mac first before sending it to another box. A stopped box-born session must be started on its box before its first move. In any other folder, the session runs locally outside roaming and cannot move. For that local session, Pi shows one notice per start. To roam from an unlinked folder, start the session on the hub and move it to the box.
+
+### Check a move first
+
+From the hub, run `spider roam relocate <session> <machine> --check` to check one destination, or `spider roam relocate <session> --check` to check all configured machines. The result names the folder Roam would select or gives a reason and a next step. It also reports what it can establish about the source and lists the session's active subagents and background jobs as work to wait for.
+
+The check reads the approved box policy, current parent space, folder claims, and known store identities. It does not claim or create a folder, join a store, take a move lock, change the home, stop the session, or start it. A first move may need to assign new store identities, so the exact folder can remain unknown until the move. The result is a snapshot, not a reservation: the final transfer size, install lock, synchronization, Stop, and Start are checked during the move.
+
+### Move between boxes
+
+Run `spider roam relocate <session> <destination>` from the Mac. Roam stops the source, lands the session on the Mac without starting it there, and then moves it to the destination. A running session starts only on the destination. A stopped session stays stopped. The Mac and both boxes must be reachable and support the move.
+
+If a relay is interrupted, read the command's recovery message and retry the same relocation. Roam finishes any required undo before trying the original destination again. If the session is stopped, check `spider roam status <session>`; after Stop is confirmed, you can instead run `spider roam start <session>` to start it at its current home.
 
 Use `spider roam repo map <repo-key> <local-store>` only for an existing, verified repo DB. Pass the DB file, not a checkout directory. On the hub, the command links the native DB in place. If you later move that file, or restore a copy of it at the same path, run the same command with the current path to repair the link. It refuses while the original file is still at the old path. On a box, it imports a private snapshot unless the file is already that key's private store. Retry with the same key to finish an interrupted snapshot without reopening the original file.
 

@@ -9,6 +9,7 @@ import { isDeepStrictEqual } from "node:util";
 import { execFile } from "node:child_process";
 import { join } from "node:path";
 import { openDb, openDbReadOnly, type Db } from "@spider/db-core";
+import { openRoamPathReadOnly } from "@spider/db-core/roam/reads";
 import { withProcessLock } from "@spider/herdr/sessions/registry";
 import { localMachineLabel } from "../../../herdr/src/machine-label";
 import { probeLocal } from "../local-diagnostics";
@@ -36,8 +37,9 @@ import { createStartCommand } from "./session-start";
 import { cacheWorkspaceConfigHold, createSessionStopStore, displacedByForce, hasStopProof, projectSessionStatus, readCachedSessionStatus } from "./session-stop-store";
 import type { SessionOutcome, SessionStatus, StartRequest, StopRequest } from "./session-stop-types";
 import { createRelocateAdapters } from "./adapters";
+import { inspectRelocation } from "./check";
+import { handleReadOnlyAgent } from "./check-local";
 import { initializeBoxOriginHome } from "./box-origin";
-import { checkParticipants } from "./check";
 import { checkHello, createV0SyncTransport, createV0ArtifactTransport, dispatchRelocateAgent, guardV0PeerTransport, isBoxDeparture, parseAgentRequest,
   refusal, type RelocateAgentRequest } from "./remote";
 import { lowerBoxDeparturePriority } from "./box-departure-priority";
@@ -353,18 +355,12 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
           const home = await homes.read(request.sessionId);
           if (home?.state === "moving") return refusal("move-in-progress", "The session is already moving.",
             `Finish or undo the current move before checking another: spider roam status ${request.sessionId}.`);
-          const participants = await checkParticipants(options, home?.machineId ?? null, request.destinationMachine);
-          if (!participants.ok) return participants;
+          const result = await inspectRelocation(options, request.sessionId, home, request.destinationMachine);
+          if (!result.ok) return result;
           const after = await homes.read(request.sessionId);
           if (home ? !sameManagedHome(after, home) : after !== null)
             return refusal("home-conflict", "The session home changed during the check.", "Retry the check.");
-          return { ok: true, value: { sessionId: request.sessionId, sourceMachine: home?.machineId ?? null,
-            destinationMachine: request.destinationMachine,
-            checked: [home ? "The current managed home was read." : "No managed home was found.",
-              home ? "The source and destination advertise the required move capabilities." : "The destination advertises the required move capability."],
-            notChecked: ["Source placement, session writers and Stop readiness.", "Destination folder policy, available space and checkout.",
-              "Store joins, synchronization, session rows and transfer readiness.",
-              ...(home ? [] : ["The source machine and its first-home admission."])] } };
+          return result;
         } catch { return refusal("home-unavailable", "The home or machine capabilities could not be checked safely.", "Run spider roam doctor, then retry the check."); }
       },
       async relocate(request) {
@@ -543,6 +539,14 @@ export async function runV0Agent(input: unknown, root: string): Promise<V0Result
   if (request.kind === "check-hello") {
     try { return checkHello(readLocalIdentity(root)); }
     catch { return refusal("home-unavailable", "The local roaming identity could not be read safely."); }
+  }
+  if (request.kind === "check-source" || request.kind === "check-origin" || request.kind === "check-policy" || request.kind === "check-destination") {
+    try {
+      const config = readLocalIdentity(root), globalDb = openRoamPathReadOnly(join(root, "spider.db"));
+      if (!globalDb) return refusal("home-unavailable", "The local roaming database is missing.");
+      try { return await handleReadOnlyAgent(request, { root, config, globalDb, limits: config.limits }); }
+      finally { globalDb.close(); }
+    } catch { return refusal("home-unavailable", "The local read-only check could not be completed safely."); }
   }
   const priorityIssue = isBoxDeparture(request) ? lowerBoxDeparturePriority() : undefined;
   const runtime = createV0Runtime(root);

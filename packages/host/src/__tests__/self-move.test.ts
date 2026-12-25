@@ -524,6 +524,13 @@ it("drops a queued request if background work starts later in the same turn", as
   expect(f.relocate).not.toHaveBeenCalled();
 });
 
+it("does not treat --check as a self-move destination", async () => {
+  const f = fixture();
+  expect(await f.request("--check")).toMatchObject({ isError: true, details: { code: "invalid-arguments" } });
+  await f.finishTurn();
+  expect(f.relocate).not.toHaveBeenCalled();
+});
+
 it("does not accept a session override", async () => {
   const f = fixture();
   expect(await f.request(alias, { session: "other-session" })).toMatchObject({ isError: true, details: { code: "invalid-arguments" } });

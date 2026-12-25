@@ -1,6 +1,7 @@
 import { expect, it } from "vitest";
 import { join } from "node:path";
 import { readPlan, readRelease } from "@spider/db-core/roam/upgrade-state";
+import { homeHistory } from "@spider/db-core/roam/upgrade-history";
 import { HUB, BOX, WORK_KEY } from "../../../db-core/src/__tests__/fixtures/upgrade-plan";
 import { OTHER, PARENT, convertedFixture } from "./relocate-converted-fixture";
 
@@ -32,5 +33,8 @@ it("relays a released agent between original holders without starting it on the 
   expect(result, JSON.stringify(result)).toMatchObject({ ok: true, value: { home: { machineId: OTHER, state: "running" } } });
   expect(f.launches.slice(before).filter(item => item.id === PARENT).map(item => item.machine)).toEqual([OTHER]);
   expect(f.owners.get(PARENT)?.map(owner => owner.machine)).toEqual([OTHER]);
-  expect(readRelease(f.hub.options.globalDb, WORK_KEY, PARENT)).toEqual(release);
+  const finalRelease = readRelease(f.hub.options.globalDb, WORK_KEY, PARENT);
+  expect(finalRelease).toEqual({ ...release, tip: expect.objectContaining({ count: release!.tip.count + 6 }) });
+  // Each leg appends home changes; the full chain must extend the old release.
+  expect(homeHistory(f.hub.options.globalDb, HUB, PARENT, release!.tip)).toEqual(finalRelease!.tip);
 }, 90_000);

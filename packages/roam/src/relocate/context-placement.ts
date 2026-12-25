@@ -30,7 +30,9 @@ const decisions = "relocate-context-decision";
 const outgoingAction = "relocate-context-source";
 const conflict = (message: string) => new MoveRefusal("home-conflict", message);
 
-export function moveMachineRole(options: RelocateAdapterOptions): ReturnType<typeof readRoamMachineRole> {
+type ReadOnlyPlacementOptions = Pick<RelocateAdapterOptions, "root" | "config" | "globalDb">;
+
+export function moveMachineRole(options: ReadOnlyPlacementOptions): ReturnType<typeof readRoamMachineRole> {
   return readRoamMachineRole(options.globalDb, options.root);
 }
 // The original native return proof stays on the hub.
@@ -50,7 +52,7 @@ export function assertContextMoving(plan: ContextRelocatePlan, options: Relocate
   if (!options.config.enabled || !sameManagedHome(readManagedHome(options.globalDb, plan.source.sessionId), contextMovingHome(plan)))
     throw conflict("The exact moving home does not authorize this step.");
 }
-export function localContextPlacement(id: SessionId, options: RelocateAdapterOptions): PlacementV1 | undefined {
+export function localContextPlacement(id: SessionId, options: ReadOnlyPlacementOptions): PlacementV1 | undefined {
   const row = readManagedPlacementValue(options.globalDb, id);
   if (row === undefined) return undefined;
   if (object(row).version !== 1) throw new MoveRefusal("legacy-record-unconverted", "The saved placement must be converted before it can move.");
@@ -60,7 +62,7 @@ export function localContextPlacement(id: SessionId, options: RelocateAdapterOpt
 }
 
 /** Resolve with the same catalog and selection as Pi, then prove both actual linked files. */
-export function contextStoreLinks(placement: PlacementV1, options: RelocateAdapterOptions, busyTimeoutMs = 1_000): { project: ProjectInfo; links: readonly [StoreLink, StoreLink] } {
+export function contextStoreLinks(placement: PlacementV1, options: ReadOnlyPlacementOptions, busyTimeoutMs = 1_000): { project: ProjectInfo; links: readonly [StoreLink, StoreLink] } {
   const { globalDb } = options;
   const storage = moveMachineRole(options) === "hub" ? "native" : "private";
   const project = resolveProjectReadOnlyIn(globalDb, placement.cwd, placement.sessionId, { busyTimeoutMs });
@@ -95,7 +97,7 @@ export async function inspectContextSource(placement: PlacementV1, home: Settled
 }
 
 /** Recheck the enrollment and every existing directory used by a box transcript. */
-export function boxSessionFile(id: SessionId, options: RelocateAdapterOptions): string {
+export function boxSessionFile(id: SessionId, options: Pick<RelocateAdapterOptions, "root" | "config">): string {
   try {
     const home = homedir(), agentDir = loadHerdrConfig(options.root).agentDirectory;
     const selected = process.env.PI_CODING_AGENT_DIR;

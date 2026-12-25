@@ -27,6 +27,27 @@ import { canonicalScopedJson, scopedFileIdentity } from "./scoped-prefix";
 import { assertPlannedStore, assertStartupUpgradeSafe, assertStoreMayCreate, bindNewPrivateStore, readPendingUnplannedStore, readUpgrade, type PrivateUnplannedJoin } from "./upgrade-state";
 import type { Home, MachineId, Scope, StoreKey } from "./types";
 
+export interface BoxBirth {
+  machine: string;
+  key: StoreKey;
+  stream: string;
+  instance: string;
+  file: string;
+  nonce: string;
+}
+
+export function readBoxBirth(db: Db, key: StoreKey): BoxBirth | undefined {
+  return readLocal<BoxBirth>(db, "box-birth", key);
+}
+
+export function prepareBoxFolder(_db: Db, _cwd: string, _id: string, _machine: MachineId): ProjectInfo {
+  throw new Error("not implemented");
+}
+
+export function publishFreshLink(_db: Db, _key: StoreKey, _file: string, _storage: StoreLink["storage"], _nonce: string): StoreLink {
+  throw new Error("not implemented");
+}
+
 interface Intent { kind: string; identity: string; target_path: string; store_key: StoreKey; command_json: string | null; attempt_id?: string }
 interface Version { entity: string; row_key: string; change_id: string; hlc_ms: number; hlc_count: number; origin_machine: string; origin_stream: string; deleted: number }
 

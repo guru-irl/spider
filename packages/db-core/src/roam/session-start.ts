@@ -84,8 +84,6 @@ function authority(db: Db, input: Input, allowUnseeded: boolean): Meta {
     throw new Error("Session start has a foreign or unsettled home");
   }
   if (!home && input.epoch !== 1) throw new Error("Session start has no current home");
-  if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='ledger_held_todos'").get() &&
-      db.prepare("SELECT 1 FROM ledger_held_todos WHERE session_id=? LIMIT 1").get(input.root)) throw new Error("Session start is held");
   if (meta.store_key === input.key && readSeedConflict(db, input.key, meta.machine_id, input.root)) throw new Error("Session start has a seed conflict");
   return meta;
 }

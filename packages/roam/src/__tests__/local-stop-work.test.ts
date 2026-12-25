@@ -120,7 +120,7 @@ it("waiting work without a PID blocks a move or stop until proved absent", async
   const { options, checkout, project } = fixture();
   run(project, "idle-writer", { status: "waiting", pid: null });
   expect(await localWriterBlockers(id, checkout, [], options)).toEqual([
-    "subagent run idle-writer is waiting for a reply. Answer or stop it before moving.",
+    "subagent run idle-writer is waiting for a reply; answer or stop it first",
   ]);
   const work = createStopWork(options);
   expect(await work.settleRuns(id, async () => false)).toEqual([{ kind: "check", reason: expect.stringContaining("idle-writer") }]);

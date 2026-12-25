@@ -55,7 +55,7 @@ function runWriterBlockers(db: Db, id: SessionId): string[] {
     AND ${localRunPredicate(db)} ORDER BY r.id`).all(id) as (RunWriterRow & { id: string })[];
   const now = Date.now(), bootCutoff = currentBootCutoff(now);
   return rows.filter(row => runBlocksMove(row, now, bootCutoff)).map(row => row.status === "waiting"
-    ? `subagent run ${safeName(row.id)} is waiting for a reply. Answer or stop it before moving.`
+    ? `subagent run ${safeName(row.id)} is waiting for a reply; answer or stop it first`
     : row.pid ? `PID ${row.pid} (pi; this session)` : `subagent run ${safeName(row.id)} (pi; no PID yet)`);
 }
 

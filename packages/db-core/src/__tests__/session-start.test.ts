@@ -355,6 +355,16 @@ it("refuses a current-epoch winner from a foreign writer", async () => {
   await expect(writeSessionStart(source.db, input)).rejects.toThrow();
 });
 
+it("refuses an unversioned run in an already seeded session", async () => {
+  const { source, input } = fixture();
+  source.db.exec("UPDATE roam_meta SET capture_enabled=0");
+  source.db.prepare("INSERT INTO runs(id,session_id,agent,status,origin_machine) VALUES ('unproved',?,'worker','done',?)").run(SESSION, C);
+  source.db.exec("UPDATE roam_meta SET capture_enabled=1");
+  const count = source.db.prepare("SELECT count(*) FROM roam_changes").pluck().get();
+  await expect(writeSessionStart(source.db, input)).rejects.toThrow();
+  expect(source.db.prepare("SELECT count(*) FROM roam_changes").pluck().get()).toBe(count);
+});
+
 it("refuses a winning change whose body does not match the live row", async () => {
   const { source, input } = fixture();
   const id = source.db.prepare("SELECT change_id FROM roam_versions WHERE entity='sessions' AND row_key=?").pluck().get(SESSION);

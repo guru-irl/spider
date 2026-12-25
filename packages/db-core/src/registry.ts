@@ -51,9 +51,6 @@ export interface StoreOpenOptions {
 
 type ProjectRegistration = Pick<ProjectInfo, "projectKey" | "realPath" | "gitCommonDir" | "repoKey" | "dbPath" | "name">;
 type EffectiveProject = { info: ProjectInfo; worktree?: StoreLink; repo?: StoreLink; staleNativeAssociation?: true };
-// Release A can identify the shared private repo without granting an unrelated
-// sibling the arrival's project DB. A project allocation needs its own association.
-type FolderResolution = EffectiveProject | { info?: never; repo: StoreLink };
 
 type RegistryConnection = { handle: Db; dev: number; ino: number; openDb: typeof openDb; close(): void; handles?: Set<WeakRef<Db["raw"]>> };
 // A rebuilt extension reloads this module without restarting the process.
@@ -290,10 +287,10 @@ function proveAssociation(catalog: Db, folder: FolderAssociation, fromCommon: bo
     verifyAssociatedFolder(folder);
     const realPath = canonical ?? realpathSync(cwd);
     if (!fromCommon && !containsPath(folder.path, realPath)) throw new StoreProofError(`Folder association no longer contains ${cwd}`);
-    // Only the repo is shared by a native sibling. The arrival's private
-    // project is never re-used by a sibling as its own project.
+    // A sibling worktree shares only the repo store, so the state of the
+    // arrival's project store does not concern it.
     const openSnapshot = (file: string) => openDbReadOnly(file, options);
-    if (!fromCommon || worktree.storage === "private") openLinkedStore(catalog, worktree, openSnapshot).close();
+    if (!fromCommon) openLinkedStore(catalog, worktree, openSnapshot).close();
     openLinkedStore(catalog, repo, openSnapshot).close();
     return { worktree, repo, realPath };
   } catch (error) {
@@ -305,7 +302,7 @@ function proveAssociation(catalog: Db, folder: FolderAssociation, fromCommon: bo
 }
 
 function resolveFolder(catalog: Db | undefined, cwd: string, discover: DiscoverGit, context: FolderContext = {},
-  options: StoreOpenOptions = {}): FolderResolution {
+  options: StoreOpenOptions = {}): EffectiveProject {
   if (catalog) {
     const match = findFolderAssociation(catalog, cwd, discover(cwd).common);
     if (match) {
@@ -313,11 +310,11 @@ function resolveFolder(catalog: Db | undefined, cwd: string, discover: DiscoverG
       const verified = proveAssociation(catalog, folder, fromCommon, cwd, context.canonical, options);
       if (verified) {
         const { worktree, repo, realPath } = verified;
-        if (fromCommon && worktree.storage === "native") {
+        // Another worktree of a linked repository shares its repo store and keeps a project store of its own.
+        if (fromCommon) {
           const { info } = nativeProject(cwd, context, discover);
           return { repo, info: { ...info, repoKey: repo.key.slice("repo:".length), repoDbPath: repo.file } };
         }
-        if (fromCommon) return { repo };
         const stateRoot = worktree.storage === "private" ? privateStateRoot(catalog, folder.worktreeKey) : dirname(worktree.file);
         return linkedProject(folder.path, realPath, context.actualCwd ?? realPath, discover(cwd).common, worktree, repo, stateRoot);
       }
@@ -328,20 +325,14 @@ function resolveFolder(catalog: Db | undefined, cwd: string, discover: DiscoverG
   return nativeProject(cwd, context, discover);
 }
 
-function requireProject(result: FolderResolution, cwd: string): EffectiveProject {
-  if (!result.info) throw new Error(`Private project store is not associated with worktree ${cwd}`);
-  return result;
-}
-
 /** Path-only callers do not register projects or acquire a writable catalog. */
 export function resolveCatalogPaths(cwd: string): Pick<ProjectInfo, "worktreeRoot" | "stateRoot" | "repoKey" | "repoDbPath" | "storage"> {
-  return withGitDiscovery(discover => readCatalog(catalog => requireProject(resolveFolder(catalog, cwd, discover), cwd).info, { mode: "resolve-paths" }), cwd);
+  return withGitDiscovery(discover => readCatalog(catalog => resolveFolder(catalog, cwd, discover).info, { mode: "resolve-paths" }), cwd);
 }
 
 export function resolveCatalogRepoRoot(cwd: string): string | undefined {
   return withGitDiscovery(discover => readCatalog(catalog => {
     const result = resolveFolder(catalog, cwd, discover);
-    if (!result.info) return dirname(result.repo.file);
     return result.info.repoKey === undefined ? undefined : dirname(result.info.repoDbPath);
   }, { mode: "resolve-paths" }), cwd);
 }
@@ -421,7 +412,7 @@ function selectSessionProject(catalog: Db | undefined, cwd: string, sessionId: s
     const effectiveCwd = binding || cwd;
     const canonical = canonicalCwd ?? realpathSync(effectiveCwd);
     const actualCwd = binding ? cwdBeforeBinding(cwd) : canonical;
-    project = requireProject(resolveFolder(catalog, effectiveCwd, discover, { canonical, actualCwd }, options), effectiveCwd);
+    project = resolveFolder(catalog, effectiveCwd, discover, { canonical, actualCwd }, options);
   }
   if (!project.worktree) {
     const files = project.repo ? [project.info.dbPath] : [project.info.dbPath, project.info.repoDbPath];
@@ -515,7 +506,7 @@ export function openProject(projectKey: string, options: StoreOpenOptions = {}):
     if (!catalog || !row) throw new Error(`openProject: unknown project_key ${projectKey}`);
     if (hasFolderAssociations(catalog)) {
       const cwd = isAbsolute(projectKey) ? projectKey : row.real_path;
-      const resolved = requireProject(resolveFolder(catalog, cwd, discover, {}, options), cwd);
+      const resolved = resolveFolder(catalog, cwd, discover, {}, options);
       if (resolved.worktree) return { file: resolved.info.dbPath, link: resolved.worktree };
       if (resolved.staleNativeAssociation) return { file: resolved.info.dbPath };
     }
@@ -532,7 +523,7 @@ export function resolveRegisteredProject(catalog: Db, row: {
   // Older registries recorded the Git common directory only in repo_key.
   const common = row.gitCommonDir ?? (row.repoKey && isAbsolute(row.repoKey) ? row.repoKey : undefined);
   return catalog.raw.transaction(() => {
-    const resolved = requireProject(resolveFolder(catalog, row.projectKey, () => ({ root: row.projectKey, common })), row.projectKey);
+    const resolved = resolveFolder(catalog, row.projectKey, () => ({ root: row.projectKey, common }));
     if (resolved.worktree || resolved.staleNativeAssociation) return resolved.info;
     if (isPrivateStorePath(catalog, row.dbPath)) throw new StoreProofError("Missing folder association for the registered private store link");
     return { ...resolved.info, dbPath: row.dbPath };
@@ -705,10 +696,9 @@ function repoLocator(catalog: Db | undefined, repo: ProjectInfo | string, discov
     // local folder, a checkout path, or a string to join as a filename.
     if (!isAbsolute(repo) || resolve(repo) !== repo || discover(repo).common !== repo) return undefined;
     const resolved = resolveFolder(catalog, repo, discover, {}, options);
-    if (!resolved.info) return { file: resolved.repo.file, link: resolved.repo };
     return { file: resolved.info.repoDbPath, link: resolved.repo };
   }
-  const resolved = requireProject(resolveFolder(catalog, repo.realPath, discover, { canonical: realpathSync(repo.realPath) }, options), repo.realPath);
+  const resolved = resolveFolder(catalog, repo.realPath, discover, { canonical: realpathSync(repo.realPath) }, options);
   if (resolved.info.repoDbPath === repo.repoDbPath && resolved.info.repoKey === repo.repoKey && resolved.info.storage === repo.storage)
     return { file: resolved.info.repoDbPath, link: resolved.repo };
   // A proved native placement can use a bound project with no folder link.
@@ -796,7 +786,7 @@ function migrateOpened(db: Db, scope: Scope, options: StoreOpenOptions = {}): Db
 export function openProjectByPath(cwd: string): Db {
   const canonical = realpathSync(cwd);
   return withGitDiscovery(discover => openWithCatalogFence("worktree", catalog => {
-    const project = requireProject(resolveFolder(catalog, cwd, discover, { canonical }), cwd);
+    const project = resolveFolder(catalog, cwd, discover, { canonical });
     return { file: project.info.dbPath, link: project.worktree };
   }), cwd, canonical);
 }

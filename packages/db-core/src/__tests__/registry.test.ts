@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync, rmSync, existsSync, statSync, renameSync, realpathSync, readdirSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { dirname, join, relative } from "node:path";
-import { resolveProject, resolveProjectReadOnlyIn, registerProject, openGlobal, openGlobalReadOnly, openRoamingCatalogReadOnly, openProject, openProjectReadOnly, openDbAt, openProjectByPath, openRepo, openRepoReadOnly, setGlobalDbPathForTests } from "../registry";
+import { resolveProject, resolveProjectReadOnlyIn, registerProject, openGlobal, openGlobalReadOnly, openRoamingCatalogReadOnly, openProject, openProjectReadOnly, openDbAt, openForWrite, openProjectByPath, openRepo, openRepoReadOnly, setGlobalDbPathForTests } from "../registry";
 import { paths, projectRoot, repoRoot, worktreeRoot } from "../paths";
 import { claimMachineIdentity } from "../roam/machine";
 import { writeRoamMachineRole } from "../roam/machine-role";
@@ -934,17 +934,45 @@ it("derives fresh native project paths instead of reopening a stale linked locat
   expect(existsSync(file)).toBe(false);
 });
 
-it("reuses the arrival repo by common directory without assigning its project DB to a sibling", () => {
-  const { cwd, root, repo } = linkedProjectFixture();
+it("gives another worktree of a private arrival its own project store and the shared repo store", () => {
+  const { cwd, root, repo, worktree } = linkedProjectFixture();
+  execFileSync("git", ["init", "-q"], { cwd });
+  execFileSync("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-qm", "init"], { cwd });
+  const sibling = join(root, "sibling"), file = join(sibling, ".spider", "project.db");
+  execFileSync("git", ["worktree", "add", "--detach", sibling], { cwd });
+  expect(repoRoot(sibling)).toBe(dirname(repo.file));
+  const info = resolveProject(sibling);
+  expect(info).toMatchObject({ projectKey: sibling, worktreeRoot: sibling, dbPath: file, repoDbPath: repo.file, storage: "native" });
+  expect(info.storeKeys).toBeUndefined();
+  const sessions = (db: dbCore.Db) => { try { return db.prepare("SELECT id FROM sessions").pluck().all(); } finally { db.close(); } };
+  const own = openProjectByPath(sibling);
+  try {
+    expect(own.raw.name).toBe(file);
+    own.prepare("INSERT INTO sessions(id,started_at) VALUES ('sibling-session',1)").run();
+  } finally { own.close(); }
+  const shared = openRepo(info);
+  try { expect(shared.raw.name).toBe(repo.file); } finally { shared.close(); }
+  expect(sessions(openProject(info.projectKey))).toEqual(["sibling-session"]);
+  expect(sessions(dbCore.openDbReadOnly(worktree.file)!)).toEqual(["linked"]);
+  expect(resolveProject(cwd)).toMatchObject({ dbPath: worktree.file, storage: "private" });
+  expect(existsSync(join(cwd, ".git", "spider"))).toBe(false);
+});
+
+it("keeps a sibling worktree writable on a box when the arrival's project store is gone", () => {
+  const { catalog, cwd, root, repo, worktree } = linkedProjectFixture();
+  markCatalogAsBox(catalog, root);
   execFileSync("git", ["init", "-q"], { cwd });
   execFileSync("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-qm", "init"], { cwd });
   const sibling = join(root, "sibling");
   execFileSync("git", ["worktree", "add", "--detach", sibling], { cwd });
-  expect(repoRoot(sibling)).toBe(dirname(repo.file));
-  expect(() => resolveProject(sibling)).toThrow(/private project store/i);
-  expect(() => openProjectByPath(sibling).close()).toThrow(/private project store/i);
-  expect(readdirOutsideGit(sibling)).toEqual([]);
-  expect(existsSync(join(cwd, ".git", "spider"))).toBe(false);
+  renameSync(worktree.file, `${worktree.file}.gone`);
+  const info = resolveProject(sibling);
+  for (const [scope, file] of [["worktree", join(sibling, ".spider", "project.db")], ["repo", repo.file]] as const) {
+    const db = openForWrite(info, scope);
+    try { expect(db.raw.name).toBe(file); } finally { db.close(); }
+  }
+  expect(() => resolveProject(cwd)).toThrow(/store link/i);
+  expect(existsSync(worktree.file)).toBe(false);
 });
 
 it("does not derive a database filename from an unverified repo identity", () => {

@@ -9,7 +9,7 @@ import type { Db } from "../db";
 import type { ValidatedScopedExchange } from "./scoped-codec";
 import {
   portableEnvelope, proveCommittedScopedClosure,
-  proveScopedPrefix, readScopedCursor,
+  proveScopedPrefix, readScopedCursor, scopedFileIdentity,
 } from "./scoped-prefix";
 import { readScopedReceipt, writeScopedReceipt, type ScopedReceipt } from "./scoped-receipts";
 import type { ScopedPresentReceiver } from "./scoped-types";
@@ -739,11 +739,29 @@ function applyReceipt({ header, sha256 }: IncomingBatch, applyMs: number | null)
 
 function assertWithheldAllowed(db: Db, header: BatchHeader, options: ApplyOptions): void {
   const joined = readLocal<{ id?: unknown; join?: { storeKey?: unknown; sourceMachine?: unknown; stream?: unknown } }>(db, "unplanned-join", header.storeKey);
-  const machine = db.prepare("SELECT machine_id FROM roam_meta WHERE id=1").pluck().get();
-  if (storeScope(header.storeKey) !== "worktree" || !joined || typeof joined.id !== "string" || !joined.id || joined.join?.storeKey !== header.storeKey ||
-      joined.join.sourceMachine !== options.hubMachine || header.senderMachine !== options.hubMachine ||
-      joined.join.stream !== header.senderStream || machine === options.hubMachine)
-    throw new Error("Withheld roaming record is not allowed in this store");
+  const meta = db.prepare("SELECT machine_id,stream_id FROM roam_meta WHERE id=1").get() as { machine_id: string; stream_id: string } | undefined;
+  if (storeScope(header.storeKey) !== "worktree" || !meta) throw new Error("Withheld roaming record is not allowed in this store");
+  if (joined && typeof joined.id === "string" && joined.id && joined.join?.storeKey === header.storeKey &&
+      joined.join.sourceMachine === options.hubMachine && header.senderMachine === options.hubMachine &&
+      joined.join.stream === header.senderStream && meta.machine_id !== options.hubMachine) return;
+  // Box-born stores filter on the way to the hub. The hub's committed pair,
+  // reservation and physical landing must all name this exact sender stream.
+  if (meta.machine_id === options.hubMachine && header.senderMachine !== options.hubMachine && options.homeHistoryDb) {
+    const global = options.homeHistoryDb(), name = JSON.stringify([header.senderMachine, header.storeKey]);
+    const identity = global.prepare("SELECT machine_id,store_key FROM roam_meta WHERE id=1").get() as { machine_id: string; store_key: string } | undefined;
+    const admission = readLocal<{ peer: string; key: StoreKey; hub: string; hubStream: string; hubInstance: string; operationId: string;
+      birth: { root: string; stream: string; instance: string } }>(global, "box-birth-admission", name);
+    const pair = readLocal<{ stream: string; receiver?: { stream: string; instance: string }; sessions?: Record<string, { rows: number; ledger: number }> }>(global, "unplanned-pair", name);
+    const operation = readLocal<{ id: string }>(global, "unplanned-join-operation", name);
+    if (identity?.machine_id === options.hubMachine && identity.store_key === "global" && admission && pair &&
+        admission.peer === header.senderMachine && admission.key === header.storeKey && admission.hub === options.hubMachine &&
+        admission.hubStream === meta.stream_id && admission.hubInstance === scopedFileIdentity(db.raw.name).instance &&
+        admission.birth?.stream === header.senderStream && operation?.id === admission.operationId &&
+        pair.stream === meta.stream_id && pair.receiver?.stream === header.senderStream &&
+        pair.receiver.instance === admission.birth.instance &&
+        isDeepStrictEqual(pair.sessions?.[admission.birth.root], { rows: 0, ledger: 0 })) return;
+  }
+  throw new Error("Withheld roaming record is not allowed in this store");
 }
 
 function replayEvidence(db: Db, header: BatchHeader, options: ApplyOptions): (row: BatchRecord) => void {

@@ -584,12 +584,14 @@ it("advances an atomic home tip, restarts before commit, and verifies the next m
   const disabled = createSync({ ...local, config: { ...local.config, enabled: false },
     transport: restarted.transport, clock: { now: Date.now, later() { throw new Error("Unexpected timer"); } } });
   const unavailable = async (): Promise<never> => { throw new Error("must not activate"); };
+  const locate = vi.fn(unavailable);
   const result = await setHome({ ...back, force: true, confirmation: `reassign ${root} to ${hub}; source will not run` }, {
     homes: reopened, withSession: (_id, run) => withLedgerOperation(run), newMoveId: () => start.moveId,
     verifyLedger: createLedgerGate(local.globalDb, { ...access, syncGlobal: disabled.syncGlobal, exchange: disabled.exchangeSeed }),
-    locate: unavailable, activate: unavailable, publishHome: unavailable, start: unavailable, confirm: unavailable,
+    locate, activate: unavailable, publishHome: unavailable, start: unavailable, confirm: unavailable,
   }, { enabled: false, machineId: hub });
-  expect(result).toMatchObject({ ok: false, refusal: { code: "home-unavailable" } });
+  expect(result).toMatchObject({ ok: false, refusal: { code: "destination-copy-missing" } });
+  expect(locate).toHaveBeenCalledOnce();
   expect(await reopened.read(sessionId)).toEqual(arrival);
   await withLedgerOperation(async () => {
     expect(await gate(back, arrival, "mark")).toEqual({ ok: true, value: undefined });

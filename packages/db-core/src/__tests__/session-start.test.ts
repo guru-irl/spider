@@ -362,6 +362,29 @@ it("preserves an already portable foreign event body while exporting a rewrite",
   expect(source.db.prepare("SELECT payload FROM run_events WHERE uuid='portable'").pluck().get()).toBe(payload);
 });
 
+it.each(["child_transcript", "child_supervisor", "chain_steps"])("never exports the local fields kept under a foreign %s event", async type => {
+  const { source, global, input } = fixture();
+  source.db.prepare("INSERT INTO runs(id,session_id,agent,status,origin_machine) VALUES ('mixed-run',?,'worker','done',?)").run(SESSION, C);
+  source.db.prepare("INSERT INTO run_events(uuid,run_id,session_id,ts,type,tool,summary,payload) VALUES ('mixed','mixed-run',?,1,?,?,?,?)")
+    .run(SESSION, type, "private tool", "private summary", JSON.stringify({ version: 1, directory: "/fixture/private" }));
+  const change = source.db.prepare(`SELECT c.change_id,c.body_json FROM roam_versions v JOIN roam_changes c USING(change_id)
+    WHERE v.entity='run_events' AND v.row_key='mixed'`).get() as { change_id: string; body_json: string };
+  // The other machine's version wins; this machine keeps its own tool, summary and payload.
+  const foreign = { ...JSON.parse(change.body_json), tool: null, summary: null, payload: "portable" };
+  source.db.prepare("UPDATE roam_changes SET origin_machine=?,origin_stream=?,body_json=? WHERE change_id=?").run(C, C, JSON.stringify(foreign), change.change_id);
+  source.db.exec(`UPDATE roam_versions SET origin_machine='${C}',origin_stream='${C}' WHERE entity='run_events' AND row_key='mixed'`);
+  source.db.prepare("UPDATE roam_sessions SET epoch=2 WHERE session_id=?").run(SESSION);
+  global.db.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,updated_at,state) VALUES (?,?,2,1,'running')").run(SESSION, A);
+  const start = await writeSessionStart(source.db, { ...input, epoch: 2 });
+  const artifact = await exportBatch(source.db, { after: start.rows, targetBytes: 65536, batchId: "mixed" },
+    createExportPolicy(() => { throw new Error("portable event was re-encoded"); }));
+  const text = readFileSync(artifact.file, "utf8");
+  expect(text).not.toContain("private");
+  const rows = text.trimEnd().split("\n").slice(1).map(line => JSON.parse(line));
+  expect(rows.find(row => row.entity === "run_events").body).toMatchObject({ tool: null, summary: null, payload: "portable" });
+  expect(source.db.prepare("SELECT summary FROM run_events WHERE uuid='mixed'").pluck().get()).toBe("private summary");
+});
+
 it("uses the normal export policy for a locally owned full event", async () => {
   const { source, input } = fixture();
   source.db.prepare("INSERT INTO runs(id,session_id,agent,status,origin_machine) VALUES ('local-run',?,'worker','done',?)").run(SESSION, A);

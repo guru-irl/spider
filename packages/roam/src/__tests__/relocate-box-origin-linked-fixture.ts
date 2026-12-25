@@ -9,6 +9,7 @@ import { BOX, HUB, WORK_KEY } from "../../../db-core/src/__tests__/fixtures/upgr
 import { body, convertedFixture, sessionData, type Fixture } from "./relocate-converted-fixture";
 import * as local from "../relocate/local";
 import * as idLock from "@spider/herdr/sessions/id-lock";
+import { processStartIdentity } from "@spider/herdr/jobs/handoff";
 import type { SessionId } from "../relocate/types";
 
 export type BoxBornFixture = { f: Fixture; id: SessionId; box: Fixture["hub"]; project: string; work: Db; file: string;
@@ -55,8 +56,8 @@ export async function boxBorn(options: { filenameId?: string; stopped?: boolean;
     }
     return inspect(root, session);
   });
-  vi.spyOn(local, "probeLocalProcess").mockImplementation(async p => p === process.pid || f.owners.get(id)?.some(owner => owner.pid === p)
-    ? { kind: "live", startIdentity, pi: true } : { kind: "absent" });
+  vi.spyOn(local, "probeLocalProcess").mockImplementation(async p => p === process.pid ? { kind: "live", startIdentity: processStartIdentity(process.pid)!, pi: true }
+    : f.owners.get(id)?.some(owner => owner.pid === p) ? { kind: "live", startIdentity, pi: true } : { kind: "absent" });
   const before = sessionData(work.raw.name, id);
   return { f, id, box, project, work, file, pid, startIdentity, bootId, before };
 }

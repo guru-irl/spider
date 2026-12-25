@@ -144,8 +144,8 @@ function writer(db: Db, input: Input, meta: Meta) {
     put(entity: string, row: Candidate) {
       validateWinner(row, entity, input, meta);
       if (!Number.isSafeInteger(++count)) throw new Error("Session start clock overflow");
-      // Imported event bodies are already portable; do not strip them twice.
-      const wire = entity === "run_events" ? row.wire_json ?? (row.change_machine && row.change_machine !== meta.machine_id ? row.body_json : null) : null;
+      // An imported event body is already portable. The live row can still hold this machine's own local fields.
+      const wire = entity === "run_events" ? row.wire_json ?? (row.change_machine && row.change_machine !== meta.machine_id ? row.change_body : null) : null;
       const result = append.run(entity, row.row_key, ms, count, meta.machine_id, meta.stream_id, input.root, input.epoch,
         SCHEMA_VERSION, row.body_json, wire);
       version.run(result.lastInsertRowid);

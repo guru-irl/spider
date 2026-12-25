@@ -40,14 +40,15 @@ it.each(["batch", "bulk"] as const)("withholds unadmitted and pre-start rows on 
     .run("event-later", SESSION, 1, "note", "arrived");
   const report = JSON.stringify({ headline: "Progress", done: [], now: [], next: [] });
   source.db.prepare("INSERT INTO status_reports(session_id,version,report_json,created_at) VALUES ('sibling',1,?,1)").run(report);
+  source.db.prepare("INSERT INTO status_reports(session_id,version,report_json,created_at) VALUES (?,1,?,1)").run(SESSION, report);
   const request = { after: 0, batchId: `filtered-${mode}`, sessions: { [SESSION]: { rows: start, ledger: start } } };
   const batch = mode === "batch" ? await exportBatch(source.db, { ...request, targetBytes: 65536 }, policy)
     : (await exportBulkRows(source.db, { ...request, cutoffBytes: 1, maxBytes: 65536 }, policy))!;
   const wire = records(batch.file);
   expect(wire.filter(row => row.withheld)).toEqual(Array.from({ length: start }, (_, i) => ({ seq: i + 1, withheld: true }))
-    .concat([{ seq: start + 2, withheld: true }, { seq: start + 3, withheld: true }]));
-  expect(JSON.stringify(wire.filter(row => row.withheld))).not.toContain("sibling");
-  expect(wire.find(row => row.entity === "status_reports")).toMatchObject({ writerSession: "sibling", body: { report_json: report } });
+    .concat([{ seq: start + 2, withheld: true }, { seq: start + 3, withheld: true }, { seq: start + 5, withheld: true }]));
+  expect(JSON.stringify(wire)).not.toContain("sibling");
+  expect(wire.find(row => row.entity === "status_reports")).toMatchObject({ writerSession: SESSION, body: { report_json: report } });
   writeLocal(sink.db, "unplanned-join", sink.storeKey, { id: "join", join: { sourceMachine: A, stream: batch.header.senderStream, storeKey: sink.storeKey } });
   const artifact = { ...batch, sha256: sha(batch.file) };
   if (mode === "batch") {
@@ -63,7 +64,7 @@ it.each(["batch", "bulk"] as const)("withholds unadmitted and pre-start rows on 
   expect(sink.db.prepare("SELECT summary FROM run_events WHERE uuid='event-later'").pluck().get()).toBe("arrived");
   expect(sink.db.prepare("SELECT count(*) FROM runs WHERE session_id='sibling'").pluck().get()).toBe(0);
   expect(sink.db.prepare("SELECT count(*) FROM ledger_assignments").pluck().get()).toBe(0);
-  expect(sink.db.prepare("SELECT report_json FROM status_reports WHERE session_id='sibling'").pluck().get()).toBe(report);
+  expect(sink.db.prepare("SELECT session_id,report_json FROM status_reports").all()).toEqual([{ session_id: SESSION, report_json: report }]);
   expect(sink.db.prepare("SELECT last_seq FROM roam_cursors WHERE peer_machine=? AND peer_stream=?").pluck().get(A, batch.header.senderStream)).toBe(batch.header.through);
   expect(sink.db.prepare("SELECT through_seq FROM roam_receipts").pluck().get()).toBe(batch.header.through);
   expect(unresolvedDependencies(sink.db, sink.storeKey)).toEqual({ all: false, roots: new Set() });

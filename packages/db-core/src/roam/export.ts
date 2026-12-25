@@ -5,7 +5,7 @@ import { dirname, join, resolve } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import type { Db } from "../db";
-import { SESSION_ROW_ENTITIES } from "../session-row-keys";
+import { isSessionRowEntity, SESSION_ROW_ENTITIES } from "../session-row-keys";
 import {
   assertBatchHeader, assertRecordChange, HARD_BATCH_BYTES, isRoamUuid, privateBatchDirectory, storeScope, writePrivateBatch,
 } from "./codec";
@@ -142,7 +142,9 @@ function encodedChange(row: ChangeRow, header: BatchHeader, sender: ScopedStream
   const ledger = isLedgerEntity(row.entity);
   const sessionRow = ledger || row.entity === "sessions" || row.entity === "runs" || row.entity === "run_events";
   const start = sessions && row.writer_session && Object.hasOwn(sessions, row.writer_session) ? sessions[row.writer_session] : undefined;
-  const withheld = sessions != null && sessionRow && (!start || row.seq <= (ledger ? start.ledger : start.rows));
+  // Questions, reports and pull requests are not part of a start, so an admitted session sends all of them.
+  const withheld = sessions != null && (sessionRow ? !start || row.seq <= (ledger ? start.ledger : start.rows)
+    : isSessionRowEntity(row.entity) && !start);
   const relay = relayRefs === true && (isLedgerEntity(row.entity) ? sender.machineId !== row.origin_machine
     : peerRowSkip(sender.machineId, row.origin_machine, row.entity) === "relayed");
   const { record, cache } = withheld ? { record: { seq: row.seq, withheld: true }, cache: null } : relay

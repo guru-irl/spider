@@ -62,7 +62,8 @@ function snapshotCall(options: CallOptions): CallOptions {
     ...(options.signal === undefined ? {} : { signal: options.signal }),
     ...(options.stdinForTimeout === undefined ? {} : { stdinForTimeout: options.stdinForTimeout }),
     ...(options.onStdinHandoff === undefined ? {} : { onStdinHandoff: options.onStdinHandoff }),
-    ...(options.onConnected === undefined ? {} : { onConnected: options.onConnected }) };
+    ...(options.onConnected === undefined ? {} : { onConnected: options.onConnected }),
+    ...(options.beforeSend === undefined ? {} : { beforeSend: options.beforeSend }) };
 }
 function privateProtocol(argv: readonly string[]): boolean {
   return argv[0] === 'roam' && (argv[1] === 'agent' || argv[1] === 'observe' || argv[1] === 'artifact' && argv[2] === 'receive' ||
@@ -72,6 +73,28 @@ function remoteArgs(peer: Peer, argv: readonly string[]): string[] {
   return ['/usr/bin/env', `SPIDER_ROAM_PI=${peer.pi}`, ...(peer.agentDir ? [`PI_CODING_AGENT_DIR=${peer.agentDir}`] : []),
     peer.node, peer.cli, ...(privateProtocol(argv) ? ['--global-root', peer.globalRoot] : []), ...argv];
 }
+// A refusal frame cannot be a private agent JSON reply. Drain, but never parse,
+// stdin on refusal so the sender receives the identity error rather than EPIPE.
+const checkedAgent = `
+const fs = require('node:fs'), { pathToFileURL } = require('node:url');
+(() => {
+const [file, expected, cli, ...args] = process.argv.slice(1);
+function refuse(code) { process.stdin.resume(); process.stdin.on('end', () => process.stdout.write(Buffer.from([0, code]))); }
+let fd, size = 0, bytes = Buffer.alloc(${DEFAULT_LIMITS.replyBytes + 1});
+try {
+  fd = fs.openSync(file, 'r');
+  while (size < bytes.length) { const n = fs.readSync(fd, bytes, size, bytes.length - size, null); if (!n) break; size += n; }
+  fs.closeSync(fd);
+} catch { if (fd !== undefined) try { fs.closeSync(fd); } catch {} refuse(82); return; }
+if (size === bytes.length) { refuse(76); return; }
+let identity;
+try { identity = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, size))); }
+catch { refuse(77); return; }
+if (!identity || typeof identity !== 'object' || Array.isArray(identity) || identity.machineId !== expected) { refuse(77); return; }
+process.argv = [process.execPath, cli, ...args];
+import(pathToFileURL(cli).href);
+})();
+`;
 function bootstrapTarget(value: BootstrapPeer): BootstrapPeer {
   const invalid = () => { throw new HerdrError('invalid-bootstrap-request', 'Invalid bootstrap probe request'); };
   if (!value || typeof value !== 'object') return invalid();
@@ -354,6 +377,45 @@ function transportPorts(options: TransportOptions, journal?: Journal, reservatio
       return (await bracket({ kind: 'enrolled', peer: state.peer }, state, call.timeoutMs, (signal, remainingMs) =>
         client.exec(state.peer.alias, args, { ...call, timeoutMs: remainingMs, signal }),
       { signal: call.signal, onConnected: call.onConnected })).value;
+    },
+    async request(peer, argv, options: CallOptions) {
+      const configured = Object.freeze({ ...enrollment(peer) });
+      if (argv.length !== 3 || argv[0] !== 'roam' || argv[1] !== 'agent')
+        throw new HerdrError('invalid-argv', 'An atomic request requires a private agent command');
+      const call = snapshotCall(options);
+      deadline(call.timeoutMs);
+      if (!Number.isSafeInteger(call.maxBytes) || call.maxBytes < 0) throw new HerdrError('invalid-byte-limit', 'Byte limit must be a nonnegative safe integer');
+      const args = ['/usr/bin/env', `SPIDER_ROAM_PI=${configured.pi}`, ...(configured.agentDir ? [`PI_CODING_AGENT_DIR=${configured.agentDir}`] : []),
+        configured.node, '-e', checkedAgent, posix.join(configured.globalRoot, 'roam', 'machine.json'), configured.machineId,
+        configured.cli, '--global-root', configured.globalRoot, ...argv];
+      const expiresAt = performance.now() + call.timeoutMs;
+      const remaining = () => Math.max(1, Math.floor(expiresAt - performance.now()));
+      let state: Resolved | undefined, sent = false;
+      // Private data goes only to a core that resolve accepted. Skip resolve while that core is still current.
+      const send = async () => {
+        state = current.get(configured.alias);
+        if (!state || !samePeer(state.peer, configured))
+          state = resolved(await transport.resolve(configured, { timeoutMs: Math.min(DEFAULT_LIMITS.fileMs, remaining()), signal: call.signal }));
+        return (await bracket({ kind: 'enrolled', peer: configured }, state, remaining(), (signal, remainingMs) => {
+          call.beforeSend?.();
+          sent = true;
+          return client.exec(configured.alias, args, { ...call, maxBytes: Math.max(call.maxBytes, 2), timeoutMs: remainingMs, signal });
+        }, { signal: call.signal, onConnected: call.onConnected })).value;
+      };
+      const bytes = await send().catch(error => {
+        // Nothing left this machine yet, so a restarted core only needs a new identity check.
+        if (!sent && (error as { code?: string }).code === 'core-changed') return send();
+        throw error;
+      });
+      if (bytes.length === 2 && bytes[0] === 0) {
+        // Only an identity refusal casts doubt on other work with this machine.
+        invalidate(configured.alias, state);
+        if (bytes[1] === 76) throw new HerdrError('reply-too-large', 'The enrolled machine identity exceeds its byte limit');
+        if (bytes[1] === 82) throw new HerdrError('cli-exit', 'Cannot read the enrolled machine identity', { exitCode: 1 });
+        throw new HerdrError('machine-mismatch', 'Cannot verify the enrolled machine identity');
+      }
+      if (bytes.length > call.maxBytes) throw new HerdrError('reply-too-large', 'CLI reply exceeded its byte limit');
+      return bytes;
     },
     async run(peer, argv, operationId) {
       if (!operationId || /[\u0000-\u001f\u007f]/.test(operationId)) {

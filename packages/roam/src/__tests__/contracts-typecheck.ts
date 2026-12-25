@@ -36,11 +36,13 @@ type _Outcome = Assert<Equal<Outcome<{ ok: boolean }>, {
 }>>;
 type _CallOptions = Assert<Equal<CallOptions, { timeoutMs: number; maxBytes: number; stdin?: Buffer; remoteTimeoutMs?: number;
   postReserveMs?: number; signal?: AbortSignal; move?: MoveTransportScope; stdinForTimeout?: (remoteTimeoutMs: number) => Buffer;
-  onStdinHandoff?: () => void; onConnected?: (connected: boolean) => void }>>;
+  onStdinHandoff?: () => void; onConnected?: (connected: boolean) => void;
+  beforeSend?: () => void }>>;
 type _Transport = Assert<Equal<Transport, {
   resolve(peer: Peer, options?: { timeoutMs?: number; signal?: AbortSignal }): Promise<Peer>;
   bootstrapProbe(peer: BootstrapPeer, kind: "inventory", options?: BootstrapOptions): Promise<Inventory>;
   exec(peer: Peer, argv: readonly string[], options: CallOptions): Promise<Buffer>;
+  request?(peer: Peer, argv: readonly string[], options: CallOptions): Promise<Buffer>;
   run(peer: Peer, argv: readonly string[], operationId: string): Promise<{ terminal: string }>;
   read(peer: Peer, path: string, options: CallOptions): Promise<Buffer>;
   write(peer: Peer, path: string, bytes: Buffer, timeoutMs: number): Promise<void>;

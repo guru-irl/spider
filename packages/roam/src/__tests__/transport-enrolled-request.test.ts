@@ -157,6 +157,22 @@ it.each([["first", 0], ["later", 1]] as const)("asks the guard again right befor
   expect(existsSync(f.marker)).toBe(false);
 });
 
+it("asks the caller before sending through a transport without one-trip requests", async () => {
+  const f = fixture(), { request: _request, ...plain } = f.raw;
+  const guarded = guardV0PeerTransport(() => plain, () => {});
+  await expect(guarded.request!(f.peer, ["roam", "agent", "--v0"], { timeoutMs: 10_000, maxBytes: 4096, stdin: Buffer.from("{}"),
+    beforeSend: () => { throw new Error("caller-refused"); } })).rejects.toThrow("caller-refused");
+  expect(f.commands.map(command => command[0])).toEqual(["cat"]);
+});
+
+it("sends nothing when the request is aborted during the identity read", async () => {
+  const f = fixture(), stop = new AbortController();
+  f.afterCall(command => { if (command === "cat") stop.abort(); });
+  await expect(f.raw.request!(f.peer, ["roam", "agent", "--v0"], { timeoutMs: 10_000, maxBytes: 4096, stdin: Buffer.from("{}"), signal: stop.signal }))
+    .rejects.toMatchObject({ code: "cli-aborted" });
+  expect(f.commands.map(command => command[0])).toEqual(["cat"]);
+});
+
 it("keeps a newer handle when an older identity refusal arrives late", async () => {
   const f = fixture(); await f.raw.resolve(f.peer); f.name(otherId);
   let release!: () => void, reached!: () => void;

@@ -326,9 +326,9 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
           return refusal("home-conflict", "The box source placement has a different identity.");
       }
       if (!placement.logicalPath) return cannotMoveLegacy();
-      const release = readRelease(options.globalDb, placement.stores[0], source.sessionId);
+      let release = readRelease(options.globalDb, placement.stores[0], source.sessionId);
       const upgrade = readUpgrade(options.globalDb);
-      const compareRows = !release && upgrade.kind !== "fresh" && upgrade.kind !== "noLegacy";
+      let compareRows = !release && upgrade.kind !== "fresh" && upgrade.kind !== "noLegacy";
       if (compareRows && source.machineId !== hubMachineId) {
         try {
           const results = await options.sync.sync(source.machineId);
@@ -340,6 +340,8 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
             return refusal("home-unavailable", "The box's saved work could not be synchronized before the move.");
           }
         } catch { return refusal("home-unavailable", "The box's saved work could not be synchronized before the move."); }
+        release = readRelease(options.globalDb, placement.stores[0], source.sessionId);
+        compareRows = !release && upgrade.kind !== "fresh" && upgrade.kind !== "noLegacy";
       }
       let destination: PlacementV1;
       if (request.destinationMachine === hubMachineId) {

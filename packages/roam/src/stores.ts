@@ -18,6 +18,7 @@ import type { ApplyReceipt, BatchArtifact, ReplicationHome, StoreKey } from "@sp
 import type { AgentPorts, RoamConfig, StorePort } from "./contracts";
 import { enableMemoryCapture } from "@spider/db-core/roam/seed";
 import { listStoreKeys, StoreInventoryError } from "./store-inventory";
+import { boxBirthAuthorization } from "./box-birth-permission";
 import { acquireBulkArtifactLease, acquireTransferLease, defaultStagingRoot, openStaging, openOutgoingStaging, privateDirectory, readPrivate } from "./staging";
 
 export function batchReceipt(db: Db, batch: BatchArtifact): ApplyReceipt | null {
@@ -97,8 +98,7 @@ export function createStorePort(config: RoamConfig, globalDb: Db, options: { all
   const effects = createReplicaEffects(key => catalogReplica(globalDb, key, openStore(key).db));
   const policy = createExportPolicy((_file, machineId) => ({ machineId, reference: "unavailable" }));
   function refuseLocalBirth(db: Db, key: StoreKey): void {
-    if (readLocal(db, "box-birth", key) !== undefined || readLocal(db, "box-birth-pending", key) !== undefined)
-      throw new Error("Local-only store has no verified hub admission");
+    boxBirthAuthorization(globalDb, config, key, db);
   }
   function openStore(key: StoreKey) {
     const scope = storeScope(key);
@@ -106,10 +106,10 @@ export function createStorePort(config: RoamConfig, globalDb: Db, options: { all
     assertPlannedStore(globalDb, "global", globalDb);
     if (key === "global") return { db: globalDb, effects, policy };
     const { db, link, reused } = withStoreLinkFence(globalDb, () => {
-      if (readLocal(globalDb, "box-birth", key) !== undefined ||
-          localEntries<{ keys?: { repo?: StoreKey; worktree?: StoreKey }; reusedRepo?: boolean }>(globalDb, "box-folder-create")
-            .some(row => row.value?.keys?.worktree === key || !row.value?.reusedRepo && row.value?.keys?.repo === key))
-        throw new Error("Local-only store has no verified hub admission");
+      const reserved = localEntries<{ keys?: { repo?: StoreKey; worktree?: StoreKey }; reusedRepo?: boolean }>(globalDb, "box-folder-create")
+        .some(row => row.value?.keys?.worktree === key || !row.value?.reusedRepo && row.value?.keys?.repo === key);
+      if ((readLocal(globalDb, "box-birth", key) !== undefined || readLocal(globalDb, "box-birth-grant", key) !== undefined || reserved) &&
+          !boxBirthAuthorization(globalDb, config, key)) throw new Error("Local-only store has no verified hub admission");
       const link = readStoreLink(globalDb, key);
       if (!link && options.blockedStores?.includes(key)) throw new Error("legacy-record-unconverted: store mapping");
       if (!link) return { db: openLegacyStore(key, scope), link: null, reused: false };

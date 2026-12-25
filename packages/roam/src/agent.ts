@@ -1,5 +1,6 @@
 import { checkPrefixReady, HistoryRequired, proofFrameBytes, receiveProof, sealedThrough } from "./ledger-upgrade-sync";
-import { boxBirthAuthorization, receiveUnplannedJoin } from "./unplanned-receive";
+import { receiveUnplannedJoin } from "./unplanned-receive";
+import { boxBirthAuthorization } from "./box-birth-permission";
 import { RegisteredStoreRefusal } from "@spider/db-core/roam/upgrade-state";
 import { SCHEMA_VERSION, openDbReadOnly } from "@spider/db-core";
 import { BULK_REJECTED_CAUSE, causeCode } from "./cause-codes";

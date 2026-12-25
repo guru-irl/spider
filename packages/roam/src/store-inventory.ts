@@ -6,9 +6,10 @@ import { isRoamUuid, storeScope } from "@spider/db-core/roam/codec";
 import { catalogPath, openRoamPathReadOnly, openRoamStoreReadOnly, pendingSnapshots, roamStorePath, type ReadStoreOptions, type RoamCatalogSource } from "@spider/db-core/roam/reads";
 import { listStoreLinks, StoreProofError } from "@spider/db-core/roam/store-links";
 import { readPendingUnplannedStore } from "@spider/db-core/roam/upgrade-state";
-import { localEntries, readLocal } from "@spider/db-core/roam/local-state";
+import { localEntries } from "@spider/db-core/roam/local-state";
 import type { StoreKey } from "@spider/db-core/roam/types";
 import type { Diagnostic } from "./contracts";
+import { boxBirthAuthorization } from "./box-birth-permission";
 
 function assertOwned(file: string, directory: boolean): void {
   const stat = lstatSync(file);
@@ -87,7 +88,8 @@ function discoverStore(file: string, open: (file: string) => Db | undefined): St
   try { return db && readStoreDiscoveryFacts(db); }
   finally { db?.close(); }
 }
-function keyAt(file: string, machine: string, open: (file: string) => Db | undefined, options: InventoryOptions, replica = false, scope: "repo" | "worktree" | "replica" = "replica"): StoreKey | null {
+function keyAt(file: string, machine: string, open: (file: string) => Db | undefined, options: InventoryOptions,
+  source: RoamCatalogSource, replica = false, scope: "repo" | "worktree" | "replica" = "replica"): StoreKey | null {
   const problem = (error?: unknown, incomplete = true) => {
     const issue = new StoreInventoryError(file, scope, error);
     options.onProblem?.(file, issue);
@@ -108,12 +110,13 @@ function keyAt(file: string, machine: string, open: (file: string) => Db | undef
       return null;
     }
     storeScope(row.store_key);
-    if (replica && basename(file) === `${createHash("sha256").update(row.store_key).digest("hex")}.db`) {
-      const db = open(file);
-      try { if (db && (readPendingUnplannedStore(db, row.store_key) || readLocal(db, "box-birth", row.store_key) !== undefined ||
-          readLocal(db, "box-birth-pending", row.store_key) !== undefined)) return null; }
-      finally { db?.close(); }
-    }
+    const db = open(file);
+    try {
+      if (!db) return null;
+      if (replica && basename(file) === `${createHash("sha256").update(row.store_key).digest("hex")}.db` && readPendingUnplannedStore(db, row.store_key)) return null;
+      try { boxBirthAuthorization("raw" in source ? source : undefined, undefined, row.store_key, db); }
+      catch { return null; }
+    } finally { db?.close(); }
     return row.store_key;
   } catch (error) { problem(error, (error as NodeJS.ErrnoException).code !== "STORE_PATH_SYMLINK"); return null; }
 }
@@ -131,13 +134,17 @@ export function listStoreKeys(source: RoamCatalogSource, options: InventoryOptio
   const linkedPaths = new Set(links.map(link => link.file));
   const claimed = new Set(links.map(link => link.key));
   const blocked = pendingSnapshots(source).map(snapshot => snapshot.key);
-  // The committed birth or its reservation hides the key before any store
-  // open. A local creation receipt is not a hub replication grant.
+  // A birth or unfinished reservation is hidden until its exact hub receipt verifies.
   if ("raw" in source) {
-    for (const row of localEntries(source, "box-birth")) blocked.push(row.key as StoreKey);
+    const blockUnlessAdmitted = (key: StoreKey) => {
+      try { if (boxBirthAuthorization(source, undefined, key)) return; } catch { /* Missing or inconsistent proof is not permission. */ }
+      blocked.push(key);
+    };
+    for (const row of localEntries(source, "box-birth")) blockUnlessAdmitted(row.key as StoreKey);
+    for (const row of localEntries(source, "box-birth-grant")) blockUnlessAdmitted(row.key as StoreKey);
     for (const row of localEntries<{ keys?: { repo?: StoreKey; worktree?: StoreKey }; reusedRepo?: boolean }>(source, "box-folder-create")) {
-      if (row.value?.keys?.worktree) blocked.push(row.value.keys.worktree);
-      if (row.value?.keys?.repo && !row.value.reusedRepo) blocked.push(row.value.keys.repo);
+      if (row.value?.keys?.worktree) blockUnlessAdmitted(row.value.keys.worktree);
+      if (row.value?.keys?.repo && !row.value.reusedRepo) blockUnlessAdmitted(row.value.keys.repo);
     }
   }
   for (const key of blocked) claimed.add(key);
@@ -148,9 +155,11 @@ export function listStoreKeys(source: RoamCatalogSource, options: InventoryOptio
       const db = openRoamStoreReadOnly(source, link.key, options);
       if (!db) throw new StoreProofError("Missing linked store");
       // A detached catalog cannot establish permission for a stamped birth.
-      const localOnly = readLocal(db, "box-birth", link.key) !== undefined || readLocal(db, "box-birth-pending", link.key) !== undefined;
-      db.close();
-      if (!localOnly) keys.add(link.key);
+      let allowed = true;
+      try { boxBirthAuthorization("raw" in source ? source : undefined, undefined, link.key, db); }
+      catch { allowed = false; }
+      finally { db.close(); }
+      if (allowed) keys.add(link.key);
     } catch (error) {
       let reason = error;
       if (error instanceof StoreProofError) {
@@ -169,7 +178,7 @@ export function listStoreKeys(source: RoamCatalogSource, options: InventoryOptio
   for (const row of registered) {
     for (const file of [row.db_path, ...(row.git_common_dir ? [join(row.git_common_dir, "spider", "repo.db")] : [])]) {
       if (linkedPaths.has(file)) continue;
-      const key = keyAt(file, machine, open, options, false, file === row.db_path ? "worktree" : "repo");
+      const key = keyAt(file, machine, open, options, source, false, file === row.db_path ? "worktree" : "repo");
       if (key && !claimed.has(key)) keys.add(key);
     }
   }
@@ -197,6 +206,8 @@ export function listStoreKeys(source: RoamCatalogSource, options: InventoryOptio
         continue;
       }
       const row = db?.prepare("SELECT store_key,machine_id FROM roam_meta WHERE id=1").get() as { store_key: string | null; machine_id: string } | undefined;
+      try { boxBirthAuthorization("raw" in source ? source : undefined, undefined, key, db); }
+      catch { continue; }
       if (row?.store_key === null) {
         let safe = false;
         try { safe = validateRoamLayout(db, storeScope(key), "inspect").captureSafe; }
@@ -216,7 +227,7 @@ export function listStoreKeys(source: RoamCatalogSource, options: InventoryOptio
     for (const name of readdirSync(directory)) {
       const file = join(directory, name);
       if (!/^[a-f0-9]{64}\.db$/.test(name) || linkedPaths.has(file) || pendingFiles.has(name)) continue;
-      const key = keyAt(file, machine, open, options, true);
+      const key = keyAt(file, machine, open, options, source, true);
       if (!key || claimed.has(key)) continue;
       if (name === `${createHash("sha256").update(key).digest("hex")}.db`) keys.add(key);
       else options.onProblem?.(file);

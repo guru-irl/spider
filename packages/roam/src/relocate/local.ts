@@ -843,12 +843,22 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
       const blockers = await io.writerBlockers(id,placement,undefined,undefined,purpose);
       if (blockers.length) return {owner:{kind:"unknown",blockers},blockers};
       return {owner:await io.inspect(id) ? {kind:"unknown",blockers:["The session ID lock changed during inspection"]} : {kind:"free"}};
-    } catch { return {owner:{kind:"unknown",blockers:["The local lock, terminal or session writers could not be checked"]}}; }
+    } catch (error) {
+      const reason = String((error as Error)?.message ?? error).replace(/[\u0000-\u001f\u007f]+/g, " ").slice(0, 200);
+      return {owner:{kind:"unknown",blockers:[`The local lock, terminal or session writers could not be checked (${reason})`]}};
+    }
   }
   async function owner(id: SessionId, placement?: SessionPlacement, purpose?: "start"): Promise<SessionOwner> {
     if (placement && purpose !== "start") {
-      const found = await settled(io, options.clock, () => inspectOwner(id,placement), value => onlyOtherPis(value.blockers));
-      return found.owner.kind === "unknown" && !found.blockers ? {kind:"unknown"} : found.owner;
+      // Stop has already seen this session exit. Only its own remaining work is an
+      // answer; anything else can be a state in passing, so record it and look again.
+      let noted = "";
+      return (await settled(io, options.clock, () => inspectOwner(id,placement), ({owner: seen, blockers}) => {
+        if (seen.kind !== "unknown" || blockers && !onlyOtherPis(blockers)) return false;
+        const reason = (seen.blockers ?? []).join("; ");
+        if (reason !== noted) process.stderr.write(`Roaming looks again at stopped session ${id}: ${noted = reason}\n`);
+        return true;
+      })).owner;
     }
     const result = (await inspectOwner(id,placement,purpose)).owner;
     return purpose !== "start" && result.kind === "unknown" ? {kind:"unknown"} : result;

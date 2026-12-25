@@ -145,7 +145,7 @@ function cohort(mode: string) {
     if (machine === box) {
       for (const file of [source.projects[0].path, source.repos[0].path]) {
         const store = openDb(file, { fileMustExist: true });
-        try { expect(store.pragma("wal_checkpoint(TRUNCATE)")).toMatchObject([{ busy: 0 }]); }
+        try { expect(store.pragma("wal_checkpoint(TRUNCATE)")).toBe(0); }
         finally { store.close(); }
       }
     }

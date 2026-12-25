@@ -89,6 +89,23 @@ it("moves a released session with an unversioned root and an older captured run"
   expect(target.prepare("SELECT id FROM runs WHERE id='precut-run'").get()).toEqual({ id: "precut-run" });
 }, 90_000);
 
+it("refuses a foreign unversioned run while preparing a released session", async () => {
+  const f = await convertedFixture({ parentRunBeforeCut: true });
+  expect((await f.hub.sync.sync(BOX)).filter(row => row.code !== 0)).toEqual([]);
+  expect(readRelease(f.hub.options.globalDb, WORK_KEY, PARENT)).toBeDefined();
+  const source = f.hub.options.ledger!.open(WORK_KEY);
+  source.exec("UPDATE roam_meta SET capture_enabled=0");
+  try {
+    source.prepare("INSERT INTO runs(id,session_id,agent,status,origin_machine) VALUES ('foreign-unproved',?,'worker','done',?)")
+      .run(PARENT, BOX);
+  } finally { source.exec("UPDATE roam_meta SET capture_enabled=1"); }
+  const moved = await f.hub.services.relocate({ sessionId: PARENT, destinationMachine: OTHER });
+  expect(moved, JSON.stringify(moved)).toMatchObject({ ok: false, step: "check" });
+  expect(f.stops).toEqual([]);
+  expect(f.owners.get(PARENT)?.map(owner => owner.machine)).toEqual([HUB]);
+  expect(source.prepare("SELECT 1 FROM roam_versions WHERE entity='runs' AND row_key='foreign-unproved'").get()).toBeUndefined();
+}, 90_000);
+
 it("refuses a changed released-session row before committing the destination", async () => {
   const f = await convertedFixture();
   const target = f.runtimes.get(BOX)!.options.ledger!.open(WORK_KEY);

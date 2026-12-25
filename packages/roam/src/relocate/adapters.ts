@@ -1,3 +1,4 @@
+import { setImmediate } from "node:timers/promises";
 import { dispatchPeers } from "../peer-policy";
 import { assertMoveRowRoot, createLedgerGate, withLedgerOperation } from "./ledger-gate";
 import { createHash, randomUUID } from "node:crypto";
@@ -702,7 +703,8 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
           let admitted = false;
           for (let attempt = 0; attempt < 3; attempt++) {
             const start = await writeSessionStart(candidates[0].db, { globalDb: options.globalDb, key: link.key, root,
-              epoch: home?.epoch ?? 1, machine: request.destinationMachine, reusable: () => false, pause: checkHome });
+              epoch: home?.epoch ?? 1, machine: request.destinationMachine, reusable: () => false,
+              pause: async () => { await setImmediate(); await checkHome(); } });
             await checkHome();
             if (admitSession(options.globalDb, request.destinationMachine, link.key, link.streamId, root, start) === "admitted") {
               admitted = true;

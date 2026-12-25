@@ -223,7 +223,8 @@ export function assertLedgerArrival(globalDb: Db, local: Db, hub: string, home: 
         !readSeedConflict(local, key, receiver.store.machineId, root));
       verifySeedHistory(local, value);
     } else assertMoveRowRoot(local, key, root);
-    homeHistory(globalDb, hub, root, release?.tip);
+    // A forced home leaves a gap in the chain; only a released session needs the whole chain.
+    if (release) homeHistory(globalDb, hub, root, release.tip);
     requireProof(receiver.store.machineId === home.machineId && home.state !== "moving" &&
       same(receiver, readScopedStoreIdentity(accessLinked(globalDb, key, local))) &&
       same(homeChain(globalDb, root).at(-1)?.body, recordedHome(home)) &&

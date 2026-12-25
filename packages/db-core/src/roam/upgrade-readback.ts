@@ -6,6 +6,7 @@ import { assertBatchHeader, batchRecord, isRoamUuid, parseRoamJson, storeScope }
 import { canonicalScopedJson, portableEnvelope, readScopedStoreIdentity, scopedHomeDigest, scopedChangeDigest, scopedFileIdentity, type ScopedLedgerRow } from "./scoped-prefix";
 import { isLedgerEntity } from "./ledger-codec";
 import { LEDGER_DESCRIPTORS, LEDGER_ENTITIES, ledgerOwnerSql, type LedgerEntity } from "./ledger-descriptors";
+import { brokenLedgerReference } from "./ledger-seed";
 import { localEntries } from "./local-state";
 import * as state from "./upgrade-state";
 import type { ScopedPresentReceiver } from "./scoped-types";
@@ -58,7 +59,7 @@ export function describeSeed(db: Db, cut: Extract<HomeCut, { kind: "home" }>, ra
   return describeRange(db, cut, range, items.size);
 }
 
-function describeRange(db: Db, cut: Origin, range: SeedRange, selectedCount: number): Completion {
+function describeRange(db: Db, cut: Origin, range: SeedRange, selectedCount: number, native = false): Completion {
   const identity = readSeedHomeIdentity(db);
   if (identity.store.storeKey !== cut.project || cut.home.key !== cut.project || identity.store.machineId !== cut.home.machine ||
       identity.store.stream !== cut.home.stream || identity.instance !== cut.home.instance ||
@@ -76,19 +77,36 @@ function describeRange(db: Db, cut: Origin, range: SeedRange, selectedCount: num
         record.clock.machine !== cut.home.machine || record.clock.stream !== cut.home.stream) throw new Error("Invalid seed envelope");
     return scopedChangeDigest(record) as Sha;
   });
-  const snapshot = seedRows(db, cut);
+  const snapshot = seedRows(db, cut).filter(row => !native || !row.deleted);
   const workCount = (db.prepare("SELECT count(*) AS count FROM ledger_work WHERE project=? AND session_id=?")
     .get(cut.project, cut.root) as { count: number }).count;
-  if (workCount !== selectedCount || (workCount === 0 && range.ids.length !== 0) || snapshot.length !== range.ids.length ||
+  if (workCount !== selectedCount || (!native && workCount === 0 && range.ids.length !== 0) || snapshot.length !== range.ids.length ||
       snapshot.some(entry => !range.ids.includes(entry.envelope.changeId))) throw new Error("Seed rows do not match range");
   const { project, root, input, home, epoch, history } = cut;
   const value = { project, root, input, home, epoch, history, ...range, count: workCount, envelopes, rows: digest(snapshot) };
   return { ...value, result: digest(value) };
 }
 
+// Changes are append-only, so a connection can keep the hash of what it has read.
+const prefixes = new WeakMap<object, { key: StoreKey; seq: number; hash: ReturnType<typeof createHash> }>();
+export function nativePrefix(db: Db, key: StoreKey, through = db.prepare("SELECT coalesce(max(seq),0) FROM roam_changes").pluck().get() as number): Sha {
+  const saved = prefixes.get(db.raw), known = saved && saved.key === key && saved.seq <= through ? saved : undefined;
+  let seq = known?.seq ?? 0;
+  const hash = known?.hash.copy() ?? createHash("sha256").update("[");
+  const rows = db.prepare(`SELECT ${seedColumns} FROM roam_changes WHERE seq>? AND seq<=? ORDER BY seq`).iterate(seq, through) as Iterable<ScopedLedgerRow>;
+  for (const row of rows) {
+    if (row.seq !== ++seq) throw new SeedHistoryMismatch("Incomplete native prefix");
+    if (seq > 1) hash.update(",");
+    hash.update(canonicalScopedJson(portableEnvelope(row, key)));
+  }
+  if (seq !== through) throw new SeedHistoryMismatch("Incomplete native prefix");
+  prefixes.set(db.raw, { key, seq, hash });
+  return hash.copy().update("]").digest("hex") as Sha;
+}
+
 /** Close the first native seed under the caller's enrollment fence. The
  * persisted stream, not the last page or the old mapping, names its rows. */
-export function describeNativeEnrollment(db: Db, project: string, root: string): Completion {
+export function describeNativeEnrollment(db: Db, project: string, root: string, start = 0): Completion {
   if (!db.raw.inTransaction || !isAbsolute(project)) throw new Error("Expected a fenced native enrollment");
   const original = state.readRoot(db, project, root);
   if (original.kind !== "native" || original.enrollment || original.owner.project !== project || original.owner.root !== root) {
@@ -105,24 +123,15 @@ export function describeNativeEnrollment(db: Db, project: string, root: string):
     throw new SeedHistoryMismatch("Incomplete native enrollment");
   }
   const changes = db.prepare(`SELECT seq,change_id,entity,op FROM roam_changes WHERE writer_session=?
-    AND entity IN (${LEDGER_ENTITIES.map(() => "?").join(",")}) ORDER BY seq`).all(root, ...LEDGER_ENTITIES) as
+    AND entity IN (${LEDGER_ENTITIES.map(() => "?").join(",")}) AND seq>? ORDER BY seq`).all(root, ...LEDGER_ENTITIES, start) as
     { seq: number; change_id: string; entity: string; op: string }[];
   if (changes.some(row => row.op !== "put")) throw new SeedHistoryMismatch("Changed native enrollment");
-  const through = changes.at(-1)?.seq ?? db.prepare("SELECT coalesce(max(seq),0) FROM roam_changes WHERE writer_session=?").pluck().get(root) as number;
+  const through = changes.at(-1)?.seq ?? db.prepare("SELECT coalesce(max(seq),0) FROM roam_changes").pluck().get() as number;
   const after = through - changes.length;
-  const prefix = db.prepare(`SELECT ${seedColumns} FROM roam_changes WHERE seq<=? ORDER BY seq`).iterate(after) as Iterable<ScopedLedgerRow>;
-  const hash = createHash("sha256").update("[");
-  let seq = 0;
-  for (const row of prefix) {
-    if (row.seq !== ++seq) throw new SeedHistoryMismatch("Incomplete native prefix");
-    if (seq > 1) hash.update(",");
-    hash.update(canonicalScopedJson(portableEnvelope(row, key)));
-  }
-  if (seq !== after) throw new SeedHistoryMismatch("Incomplete native prefix");
-  const home = { machine, key, instance, stream, through: after, digest: hash.update("]").digest("hex") as Sha };
+  const home = { machine, key, instance, stream, through: after, digest: nativePrefix(db, key, after) };
   const history = scopedHomeDigest([]) as Completion["history"];
   return describeRange(db, { project: key, root, input: original.owner.input, home, history, epoch },
-    { after, through, ids: changes.map(row => row.change_id) }, changes.filter(row => row.entity === "ledger_work").length);
+    { after, through, ids: changes.map(row => row.change_id) }, changes.filter(row => row.entity === "ledger_work").length, true);
 }
 
 export type SeedConflict = {
@@ -220,13 +229,6 @@ export function acknowledgeStore(db: Db, results: readonly Completion[], receive
         const { result: claimed, ...body } = result;
         if (digest(body) !== claimed) return held("Seed result digest differs");
         verifySeedHistory(db, result);
-        if (!previous || additions.includes(result) || store.kind === "native" && db.prepare(
-          "SELECT 1 FROM roam_seed_progress WHERE session_id=? AND complete<>1").get(result.root)) {
-          const proof = state.readRoot(db, result.project, result.root);
-          if (proof.kind === "native" && !isDeepStrictEqual(result, describeNativeEnrollment(db, proof.owner.project, result.root))) {
-            return held("Native enrollment differs from the closed seed");
-          }
-        }
         const snapshot = seedRows(db, result);
         const count = (db.prepare("SELECT count(*) AS count FROM ledger_work WHERE project=? AND session_id=?")
           .get(result.project, result.root) as { count: number }).count;
@@ -339,14 +341,14 @@ export function verifySeedHistory(db: Db, result: Completion): void {
       result.envelopes.some(digest => !/^[a-f0-9]{64}$/.test(digest))) {
     throw new SeedHistoryMismatch("Invalid seed result");
   }
-  if (result.count === 0) {
-    if (result.ids.length !== 0 || result.after !== result.through || result.after !== result.home.through ||
+  if (!result.count && result.ids.length && root.kind !== "native") throw new SeedHistoryMismatch("Invalid zero seed result");
+  if (!result.ids.length) {
+    if (result.count !== 0 || result.after !== result.through || result.after !== result.home.through ||
         result.rows !== "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945") {
       throw new SeedHistoryMismatch("Invalid zero seed result");
     }
     return;
   }
-  if (!result.ids.length) throw new SeedHistoryMismatch("Missing original seed IDs");
   const find = db.prepare(`SELECT seq,change_id,entity,row_key,op,hlc_ms,hlc_count,origin_machine,origin_stream,
     writer_session,writer_epoch,schema_version,coalesce(wire_json,body_json) AS portable_json
     FROM roam_changes WHERE change_id=?`);
@@ -371,7 +373,7 @@ export function verifySeedHistory(db: Db, result: Completion): void {
 }
 
 function verifyCurrentRoot(db: Db, result: Pick<Completion, "project" | "root" | "home">): void {
-  if (db.prepare("PRAGMA foreign_key_check").get()) throw new SeedHistoryMismatch("Invalid Ledger references");
+  if (brokenLedgerReference(db)) throw new SeedHistoryMismatch("Invalid Ledger references");
   const version = db.prepare(`SELECT v.change_id AS version_id,v.hlc_ms AS version_ms,v.hlc_count AS version_count,
       v.origin_machine AS version_machine,v.origin_stream AS version_stream,v.deleted,
       c.seq,c.change_id,c.entity,c.row_key,c.op,c.hlc_ms,c.hlc_count,c.origin_machine,c.origin_stream,

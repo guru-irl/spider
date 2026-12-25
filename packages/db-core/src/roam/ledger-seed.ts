@@ -77,10 +77,21 @@ function checkOwner(db: Db, { project, sessionId, epoch }: LedgerSeedOwner): voi
 export function ledgerSeedPage(db: Db, owner: LedgerSeedOwner, limit: number, maxRows: number = PAGE_ROWS): {
   rows: LedgerSeedCandidate[]; complete: boolean;
 } {
-  checkOwner(db, owner);
   if (!Number.isSafeInteger(limit) || limit < 1) throw new Error("Invalid Ledger seed byte limit");
   if (!Number.isSafeInteger(maxRows) || maxRows < 1 || maxRows > PAGE_ROWS) throw new Error("Invalid Ledger seed page limit");
-  const target = Math.min(limit, HARD_BATCH_BYTES);
+  return ledgerRows(db, owner, Math.min(limit, HARD_BATCH_BYTES), maxRows, false);
+}
+
+/** Every live row of one owner. A native proof names one unbroken range, and a
+ * live agent keeps writing between pages, so its rows are appended together. */
+export function ledgerSeedAll(db: Db, owner: LedgerSeedOwner): LedgerSeedCandidate[] {
+  return ledgerRows(db, owner, Infinity, Number.MAX_SAFE_INTEGER - 1, true).rows;
+}
+
+function ledgerRows(db: Db, owner: LedgerSeedOwner, target: number, maxRows: number, versioned: boolean): {
+  rows: LedgerSeedCandidate[]; complete: boolean;
+} {
+  checkOwner(db, owner);
   const rows: LedgerSeedCandidate[] = [];
   let bytes = 0;
   for (const entity of LEDGER_ENTITIES) {
@@ -90,9 +101,9 @@ export function ledgerSeedPage(db: Db, owner: LedgerSeedOwner, limit: number, ma
     const ids = db.prepare(`SELECT source.rowid FROM ${table} AS source
       WHERE ${ledgerOwnerSql(ownership, "source", "project")} = ?
         AND ${ledgerOwnerSql(ownership, "source", "session_id")} = ?
-        AND NOT EXISTS (SELECT 1 FROM roam_versions v WHERE v.entity = ? AND v.row_key = source.${key})
+        AND (? OR NOT EXISTS (SELECT 1 FROM roam_versions v WHERE v.entity = ? AND v.row_key = source.${key}))
       ORDER BY ${LEDGER_SEED_ORDER[entity] ?? "source.rowid"} LIMIT ?`).safeIntegers().pluck()
-      .all(owner.project, owner.sessionId, entity, maxRows - rows.length + 1);
+      .all(owner.project, owner.sessionId, Number(versioned), entity, maxRows - rows.length + 1);
     if (!ids.length) continue;
     const projection = columns.map(column => `'${column}', ${column}`).join(", ");
     const read = db.prepare(`WITH portable AS MATERIALIZED (
@@ -115,6 +126,12 @@ const projectTables = LEDGER_ENTITIES.filter(table => LEDGER_DESCRIPTORS[table].
 
 export function ledgerProjects(db: Db): string[] {
   return db.prepare(projectTables.map(table => `SELECT project FROM ${table}`).join(" UNION ") + " LIMIT 2").pluck().all() as string[];
+}
+
+/** Checking the whole database would hold the write lock for its run history too. */
+export function brokenLedgerReference(db: Db): boolean {
+  const tables = db.prepare("SELECT name FROM main.sqlite_schema WHERE type='table' AND name GLOB 'ledger_*' AND sql LIKE '%REFERENCES%'").pluck().all() as string[];
+  return tables.some(table => db.prepare(`PRAGMA main.foreign_key_check(${table})`).get() !== undefined);
 }
 
 /** Assign the first portable key before enabling capture. The outer enrollment
@@ -146,7 +163,7 @@ export function assignStoreKey(db: Db, key: StoreKey): void {
           for (const table of projectTables) db.prepare(`UPDATE ${table} SET project=?`).run(key);
           db.prepare("UPDATE ledger_status_fts SET project=?").run(key);
           for (const guard of guards) db.exec(guard.sql);
-          if (db.prepare("PRAGMA foreign_key_check").get()) throw new Error("Invalid Ledger references after enrollment");
+          if (brokenLedgerReference(db)) throw new Error("Invalid Ledger references after enrollment");
         } finally {
           if (!deferred) db.exec("PRAGMA defer_foreign_keys=OFF");
         }

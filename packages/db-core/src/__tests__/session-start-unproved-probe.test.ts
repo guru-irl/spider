@@ -24,6 +24,22 @@ function converted() {
   return { db, global };
 }
 
+it("enrolls a converted native Ledger with the existing first-move proof", async () => {
+  const fixture = nativeInput(true), source = fixture.sources[0];
+  vi.stubEnv("PI_CODING_AGENT_DIR", fixture.root);
+  chmodSync(join(source.globalRoot, "roam"), 0o700);
+  const global = openDb(join(source.globalRoot, "spider.db")), db = openDb(fixture.workFiles[0]);
+  onTestFinished(() => { db.close(); global.close(); vi.unstubAllEnvs(); });
+  migrate(global, "global", { machineId: HUB, globalRoot: source.globalRoot });
+  migrate(db, "worktree", { machineId: HUB, globalRoot: source.globalRoot });
+  expect(readUpgrade(db).kind).toBe("native");
+  const start = await writeSessionStart(db, { key: KEY, root: "parent", epoch: 1,
+    machine: "22222222-2222-4222-8222-222222222222", globalDb: global, reusable: () => true });
+  expect(start.ledger).toBeGreaterThanOrEqual(start.rows);
+  expect(db.prepare("SELECT count(*) FROM ledger_work WHERE project=? AND session_id='parent'").pluck().get(KEY)).toBeGreaterThan(0);
+  expect(db.prepare("SELECT count(*) FROM roam_changes WHERE writer_session='parent' AND entity='ledger_work'").pluck().get()).toBeGreaterThan(0);
+});
+
 it("uses the independent global proof to start an unversioned sibling", async () => {
   const { db, global } = converted();
   expect(readUpgrade(db).kind).not.toBe("fresh");

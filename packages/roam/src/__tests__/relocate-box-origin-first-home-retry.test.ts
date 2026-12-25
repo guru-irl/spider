@@ -1,5 +1,6 @@
 import { expect, it, vi } from "vitest";
 import { boxBorn, BOX, HUB, WORK_KEY, sessionData } from "./relocate-box-origin-linked-fixture";
+import * as placement from "../relocate/context-placement";
 
 it("retries after the first home is written but before the box is stopped", async () => {
   const { f, id, work, before } = await boxBorn();
@@ -14,6 +15,10 @@ it("retries after the first home is written but before the box is stopped", asyn
   expect(f.stops).toEqual([]); expect(f.launches).toEqual([]);
   expect(f.owners.get(id)?.map(owner => owner.machine)).toEqual([BOX]);
   let atCapture: unknown;
+  const withPlacement = placement.withLocalMovePlacement;
+  vi.spyOn(placement, "withLocalMovePlacement").mockImplementation((async (...args: Parameters<typeof withPlacement>) => {
+    try { return await withPlacement(...args); } catch (error) { console.error("fixture placement diagnostic", error); throw error; }
+  }) as typeof withPlacement);
   f.onCall(kind => { if (kind === "capture") atCapture = work.prepare("SELECT * FROM roam_sessions WHERE session_id=?").get(id); });
   const retry = await f.hub.services.relocate({ sessionId: id, destinationMachine: HUB });
   const diagnostics = { retry, atCapture, sourceHome: await f.runtimes.get(BOX)!.homes.read(id),

@@ -250,12 +250,12 @@ export async function runV0Control(control: V0PublicControl, config: RoamConfig,
   const effectiveCatalog = catalog.map(row => liveNames.has(row.id) ? { ...row, name: liveNames.get(row.id)! } : row);
   const candidates = [...effectiveCatalog, ...live];
   let resolved = resolveControlSession(control.session, candidates);
-  // Fresh native sessions have no project row yet. Only a full Pi UUID with
-  // one local transcript can bypass the catalog; the hub verifies it again.
-  if ("reason" in resolved && !resolved.candidates.length && control.kind === "relocate" && options.hasNativeSession &&
+  // A full UUID can be discovered on a box. The hub, not the CLI, proves its owner.
+  if ("reason" in resolved && !resolved.candidates.length && control.kind === "relocate" &&
       /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(control.session)) {
     try {
-      if (await options.hasNativeSession(control.session as SessionId)) resolved = { sessionId: control.session };
+      await options.hasNativeSession?.(control.session as SessionId);
+      resolved = { sessionId: control.session };
     } catch { return refuse({ code: "home-unavailable", message: "The local session catalog could not be read safely.", nextStep: "Run spider roam doctor to check the local sessions, then retry." }); }
   }
   if ("reason" in resolved) return refuse({

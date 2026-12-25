@@ -10,6 +10,7 @@ import { isDeepStrictEqual } from "node:util";
 import type { Operation, RoamConfig } from "./contracts";
 import { enableMemoryCapture } from "@spider/db-core/roam/seed";
 import { validBirthGrant, type BirthGrant } from "./unplanned-join";
+import { boxBirthAuthorization } from "./box-birth-permission";
 
 type Join = { storeKey: StoreKey; sourceMachine: string; stream: string; instance: string; through: number; generation: string; manifest: string };
 type BirthReceipt = { hub: string; generation: string; manifest: string; id: string; birth: BirthGrant };
@@ -51,7 +52,7 @@ function checkBirthRoot(globalDb: Db, config: RoamConfig, key: StoreKey, birth: 
 function receiveBirth(globalDb: Db, config: RoamConfig, key: StoreKey, join: Join, id: string, birth: BirthGrant): void {
   if (join.through !== 0 || !/^v0-[A-Za-z0-9._-]{1,120}$/.test(id)) throw new Error("Invalid birth join");
   checkBirthIdentity(globalDb, config, key, birth);
-  const receipt = { id, join }, grant: BirthReceipt = { hub: join.sourceMachine, generation: join.generation, manifest: join.manifest, id, birth };
+  const receipt = { id, join: { ...join, birth } }, grant: BirthReceipt = { hub: join.sourceMachine, generation: join.generation, manifest: join.manifest, id, birth };
   const old = readLocal(globalDb, "unplanned-join", key), oldGrant = readLocal(globalDb, "box-birth-grant", key);
   if (old !== undefined) {
     if (!isDeepStrictEqual(old, receipt) || !isDeepStrictEqual(oldGrant, grant)) throw new Error("Conflicting birth receipt");
@@ -102,9 +103,12 @@ export function receiveUnplannedJoin(globalDb: Db, config: RoamConfig, operation
     const key = join.storeKey, receipt = { id: operation.id, join }, prior = readStoreLink(globalDb, key);
     if (birth !== undefined) receiveBirth(globalDb, config, key, join, operation.id, birth as BirthGrant);
     else if (prior) {
-      if (!isDeepStrictEqual(readLocal(globalDb, "unplanned-join", key), receipt)) throw new Error("Store is already linked");
+      const saved = readLocal(globalDb, "unplanned-join", key), grant = readLocal<BirthReceipt>(globalDb, "box-birth-grant", key);
+      const born = !!grant && isDeepStrictEqual(saved, { id: operation.id, join: { ...join, birth: grant.birth } });
+      if (!born && !isDeepStrictEqual(saved, receipt)) throw new Error("Store is already linked");
       const db = openLinkedStore(globalDb, prior, openDbReadOnly);
       try {
+        if (born && !boxBirthAuthorization(globalDb, config, key, db)) throw new Error("Box birth permission is incomplete");
         assertPlannedStore(globalDb, key, db);
         const cursor = db.prepare("SELECT last_seq FROM roam_cursors WHERE peer_machine=? AND peer_stream=?").pluck().get(join.sourceMachine, join.stream);
         if (typeof cursor !== "number" || !Number.isSafeInteger(cursor) || cursor < join.through) throw new Error("Join cursor is missing");

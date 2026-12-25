@@ -12,11 +12,13 @@ import { withProcessLock } from "@spider/herdr/sessions/registry";
 import { isMachineId } from "../machine-id";
 import { loadHerdrConfig } from "../host-config";
 import { sameIntercomRoute } from "./intercom-routes";
-import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
+import { localEntries, readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { parseRoamJson } from "@spider/db-core/roam/codec";
 import { openDbReadOnly } from "@spider/db-core";
-import { listStoreLinks, readStoreLink } from "@spider/db-core/roam/store-links";
-import { isPlanned, isUnprovedSeed, readPlan, readRelease, readUpgrade } from "@spider/db-core/roam/upgrade-state";
+import { listStoreLinks, readStoreLink, verifyStoreLink } from "@spider/db-core/roam/store-links";
+import { readScopedStoreIdentity } from "@spider/db-core/roam/scoped-prefix";
+import { assertMoveBinding, isPlanned, isUnprovedSeed, readPlan, readRelease, readUpgrade } from "@spider/db-core/roam/upgrade-state";
+import { readSeedConflict, unresolvedDependencies } from "@spider/db-core/roam/upgrade-readback";
 import { joinUnplannedStore } from "../unplanned-join";
 import { assertPeerAdmitted } from "../ledger-upgrade-sync";
 import type { MachineId, StoreKey } from "@spider/db-core/roam/types";
@@ -303,24 +305,55 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
       if (!placement.logicalPath) return cannotMoveLegacy();
       const release = readRelease(options.globalDb, placement.stores[0], source.sessionId);
       const upgrade = readUpgrade(options.globalDb);
-      const compareRows = !release && upgrade.kind !== "fresh" && upgrade.kind !== "noLegacy";
+      const compareRows = upgrade.kind !== "fresh" && upgrade.kind !== "noLegacy";
       if (compareRows && source.machineId !== hubMachineId) {
         try {
-          const results = await options.sync.sync(source.machineId);
-          const failures = results.filter(result => result.code !== 0 && (!result.storeKey || result.storeKey === "global" || placement.stores.includes(result.storeKey)));
-          if (failures.length) {
-            if (failures.every(result => result.reason === "Ledger holder unavailable"))
-              return refusal("home-unavailable", "A copy of this project is missing or unavailable on one of its machines.",
-                "Run spider roam doctor on the hub, then retry the move.");
-            return refusal("home-unavailable", "The box's saved work could not be synchronized before the move.");
+          const handle = sourceAvailable.value.peer;
+          if (!handle || !options.sync.syncGlobal || !options.sync.syncMoveCuts) throw new Error("Source synchronization is unavailable");
+          await options.sync.syncGlobal(handle);
+          const cuts = [];
+          for (const key of placement.stores) {
+            const id = randomUUID();
+            const reply = await rpc(source.machineId, { version: 1, kind: "data", operation: {
+              id, machineId: source.machineId, expectedEpoch: null, kind: "inventory", args: { storeKey: key },
+            } }, options.limits.controlMs, handle);
+            if (!reply.ok) throw new Error("Source inventory unavailable");
+            const outcome = object(reply.value.outcome), inventory = object(outcome.value);
+            if (outcome.code !== 0 || outcome.operationId !== id || inventory.machineId !== source.machineId ||
+                inventory.storeKey !== key || !isMachineId(inventory.stream) || inventory.roamable !== true ||
+                typeof inventory.through !== "number" || !Number.isSafeInteger(inventory.through) || inventory.through < 0)
+              throw new Error("Source inventory identity changed");
+            cuts.push({ key, sender: source.machineId, streamId: inventory.stream, through: inventory.through });
           }
-        } catch { return refusal("home-unavailable", "The box's saved work could not be synchronized before the move."); }
+          await options.sync.syncMoveCuts(handle, "pull", cuts);
+        } catch (error) {
+          if (error instanceof Error && error.message === "Ledger holder unavailable")
+            return refusal("home-unavailable", "A copy of this project is missing or unavailable on one of its machines.",
+              "Run spider roam doctor on the hub, then retry the move.");
+          return refusal("home-unavailable", "The box's saved work could not be synchronized before the move.");
+        }
       }
       let destination: PlacementV1;
       if (request.destinationMachine === hubMachineId) {
         destination = nativeReturnPlacement(placement, options);
       } else {
         await joinMissingStores(placement, request.destinationMachine, moveId);
+        if (compareRows && source.machineId === hubMachineId) {
+          try {
+            const handle = destinationAvailable.value.peer;
+            if (!handle || !options.sync.syncGlobal || !options.sync.syncMoveCuts || !options.ledger) throw new Error("Destination synchronization is unavailable");
+            await options.sync.syncGlobal(handle);
+            const cuts = placement.stores.map(key => {
+              const link = verifyStoreLink(options.globalDb, key), db = options.ledger!.open(key);
+              const identity = readScopedStoreIdentity(db);
+              if (identity.store.machineId !== hubMachineId || identity.store.storeKey !== key || identity.store.stream !== link.streamId)
+                throw new Error("Source store identity changed");
+              const through = db.prepare("SELECT coalesce(max(seq),0) FROM roam_changes").pluck().get() as number;
+              return { key, sender: hubMachineId, streamId: link.streamId, through };
+            });
+            await options.sync.syncMoveCuts(handle, "push", cuts);
+          } catch { return refusal("home-unavailable", "The agent's first move could not synchronize its saved work."); }
+        }
         const target: MoveTargetRequest = { moveId, sessionId: source.sessionId, sourceMachine: source.machineId,
           expectedEpoch: source.epoch, logicalPath: placement.logicalPath, stores: placement.stores, ...(verifiedHubProject && { verifiedHubProject }),
           ...(compareRows && { requireLinks: true }) };
@@ -519,8 +552,7 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
       try {
         if (!("manifest" in readUpgrade(options.globalDb))) return { ok: true, value: undefined };
         const plan = readPlan(options.globalDb), root = request.sessionId;
-        if (plan.holders.some(pin => pin.machine === plan.hub && pin.key.startsWith("worktree:") && readRelease(options.globalDb, pin.key, root)))
-          return { ok: true, value: undefined };
+        const released = plan.holders.some(pin => pin.machine === plan.hub && pin.key.startsWith("worktree:") && readRelease(options.globalDb, pin.key, root));
         const candidatesFor = () => listStoreLinks(options.globalDb).filter(link => link.key.startsWith("worktree:") &&
           lstatSync(link.file, { throwIfNoEntry: false })).flatMap(link => {
           const db = options.ledger!.open(link.key);
@@ -543,7 +575,7 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
           bindNativeMoveSource(native.value, source, options);
           candidates = candidatesFor();
         }
-        if (candidates.length !== 1 || !isUnprovedSeed(candidates[0].db, candidates[0].key, root))
+        if (candidates.length !== 1 || !released && !isUnprovedSeed(candidates[0].db, candidates[0].key, root))
           return { ok: true, value: undefined };
         if (listStoreLinks(options.globalDb).some(link => link.key.startsWith("worktree:") && !lstatSync(link.file, { throwIfNoEntry: false })) &&
             !options.globalDb.prepare("SELECT 1 FROM session_bindings WHERE session_id=?").get(root) &&
@@ -555,15 +587,22 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
           if (bindNativeMoveSource(native.value, source, options).stores[0] !== candidates[0].key)
             return refusal("home-unavailable", "The source store could not be checked. Nothing was stopped.");
         }
+        if (released) {
+          const { db, key } = candidates[0];
+          if (!readRelease(options.globalDb, key, root) || readSeedConflict(db, key, sourceMachine, root)) throw new Error("Unverified converted root");
+          assertMoveBinding(options.globalDb, db, root);
+          for (const [store, storeKey] of [[options.globalDb, "global"], [db, key]] as const) {
+            const gaps = unresolvedDependencies(store, storeKey);
+            if (gaps.all || gaps.roots.has(root) || localEntries(store, "bulk-apply").length) throw new Error("Unresolved delivery");
+          }
+        }
         const checkHome = async () => {
           if (!isDeepStrictEqual(await options.homes.read(root), home)) throw new Error("Session home changed during preparation");
         };
         await checkHome();
         await seedLocalWorktree(candidates[0].db, candidates[0].key, root, 1, options, checkHome);
         await checkHome();
-        const repos = options.globalDb.prepare("SELECT DISTINCT repo_key FROM roam_folder_associations WHERE worktree_key=?")
-          .pluck().all(candidates[0].key) as StoreKey[];
-        return await sync(request.destinationMachine, false, [candidates[0].key, ...repos]);
+        return { ok: true, value: undefined };
       } catch (error) {
         return error instanceof SessionSeedBusy ? seedBusyRefusal(error) : refusal("home-unavailable",
           "The session could not be prepared for its first move.", "Run spider roam doctor on the hub before retrying.");

@@ -66,10 +66,13 @@ it("blocks a return for its own store failure but not another project's failure"
   expect(out, JSON.stringify(out)).toMatchObject({ ok: true });
   let failingKey = WORK_KEY as string, failures = 0, disconnected = false;
   f.onCall((kind, operation) => {
+    if (disconnected && kind === "hello") {
+      failures++;
+      throw Object.assign(new Error("Fixture connection failure"), { code: "ECONNREFUSED" });
+    }
     if (kind === "data" && operation?.args.storeKey === failingKey) {
       failures++;
-      const error = new Error("Fixture store sync failure");
-      throw disconnected ? Object.assign(error, { code: "ECONNREFUSED" }) : error;
+      throw new Error("Fixture store sync failure");
     }
   });
   const syncResults = await f.hub.sync.sync(BOX);
@@ -93,7 +96,7 @@ it("blocks a return for its own store failure but not another project's failure"
   disconnected = false; failures = 0;
   process.env.HOME = join(f.f.root, HUB); process.env.PI_CODING_AGENT_DIR = f.f.root;
   const returned = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: HUB });
-  expect(failures).toBeGreaterThan(0);
+  expect(failures).toBe(0); // The unrelated store is not contacted.
   expect(returned, JSON.stringify(returned)).toMatchObject({ ok: true, value: { home: { machineId: HUB, state: "running" } } });
   expect(f.owners.get(OLD)?.map(owner => owner.machine)).toEqual([HUB]);
   expect(f.owners.get(fresh.id)?.map(owner => owner.machine)).toEqual([BOX]);
@@ -104,8 +107,7 @@ it("describes an unavailable project copy without blaming another machine", asyn
   f.addOldWork();
   const moved = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: BOX });
   expect(moved, JSON.stringify(moved)).toMatchObject({ ok: true });
-  vi.spyOn(f.hub.sync, "sync").mockResolvedValueOnce([{ code: 1, reason: "Ledger holder unavailable",
-    storeKey: WORK_KEY, operationId: BOX, home: null, epoch: null, repairCommand: null, value: null }]);
+  vi.spyOn(f.hub.sync, "syncMoveCuts").mockRejectedValueOnce(new Error("Ledger holder unavailable"));
   const stops = f.stops.length;
   process.env.HOME = join(f.f.root, HUB); process.env.PI_CODING_AGENT_DIR = f.f.root;
   const result = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: HUB });
@@ -121,19 +123,19 @@ it("keeps the agent running when global or unscoped synchronization fails", asyn
   f.addOldWork();
   const moved = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: BOX });
   expect(moved, JSON.stringify(moved)).toMatchObject({ ok: true });
-  const failure = { code: 1 as const, reason: "Fixture failure", operationId: "fixture", home: null, epoch: null, repairCommand: null, value: null };
-  const sync = vi.spyOn(f.hub.sync, "sync");
+  const global = vi.spyOn(f.hub.sync, "syncGlobal");
+  const cuts = vi.spyOn(f.hub.sync, "syncMoveCuts");
   const stops = f.stops.length;
   for (const kind of ["global", "unscoped", "rejected"] as const) {
-    if (kind === "rejected") sync.mockRejectedValueOnce(new Error("Sync unavailable"));
-    else sync.mockResolvedValueOnce([{ ...failure, ...(kind === "global" && { storeKey: "global" as const }) }]);
+    if (kind === "unscoped") cuts.mockRejectedValueOnce(new Error("Sync unavailable"));
+    else global.mockRejectedValueOnce(new Error("Sync unavailable"));
     process.env.HOME = join(f.f.root, HUB); process.env.PI_CODING_AGENT_DIR = f.f.root;
     const result = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: HUB });
     expect(result, JSON.stringify({ kind, result })).toMatchObject({ ok: false, step: "check", refusal: { code: "home-unavailable" } });
     expect(f.stops).toHaveLength(stops);
     expect(f.owners.get(OLD)?.map(owner => owner.machine)).toEqual([BOX]);
   }
-  sync.mockRestore();
+  global.mockRestore(); cuts.mockRestore();
   process.env.HOME = join(f.f.root, HUB); process.env.PI_CODING_AGENT_DIR = f.f.root;
   const returned = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: HUB });
   expect(returned, JSON.stringify(returned)).toMatchObject({ ok: true, value: { home: { machineId: HUB, state: "running" } } });
@@ -264,10 +266,13 @@ it("ignores an unrelated store sync failure on a first move", async () => {
   const first = await f.hub.services.relocate({ sessionId: fresh.id, destinationMachine: BOX });
   if (!first.ok || !("placement" in first.value)) throw new Error(`Other move failed: ${JSON.stringify(first)}`);
   f.addOldWork();
-  const failure = { code: 1 as const, reason: "Fixture failure", operationId: "fixture", home: null, epoch: null,
-    repairCommand: null, value: null, storeKey: first.value.placement.stores[0] };
-  vi.spyOn(f.hub.sync, "sync").mockResolvedValueOnce([failure]);
+  const unrelated = first.value.placement.stores[0];
+  let failures = 0;
+  f.onCall((kind, operation) => {
+    if (kind === "data" && operation?.args.storeKey === unrelated) { failures++; throw new Error("Fixture failure"); }
+  });
   const out = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: BOX });
+  expect(failures).toBe(0);
   expect(out, JSON.stringify(out)).toMatchObject({ ok: true, value: { home: { machineId: BOX } } });
   expect(f.owners.get(OLD)?.map(owner => owner.machine)).toEqual([BOX]);
 }, 120_000);
@@ -275,33 +280,34 @@ it("ignores an unrelated store sync failure on a first move", async () => {
 it("keeps first-move failures in the agent's stores and global store blocking", async () => {
   const f = await convertedFixture();
   f.addOldWork();
-  const sync = vi.spyOn(f.hub.sync, "sync");
-  const failure = { code: 1 as const, reason: "Fixture failure", operationId: "fixture", home: null, epoch: null,
-    repairCommand: null, value: null };
+  let failingKey: string | undefined;
+  f.onCall((kind, operation) => {
+    if (kind === "data" && failingKey && operation?.args.storeKey === failingKey) throw new Error("Fixture failure");
+  });
+  const cuts = vi.spyOn(f.hub.sync, "syncMoveCuts");
   for (const storeKey of [WORK_KEY, REPO, "global", undefined] as const) {
-    sync.mockResolvedValueOnce([{ ...failure, ...(storeKey && { storeKey }) }]);
+    failingKey = storeKey;
+    if (!storeKey) cuts.mockRejectedValueOnce(new Error("Unscoped sync failure"));
     const result = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: BOX });
     expect(result, JSON.stringify({ storeKey, result })).toMatchObject({ ok: false, step: "check" });
     expect(f.stops).toEqual([]);
     expect(f.owners.get(OLD)?.map(owner => owner.machine)).toEqual([HUB]);
   }
-  sync.mockRestore();
+  failingKey = undefined; cuts.mockRestore();
   const out = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: BOX });
   expect(out, JSON.stringify(out)).toMatchObject({ ok: true });
 }, 120_000);
 
 it("refuses a failed global sync after joining a new receiver before Stop", async () => {
   const f = await convertedFixture(), fresh = f.freshFolder();
-  const realSync = f.hub.sync.sync.bind(f.hub.sync);
   let calls = 0;
-  const sync = vi.spyOn(f.hub.sync, "sync").mockImplementation(async (...args) => {
-    const results = await realSync(...args);
-    if (++calls === 2) return [...results, { code: 1 as const, reason: "Fixture failure", operationId: "fixture", home: null,
-      epoch: null, repairCommand: null, value: null, storeKey: "global" as const }];
-    return results;
+  const sync = vi.spyOn(f.hub.sync, "syncGlobal").mockImplementation(async () => {
+    calls++;
+    throw new Error("Fixture global sync failure");
   });
   const result = await f.hub.services.relocate({ sessionId: fresh.id, destinationMachine: BOX });
-  expect(calls).toBeGreaterThanOrEqual(2);
+  expect(calls).toBeGreaterThanOrEqual(1);
+  expect(f.joinCalls.length).toBeGreaterThan(0);
   expect(result, JSON.stringify(result)).toMatchObject({ ok: false, step: "check", refusal: { code: "home-unavailable" } });
   expect(f.stops).toEqual([]);
   expect(f.owners.get(fresh.id)?.map(owner => owner.machine)).toEqual([HUB]);

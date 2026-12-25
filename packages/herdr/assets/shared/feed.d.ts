@@ -42,6 +42,7 @@ export interface MoveProgress {
   outcome: 'relocated' | 'undone' | 'failed' | null;
   finishedAt?: number;
   reasonCode?: string;
+  relayTarget?: string;
   presentation?: { state: 'failed' | 'pending'; reasonCode: 'presentation-failed' | 'destination-missing' | 'not-live' | 'overtaken' | 'expired' | 'refused' | 'awaiting-app'; message: string };
   availability: MoveAvailability;
   recoveryActions?: readonly ('retry-same-route' | 'undo-to-source')[];

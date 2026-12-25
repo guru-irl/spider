@@ -47,19 +47,6 @@ export function parseDataOperation(value: unknown): Operation {
   object(op.args);
   return value as Operation;
 }
-export async function callV0(transport: Transport, peer: Peer, input: unknown, limits: {controlMs:number;replyBytes:number}): Promise<V0Result<Record<string,unknown>>> {
-  const bytes = await transport.exec(peer,["roam","agent","--v0"],{stdin:Buffer.from(JSON.stringify(input)),timeoutMs:limits.controlMs,maxBytes:limits.replyBytes});
-  if (!Buffer.isBuffer(bytes) || bytes.length > limits.replyBytes) throw new Error("Invalid v0 reply size");
-  const reply = object(JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(bytes)));
-  if (reply.ok === false) {
-    const r = object(reply.refusal); text(r.code); text(r.message); text(r.nextStep);
-    return {ok:false,refusal:r as unknown as {code:V0RefusalCode;message:string;nextStep:string}};
-  }
-  if (reply.ok !== true) throw new Error("Invalid v0 reply");
-  const value = object(reply.value);
-  if (value.version !== 1) throw new Error("Peer does not support v0 version 1");
-  return {ok:true,value};
-}
 function exactFields(value: unknown, ...keys: string[]): Record<string, unknown> {
   const row = object(value);
   if (Object.keys(row).length !== keys.length || keys.some(key => !Object.hasOwn(row, key))) throw new Error("Invalid v0 Stop fields");

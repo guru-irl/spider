@@ -11,7 +11,7 @@ import { isDeepStrictEqual } from "node:util";
 import { assertDispatch } from "./peer-policy";
 import { assertPeerAdmitted, sealedThrough, upgradePlan } from "./ledger-upgrade-sync";
 import { MoveRefusal } from "./relocate/logical-path";
-import { callV0 } from "./relocate/remote";
+import { callV0 } from "./relocate/peer-call";
 import type { Operation, Peer, RoamConfig, Transport } from "./contracts";
 import type { PeerState, PendingBatch } from "./peer-state";
 

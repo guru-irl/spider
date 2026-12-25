@@ -92,6 +92,7 @@ export type StoppedRelocateSuccess = {
   moveId: RelocateId | null;
   disposition: "already-home" | "relocated" | "undone";
   stop: SessionStatus;
+  resumeNotice?: string;
 };
 export type SettledRelocateOutcome = RelocateOutcome | { ok: true; value: StoppedRelocateSuccess };
 

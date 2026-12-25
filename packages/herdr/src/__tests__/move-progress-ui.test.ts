@@ -263,6 +263,20 @@ it.each([
   expect(h.dialogs.size).toBe(0);
 });
 
+it('shows how to continue a relay stopped on the Mac', async () => {
+  const h = displayFixture();
+  const target = '33333333-3333-4333-8333-333333333333';
+  await h.observe({ state: 'interrupted', reasonCode: 'relay-landed', relayTarget: target,
+    availability: { state: 'stopped', machineLabel: 'Mac', homeEpoch: 5 } });
+  expect(text(h.toast())).toEqual(expect.arrayContaining([
+    'The session is stopped on Mac.', `On the Mac, run spider roam relocate ${sessionId} ${target} to continue.`,
+  ]));
+  const forged = displayFixture();
+  await forged.observe({ state: 'interrupted', reasonCode: 'relay-landed', relayTarget: `${target};touch bad`,
+    availability: { state: 'stopped', machineLabel: 'Mac', homeEpoch: 5 } });
+  expect(forged.dialogs.size).toBe(0);
+});
+
 it('leaves room for phase text on a narrow row and collapses the toast checklist without losing the phase', async () => {
   const h = displayFixture(); await h.observe();
   const row = h.sidebar(true), card = h.toast(185);

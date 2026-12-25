@@ -219,6 +219,7 @@ export async function runV0Control(control: V0PublicControl, config: RoamConfig,
       const status = stop.status === "stopped" ? "Stopped" : stop.status === "stopping" ? "Stopping" : "Stop pending";
       io.out(`Session is at ${home.machineId}; ${status}.\n`);
       if (stop.reason) io.out(`${stop.reason}\n`);
+      if (result.value.resumeNotice) io.out(`${result.value.resumeNotice}\n`);
       if (stop.workspaceConfigHold) io.out(workspaceConfigHoldText(stop));
     }
     else if ("home" in result.value) {

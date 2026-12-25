@@ -133,7 +133,9 @@ it("runs a detailed peer check without opening a writable runtime", async () => 
 
 it("routes only a valid check over the hub socket", async () => {
   const root = mkdtempSync(join(testTmpDir(), "check-socket-")); roots.push(root);
-  const value = { sessionId: "session", sourceMachine: hub, destinationMachine: box, checked: ["Home read."], notChecked: ["Folder not checked."] };
+  const value = { sessionId: "session", sourceMachine: hub, destinationMachine: box, folder: "/box/project",
+    sourceState: "running", writers: ["subagent run worker"], policy: { freeBytes: "9000", floorBytes: 1000 },
+    stores: { linked: 1, new: 1 }, checked: ["Home read."], notChecked: ["Store joins."] };
   const relocate = vi.fn(), check = vi.fn(async () => ({ ok: true as const, value }));
   const services = { sync: vi.fn(), setHome: vi.fn(), relocate, relocateCheck: check } as unknown as V0HubControlServices;
   const server = await serveV0Control(root, services);
@@ -146,6 +148,24 @@ it("routes only a valid check over the hub socket", async () => {
     expect(JSON.parse(Buffer.concat(chunks).toString())).toEqual({ version: 1, error: "invalid-arguments" });
     expect(check).toHaveBeenCalledOnce();
     expect(relocate).not.toHaveBeenCalled();
+  } finally { await server.close(); }
+});
+
+it("shows stopped relay recovery guidance through the hub socket", async () => {
+  const root = mkdtempSync(join(testTmpDir(), "relay-notice-socket-")); roots.push(root);
+  const home = { sessionId: "session", machineId: box, state: "stopped", epoch: 3, moveId: "v0-11111111-1111-4111-8111-111111111111", updatedAt: 1, destination: null };
+  const stop = { sessionId: "session", machineId: box, homeEpoch: 3, homeState: "stopped", status: "stopped", reason: null, observedAt: 2 };
+  const resumeNotice = "After Stop is confirmed, run spider roam start session.";
+  const services = { sync: vi.fn(), setHome: vi.fn(), relocate: vi.fn(async () => ({ ok: true, value: {
+    home, moveId: home.moveId, disposition: "relocated", stop, resumeNotice } })) } as unknown as V0HubControlServices;
+  const server = await serveV0Control(root, services);
+  try {
+    const out: string[] = [];
+    const result = await runV0Control({ kind: "relocate", session: "session", machine: "box.invalid" }, config,
+      [{ id: "session", name: null }], requestV0Services(root),
+      { out: text => out.push(text), err: () => {}, confirmation: async () => null });
+    expect(result).toBe(0);
+    expect(out.join("")).toContain(resumeNotice);
   } finally { await server.close(); }
 });
 

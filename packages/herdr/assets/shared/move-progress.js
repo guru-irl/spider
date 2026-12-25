@@ -25,7 +25,7 @@ const checkLocation = 'Check the session location.';
 const beforeOpening = 'Check the session location before opening pi.';
 const unknown = ['The move outcome could not be verified.', beforeOpening];
 
-// Only the reason code selects this copy. Never show a hub error or command.
+// Only the reason code selects this copy. Never show a hub error.
 const reasonCopy = {
   'presentation-failed': ({ platform }) => [null, `Couldn't open it in this tab. Press ${platform === 'macos' ? 'Cmd-P' : 'Ctrl-P'} and choose the session to open it.`],
   'invalid-arguments': () => ['This move request is invalid.', 'Choose the session and destination again.'],
@@ -54,6 +54,12 @@ const reasonCopy = {
   'transfer-failed': copyFailed,
   'install-failed': ({ destinationLabel: d }) => [`The copied session could not be set up on ${d}.`, 'Check the destination and open move details.'],
   'start-pending': ({ destinationLabel: d }) => [`pi has not confirmed startup on ${d}.`, 'Check startup there before retrying.'],
+  'relay-landed': ({ sessionId, relayTarget, availability }) => {
+    const safeSession = typeof sessionId === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/.test(sessionId);
+    const safeTarget = typeof relayTarget === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(relayTarget);
+    return [`The session is stopped on ${availability?.machineLabel ?? 'the Mac'}.`, safeSession && safeTarget
+      ? `On the Mac, run spider roam relocate ${sessionId} ${relayTarget} to continue.` : checkLocation];
+  },
   'journal-unavailable': () => unknown,
   'user-requested-undo': record => ['You chose to return.', afterUndo(record)],
   undone: record => ['The move was reversed.', afterUndo(record)],

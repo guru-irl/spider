@@ -661,7 +661,7 @@ describe("v0 controls", () => {
       }
     } finally { setGlobalDbPathForTests(null); project.close(); global.close(); }
   });
-  it("selects a fresh local transcript by full ID and refuses missing or duplicate transcripts", async () => {
+  it("selects a fresh local transcript, asks the hub about missing IDs, and refuses duplicates", async () => {
     const root = mkdtempSync(join(resolve(".spider/scratch"), "fresh-transcript-cli-")); roots.push(root);
     const agent = join(root, "agent"), sessions = join(agent, "sessions", "checkout");
     mkdirSync(sessions, { recursive: true }); mkdirSync(join(root, "roam"), { mode: 0o700 });
@@ -674,11 +674,13 @@ describe("v0 controls", () => {
     const selected = await main(["roam", "relocate", id, "box-a.invalid", "--json"], f.io, { v0: { services: f.services, catalog: [] } });
     expect(selected, f.out.join("") + f.err.join("")).toBe(0);
     expect(f.services.relocate).toHaveBeenCalledExactlyOnceWith({ sessionId: id, destinationMachine: box });
-    const absent = fixture();
-    expect(await main(["roam", "relocate", "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", "box-a.invalid", "--json"], absent.io,
+    const absent = fixture(), absentId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    vi.mocked(absent.services.relocate).mockResolvedValueOnce({ ok: false, step: "check", home: null, moveId: null,
+      refusal: { code: "session-not-found", message: "No box claimed the session.", nextStep: "Check the session ID." } });
+    expect(await main(["roam", "relocate", absentId, "box-a.invalid", "--json"], absent.io,
       { v0: { services: absent.services, catalog: [] } })).toBe(1);
     expect(JSON.parse(absent.out.join(""))).toMatchObject({ ok: false, refusal: { code: "session-not-found" } });
-    expect(absent.services.relocate).not.toHaveBeenCalled();
+    expect(absent.services.relocate).toHaveBeenCalledExactlyOnceWith({ sessionId: absentId, destinationMachine: box });
     const duplicateDir = join(agent, "sessions", "other"); mkdirSync(duplicateDir); writeFileSync(join(duplicateDir, file), "duplicate");
     const duplicate = fixture();
     expect(await main(["roam", "relocate", id, "box-a.invalid", "--json"], duplicate.io, { v0: { services: duplicate.services, catalog: [] } })).toBe(1);

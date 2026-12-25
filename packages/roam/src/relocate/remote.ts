@@ -297,6 +297,8 @@ export async function dispatchRelocateAgent(r: RelocateAgentRequest, options: Re
         return queued.ok ? { ok: true, value: { version: 1, pending: true } } : queued;
       }
       case "origin-find":
+        if (options.config.role === "box" && r.hubMachineId === options.config.hubMachineId && boxReplicationDisabled())
+          return refusal("replication-disabled", "Roaming is disabled on this box.");
         assertBoxHub(r.hubMachineId, options);
         return { ok: true, value: { version: 1, candidate: await inspectBoxOrigin(r.sessionId, options) } };
       case "home":return {ok:true,value:{version:1,home:await options.homes.read(r.sessionId)}};

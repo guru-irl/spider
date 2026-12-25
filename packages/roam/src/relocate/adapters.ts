@@ -184,7 +184,9 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
         if (hello.value.boxOrigin !== 1) return refusal("source-upgrade-required", `${name} has to be updated first.`);
         const result = await rpc(configured.machineId, { version: 1, kind: "origin-find", hubMachineId: options.config.hubMachineId, sessionId: id },
           options.limits.controlMs, handle);
-        if (!result.ok) return refusal(result.refusal.code, `${name}: ${result.refusal.message}`, result.refusal.nextStep);
+        if (!result.ok) return result.refusal.code === "replication-disabled"
+          ? refusal("replication-disabled", `Roaming is disabled on ${name}. Enable it there or forget the box, then retry.`)
+          : refusal(result.refusal.code, `${name}: ${result.refusal.message}`, result.refusal.nextStep);
         if (!dispatchPeers(options.config).some(current => sameIntercomRoute(current, handle)))
           return refusal("source-unreachable", `${name} changed while the session was being checked.`);
         if (result.value.candidate !== null) found.push({ name, candidate: parseBoxOrigin(result.value.candidate, id, configured.machineId) });

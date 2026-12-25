@@ -40,6 +40,8 @@ export function receiveUnplannedJoin(globalDb: Db, config: RoamConfig, operation
         stream: link.streamId, file: link.file });
       writeLocal(globalDb, "unplanned-join", key, receipt);
     }
-    return { storeKey: key, through: join.through };
+    const link = readStoreLink(globalDb, key);
+    if (!link) throw new Error("Joined store link is missing");
+    return { storeKey: key, through: join.through, receiverStream: link.streamId, receiverInstance: scopedFileIdentity(link.file).instance };
   });
 }

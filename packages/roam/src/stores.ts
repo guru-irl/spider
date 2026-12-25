@@ -299,8 +299,8 @@ export function createStorePort(config: RoamConfig, globalDb: Db, options: { all
         staging?.close(); release?.();
       }
     },
-    async export(key, after, targetBytes, batchId, bulkBytes) {
-      const batch = await exportStoreBatch(openStore(key).db, { after, targetBytes, batchId, bulkBytes }, policy, config.limits);
+    async export(key, after, targetBytes, batchId, bulkBytes, sessions) {
+      const batch = await exportStoreBatch(openStore(key).db, { after, targetBytes, batchId, bulkBytes, sessions }, policy, config.limits);
       if (!batch.bulk && batch.byteLength > config.limits.hardBatchBytes && batch.header.count > 0) {
         const line = readPrivate(batch.file, batch.byteLength).toString("utf8").split("\n")[1];
         const row = JSON.parse(line) as { entity: string; rowKey: string };

@@ -586,12 +586,11 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
             const name = options.config.peers.find(p => p.machineId === found.value.placement.machineId)?.alias ?? found.value.placement.machineId;
             return refusal("home-unavailable", `This session is stopped on ${name}.`, `Start it on ${name} first, then retry the move.`);
           }
-          if (request.destinationMachine !== sourceMachine)
-            return refusal("home-conflict", "Move the session to its hub folder before assigning it to a box.", "Relocate the session to mac first.");
           try { parkBoxOrigin(found.value, options); }
           catch (error) { return moveFailure(error, refusal("source-binding-unproved", "The linked hub landing could not be verified.")); }
           const synced = await sync(found.value.placement.machineId, false, found.value.placement.stores);
           if (!synced.ok) return synced;
+          return { ok: true, value: undefined };
         }
       } else {
         const born = hubBoxOrigin(options, request.sessionId);
@@ -906,14 +905,21 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
       if (source.value.relayMove !== 1) return refusal("source-upgrade-required", "The source box does not support relay moves.", "Upgrade the source box, then retry relocation.");
       const destination = await relayDestination(target);
       if (!destination.ok) return destination;
-      const gate = await shared.verifyLedger({ sessionId: plan.source.sessionId, destinationMachine: target }, plan.source, "enter");
+      const stage = await options.homes.read(plan.source.sessionId) ? "enter" : "initialize";
+      const gate = await shared.verifyLedger({ sessionId: plan.source.sessionId, destinationMachine: target }, plan.source, stage);
       if (!gate.ok) return gate;
       const placement = plan.destinationPlacement;
+      if (placement.historyMachine !== sourceMachine) {
+        const peer = await available(target, false, false, true);
+        if (!peer.ok) return peer;
+        if (peer.value.boxOrigin !== 1) return refusal("destination-upgrade-required", "The destination box has to be updated first.");
+      }
       await joinMissingStores(placement, target, plan.moveId);
       const verifiedHubProject = verifiedHubProjectPath(contextStoreLinks(placement, options).project);
       const targetRequest: MoveTargetRequest = { moveId: `v0-${randomUUID()}` as RelocateId, sessionId: plan.source.sessionId,
         sourceMachine, expectedEpoch: plan.source.epoch + 2, logicalPath: placement.logicalPath!, stores: placement.stores,
-        ...(verifiedHubProject && { verifiedHubProject }), ...(plan.compareRows && { requireLinks: true }) };
+        ...(verifiedHubProject && { verifiedHubProject }), ...(plan.compareRows && { requireLinks: true }),
+        ...(placement.historyMachine !== sourceMachine && { historyMachine: placement.historyMachine }) };
       const result = await rpc(target, { version: 1, kind: "destination", hubMachineId: options.config.hubMachineId, target: targetRequest });
       if (!result.ok) return result;
       const selected = parsePlacementV1(result.value.placement);

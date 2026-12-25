@@ -704,7 +704,7 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
         if (sessions !== null && !Object.hasOwn(sessions, root)) {
           // Match the existing first-move seed used for an original holder.
           if (released && (!home || home.state === "running" && home.epoch === 1 && !home.moveId)) {
-            await seedLocalWorktree(candidate.db, candidate.key, root, 1, options, checkHome);
+            await seedLocalWorktree(candidate.db, candidate.key, root, 1, options, checkHome, true);
             await checkHome();
           }
           let admitted = false;

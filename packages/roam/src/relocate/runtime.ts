@@ -36,6 +36,7 @@ import { createStartCommand } from "./session-start";
 import { cacheWorkspaceConfigHold, createSessionStopStore, displacedByForce, hasStopProof, projectSessionStatus, readCachedSessionStatus } from "./session-stop-store";
 import type { SessionOutcome, SessionStatus, StartRequest, StopRequest } from "./session-stop-types";
 import { createRelocateAdapters } from "./adapters";
+import { checkParticipants } from "./check";
 import { checkHello, createV0SyncTransport, createV0ArtifactTransport, dispatchRelocateAgent, guardV0PeerTransport, isBoxDeparture, parseAgentRequest,
   refusal, type RelocateAgentRequest } from "./remote";
 import { lowerBoxDeparturePriority } from "./box-departure-priority";
@@ -351,7 +352,7 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
           const home = await homes.read(request.sessionId);
           if (home?.state === "moving") return refusal("move-in-progress", "The session is already moving.",
             `Finish or undo the current move before checking another: spider roam status ${request.sessionId}.`);
-          const participants = await adapters.checkParticipants(home?.machineId ?? null, request.destinationMachine);
+          const participants = await checkParticipants(options, home?.machineId ?? null, request.destinationMachine);
           if (!participants.ok) return participants;
           const after = await homes.read(request.sessionId);
           if (home ? !sameManagedHome(after, home) : after !== null)

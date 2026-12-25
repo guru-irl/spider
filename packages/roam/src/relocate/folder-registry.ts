@@ -177,7 +177,7 @@ async function inspectSelectedFolder(input: FolderRequest, selection: Selection,
       return { kind: 'alternate' };
     }
   }
-  if (target !== selection.primary && old?.state === 'proven') throw folderExists(target, box);
+  if (target !== selection.primary && old?.state === 'proven' && old.moveId === request.moveId) throw folderExists(target, box);
   return { kind: 'create', old };
 }
 

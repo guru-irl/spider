@@ -556,7 +556,7 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
           }
           if (request.destinationMachine !== sourceMachine)
             return refusal("home-conflict", "Move the session to its hub folder before assigning it to a box.", "Relocate the session to mac first.");
-          try { parkBoxOrigin(found.value, options);
+          try { parkBoxOrigin(found.value, options); }
           catch (error) { return moveFailure(error, refusal("source-binding-unproved", "The linked hub landing could not be verified.")); }
           const synced = await sync(found.value.placement.machineId, false, found.value.placement.stores);
           if (!synced.ok) return synced;

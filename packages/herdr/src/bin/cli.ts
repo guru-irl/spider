@@ -11,4 +11,6 @@ if (argv[0] === 'machines' && ports.machines) ports.machines.deadline = Date.now
 let code = 1;
 try { code = await runHerdrCli(argv[0] === 'ipc' ? process.argv : argv, ports); }
 finally { await ports.dispose(); }
+// Pipes are asynchronous on macOS, and exiting would cut a long reply short.
+await new Promise<void>(done => { process.stdout.once('error', () => done()).write('', () => done()); });
 process.exit(code);

@@ -105,11 +105,15 @@ export interface CallOptions {
   /** Called once after the child has spawned and the complete stdin has been handed to its pipe. */
   onStdinHandoff?: () => void;
   onConnected?: (connected: boolean) => void;
+  /** Runs right before private data is sent, after any identity check. Throw to stop the request. */
+  beforeSend?: () => void;
 }
 export interface Transport {
   resolve(peer: Peer, options?: { timeoutMs?: number; signal?: AbortSignal }): Promise<Peer>;
   bootstrapProbe(peer: BootstrapPeer, kind: "inventory", options?: BootstrapOptions): Promise<Inventory>;
   exec(peer: Peer, argv: readonly string[], options: CallOptions): Promise<Buffer>;
+  /** Check enrollment and identity as part of one private agent request. */
+  request?(peer: Peer, argv: readonly string[], options: CallOptions): Promise<Buffer>;
   run(peer: Peer, argv: readonly string[], operationId: string): Promise<{ terminal: string }>;
   read(peer: Peer, path: string, options: CallOptions): Promise<Buffer>;
   write(peer: Peer, path: string, bytes: Buffer, timeoutMs: number): Promise<void>;

@@ -56,6 +56,12 @@ it('ignores multiline comments when checking section content', () => {
   expect(result.stderr).not.toContain('secret');
 });
 
+it('does not count an unfinished comment as section text', () => {
+  const result = run('fix: retain sessions', goodBody.replace('A session was lost.', '<!-- only a hint'));
+  expect(result.status).toBe(1);
+  expect(result.stderr).toContain('Motivation');
+});
+
 it('does not count an empty list item as section text', () => {
   const result = run('fix: retain sessions', goodBody.replace('A session was lost.', '- [ ]'));
   expect(result.status).toBe(1);
@@ -71,7 +77,8 @@ it.each([
   ['a numbered item', '1. ```md\nExample\n```'],
   ['a one-line block', '```npm test```'],
   ['a stray inline comment mark', '`<!--` shows the opening mark'],
-  ['a stray comment mark in a block', '```html\n<!--\nmarkup example\n```'],
+  ['a stray comment mark in a block', '```\n<!--\nmarkup example\n```'],
+  ['a stray comment mark in a tilde block', '~~~\n<!--\nmarkup example\n~~~'],
 ])('accepts %s in a filled section', (_name, text) => {
   expect(run('fix: retain sessions', goodBody.replace('A session was lost.', text)).status).toBe(0);
 });

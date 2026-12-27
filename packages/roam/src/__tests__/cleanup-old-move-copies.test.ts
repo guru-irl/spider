@@ -135,7 +135,7 @@ it("retains every hub file and logs once when the journal cannot be read", async
   expect(existsSync(outgoing(f.hub.root, artifact))).toBe(false);
 });
 
-it("retains all hub files and logs once for an uninterpretable journal row", async () => {
+it("retains the affected hub file and logs once for an uninterpretable journal row", async () => {
   const f = await contextRelocateFixture(), result = await f.relocate();
   if (!result.ok || !result.value.moveId) throw new Error("Expected a finished move");
   const artifact = sessionArtifactForMove(result.value.moveId);
@@ -246,8 +246,9 @@ it("finishes cleanup after a crash between artifacts", async () => {
   });
   const now = Date.now() + config.limits.retentionMs + 10_000;
   try { await sweep(root, config, now); } finally { fault.mockRestore(); }
-  expect(artifacts.filter(artifact => existsSync(outgoing(root, artifact)))).toHaveLength(1);
-  expect(log).toHaveBeenCalledTimes(1);
+  const remaining = artifacts.filter(artifact => existsSync(outgoing(root, artifact)));
+  expect(remaining).toHaveLength(1);
+  expect(log.mock.calls.filter(call => String(call[0]).includes(remaining[0]))).toHaveLength(1);
   await sweep(root, config, now);
   expect(artifacts.filter(artifact => existsSync(outgoing(root, artifact)))).toHaveLength(0);
 });

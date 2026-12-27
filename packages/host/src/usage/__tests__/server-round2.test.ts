@@ -3,7 +3,7 @@ import { readLayer } from "../../control.js";
 import { readUsageConfig } from "../config.js";
 import { DASHBOARD_NOW } from "./fixtures/dashboard-ledger.js";
 import { createFixtureDashboard, cleanupFixtureDashboards } from "./fixtures/dashboard-assets.js";
-import { USAGE_LAUNCH_DEADLINE_MS } from "../server-lifecycle.js";
+import { USAGE_LAUNCH_DEADLINE_MS, USAGE_REPLACEMENT_GRACE_MS } from "../server-lifecycle.js";
 import { afterAll, afterEach, expect, it, onTestFinished, vi } from "vitest";
 afterEach(cleanupFixtureDashboards);
 import { readFile, writeFile, rm, utimes, symlink, stat, readdir, mkdir, mkdtemp } from "node:fs/promises";
@@ -133,22 +133,39 @@ it("concurrent crash writers preserve all new rows while crossing the cap", asyn
   expect((await stat(join(f.privateDir, "crash.log"))).size).toBeLessThanOrEqual(8192);
 });
 
-it("replacement SIGKILLs an identity-matched server ignoring SIGTERM on the first launch with real deadlines", async () => {
+it("replacement kills a SIGTERM-resistant owner and gives the new server a fresh startup window", async () => {
   const { h, f } = await setup({ SPIDER_FIXTURE_IGNORE_TERM: "1" });
   const first = await launched(f, { launchDeadlineMs: USAGE_LAUNCH_DEADLINE_MS }), bundleUrl = await fixtures.buildBundle(h.NEW_BUILD);
-  // This fits a fresh five-second startup window, but neither the old ~375 ms
-  // remainder nor the two-second replacement identity-check margin.
   for (const key of ["HOME", "SPIDER_GLOBAL_ROOT", "PI_CODING_AGENT_DIR", "SPIDER_FIXTURE_OBSERVED"]) vi.stubEnv(key, f.env[key]);
-  vi.stubEnv("SPIDER_FIXTURE_DELAY", "2500");
-  const original = cp.execFile as any, custom = original[promisify.custom];
-  const exec = vi.spyOn(cp, "execFile");
-  Object.defineProperty(exec, promisify.custom, { value: async (file: string, args: string[], options: object) => {
-    if (args[1] === String(first.pid)) await new Promise(resolve => setTimeout(resolve, 150));
-    return custom(file, args, options);
-  } });
+
+  // Advance the launcher's grace period without advancing the child clock. Once
+  // the new child starts, spend 2.5 s of its budget logically and freeze the
+  // launcher clock so scheduling delays cannot consume the remaining window.
+  const realNow = Date.now.bind(Date); let offset = -USAGE_REPLACEMENT_GRACE_MS, frozen: number | undefined;
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => frozen ?? realNow() + offset);
+  let termSent = false, killSent = false;
+  const kill = process.kill.bind(process);
+  vi.spyOn(process, "kill").mockImplementation((pid, signal) => {
+    if (pid === first.pid && signal === "SIGTERM") termSent = true;
+    if (pid === -first.pid && signal === "SIGKILL") killSent = true;
+    return kill(pid, signal);
+  });
+  const write = lock.writeServerRecord;
+  vi.spyOn(lock, "writeServerRecord").mockImplementation(async (...args) => {
+    await write(...args);
+    if (termSent && args[0] === `${f.options.lockFile}.guard`) offset = 0;
+  });
+  const spawn = cp.spawn;
+  vi.spyOn(cp, "spawn").mockImplementation((file, args, options) => {
+    const child = spawn(file, args!, options as any) as any;
+    if (args?.includes("--spider-usage-server")) frozen = realNow() + 2500;
+    return child;
+  });
   const pending = runtime.ensureUsageServer({ ...f.options, bundleUrl, serverBuild: h.NEW_BUILD });
   await expect(pending).resolves.toMatchObject({ reused: false, serverBuild: h.NEW_BUILD });
   const next = await pending; f.pids.add(next.pid);
+  clock.mockRestore();
+  expect(termSent).toBe(true); expect(killSent).toBe(true);
   expect(next.pid).not.toBe(first.pid); expect(next.reused).toBe(false);
   const url = new URL(next.bootstrapUrl);
   expect((await h.reply(next.port, url.pathname + url.search)).status).toBe(303);

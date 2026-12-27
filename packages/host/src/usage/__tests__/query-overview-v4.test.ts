@@ -335,22 +335,25 @@ it("bounds purpose lookups to selected auxiliary calls and output groups", () =>
 it("uses bounded indexed canonical reads for the range and unpriced reasons", () => {
   f.ledger.apply(dashboardBatch([call("unknown", S + H, 0, { price: { status: "unpriced", reason: "unknown-model" } })], { sessions: [human()] })); refresh();
   const original = ctx.db.prepare.bind(ctx.db), plans: { sql: string; args: unknown[] }[] = [];
-  vi.spyOn(ctx.db, "prepare").mockImplementation((...args: Parameters<typeof ctx.db.prepare>) => {
-    const statement = original(...args);
-    if (args[0].includes("calls_period_read")) {
+  const withoutPurpose = (sql: string) => sql.replace("CASE WHEN c.actor='aux' THEN (SELECT x.aux_purpose FROM calls x WHERE x.rowid=c.rowid) END AS purposeKey,", "").replace(",purposeKey", "");
+  let baseline = false;
+  vi.spyOn(ctx.db, "prepare").mockImplementation((sql: string) => {
+    const actual = baseline ? withoutPurpose(sql) : sql, statement = original(actual);
+    if (actual.includes("calls_period_read")) {
       const all = statement.all.bind(statement);
       vi.spyOn(statement, "all").mockImplementation((...bindings: Parameters<typeof statement.all>) => {
-        plans.push({ sql: args[0], args: bindings }); return all(...bindings);
+        plans.push({ sql: actual, args: bindings }); return all(...bindings);
       });
     }
     return statement;
   });
-  queryOverviewV4(ctx, q({ buckets: [S] }));
-  const first = [...plans];
   const measure = (query: RangeQuery) => { plans.length = 0; queryOverviewV4(ctx, query); return plans.length; };
-  const matching = measure(q({ from: S, to: now }));
-  const withoutUnpriced = measure(q({ from: S, to: S + 1 }));
-  expect([first.length, matching, withoutUnpriced]).toEqual([4, 4, 3]);
+  const cases = [q({ buckets: [S] }), q({ from: S, to: now }), q({ from: S, to: S + 1 }), q({ from: S, to: now, buckets: [S + D] })];
+  baseline = true; const beforeCounts = cases.map(measure);
+  baseline = false; const afterCounts = cases.map(measure);
+  expect(beforeCounts).toEqual([4, 4, 3, 3]); expect(afterCounts).toEqual(beforeCounts);
+  measure(cases[0]!);
+  const first = [...plans];
   plans.splice(0, plans.length, ...first);
   expect(plans.filter(plan => plan.sql.includes("AS purposeKey"))).toHaveLength(1);
   for (const plan of plans) {
@@ -360,7 +363,7 @@ it("uses bounded indexed canonical reads for the range and unpriced reasons", ()
     expect(rawReads[0]!.detail).toMatch(/ts>\?.*ts<\?/);
     if (plan.sql.includes("c.unpriced_reason")) expect(steps.some(step => step.detail === "MATERIALIZE window")).toBe(false);
     if (plan.sql.includes("AS purposeKey")) {
-      const baselineSql = plan.sql.replace("CASE WHEN c.actor='aux' THEN (SELECT x.aux_purpose FROM calls x WHERE x.rowid=c.rowid) END AS purposeKey,", "").replace(",purposeKey", "");
+      const baselineSql = withoutPurpose(plan.sql);
       const baseline = original(`EXPLAIN QUERY PLAN ${baselineSql}`).all(...plan.args) as { detail: string }[];
       const before = baseline.find(step => /SEARCH c USING (?:COVERING )?INDEX calls_period_read/.test(step.detail))!;
       expect(rawReads[0]!.detail).toBe(before.detail);

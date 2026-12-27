@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, onTestFinished } from "vitest";
 import * as fs from "node:fs";
 import { readFileSync } from "node:fs";
 import * as path from "node:path";
@@ -6,7 +6,10 @@ import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import { testScratchPath } from "./testutil.js";
 import { Value } from "typebox/value";
-import { parseLedger } from "@spider/ledger";
+import { bindAssignment, parseLedger, readWork } from "@spider/ledger";
+import { installLedgerSchema, openDb, WORKTREE_SCHEMA, type Db } from "@spider/db-core";
+import { addRoamSchema } from "@spider/db-core/roam/schema";
+import { executeLedger } from "../../../host/src/ledger/action";
 import { RunLedgerParams } from "../../../subagents/src/schemas";
 const skillsDir = path.resolve(process.env.SKILLS_GUARD_ROOT ?? path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../skills"));
 function walk(dir: string): string[] {
@@ -55,6 +58,83 @@ describe("skills vendoring guard", () => {
   });
 });
 
+const planGuides = ["using-superpowers/references/pi-tools.md", "executing-plans/SKILL.md", "subagent-driven-development/SKILL.md"];
+function jsonCalls(file: string) {
+  const md = readFileSync(path.join(skillsDir, file), "utf8");
+  return [...md.matchAll(/```json\s*\n([\s\S]*?)\n```/g)].map((match) => JSON.parse(match[1]));
+}
+
+it.each(planGuides)("parses every published Ledger and binding example in %s", (file) => {
+  for (const call of jsonCalls(file)) {
+    if (call.action === "ledger") expect(() => parseLedger(call, "example")).not.toThrow();
+    if (call.action === "run" && call.ledger !== undefined) expect(Value.Check(RunLedgerParams, call.ledger)).toBe(true);
+  }
+});
+
+it("runs the published plan calls through a real store with a stale binding revision", async () => {
+  const pt = jsonCalls(planGuides[0]);
+  const sdd = jsonCalls(planGuides[2]);
+  const list = pt.find((call) => call.op === "list");
+  const add = pt.find((call) => call.op === "add");
+  const resume = pt.find((call) => call.op === "resume");
+  const base = pt.find((call) => call.op === "record" && call.checkpoint?.includes("BASE"));
+  const complete = pt.find((call) => call.op === "record" && call.dispositions);
+  const deliver = pt.find((call) => call.op === "deliver");
+  const binding = sdd.find((call) => call.action === "run" && call.ledger);
+  for (const call of [list, add, resume, base, complete, deliver, binding]) expect(call).toBeDefined();
+  expect(Value.Check(RunLedgerParams, binding.ledger)).toBe(true);
+  expect(complete.dispositions).toHaveLength(1);
+
+  const root = fs.mkdtempSync(testScratchPath("published-ledger-"));
+  let db: Db | undefined;
+  onTestFinished(() => { try { db?.close(); } finally { fs.rmSync(root, { recursive: true, force: true }); } });
+  db = openDb(path.join(root, "ledger.db"));
+  const store = db;
+  const owner = { project: "example", sessionId: "parent" };
+  store.exec(WORKTREE_SCHEMA);
+  addRoamSchema(store, "worktree", "local");
+  store.prepare("UPDATE roam_meta SET store_key=?").run(owner.project);
+  store.exec("INSERT INTO sessions(id,started_at,origin_machine) VALUES ('parent',1,'local'); INSERT INTO runs(id,session_id,agent,name,status,origin_machine) VALUES ('run','parent','worker','Worker','queued','local')");
+  installLedgerSchema(store);
+  let callId = 0;
+  const execute = (call: unknown) => executeLedger({ authorize: () => ({ db: store, reader: { kind: "parent", owner, indexRevision: 1 }, assertCanWrite() {} }) }, call, `example-${++callId}`);
+  const empty = await execute(list);
+  expect(empty.isError, empty.content[0].text).toBeUndefined();
+  expect(empty.details.rows).toEqual([]);
+  const created = await execute(add);
+  expect(created.isError, created.content[0].text).toBeUndefined();
+  const id = created.details.rows[0].id;
+  let work = readWork(store, owner, id);
+  expect(work.steps).toHaveLength(2);
+  const first = work.steps[0].id;
+  const baseResult = await execute({ ...base, id, expectedRevision: work.revision });
+  expect(baseResult.isError, baseResult.content[0].text).toBeUndefined();
+  work = readWork(store, owner, id);
+  const blocked = await execute({ action: "ledger", op: "block", id, expectedRevision: work.revision, reason: "Dependency", waitingFor: "Ready", next: "Retry" });
+  expect(blocked.isError, blocked.content[0].text).toBeUndefined();
+  work = readWork(store, owner, id);
+  const resumed = await execute({ ...resume, id, expectedRevision: work.revision });
+  expect(resumed.isError, resumed.content[0].text).toBeUndefined();
+  work = readWork(store, owner, id);
+  const target = { ...binding.ledger, id, stepId: first, expectedRevision: work.revision };
+  bindAssignment(store, owner, { runId: "run", stageId: "single", target });
+  const completion = { ...complete, id, expectedRevision: work.revision, dispositions: [{ ...complete.dispositions[0], stepId: first }] };
+  const stale = await execute(completion);
+  expect(stale.isError).toBe(true);
+  expect(readWork(store, owner, id).steps[0].disposition).toBe("pending");
+  work = readWork(store, owner, id);
+  const finished = await execute({ ...completion, expectedRevision: work.revision });
+  expect(finished.isError, finished.content[0].text).toBeUndefined();
+  work = readWork(store, owner, id);
+  const second = await execute({ ...completion, expectedRevision: work.revision, dispositions: [{ ...complete.dispositions[0], stepId: work.steps[1].id }] });
+  expect(second.isError, second.content[0].text).toBeUndefined();
+  work = readWork(store, owner, id);
+  expect(work.steps.map((step) => step.disposition)).toEqual(["completed", "completed"]);
+  const delivered = await execute({ ...deliver, id, expectedRevision: work.revision });
+  expect(delivered.isError, delivered.content[0].text).toBeUndefined();
+  expect(readWork(store, owner, id).state).toBe("delivered");
+});
+
 describe("pi-tools.md leads with spider verbs", () => {
   const md = readFileSync(path.join(skillsDir, "using-superpowers", "references", "pi-tools.md"), "utf8");
   it("maps actions to the spider mega-tool", () => {
@@ -90,36 +170,6 @@ describe("packaged planning guidance keeps the parent's outcome visible", () => 
     expect(md).toMatch(/pi-tools\.md/);
   });
 
-  it("gives a usable add, bounded reads, revisioned writes and worker binding", () => {
-    const md = guide(guides[1]);
-    const blocks = [...md.matchAll(/```json\n([\s\S]*?)\n```/g)].map((m) => JSON.parse(m[1]));
-    expect(blocks).toContainEqual(expect.objectContaining({ action: "ledger", op: "add", goal: expect.any(String), doneWhen: expect.any(String), next: expect.any(String), steps: expect.arrayContaining([expect.any(String)]) }));
-    for (const call of blocks.filter((call) => call.action === "ledger")) {
-      expect(() => parseLedger(call, "example-call")).not.toThrow();
-    }
-    expect(blocks).toContainEqual(expect.objectContaining({
-      action: "ledger", op: "record",
-      references: [expect.objectContaining({ kind: "test-log" })],
-      dispositions: [expect.objectContaining({ disposition: "completed", result: expect.stringContaining("exit 0") })],
-    }));
-    expect(md).toMatch(/exact plan path.*outcome/i);
-    expect(md).toMatch(/owning session/i);
-    const assignment = blocks.find((call) => call.action === "run");
-    expect(assignment).toBeDefined();
-    expect(Value.Check(RunLedgerParams, assignment.ledger)).toBe(true);
-    expect(md).toMatch(/single run[^.]*request/i);
-    expect(md).toMatch(/(?:never|do not)[^.]*group/i);
-    expect(md).toMatch(/(?:chain and pipeline|pipeline and chain)[^.]*revision/i);
-    expect(md).toMatch(/run-event/);
-    expect(md).toMatch(/expectedRevision/);
-    expect(md).toMatch(/stepId/);
-    expect(md).toMatch(/(?:five|5).*20/i);
-    expect(md).toMatch(/8\s*KiB/i);
-    expect(md).toMatch(/(?:never|do not) (?:automatically )?follow cursors/i);
-    expect(md).toMatch(/verification.*reference/i);
-    expect(md).toMatch(/(?:only the|the owning) parent.*deliver/i);
-  });
-
   it.each([0, 1])("does not teach a fallback record in %s", (index) => {
     expect(guide(guides[index])).not.toMatch(/TODO\.md|without Spider|non-Spider fallback/i);
   });
@@ -130,16 +180,17 @@ describe("packaged planning guidance keeps the parent's outcome visible", () => 
     expect(header).not.toContain("syntax for tracking");
   });
 
-  it.each([2, 3])("preserves plan recovery and separates task completion from delivery in %s", (index) => {
+  it.each([2, 3])("links executor %s to the shared plan protocol", (index) => {
     const md = guide(guides[index]);
     expect(md).toContain("pi-tools.md#plan-execution");
     expect(md).not.toMatch(/SDD ledger|task-done|sdd-cleanup|ledger paths?|--adopt-legacy|progress file/i);
+  });
+
+  it("keeps recovery guidance in the shared protocol", () => {
+    const md = guide(guides[1]);
     expect(md.match(/progress\.md/g) ?? []).toHaveLength(1);
-    expect(md).toMatch(/new session.*commits.*rerun/i);
-    expect(md).toMatch(/Ruling:.*cost if wrong/i);
-    expect(md).toMatch(/git log/);
-    expect(md).toMatch(/on resume[^.]*read[^.]*(?:workstream|Ledger)[^.]*revision/i);
-    expect(md).toMatch(/(?:task|step) completion[^.]*deliver/i);
+    expect(md).toMatch(/commits prove.*tests you rerun/i);
+    expect(md).toMatch(/on resume[^.]*read[^.]*workstream revision/i);
   });
 
   it("keeps the fix round and its base recoverable", () => {

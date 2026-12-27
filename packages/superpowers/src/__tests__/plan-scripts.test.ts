@@ -48,6 +48,43 @@ describe("plan artifacts", () => {
     expect(fs.existsSync(path.join(root, ".superpowers"))).toBe(false);
   });
 
+  it("refuses the plan itself, including a hard link, as a brief destination", () => {
+    const root = fixture();
+    const plan = path.join(root, "plan-a.md");
+    const link = path.join(root, "same-plan.md");
+    const original = fs.readFileSync(plan);
+    fs.linkSync(plan, link);
+    for (const out of [plan, link]) {
+      const result = script(root, sdd, "task-brief", plan, "1", out);
+      expect(result.status).toBe(2);
+      expect(fs.readFileSync(plan)).toEqual(original);
+    }
+    const bin = path.join(root, "bin");
+    const out = path.join(root, "brief.md");
+    fs.mkdirSync(bin);
+    fs.writeFileSync(out, "previous brief");
+    fs.writeFileSync(path.join(bin, "awk"), '#!/bin/sh\nln -f "$BRIEF_PLAN" "$BRIEF_OUT"\nexec /usr/bin/awk "$@"\n', { mode: 0o755 });
+    const replaced = run(root, "env", `PATH=${bin}${path.delimiter}${process.env.PATH}`, `BRIEF_PLAN=${plan}`, `BRIEF_OUT=${out}`, "bash", path.join(sdd, "task-brief"), plan, "1", out);
+    expect(replaced.status).toBe(2);
+    expect(fs.readFileSync(plan)).toEqual(original);
+  });
+
+  it("removes a partial package after git diff fails so it can be retried", () => {
+    const root = fixture();
+    const base = run(root, "git", "rev-parse", "HEAD").stdout.trim();
+    const head = commit(root, "change");
+    const bin = path.join(root, "bin");
+    const out = path.join(root, "commits.diff");
+    fs.mkdirSync(bin);
+    fs.writeFileSync(path.join(bin, "git"), '#!/bin/sh\nif [ "$1" = diff ]; then echo partial; exit 1; fi\nexec /usr/bin/git "$@"\n', { mode: 0o755 });
+    const failed = run(root, "env", `PATH=${bin}${path.delimiter}${process.env.PATH}`, "bash", path.join(sdd, "review-package"), "plan-a.md", base, head, out);
+    expect(failed.status).not.toBe(0);
+    expect(fs.existsSync(out)).toBe(false);
+    const retry = script(root, sdd, "review-package", "plan-a.md", base, head, out);
+    expect(retry.status, retry.stderr).toBe(0);
+    expect(fs.readFileSync(out, "utf8")).toContain("## Diff");
+  });
+
   it("refuses to extract a brief from an unborn worktree", () => {
     const root = fixture(false);
     const out = path.join(root, "brief.md");

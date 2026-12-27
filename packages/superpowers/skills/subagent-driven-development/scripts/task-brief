@@ -14,6 +14,7 @@ case "$n" in *[!0-9]*|'') echo "invalid task number: $n" >&2; exit 2 ;; esac
 git rev-parse --verify --quiet HEAD >/dev/null || { echo "task-brief: run inside the execution worktree with a base commit" >&2; exit 2; }
 if [ -d "$out" ]; then echo "task-brief: output path is a directory: $out" >&2; exit 2; fi
 if [ -L "$out" ]; then echo "task-brief: output path is a symlink: $out" >&2; exit 2; fi
+if [ "$out" -ef "$plan" ]; then echo "task-brief: output is the plan: $out" >&2; exit 2; fi
 existing=0
 [ ! -e "$out" ] || existing=1
 # Keep the entire extraction in memory until it succeeds. The sentinel prevents
@@ -120,6 +121,7 @@ lines=$(printf '%s' "$content" | wc -l | tr -d ' ')
 if [ -d "$out" ]; then echo "task-brief: output path is a directory: $out" >&2; exit 2; fi
 # Refuse a symlink that appeared during extraction, including a dangling one.
 if [ -L "$out" ]; then echo "task-brief: output path is a symlink: $out" >&2; exit 2; fi
+if [ "$out" -ef "$plan" ]; then echo "task-brief: output is the plan: $out" >&2; exit 2; fi
 if [ "$existing" -eq 1 ]; then
   [ -e "$out" ] || { echo "task-brief: output disappeared: $out" >&2; exit 1; }
   printf '%s' "$content" > "$out"

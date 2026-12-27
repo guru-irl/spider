@@ -21,6 +21,8 @@ if [ -e "$out" ] || [ -L "$out" ]; then
 fi
 (
   set -C
+  exec 3> "$out"
+  trap 'rc=$?; if [ "$rc" -ne 0 ]; then rm -f -- "$out"; fi' EXIT
   {
     echo "# Review package: ${base}..${head}"
     echo
@@ -32,6 +34,8 @@ fi
     echo
     echo "## Diff"
     git diff -U10 "${base}..${head}"
-  } > "$out"
+  } >&3
+  exec 3>&-
+  trap - EXIT
 )
 echo "wrote ${out}: $(git rev-list --count "${base}..${head}") commit(s), $(wc -c < "$out" | tr -d ' ') bytes"

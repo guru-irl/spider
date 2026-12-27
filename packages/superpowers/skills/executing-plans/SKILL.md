@@ -22,13 +22,7 @@ Choose Inline when the user selected it, or when per-task subagents are not avai
 
 ## Setup and recovery
 
-Read the saved plan and relevant spec, including Global Constraints and Review Focus. Follow the [Ledger plan execution protocol](../using-superpowers/references/pi-tools.md#plan-execution). Use the agreed branch (`git branch --show-current`); approval to implement is not permission to commit on main. Check shared producer and consumer interfaces and each task's test/code consistency. The parent records what was checked and any missing spec in the Ledger. Escalate conflicts that change the outcome; any ruling without a spec is provisional.
-
-On resume, read the existing workstream for its revision, steps, relevant history and next action. Compare recorded ranges and partial work with `git status`, `git log`, `git diff` and `git merge-base --is-ancestor`. Skip verified tasks, rerun missing proof before completing pending tasks, and escalate contradictions rather than silently reopening steps. Regenerate missing briefs and diffs as needed.
-
-Name the plan and Task N in each permitted task commit, and reopen the owning session first. If it is gone or the user chooses a new session, create that session's own workstream from the plan and complete only tasks whose branch commits prove the required changes and whose covering tests you rerun successfully. Recheck required gates. Do not infer approvals, rulings or review verdicts from commit subjects.
-
-If you find an old `progress.md` for this plan, read it once, carry unfinished tasks into the Ledger and leave the file alone. It is not proof of task completion.
+Follow the [Ledger plan execution protocol](../using-superpowers/references/pi-tools.md#plan-execution).
 
 A child executing inline reports commits, tests, log paths, decisions and unfinished work to its parent; no Ledger writes, nested review dispatch or separate progress record. The parent reviews and records the result.
 
@@ -36,7 +30,7 @@ A child executing inline reports commits, tests, log paths, decisions and unfini
 
 ### Take the task
 
-Capture `BASE=$(git rev-parse --verify HEAD)` before extraction and record it in the Ledger if you own the workstream. Via `spider exec`, run `bash /absolute/skills/subagent-driven-development/scripts/task-brief PLAN_FILE N "$D/task-N-brief.md"` from the execution worktree. Read the successful brief; stop on extraction failure instead of reusing an old brief. Global Constraints in its shared plan header bind the task; the rest is context.
+Capture `BASE=$(git rev-parse --verify HEAD)` before extraction and record it in the Ledger if you own the workstream. `$D` is the evidence directory from the shared protocol. Via `spider exec`, run `bash /absolute/skills/subagent-driven-development/scripts/task-brief PLAN_FILE N "$D/task-N-brief.md"` from the execution worktree, substituting the installed script path, saved plan path and task number. Read the successful brief; stop on extraction failure instead of reusing an old brief. Global Constraints in its shared plan header bind the task; the rest is context.
 
 ### Follow and verify each step
 
@@ -57,7 +51,7 @@ tasks. Never claim a task complete if the test failed or is missing.
 
 ### Complete the task
 
-Verify `git merge-base --is-ancestor "$BASE" HEAD` and inspect `BASE..HEAD`. Run the full covering test command via `spider exec`, with `log` set to a fresh absolute log path:
+Verify `git merge-base --is-ancestor <recorded-BASE-SHA> HEAD` with the recorded SHA and inspect that SHA through HEAD. Run the full covering test command via `spider exec`, with `log` set to a fresh absolute log path:
 
 ```bash
 rc=0; command args >"$log" 2>&1 || rc=$?; tail -n 5 "$log"; exit "$rc"
@@ -65,7 +59,7 @@ rc=0; command args >"$log" 2>&1 || rc=$?; tail -n 5 "$log"; exit "$rc"
 
 Substitute the actual command and inspect its output. The parent records the full commit range, exact command, exit code, summary and log reference. Only a verified success gets a completed disposition. A failure gets its next fix without completing the step.
 
-Task completion does not mean delivery. Keep the workstream active through review, merge, rollout, and any remaining checks required by `doneWhen`. The parent alone verifies the promised outcome and records delivery with a verification reference and dispositions for every required step.
+Task completion is not delivery; follow the shared protocol.
 
 ## Common Rationalizations
 
@@ -92,8 +86,8 @@ Read the plan again for closing sections outside the task briefs. Run the checks
 
 After all tasks, generate
 `bash /absolute/skills/subagent-driven-development/scripts/review-package PLAN_FILE MERGE_BASE HEAD OUTFILE`
-with the recorded branch merge base. The script refuses empty or
-non-descendant ranges. Run a **fresh** review-only `spider run` with
+with the recorded branch merge base and `$D/final-BASE..HEAD.diff` as OUTFILE, replacing BASE and HEAD with actual SHAs. The script refuses empty or
+non-descendant ranges. Retrieve all rulings and deferred Minors using the shared protocol. Run a **fresh** review-only `spider run` with
 `agent:"reviewer"`, `context:"fresh"`, a concrete task and the configured reviewer defaults. Supply the absolute review-package,
 plan and spec paths, deferred Minor findings and rulings, Review Focus and Global Constraints, and
 [code-reviewer.md](../requesting-code-review/code-reviewer.md). Reviewers
@@ -106,12 +100,12 @@ headless reviewer already running.
 Never skip the fresh final review or replace it with your own read of the
 branch diff. Read its findings and its "Declined to judge" list. Re-grade
 by impact on a reasonable user, not by whether the spec named that input.
-Record each deferred Minor in its own Ledger checkpoint with location and reason. Record each `Ruling: <decision> - <reason> - <cost if wrong>` in its own checkpoint. Fix Critical and Important
+Record each deferred Minor with location and reason and each `Ruling:` in its own checkpoint. Fix Critical and Important
 findings in **one** inline wave, each with a test you actually saw RED then
-GREEN and a green full suite afterwards. Record each test name and outcome
+GREEN and a green full suite afterwards. Before fixing, record `Final fix wave; FIX_BASE <full SHA>; findings <list>` with the current HEAD and findings. Record each test name and outcome
 in the ledger. Any remaining load-bearing finding or outcome-changing
 "Declined to judge" item requires `ESCALATION[question]` or
 `ESCALATION[blocked]`, not an unreviewed success claim. There is no second
 fix wave; do not claim the final review clean while its gate is open.
 
-Read Ledger history for every `Ruling:` and deferred Minor, not just the latest checkpoint. Report them under "Rulings I made" (with the cost if wrong) and "Deferred minors". Keep the evidence files. Then use finishing-a-development-branch.
+Retrieve the final rulings and deferred Minors using the shared protocol. Report them under "Rulings I made" (with the cost if wrong) and "Deferred minors". Keep the evidence files. Then use finishing-a-development-branch.

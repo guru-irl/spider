@@ -25,13 +25,7 @@ Choose this skill for a plan with mostly independent tasks when per-task review 
 
 ## Setup and recovery
 
-Read the saved plan and relevant spec, including Global Constraints and Review Focus. Follow the [Ledger plan execution protocol](../using-superpowers/references/pi-tools.md#plan-execution). Use the agreed branch (`git branch --show-current`); approval to implement is not permission to commit on main. Check shared producer and consumer interfaces and each task's test/code consistency. Record what you checked and any missing spec in the Ledger. Escalate conflicts that change the outcome; any ruling without a spec is provisional.
-
-On resume, read the existing workstream for its revision, steps, relevant history and next action. Compare recorded ranges and partial work with `git status`, `git log`, `git diff` and `git merge-base --is-ancestor`. Skip verified tasks, rerun missing proof before completing pending tasks, and escalate contradictions rather than silently reopening steps. Regenerate missing briefs and diffs as needed.
-
-Name the plan and Task N in each permitted task commit, and reopen the owning session first. If it is gone or the user chooses a new session, create that session's own workstream from the plan and complete only tasks whose branch commits prove the required changes and whose covering tests you rerun successfully. Recheck required gates. Do not infer approvals, rulings or review verdicts from commit subjects.
-
-If you find an old `progress.md` for this plan, read it once, carry unfinished tasks into the Ledger and leave the file alone. It is not proof of task completion.
+Follow the [Ledger plan execution protocol](../using-superpowers/references/pi-tools.md#plan-execution).
 
 ## Model Routing and Runtime
 
@@ -58,7 +52,7 @@ the controller must read the report and decide scope first.
 
 ### 1. Prepare and implement
 
-Before dispatch, record `BASE=$(git rev-parse --verify HEAD)` in the Ledger, not `HEAD~1`. Run `bash /absolute/skills/subagent-driven-development/scripts/task-brief PLAN_FILE N "$D/task-N-brief.md"` via `spider exec`. Stop on extraction failure rather than reusing an old brief. Supply the absolute brief and `"$D/task-N-report.md"` paths, scene-setting context, relevant interfaces, Global Constraints and the [implementer template](implementer-prompt.md). Never paste the whole plan or past conversation. A genuinely small batch of independent same-shape edits may share one brief and review; name every file explicitly. Workers must not dispatch nested workers or reviewers.
+Before dispatch, record `BASE=$(git rev-parse --verify HEAD)` in the Ledger, not `HEAD~1`. `$D` is the evidence directory from the shared protocol. Run `bash /absolute/skills/subagent-driven-development/scripts/task-brief PLAN_FILE N "$D/task-N-brief.md"` via `spider exec`, substituting the installed script path, saved plan path and task number. Stop on extraction failure rather than reusing an old brief. Supply the absolute brief and `"$D/task-N-report.md"` paths, scene-setting context, relevant interfaces, Global Constraints and the [implementer template](implementer-prompt.md). Never paste the whole plan or past conversation. A genuinely small batch of independent same-shape edits may share one brief and review; name every file explicitly. Workers must not dispatch nested workers or reviewers.
 
 The brief opens with the shared plan header. Global Constraints bind the task; the rest of the header is context.
 
@@ -72,10 +66,7 @@ Use actual IDs and the latest revision. Run-event facts are evidence only. Wait 
 
 ### 2. Handle the report
 
-- **DONE:** Verify the report, covering test evidence and commits. Generate
-  `bash /absolute/skills/subagent-driven-development/scripts/review-package PLAN_FILE BASE HEAD OUTFILE` with `spider exec`; the
-  script rejects empty and non-descendant ranges. Dispatch the task reviewer
-  with its printed package path.
+- **DONE:** Verify the report, covering test evidence and commits. Run `review-package` with the task BASE via `spider exec`; it rejects empty and non-descendant ranges. Dispatch the task reviewer with its printed package path.
 - **DONE_WITH_CONCERNS:** Read concerns. Correctness or scope concerns must
   be resolved before the review; observational concerns can be ledgered.
 - **NEEDS_CONTEXT:** Supply context to a **fresh** worker, starting from the
@@ -101,7 +92,7 @@ Never skip the task review; implementer self-review does not replace it.
 Never fix findings yourself in the controller session: controller fixes skip
 review and pollute the coordination context. Do not ignore escalations or
 retry the same model without changing the brief, context or capability.
-Record each deferred Minor in its own Ledger checkpoint with location and reason. At the cap, record each parked finding in its own `Ruling: <decision> - <reason> - <cost if wrong>` checkpoint.
+Record each deferred Minor with location and reason and each parked finding as a `Ruling:` in its own checkpoint.
 
 One fix round is **one fresh worker** plus **one scoped re-review**, at most
 five rounds per task. Send the open findings verbatim, the original brief,
@@ -110,7 +101,7 @@ covering tests, require it to append its fix command/output to the report,
 and capture `FIX_BASE` (the HEAD the previous reviewer saw) before the fix. Record `Task N: fix round R/5; FIX_BASE <full SHA>; open findings <list>` before dispatch. On resume, use history and git to reconcile an interrupted round before any new binding; missing files or a late worker result do not reset the cap.
 Rounds 4 and 5 may deliberately use the complex worker profile. Do not assume the original worker can be resumed, even
 in rounds 1 through 3. Check fix test evidence before review. Generate
-`bash /absolute/skills/subagent-driven-development/scripts/review-package PLAN_FILE FIX_BASE HEAD OUTFILE`, then run a **fresh**
+`review-package` with FIX_BASE, then run a **fresh**
 read-only reviewer with [re-review-prompt.md](re-review-prompt.md). It marks
 each finding ADDRESSED or NOT ADDRESSED and checks the fix diff for new
 breakage only. Out-of-scope observations become deferred minors, not new loop
@@ -118,7 +109,7 @@ work. Record the fix range, addressed and still-open findings, and next review i
 
 Adjudicate only at the cap. Doing so early to end a loop pre-judges findings. At round five, stop dispatching and adjudicate **each** remaining finding. Only local reversible non-load-bearing choices can be parked with a ledgered `Ruling:` including cost if wrong. Escalate outcome-changing or load-bearing ambiguity, blocked work and irreversible actions using the severity above; do not mark an unresolved load-bearing task complete. For an approved task, record the verified range, covering test results and review verdict (including any parked findings), then complete its step at the current revision. Never advance with open unruled Critical/Important findings.
 
-Task completion does not mean delivery. Keep the workstream active through review, merge, rollout, and any remaining checks required by `doneWhen`. The parent alone verifies the promised outcome and records delivery with a verification reference and dispositions for every required step.
+Task completion is not delivery; follow the shared protocol.
 
 ## Common Rationalizations
 
@@ -139,16 +130,15 @@ Task completion does not mean delivery. Keep the workstream active through revie
 
 Read the plan again for closing sections outside the task briefs. Run the checks they name and compare each result with its expected outcome before preparing the final diff. Do not repeat plan authoring or handoff instructions.
 
-After all tasks, run `bash /absolute/skills/subagent-driven-development/scripts/review-package PLAN_FILE MERGE_BASE HEAD OUTFILE`
-using the recorded branch merge base (not the last task BASE). Run a **fresh**
+After all tasks, run `review-package` with the recorded branch merge base (not the last task BASE) and `$D/final-BASE..HEAD.diff` as OUTFILE, replacing BASE and HEAD with actual SHAs. Run a **fresh**
 read-only `spider run` reviewer with `context:"fresh"`, the
 [whole-branch review template](../requesting-code-review/code-reviewer.md),
-and absolute package, plan and spec paths. Read Ledger history and pass the reviewer the deferred Minor findings and rulings directly. Await the `spider.subagent_done` event, not a poll.
+and absolute package, plan and spec paths. Retrieve all rulings and deferred Minors using the shared protocol, and pass them to the reviewer directly. Await the `spider.subagent_done` event, not a poll.
 
-If findings remain, dispatch **one fresh fix worker** for the complete list,
+If findings remain, record `Final fix wave; FIX_BASE <full SHA>; findings <list>` with the current HEAD and findings before dispatch. Dispatch **one fresh fix worker** for the complete list,
 with covering tests and report, then **one** scoped read-only re-review of
-that fix wave using `bash /absolute/skills/subagent-driven-development/scripts/review-package PLAN_FILE FIX_BASE HEAD OUTFILE`. No second final fix wave. Ledger each
+that fix wave using `review-package` with FIX_BASE. No second final fix wave. Ledger each
 residual finding and escalate unresolved load-bearing issues; do not declare
 a dirty final review clean.
 
-Read Ledger history for every `Ruling:` and deferred Minor, not just the latest checkpoint. Report them under "Rulings I made" (with the cost if wrong) and "Deferred minors". Keep the evidence files. Then use finishing-a-development-branch.
+Add any later rulings and deferred Minors to those facts. Report them under "Rulings I made" (with the cost if wrong) and "Deferred minors". Keep the evidence files. Then use finishing-a-development-branch.

@@ -55,8 +55,8 @@ spider run:
     full suite once before committing when project instructions permit it.
     Do not dispatch nested implementers or reviewers. The controller owns
     task review and Ledger writes. Self-review is your own inspection.
-    For each covering test or fix, set log to a fresh absolute task log path
-    supplied by the parent. Through spider exec, use the actual test command:
+    For each covering test or fix, set log to a new `task-N-ATTEMPT.log`
+    beside [REPORT_FILE]. Through spider exec, use the actual test command:
     rc=0; command args >"$log" 2>&1 || rc=$?; tail -n 5 "$log"; exit "$rc"
     Report the exact command, exit code, summary (even if silent), and log path.
 

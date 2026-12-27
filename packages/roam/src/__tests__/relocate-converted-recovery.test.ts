@@ -8,6 +8,7 @@ import { seedSession } from "@spider/db-core/roam/seed";
 import { readRelease } from "@spider/db-core/roam/upgrade-state";
 import { HUB, BOX, WORK_KEY } from "../../../db-core/src/__tests__/fixtures/upgrade-plan";
 import * as transfer from "../relocate/transfer";
+import * as processes from "../relocate/local-process";
 
 it.each(["stop-source", "pull-source", "push-destination", "install-destination", "commit-home"] as const)(
   "recovers the source after %s refuses", async fault => {
@@ -56,6 +57,31 @@ it.each(["stop-source", "pull-source", "push-destination", "install-destination"
     expect(f.owners.get(OLD)?.map(owner => owner.machine)).toEqual([HUB]);
     expect(f.launches.filter(item => item.id === OLD && item.machine === HUB)).toHaveLength(1);
   }, 90_000);
+
+it("restores a source independently of unrelated host processes", async () => {
+  let outsideAppeared = false, fired = false;
+  vi.spyOn(processes, "locklessPiInCheckout").mockImplementation(async () => outsideAppeared
+    ? ["PID 12345 (pi; working folder unavailable)"] : []);
+  const f = await convertedFixture();
+  const owner = f.owners.get(OLD)![0];
+  expect(await processes.locklessPiInCheckout(owner.cwd, { lockRoot: join(f.f.root, "locks"), sessionId: OLD }))
+    .toEqual([`PID ${owner.pid} (pi; this session)`]);
+  f.addOldWork();
+  const source = f.hub.options.ledger!.open(WORK_KEY);
+  let seeded;
+  do { seeded = seedSession(source, OLD, 1, WORK_KEY, 65_536, f.hub.options.globalDb); } while (!seeded.complete && !seeded.retryable);
+  expect(seeded.complete).toBe(true);
+  expect((await f.hub.sync.sync(BOX)).filter(row => row.code !== 0)).toEqual([]);
+  f.onStop(id => {
+    if (id === OLD && !fired) { fired = true; outsideAppeared = true; throw new Error("fixture stop reply lost"); }
+  });
+  process.env.HOME = join(f.f.root, HUB); process.env.PI_CODING_AGENT_DIR = f.f.root;
+  const result = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: BOX });
+  expect(fired).toBe(true);
+  expect(result).toMatchObject({ ok: false, step: "stop-source", home: { machineId: HUB, state: "running" } });
+  expect(f.owners.get(OLD)?.map(owner => owner.machine)).toEqual([HUB]);
+  expect(f.launches.filter(item => item.id === OLD && item.machine === HUB)).toHaveLength(1);
+}, 90_000);
 
 it("recovers a lost reply after home commit without launching two copies", async () => {
   const f = await convertedFixture();

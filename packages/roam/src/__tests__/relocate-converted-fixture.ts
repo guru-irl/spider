@@ -32,6 +32,7 @@ import type { RelocateId, SessionId } from "../relocate/types";
 import * as handoff from "@spider/herdr/jobs/handoff";
 import * as idLock from "@spider/herdr/sessions/id-lock";
 import * as local from "../relocate/local";
+import * as localProcesses from "../relocate/local-process";
 import * as processIdentity from "../../../subagents/src/process-identity";
 import * as broker from "@spider/intercom/broker/roam-link-client";
 import * as brokerSpawn from "@spider/intercom/broker/spawn";
@@ -390,6 +391,9 @@ ${options.orphanBeforeCut || options.parentRunBeforeCut ? `{
     [LOCAL, [{ machine: HUB, pid: 83003, cwd: nativeHub.project, epoch: 1, file: nativeHub.transcript }]],
     [REMOTE, [{ machine: BOX, pid: 83004, cwd: nativeBox.project, epoch: 1, file: nativeBox.transcript }]],
   ]);
+  // The fixture owns its process inventory; unrelated host processes are not fixture writers.
+  vi.spyOn(localProcesses, "locklessPiInCheckout").mockImplementation(async (checkout, scope) =>
+    (owners.get(scope.sessionId) ?? []).filter(owner => owner.cwd === checkout).map(owner => `PID ${owner.pid} (pi; this session)`));
   const stops: { id: string; machine: string }[] = [], launches: { id: string; machine: string }[] = [];
   let onStop: ((id: string) => void) | undefined, onInstall: (() => void) | undefined;
   let onCall: Fixture["onCall"] extends (hook: infer H) => void ? H | undefined : never;

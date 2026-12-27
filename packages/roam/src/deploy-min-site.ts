@@ -198,7 +198,7 @@ export function earlierStepRunning(dir: string, token: string, alive: (pid: numb
   return false;
 }
 
-export const stepScript = `const mod = await import(process.argv[1]); const site = JSON.parse(process.argv[2]); await mod.runDeploySite(site,process.argv[3],process.argv[4]); const fs = await import('node:fs'); const path = await import('node:path'); if (process.argv[3] === 'stop') try { for (const w of JSON.parse(fs.readFileSync(path.join(site.dir,'stop-warnings.json'),'utf8'))) if (w.includes('not registered, not updated; restart it yourself') || w.includes('Pi process inventory unavailable')) console.log(w); } catch {} if (process.argv[3] === 'convert' && fs.existsSync(path.join(site.dir,'usage-upgraded'))) console.log(site.alias + ': usage upgraded'); try { console.log('SPIDER_USAGE_WARNINGS ' + fs.readFileSync(path.join(site.dir,'usage-warnings.json'),'utf8')); } catch {}`;
+export const stepScript = `const mod = await import(process.argv[1]); const site = JSON.parse(process.argv[2]); await mod.runDeploySite(site,process.argv[3],process.argv[4]); const fs = await import('node:fs'); const path = await import('node:path'); if (process.argv[3] === 'convert' && fs.existsSync(path.join(site.dir,'usage-upgraded'))) console.log(site.alias + ': usage upgraded'); try { console.log('SPIDER_USAGE_WARNINGS ' + fs.readFileSync(path.join(site.dir,'usage-warnings.json'),'utf8')); } catch {}`;
 /** Start the step once, then wait for its done or failed marker. A retry after
  * a dropped connection finds the step running and only waits. */
 export async function waitDetached(files: { done: string; busy: string; failed: string }, launch: () => void, io: {
@@ -299,6 +299,7 @@ async function warmSync(root: string): Promise<void> {
   try { result = await requestV0Services(root, 5 * 60_000).sync({}); }
   catch (error) { timedOut = error instanceof V0ControlTimeoutError; }
   logSyncResult(prefix, started, result, timedOut);
+  if (!result && !timedOut) await checkHub(root);
 }
 
 async function checkHub(root: string): Promise<void> {
@@ -317,7 +318,7 @@ async function checkHub(root: string): Promise<void> {
     } catch (error) {
       if (!['ENOENT', 'ECONNREFUSED'].includes((error as NodeJS.ErrnoException)?.code ?? '')) return;
     }
-    if (performance.now() >= end) throw Object.assign(Error(`The hub is not running; nobody was stopped. Start the hub (log: ${join(root, 'roam/logs/hub-v0.err.log')}) and submit the deploy again.`), { code: 'hub-not-running' });
+    if (performance.now() >= end) throw Object.assign(Error(`The hub isn't answering. Nobody was stopped. Check the hub (log: ${join(root, 'roam/logs/hub-v0.err.log')}) and submit the deploy again.`), { code: 'hub-not-running' });
     await delay(Math.min(1000, end - performance.now()));
   }
 }
@@ -353,7 +354,6 @@ async function syncDeploy(site: Site): Promise<void> {
 
 async function runStep(site: Site, step: Step): Promise<void> {
   const { root, dir, machine, trial, run } = site;
-  if (step === 'hub-check') return checkHub(root);
   const launch = agents(root, dir, site.alias, site.controller, machine);
   const stores = join(dir, 'stores.json');
   const readStores = () => JSON.parse(readFileSync(stores, 'utf8')) as ReturnType<typeof backupStores>;

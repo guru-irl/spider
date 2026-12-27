@@ -86,10 +86,10 @@ function box(hub: Site, peer: ReturnType<typeof config>['peers'][number]) {
       await exec(['/bin/dd', `of=${join(dir, name)}`, 'bs=4M', `seek=${at / chunk}`, 'status=none'], bytes.subarray(at, at + chunk));
     }
   }
-  async function get(name: string) {
+  async function get(name: string, retry = true) {
     const blocks: Buffer[] = [];
     for (;;) {
-      const block = await exec(['/bin/dd', `if=${join(dir, name)}`, 'bs=4M', `skip=${blocks.length}`, 'count=1', 'status=none']);
+      const block = await (retry ? exec : call)(['/bin/dd', `if=${join(dir, name)}`, 'bs=4M', `skip=${blocks.length}`, 'count=1', 'status=none']);
       blocks.push(block);
       if (block.length < chunk) return Buffer.concat(blocks);
     }
@@ -147,7 +147,7 @@ async function ownOnce(hub: Site, times: ReturnType<typeof createDeployTimes>): 
         ...(step === 'sync' ? { syncAfter: Date.now(), syncPeers: peers.map(peer => peer.machineId) } : {}) }, step);
       return usageWarnings(hub);
     },
-    get: async (name: string) => readFileSync(join(hub.dir, name)),
+    get: async (name: string, _retry?: boolean) => readFileSync(join(hub.dir, name)),
     put: async (name: string, bytes: Buffer) => writeFileSync(join(hub.dir, name), bytes) }, ...remote];
   async function gather(name: string, flatten: boolean) {
     const values = await Promise.all(sites.map(async s => decode(await s.get(name))));
@@ -167,6 +167,7 @@ async function ownOnce(hub: Site, times: ReturnType<typeof createDeployTimes>): 
   try { await deployFleet(sites, hub.trial, async (site, step, committed, hubSyncSuppressed) => {
     const stepDone = times.start(step);
     console.log(new Date().toISOString(), site.alias, step);
+    let stopFailed = false;
     try {
       if (step === 'convert') await site.put('parts.gz', await (parts ??= gatherParts()));
       if (step === 'repos') await site.put('all-homes.gz', await (homes ??= gather('homes.gz', true)));
@@ -176,7 +177,8 @@ async function ownOnce(hub: Site, times: ReturnType<typeof createDeployTimes>): 
         writeFileSync(join(hub.dir, 'children.json'), JSON.stringify(stopped));
       }
     } catch (error) {
-      if (step === 'warm-sync' || step === 'hub-check') throw error;
+      stopFailed = step === 'stop';
+      if (step === 'warm-sync') throw error;
       console.error(site.alias, step, error);
       if (!committed) throw error;
       let rows: { session: string; reason: string; address?: string }[] = [], timers: string[] = [];
@@ -196,14 +198,11 @@ async function ownOnce(hub: Site, times: ReturnType<typeof createDeployTimes>): 
       throw new AggregateError(committedSiteFailures(site.alias, step, error, Array.isArray(rows) ? rows : [],
         { controller: step === 'services' && site === sites[0] ? hub.controller : '', timers }));
     } finally {
-      if (step === 'restart' || step === 'controller') {
+      if (step === 'restart' || step === 'controller' || step === 'stop' && site !== sites[0]) {
         try {
-          const warnings = JSON.parse((await site.get(`${step}-warnings.json`)).toString()) as string[];
-          for (const warning of warnings) {
-            if (warning.includes('not registered, not updated; restart it yourself') || warning.includes('Pi process inventory unavailable')) continue;
-            console.warn(`${site.alias}/${warning}`);
-          }
-        } catch { /* A missing warning file cannot mask the restart result. */ }
+          const warnings = JSON.parse((await site.get(`${step}-warnings.json`, !stopFailed)).toString()) as string[];
+          for (const warning of warnings) console.warn(`${site.alias}/${warning}`);
+        } catch { /* A missing warning file cannot mask the step result. */ }
       }
       stepDone();
     }

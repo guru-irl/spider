@@ -819,11 +819,6 @@ export function agents(root: string, dir: string, alias: string, controller: str
     let client: ReturnType<typeof createHcClient> | undefined;
     let selected: Agent[] = [], items: RestartItem[] = [];
     try {
-      if (!last && existsSync(join(dir, 'stop-warnings.json'))) try {
-        const saved: unknown = JSON.parse(readFileSync(join(dir, 'stop-warnings.json'), 'utf8'));
-        if (!Array.isArray(saved) || saved.some(value => typeof value !== 'string')) throw Error('Invalid warnings');
-        for (const warning of saved) note(warning);
-      } catch { note('Could not read stop warnings'); }
       const exited = join(dir, 'exited-agents.json');
       if (!last && existsSync(exited)) for (const session of JSON.parse(readFileSync(exited, 'utf8')) as string[])
         note(`${session}: exited before the deploy stopped it; not restarted`);

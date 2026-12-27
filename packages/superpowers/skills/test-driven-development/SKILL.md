@@ -16,12 +16,14 @@ Write the test first. Watch it fail. Write minimal code to pass.
 ## When to Use
 
 **Always:**
+
 - New features
 - Bug fixes
 - Refactoring
 - Behavior changes
 
 **Exceptions (ask your human partner):**
+
 - Throwaway prototypes
 - Generated code
 - Configuration files
@@ -37,6 +39,7 @@ NO PRODUCTION CODE WITHOUT A FAILING TEST FIRST
 Write code before the test? Delete it. Start over.
 
 **No exceptions:**
+
 - Don't keep it as "reference"
 - Don't "adapt" it while writing tests
 - Don't look at it
@@ -73,6 +76,7 @@ digraph tdd_cycle {
 Write one minimal test showing what should happen.
 
 <Good>
+
 ```typescript
 test('retries failed operations 3 times', async () => {
   let attempts = 0;
@@ -89,9 +93,11 @@ test('retries failed operations 3 times', async () => {
 });
 ```
 Clear name, tests real behavior, one thing
+
 </Good>
 
 <Bad>
+
 ```typescript
 test('retry works', async () => {
   const mock = jest.fn()
@@ -103,9 +109,11 @@ test('retry works', async () => {
 });
 ```
 Vague name, tests mock not code
+
 </Bad>
 
 **Requirements:**
+
 - One behavior
 - Clear name
 - Real code (no mocks unless unavoidable)
@@ -121,6 +129,7 @@ spider exec "npm test path/to/test.test.ts"
 Prefer `spider exec` so large failing output stays sandboxed; print only failures and the summary.
 
 Confirm:
+
 - Test fails (not errors)
 - Failure message is expected
 - Fails because feature missing (not typos)
@@ -134,6 +143,7 @@ Confirm:
 Write simplest code to pass the test.
 
 <Good>
+
 ```typescript
 async function retryOperation<T>(fn: () => Promise<T>): Promise<T> {
   for (let i = 0; i < 3; i++) {
@@ -147,9 +157,11 @@ async function retryOperation<T>(fn: () => Promise<T>): Promise<T> {
 }
 ```
 Just enough to pass
+
 </Good>
 
 <Bad>
+
 ```typescript
 async function retryOperation<T>(
   fn: () => Promise<T>,
@@ -163,6 +175,7 @@ async function retryOperation<T>(
 }
 ```
 Over-engineered
+
 </Bad>
 
 Don't add features, refactor other code, or "improve" beyond the test.
@@ -178,6 +191,7 @@ spider exec "npm test path/to/test.test.ts"
 Prefer `spider exec` so large failing output stays sandboxed; print only failures and the summary.
 
 Confirm:
+
 - Test passes
 - Other tests still pass
 - Output pristine (no errors, warnings)
@@ -199,6 +213,7 @@ by omission.
 ### REFACTOR - Clean Up
 
 After green only:
+
 - Remove duplication
 - Improve names
 - Extract helpers
@@ -218,6 +233,7 @@ Next failing test for next feature.
 | **Shows intent** | Demonstrates desired API | Obscures what code should do |
 
 When writing or changing any test, read [writing-good-tests.md](writing-good-tests.md) for the rules that keep tests honest:
+
 - Name the production change that would make the test fail — before writing it
 - Assert on real behavior, never on mock behavior
 - Keep test-only code in test utilities, out of production classes
@@ -292,6 +308,7 @@ PASS
 ```
 
 **REFACTOR**
+
 Extract validation for multiple fields if needed.
 
 ## Verification Checklist

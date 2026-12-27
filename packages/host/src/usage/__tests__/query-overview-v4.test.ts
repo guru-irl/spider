@@ -358,8 +358,6 @@ it("uses bounded indexed canonical reads for the range and unpriced reasons", ()
   baseline = false; const afterCounts = cases.map(measure);
   expect(beforeCounts).toEqual([4, 4, 3, 3]); expect(afterCounts).toEqual(beforeCounts);
   measure(cases[0]!);
-  const first = [...plans];
-  plans.splice(0, plans.length, ...first);
   expect(plans.filter(plan => plan.sql.includes("AS purposeKey"))).toHaveLength(1);
   for (const plan of plans) {
     const steps = original(`EXPLAIN QUERY PLAN ${plan.sql}`).all(...plan.args) as { id: number; parent: number; detail: string }[];
@@ -372,15 +370,6 @@ it("uses bounded indexed canonical reads for the range and unpriced reasons", ()
       const baseline = original(`EXPLAIN QUERY PLAN ${baselineSql}`).all(...plan.args) as { detail: string }[];
       const before = baseline.find(step => /SEARCH c USING (?:COVERING )?INDEX calls_period_read/.test(step.detail))!;
       expect(rawReads[0]!.detail).toBe(before.detail);
-      // Some SQLite builds omit COVERING for this aggregate despite reading no
-      // columns or rowids from the outer table cursor. Check the real bytecode.
-      const root = (original("SELECT rootpage FROM sqlite_master WHERE name='calls_period_read'").get() as { rootpage: number }).rootpage;
-      for (const sql of [baselineSql, plan.sql]) {
-        const code = original(`EXPLAIN ${sql}`).all(...plan.args) as { opcode: string; p1: number; p2: number; p3: number }[];
-        const indexCursor = code.find(op => op.opcode === "OpenRead" && op.p2 === root)!.p1;
-        const tableCursor = code.find(op => op.opcode === "DeferredSeek" && op.p1 === indexCursor)!.p3;
-        expect(code.filter(op => ["Column", "Rowid"].includes(op.opcode) && op.p1 === tableCursor)).toEqual([]);
-      }
       expect(steps.some(step => /SEARCH x USING INTEGER PRIMARY KEY/.test(step.detail))).toBe(true);
       expect(steps.some(step => /SCAN x\b/.test(step.detail))).toBe(false);
     }

@@ -34,7 +34,7 @@ function trend(document: Document, row: BackgroundRow, unit: Unit, timeline: Tim
     if (selected.size && !selected.has(bucket.key)) return;
     const point = points.get(bucket.key), n = number(bucket.key);
     const time = formatLocalTime(bucket.key, timeline.tz, { offset: timeline.size === "hour" });
-    const display = n === null ? "unavailable" : measure === "credits" ? new Intl.NumberFormat("en-US", { maximumFractionDigits: 20 }).format(n) : formatTokens(n);
+    const display = n === null ? "unavailable" : measure === "credits" ? new Intl.NumberFormat("en-US", { maximumSignificantDigits: 6 }).format(n) : formatTokens(n);
     const label = `${time}: ${measure === "calls" ? count(point?.calls ?? 0) : `${display} ${measure}, ${count(point?.calls ?? 0)}`}${point?.unpricedCalls ? `, ${formatTokens(point.unpricedCalls)} unpriced` : ""}`;
     labels.push(label);
     const group = document.createElementNS(ns, "g"); group.setAttribute("data-trend-key", String(bucket.key));
@@ -70,7 +70,7 @@ export function renderBackground(document: Document, rows: readonly BackgroundRo
     const credit = element(document, "div", undefined, "mono");
     credit.append(element(document, "span", row.value.credits === null && row.decisionOnly ? "no price published" : credits(row.value.credits)));
     if (row.value.credits !== null && row.value.unpricedCalls) credit.append(element(document, "small", `${formatTokens(row.value.unpricedCalls)} unpriced ${row.value.unpricedCalls === 1 ? "call" : "calls"}`, "background-detail"));
-    const n = amount(row), share = n === null || denominator <= 0 ? "—" : new Intl.NumberFormat("en-US", { style: "percent", maximumFractionDigits: 1 }).format(n / denominator);
+    const n = amount(row), share = n === null || denominator <= 0 ? "—" : n > 0 && n / denominator < 0.001 ? "<0.1%" : new Intl.NumberFormat("en-US", { style: "percent", maximumFractionDigits: 1 }).format(n / denominator);
     return [label, credit, formatTokens(row.value.calls), formatTokens(row.value.tokens.total), share, ...(timeline ? [trend(document, row, unit, timeline)] : [])];
   }) });
   Array.from(table.querySelector("tbody")!.children).forEach((line, i) => {

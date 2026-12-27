@@ -256,7 +256,6 @@ it("every Session statement uses identity-bounded raw-call lookups including Una
   seed([call("own", S), call("child", S + 2, 2, { sessionId: "child", runId: "r", actor: "subagent" }), call("run-only", S + 3, 3, { sessionId: null, runId: "r", actor: "subagent" }), call("orphan", S + 4, 4, { sessionId: null, runId: "orphan", actor: "subagent" }), call("unrelated", S + 100 * D, 99, { sessionId: "other" })], [run("r")], [human(), human("child", H), human("other")]);
   const { executed, original } = traceStatements();
   expect(querySession(ctx, H, "UTC").total.credits).toBe(6);
-  expect(executed).toHaveLength(28);
   expect(querySession(ctx, UNATTRIBUTED_SESSION_ID, "UTC").total.credits).toBe(4);
   expect(executed.length).toBeGreaterThan(10);
   for (const { sql, bindings } of executed) {

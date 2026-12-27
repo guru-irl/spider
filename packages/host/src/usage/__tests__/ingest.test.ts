@@ -336,12 +336,16 @@ it("clears recovered purpose errors only after a successful shared scan", async 
   const d = discovery([], [r], { runDbs: [r.dbPath], runEvents: [event(1, r, "todo-review"), event(2, r, "future-purpose")] });
   await ingest(ledger, d, at + 1, new AbortController().signal, { skipShared: true });
   expect(ledger.getSourceErrors()).toContainEqual(old(r.dbPath));
-  await scan({ ...d, errors: [{ path: r.dbPath, code: "unreadable" }] });
+  await scan({ ...d, runEvents: [], errors: [{ path: r.dbPath, code: "unreadable" }] });
   expect(ledger.getSourceErrors()).toContainEqual(old(r.dbPath));
+  await ingest(ledger, d, at + 1, new AbortController().signal, { commitGuard: () => false });
+  expect(ledger.getSourceErrors()).toContainEqual(old(r.dbPath));
+  expect(rows()).toHaveLength(0);
   await scan(d);
   expect(ledger.getSourceErrors()).not.toContainEqual(old(r.dbPath));
   expect(ledger.getSourceErrors()).toContainEqual(old(other.dbPath));
   expect(ledger.getSourceErrors()).toContainEqual({ path: `${r.dbPath}#unknown-aux:future-purpose`, code: "unknown-aux-purpose:future-purpose:1" });
+  expect(ledger.health().sourceErrors).toBe(3);
   expect(rows("SELECT aux_purpose FROM calls WHERE source_kind='run-db-aux'")).toEqual([{ aux_purpose: "todo-review" }]);
   await scan(d);
   expect(rows("SELECT aux_purpose FROM calls WHERE source_kind='run-db-aux'")).toEqual([{ aux_purpose: "todo-review" }]);

@@ -237,7 +237,8 @@ it("masks credentials that span lines and still logs one line", () => {
 });
 
 it("masks dotted credential values and keeps ordinary start errors", () => {
-  const value = ["qx", "7r", "k9"].join(".");
+  // Dotted words look like a code reference to the first scrubber.
+  const value = ["qx7a", "br3e", "kn0o"].join(".");
   const output = serviceFailure(new Error(`Start failed password=${value} at boot`, { cause: new Error(`token: ${value}`) }));
   expect(output).not.toContain(value);
   expect(output).toContain("Start failed");

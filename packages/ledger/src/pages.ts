@@ -208,6 +208,7 @@ export function fitReply(page: Page, budget = 8192): ToolReply {
   }
   // Leave room for the actual row and its continuation. Context is only an
   // aid to the card; the field and steps operations retain their full pages.
+  let clippedWork = false;
   if (!("error" in page) && page.work) {
     const work: PageWork = { ...page.work };
     const budget = Math.floor(cap / 3);
@@ -216,6 +217,7 @@ export function fitReply(page: Page, budget = 8192): ToolReply {
       if (scalars.length <= 2) { work.goal = ""; break; }
       work.goal = `${scalars.slice(0, Math.floor(scalars.length / 2)).join("")}…`;
     }
+    clippedWork = work.goal !== page.work.goal;
     page = { ...page, work: size(work) <= budget ? work : undefined };
   }
   // The encoded length grows monotonically for partial replies: cursor size
@@ -258,7 +260,7 @@ export function fitReply(page: Page, budget = 8192): ToolReply {
     if (text.length <= cap) {
       const next = moreText ? offset + Array.from(text).length : 0;
       let whole = candidate(text, next);
-      if (!fits(whole) && !i && selectedPage.work) {
+      if (!fits(whole) && (!i || clippedWork) && selectedPage.work) {
         const lean = { ...selectedPage, work: undefined };
         const withoutWork = candidate(text, next, lean);
         if (fits(withoutWork)) { selectedPage = lean; whole = withoutWork; }

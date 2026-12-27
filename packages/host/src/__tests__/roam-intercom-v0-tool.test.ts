@@ -315,9 +315,18 @@ it("sends through the tool when the hub answers the generation read late", async
       });
     });
     const socketPath = join(paths.globalRoot, "roam", "relocate.sock");
-    await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(socketPath, resolve); });
-    chmodSync(socketPath, 0o600);
+    let cleaned = false;
+    const cleanup = async () => {
+      if (cleaned) return;
+      cleaned = true;
+      vi.useRealTimers();
+      for (const socket of sockets) socket.destroy();
+      if (server.listening) await new Promise<void>(resolve => server.close(() => resolve()));
+    };
+    onTestFinished(cleanup);
     try {
+      await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(socketPath, resolve); });
+      chmodSync(socketPath, 0o600);
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
       const pending = execute("send", "old-box.invalid/remote-recipient", "delayed message");
       const socket = await request;
@@ -327,11 +336,7 @@ it("sends through the tool when the hub answers the generation read late", async
       expect(result.content[0]).toMatchObject({ text: "Sent to old-box.invalid/remote-recipient (broker accepted the message)." });
       expect(result.details).toMatchObject({ delivered: true, delivery: "socket_delivered", path: "negotiated link" });
       expect(deliveries).toMatchObject([{ message: { id: (result.details as { messageId: string }).messageId, text: "delayed message" } }]);
-    } finally {
-      vi.useRealTimers();
-      for (const socket of sockets) socket.destroy();
-      await new Promise<void>(resolve => server.close(() => resolve()));
-    }
+    } finally { await cleanup(); }
   }, true, undefined, "hub");
 }, 15_000);
 

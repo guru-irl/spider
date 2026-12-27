@@ -18,16 +18,17 @@ function root(): string {
 function outputOrExit(child: ChildProcess, stream: "stdout" | "stderr", text: string): Promise<boolean> {
   const output = child[stream];
   if (!output) throw new Error(`Missing child ${stream}`);
+  const checkedOutput = output;
   return new Promise((resolve) => {
     let buffer = "";
     const data = (chunk: Buffer) => { buffer += chunk.toString(); if (buffer.includes(text)) finish(true); };
     const exit = () => finish(false);
     function finish(found: boolean) {
-      output.off("data", data);
+      checkedOutput.off("data", data);
       child.off("exit", exit);
       resolve(found);
     }
-    output.on("data", data);
+    checkedOutput.on("data", data);
     child.once("exit", exit);
   });
 }

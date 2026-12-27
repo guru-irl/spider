@@ -1,6 +1,7 @@
-import { afterAll, afterEach, expect, it, vi } from "vitest";
+import { afterAll, afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile, chmod, utimes } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import * as lock from "../server-lock.js";
 const dirs: string[] = [];
 let processFixtures: any;
 async function cleanup() { await processFixtures?.cleanup(); for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true }); }
@@ -140,19 +141,38 @@ it("stale guard recovery races produce one owner and zero spurious failures in t
   }
 }, 120000);
 
-it("stale live identity-matched records are never reclaimed even with wrong mode", async () => {
-  const m = await implementation(), f = await fixture();
-  await m.ensurePrivateServerDir(f.dir);
-  const runtime = await import("../server-runtime.js");
+it("aged live records keep their locks when the identity matches or is unreadable", async () => {
+  const f = await fixture();
+  await lock.ensurePrivateServerDir(f.dir);
   for (const file of [f.lockFile, `${f.lockFile}.guard`]) {
-    const record = { version: 1, instanceId: "e".repeat(32), pid: process.pid, createdAt: Date.now() - 20000, processIdentity: await runtime.usageProcessIdentity(process.pid) };
+    const processIdentity = process.platform === "linux" ? "birth-test" : "ps-utc:birth-test";
+    const record = { version: 1, instanceId: "e".repeat(32), pid: process.pid, createdAt: 1, processIdentity };
     await writeFile(file, JSON.stringify(record), { mode: 0o644 });
-    const old = new Date(Date.now() - 20000); await utimes(file, old, old);
-    expect(await (m as any).reclaimStaleServerRecord(file, runtime.usageProcessIdentity)).toBe(false);
+    await utimes(file, new Date(0), new Date(0));
+    expect(await lock.reclaimStaleServerRecord(file, async () => processIdentity)).toBe(false);
+    expect(await lock.reclaimStaleServerRecord(file, async () => undefined)).toBe(false);
     expect(await readFile(file, "utf8")).toBe(JSON.stringify(record));
-    // An unavailable birth lookup is only protected during the grace period.
-    expect(await (m as any).reclaimStaleServerRecord(file, async () => undefined)).toBe(true);
   }
+});
+
+it.each([undefined, null, ...(process.platform === "linux" ? [""] : [])])("a record with missing identity %s is reclaimed after grace", async processIdentity => {
+  const f = await fixture();
+  await lock.ensurePrivateServerDir(f.dir);
+  await writeFile(f.lockFile, JSON.stringify({ pid: process.pid, processIdentity }), { mode: 0o600 });
+  expect(await lock.reclaimStaleServerRecord(f.lockFile, async () => undefined)).toBe(false);
+  await utimes(f.lockFile, new Date(0), new Date(0));
+  expect(await lock.reclaimStaleServerRecord(f.lockFile, async () => undefined)).toBe(true);
+  await expect(readFile(f.lockFile)).rejects.toMatchObject({ code: "ENOENT" });
+});
+
+it("reclaims a record immediately when its PID belongs to another user", async () => {
+  const f = await fixture();
+  await lock.ensurePrivateServerDir(f.dir);
+  await writeFile(f.lockFile, JSON.stringify({ pid: process.pid, processIdentity: "ps-utc:birth-test" }), { mode: 0o600 });
+  const kill = vi.spyOn(process, "kill").mockImplementation(() => { throw Object.assign(new Error("not permitted"), { code: "EPERM" }); });
+  onTestFinished(() => kill.mockRestore());
+  expect(await lock.reclaimStaleServerRecord(f.lockFile, async () => undefined)).toBe(true);
+  await expect(readFile(f.lockFile)).rejects.toMatchObject({ code: "ENOENT" });
 });
 
 

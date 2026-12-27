@@ -34,7 +34,8 @@ it.skipIf(process.platform === "linux")("replacement keeps one guard owner past 
   vi.spyOn(Date, "now").mockImplementation(() => realNow() + offset);
   const write = lock.writeServerRecord;
   vi.spyOn(lock, "writeServerRecord").mockImplementation(async (file, record, exclusive, ...fence) => {
-    await write(file, record, exclusive, ...fence);
+    // Without a recorded identity, only the refresh protects the guard.
+    await write(file, file === guard ? { ...record, processIdentity: null } : record, exclusive, ...fence);
     if (file === guard) await utimes(file, new Date(Date.now()), new Date(Date.now()));
   });
   vi.spyOn(process, "kill").mockImplementation(((pid: number, signal?: any) => {

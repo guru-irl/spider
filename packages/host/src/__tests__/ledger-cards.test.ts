@@ -71,6 +71,37 @@ it("shows the work and next action instead of the receipt revision", async () =>
   expect(body).not.toContain(receipt.details.rows[0].id);
 });
 
+it("shows the stored state on add cards, including replays", async () => {
+  const { execute } = fixture();
+  expect(lines("add", await execute(add, "create"))[0]).toContain("○");
+  await execute({ op: "record", id: "L1", expectedRevision: 1, checkpoint: "Work started" }, "record");
+  expect(lines("add", await execute(add, "create"))[0]).toContain("●");
+  await execute({ op: "block", id: "L1", expectedRevision: 2, reason: "Blocked", waitingFor: "Approval", next: "Inspect release" }, "block");
+  expect(lines("add", await execute(add, "create"))[0]).toContain("▲");
+  await execute({ op: "resume", id: "L1", expectedRevision: 3, reason: "Approved", next: "Inspect release" }, "resume");
+  await execute({ op: "deliver", id: "L1", expectedRevision: 4, outcome: "Release passed", verification: { kind: "check", label: "Report", destination: "https://example.org/report" } }, "deliver");
+  expect(lines("add", await execute(add, "create"))[0]).toContain("✓");
+});
+
+it("shows the outcome instead of a stale checkpoint on delivered views", async () => {
+  const { execute } = fixture();
+  await execute(add, "create");
+  await execute({ op: "record", id: "L1", expectedRevision: 1, checkpoint: "Work started" }, "record");
+  expect(text("view", await execute({ op: "view", id: "L1" }), 100, true)).toContain("Now  Work started");
+  await execute({ op: "deliver", id: "L1", expectedRevision: 2, outcome: "Release passed", verification: { kind: "check", label: "Report", destination: "https://example.org/report" } }, "deliver");
+  const view = await execute({ op: "view", id: "L1" });
+  for (const expanded of [true, false]) {
+    const body = text("view", view, 100, expanded);
+    expect(body).toContain("Outcome  Release passed");
+    expect(body).not.toContain("Now  ");
+    expect(body).not.toContain("Work started");
+  }
+  const old: ToolReply = { content: [{ type: "text", text: "Ship widgets" }], details: { rows: [
+    { id: "work", text: "Ship widgets", info: { state: "delivered", checkpoint: "Work started" } },
+  ] } };
+  expect(text("view", old, 100, true)).not.toContain("Now  ");
+});
+
 it("shows an exact duplicate notice from the prepared-add adapter without implying proposed changes were applied", async () => {
   const { db, writes } = fixture();
   const ports: LedgerWrites = { ...writes, async reviewedAdd(db, grant, input, signal) {

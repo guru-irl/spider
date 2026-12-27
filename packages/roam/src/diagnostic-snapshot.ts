@@ -52,7 +52,7 @@ type OpenSnapshot = (file: string) => Db | undefined;
 interface DiagnosticSnapshotReader {
   open: OpenSnapshot;
   unchanged(file: string, db: Db): boolean;
-  memo<T>(inspect: (db: Db) => T): (file: string, read?: OpenSnapshot) => T | undefined;
+  memo<T>(inspect: (db: Db) => T): ((file: string, read?: OpenSnapshot) => T | undefined) & { remember(file: string, db: Db): void };
 }
 
 /** Track verified observations without extending any snapshot's lifetime. */
@@ -78,19 +78,25 @@ export function createDiagnosticSnapshotReader(): DiagnosticSnapshotReader {
       const key = keys.get(db);
       return key !== undefined && reuseKey(file) === key;
     },
-    memo<T>(inspect: (db: Db) => T): (file: string, read?: OpenSnapshot) => T | undefined {
+    memo<T>(inspect: (db: Db) => T) {
       const observations = new Map<string, { key: string; value: T }>();
-      return (file, read = open) => {
+      const remember = (file: string, db: Db, value: T) => {
+        const key = keys.get(db);
+        if (key && (observations.has(file) || observations.size < 4096)) observations.set(file, { key, value });
+      };
+      const readMemo = (file: string, read = open) => {
         const prior = observations.get(file);
         if (prior && reuseKey(file) === prior.key) return prior.value;
         const db = read(file);
         if (!db) return undefined;
         let value: T;
         try { value = inspect(db); } finally { db.close(); }
-        const key = keys.get(db);
-        if (key && (prior || observations.size < 4096)) observations.set(file, { key, value });
+        remember(file, db, value);
         return value;
       };
+      return Object.assign(readMemo, { remember(file: string, db: Db) {
+        if (keys.has(db)) remember(file, db, inspect(db));
+      } });
     },
   };
 }

@@ -122,8 +122,8 @@ export function renderLedgerResult(result: { details?: unknown; content?: unknow
         }
       } else {
         const work = reply.work ?? {};
-        const fallback = operation === "view" ? reply.rows[0]?.text : undefined;
-        const sourceGoal = typeof work.goal === "string" && work.goal ? work.goal : fallback;
+        const sourceGoal = operation === "view" ? reply.rows[0]?.text
+          : operation === "steps" || operation === "evidence" || operation === "history" ? work.goal : undefined;
         if (sourceGoal) add(mark(inline(work.state ?? (operation === "view" ? reply.rows[0]?.info?.state : undefined))), sourceGoal);
         if (operation === "view") {
           const info = reply.rows[0]?.info ?? {};
@@ -132,11 +132,9 @@ export function renderLedgerResult(result: { details?: unknown; content?: unknow
           if (expanded) detail("Done when", info.doneWhen);
           if ((work.state ?? info.state) === "delivered") detail("Outcome", info.outcome);
           else if (expanded) detail("Now", info.checkpoint);
-          if (expanded) {
-            detail("Reason", info.reason);
-            detail("Waiting for", info.waitingFor);
-            if (typeof info.warning === "string") detail("Warning", warningText(info.warning), "warning");
-          }
+          if (expanded) detail("Reason", info.reason);
+          if (expanded || (work.state ?? info.state) === "blocked") detail("Waiting for", info.waitingFor);
+          if (expanded && typeof info.warning === "string") detail("Warning", warningText(info.warning), "warning");
           if (Array.isArray(work.steps)) for (const item of work.steps) {
             const step = record(item);
             if (step) add(mark(step.disposition === "completed" ? "delivered" : step.disposition === "removed" ? "abandoned" : "next"), step.text);
@@ -146,8 +144,10 @@ export function renderLedgerResult(result: { details?: unknown; content?: unknow
           if (operation === "steps") detail("", [inline(work.state), progress(work)].filter(Boolean).join(" · "), "muted");
           for (const row of reply.rows) {
             const info = row.info ?? {};
-            if (operation === "steps") add(mark(info.disposition === "completed" ? "delivered" : info.disposition === "removed" ? "abandoned" : "next"), row.text);
-            else {
+            if (operation === "steps") {
+              add(mark(info.disposition === "completed" ? "delivered" : info.disposition === "removed" ? "abandoned" : "next"), row.text);
+              if (expanded) { detail("Result", info.result); detail("Reason", info.reason); }
+            } else {
               const kind = operation === "history" ? inline(info.phase) : operation === "evidence" ? inline(info.kind) : "";
               detail(kind, row.text);
               if (expanded) {

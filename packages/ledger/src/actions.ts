@@ -70,7 +70,7 @@ function receipt(result: Receipt, work?: Work, command?: Change, previous?: Work
     if (command.op === "abandon") info.reason = work.reason;
     if (command.op === "deliver") {
       info.outcome = work.outcome;
-      if (previous && work.revision !== previous.revision) info.verification = command.verification.label;
+      if (work.revision === result.revision) info.verification = command.verification.label;
     }
     if (command.op === "update" && previous && work.revision !== previous.revision) {
       const changes: string[] = [];

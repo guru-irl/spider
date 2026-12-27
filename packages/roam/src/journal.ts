@@ -121,9 +121,9 @@ export function openPrivateJournalSnapshot(file: string): Db | undefined {
 }
 
 /** Each reservation callback uses this checked, private journal connection. */
-export function readPeerReservationDatabase<T>(file: string, read: (db: Db) => T): T | undefined {
+export function readPeerReservationDatabase<T>(file: string, read: (db: Db) => T, busyTimeoutMs?: number): T | undefined {
   if (!checkPeerReservationDatabase(file)) return undefined;
-  const db = openDbReadOnly(file);
+  const db = openDbReadOnly(file, { busyTimeoutMs });
   if (!db) throw unsafe();
   try { return db.raw.transaction(() => read(db)).deferred(); } finally { db.close(); }
 }

@@ -1,5 +1,6 @@
-import { expect, it } from "vitest";
-import { join } from "node:path";
+import { expect, it, vi } from "vitest";
+import { existsSync, readdirSync } from "node:fs";
+import { basename, join } from "node:path";
 import { readPlan, readRelease } from "@spider/db-core/roam/upgrade-state";
 import { homeHistory } from "@spider/db-core/roam/upgrade-history";
 import { HUB, BOX, WORK_KEY } from "../../../db-core/src/__tests__/fixtures/upgrade-plan";
@@ -26,6 +27,19 @@ it("relays a released agent between original holders without starting it on the 
   });
   const first = await f.hub.services.relocate({ sessionId: PARENT, destinationMachine: BOX });
   expect(first, JSON.stringify({ first, proofs })).toMatchObject({ ok: true, value: { home: { machineId: BOX, state: "running" } } });
+  // Conversation files the hub holds for a move, in either direction.
+  const staged = () => {
+    const root = join(f.hub.options.root, "roam", "staging");
+    return [join(root, "outgoing"), ...[HUB, BOX, OTHER].map(machine => join(root, "incoming", machine, "artifacts"))]
+      .flatMap(folder => existsSync(folder) ? readdirSync(folder).map(name => join(folder, name)) : [])
+      .filter(path => /^(tail-)?session-|^v0-/.test(basename(path)));
+  };
+  expect(staged()).toEqual([]);
+  const journal = f.hub.options.journal, record = journal.record.bind(journal), held: number[] = [];
+  vi.spyOn(journal, "record").mockImplementation((moveId, action, data) => {
+    if (action === "done" && (data.result as { disposition?: string } | undefined)?.disposition) held.push(staged().length);
+    return record(moveId, action, data);
+  });
   const before = f.launches.length;
   f.onStop(id => { if (id === PARENT) expect((f.owners.get(id) ?? []).length).toBeLessThanOrEqual(1); });
   process.env.HOME = join(f.f.root, HUB); process.env.PI_CODING_AGENT_DIR = f.f.root;
@@ -33,6 +47,11 @@ it("relays a released agent between original holders without starting it on the 
   expect(result, JSON.stringify(result)).toMatchObject({ ok: true, value: { home: { machineId: OTHER, state: "running" } } });
   expect(f.launches.slice(before).filter(item => item.id === PARENT).map(item => item.machine)).toEqual([OTHER]);
   expect(f.owners.get(PARENT)?.map(owner => owner.machine)).toEqual([OTHER]);
+  // The stop on the hub keeps its files for the second leg; both legs' files go at the end.
+  expect(held).toHaveLength(2);
+  expect(held[0]).toBeGreaterThan(0);
+  expect(held[1]).toBeGreaterThan(held[0]);
+  expect(staged()).toEqual([]);
   const finalRelease = readRelease(f.hub.options.globalDb, WORK_KEY, PARENT);
   expect(finalRelease).toEqual({ ...release, tip: expect.objectContaining({ count: release!.tip.count + 6 }) });
   // Each leg appends home changes; the full chain must extend the old release.

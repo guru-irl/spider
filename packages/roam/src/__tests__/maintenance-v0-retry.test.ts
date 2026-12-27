@@ -46,18 +46,17 @@ it("does not launch a queued v0 retry during pause, then launches once after rel
     peers: [], discoveryRoots: [], coreUnit: "fixture", syncMs: 120_000,
     limits: DEFAULT_LIMITS, intercom: disabledIntercom() };
   let now = 1;
-  let timer: { at: number; fn: () => void } | undefined;
+  const timers = new Set<{ at: number; fn: () => void }>();
   const clock: Clock = { now: () => now, later: (ms, fn) => {
     const scheduled = { at: now + ms, fn };
-    timer = scheduled;
-    return () => { if (timer === scheduled) timer = undefined; };
+    timers.add(scheduled);
+    return () => { timers.delete(scheduled); };
   } };
   function advance(ms: number) {
     now += ms;
-    const due = timer;
-    if (!due || due.at > now) throw new Error("Expected a scheduled retry");
-    timer = undefined;
-    due.fn();
+    const due = [...timers].filter(timer => timer.at <= now);
+    if (!due.length) throw new Error("Expected a scheduled retry");
+    for (const timer of due) { timers.delete(timer); timer.fn(); }
   }
   let notify: ((event: string, file: string) => void) | undefined;
   vi.spyOn(nodeFs, "watch").mockImplementation(((_dir: string, _options: unknown, listener: typeof notify) => {

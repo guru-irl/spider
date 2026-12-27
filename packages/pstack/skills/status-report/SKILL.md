@@ -13,19 +13,22 @@ Use only snapshot pages and draft submission. The host supplies the writing guid
 
 Cover every workstream the host includes: all Next, Ongoing, Blocked and Paused work, plus up to the ten most recent deliveries since the last published report. Abandoned work does not get a section. The host counts closed items and deliveries without sections since the last report and appends the sentence to the overview. Do not write those counts or guess whether one workstream replaced another. Keep the provided owner, request, covered revision, previous published version, and any other host-supplied binding with the draft. Never invent a binding.
 
-If a page is unavailable, a continuation token or snapshot is stale, or you cannot establish complete coverage or the review count, stop. Tell the host the draft is incomplete. Do not finalize a partial draft or treat a missing page as empty. If a complete snapshot lacks another fact, say it is unknown.
+If a page is unavailable, a continuation token or snapshot is stale, or you cannot establish complete coverage or the review count, stop. Tell the host the draft is incomplete. Do not finalize a partial draft or treat a missing page as empty.
 
 ## Compose the draft
 
 Use the host's draft format for bounded sections. Include:
 
-1. Write one sentence that answers “where are we?” in about 90 characters. Add a second sentence only if something needs the reader's attention.
-2. Give every included active or delivered workstream an individual entry. Write one or two short sentences on what changed or where the work stands. Include relevant worker results. Do not repeat the goal, state, blocker or next action in the prose; the screen shows those beside it.
-3. Identify each overdue pause or pause changed since the previous report individually. The host counts unchanged pauses that are not due.
-4. Copy `unresolvedReviewCount` from the snapshot, normally zero.
+1. **Overview.** Name the work in words the reader knows. Put the most important verified result or current problem first, with its number if supplied. The first sentence is bold in Status and must stand alone. Then say what is running now and what the reader needs to do, if anything. Use up to three short sentences and about 280 characters total.
+2. **Sections.** Say what was achieved or found, with the number, version or PR number if supplied, and what is happening now. Use up to two short sentences and about 240 characters total. Do not repeat the fields shown beside the section. Do not count planned steps or say what was not recorded unless it matters to the reader.
+3. Identify each overdue pause or pause changed since the previous report individually. The host counts unchanged pauses that are not due. Copy `unresolvedReviewCount` from the snapshot.
 
-Omit request IDs, hashes, run IDs or script names unless the reader needs them to act.
+| Avoid | Write when supported by the facts |
+| --- | --- |
+| Two fixes are merged but not live; cleanup made progress. | The sign-in and export fixes are merged but not installed. The cleanup has removed 12 duplicate files. |
+| Known failures remain pending. The alert's disposition is unverified. | The export still drops dates. The dependency alert is open. |
+| No results are recorded yet; five checks remain pending. | The export test is running on Windows. |
 
-Distinguish tested, merged, installed, and verified in use. A worker's completion claim, a passing test, a merge, or an installation does not by itself establish delivery. Use the snapshot's current state and evidence. State the verified scope and what remains unknown. Do not turn a worker suggestion or external observation into a new commitment.
+Distinguish planned, running, tested, merged, installed and verified in use. Use current facts over older evidence and state only the scope verified. Do not infer delivery or create commitments. Omit request IDs, hashes, run IDs and script names unless the reader needs them to act.
 
 Apply the supplied `show-me-your-work` guidance to interpret decisions, reasons, evidence, and results. Apply the supplied `unslop` and `bro` guidance to make the final draft plain and concise. Do not create a decision log or publish intermediate rewrites.

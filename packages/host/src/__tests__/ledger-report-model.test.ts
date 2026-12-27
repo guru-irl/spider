@@ -262,20 +262,14 @@ it("sends only the four packaged guidance texts and the bounded snapshot to the 
     expect(context.messages[0]).toMatchObject({ role: "user" });
     expect(JSON.stringify(context.messages)).not.toMatch(/assigned|private-op/);
   }
-  expect(calls[0].context.systemPrompt).not.toContain("For each individual entry, carry its source revision");
-  expect(calls[0].context.systemPrompt).not.toContain("Reuse a previous section only when");
-  expect(calls[0].context.systemPrompt).toContain("exactly ONE workstream");
-  expect(calls[1].context.systemPrompt).toContain("You are the final editor");
-  const section = calls[0].context.systemPrompt!.split("The host already read the snapshot")[1];
-  expect(section).toMatch(/one or two short sentences/i);
-  expect(section).toMatch(/do not repeat the goal, state, blocker or next action/i);
-  expect(section).not.toContain("Include the next action for active work");
-  expect(section).toMatch(/request IDs, hashes, run IDs or script names unless the reader needs them to act/i);
-  const overview = calls[1].context.systemPrompt!.split("You are the final editor")[1];
-  expect(overview).toMatch(/one sentence.*about 90 characters/i);
-  expect(overview).toMatch(/second sentence only if something needs the reader/i);
+  const section = calls[0].context.systemPrompt!.split("Write only the assigned workstream.")[1];
+  expect(section).toMatch(/about 240 characters/i);
+  expect(section).toMatch(/do not count planned steps/i);
+  const overview = calls[1].context.systemPrompt!.split("Edit only the overview.")[1];
+  expect(overview).toMatch(/first sentence.*must stand alone/i);
+  expect(overview).toMatch(/about 280 characters/i);
   expect(JSON.parse((calls[1].context.messages[0] as { content: string }).content)).toEqual({
-    sections: [["next", "Checking"]], unresolvedReviewCount: 0,
+    sections: [{ state: "next", goal: "Check", text: "Checking", next: "Test" }], unresolvedReviewCount: 0,
   });
 });
 

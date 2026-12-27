@@ -6,6 +6,9 @@ interface Group {
   id: string;
   sourceRevision: number;
   state: string;
+  goal: string;
+  blocker?: string;
+  next?: string;
   input: {
     work: Facts;
     changed: boolean;
@@ -60,12 +63,6 @@ function* rows(snapshot: Snapshot, check: () => void): Generator<Row> {
     cursor = details.cursor;
   } while (cursor !== undefined);
   if (pending && pending.text) yield pending;
-}
-
-export function encodePrompt(value: unknown): string {
-  const prompt = JSON.stringify(value);
-  if (Buffer.byteLength(prompt) > 8192) throw Error("Report prompt too large");
-  return prompt;
 }
 
 // Events are read in ID order, not revision order. A checkpoint that changed
@@ -138,7 +135,10 @@ export function collectInputs(snapshot: Snapshot, check: () => void): SectionInp
           typeof state !== "string" || value.state !== state || typeof changed !== "boolean" ||
           typeof value.goal !== "string" || typeof value.doneWhen !== "string") throw Error("Invalid report work");
       delete value.kind;
-      groups.set(id, { id, sourceRevision, state, input: { work: value, changed, events: [], steps: [], references: [] } });
+      groups.set(id, { id, sourceRevision, state, goal: value.goal,
+        blocker: state === "blocked" && typeof value.reason === "string" ? value.reason : undefined,
+        next: state !== "paused" && typeof value.next === "string" ? value.next : undefined,
+        input: { work: value, changed, events: [], steps: [], references: [] } });
       continue;
     }
     // The event's own revision can be historical. Bind by the current source revision in row metadata.

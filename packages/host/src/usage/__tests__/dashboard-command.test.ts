@@ -237,16 +237,15 @@ it("session shutdown clears the fallback widget and cancels expiry", async () =>
   expect(h.setWidget).toHaveBeenCalledTimes(count);
 });
 
-it("a busy dashboard start tells the user to try again", async () => {
+it("a busy dashboard tells the user to retry and how to get diagnostics", async () => {
   const h = harness(); registerUsageDashboardCommand(h.pi, "file:///synthetic/extension.js");
   launch.mockRejectedValue(new Error("usage-server-busy"));
   await h.commands.get("usage")!("", h.ctx);
   expect(h.exec).not.toHaveBeenCalled();
-  expect(h.notify).toHaveBeenCalledWith("Another usage dashboard start is in progress. Try again in a moment", "error");
+  expect(h.notify).toHaveBeenCalledWith("Usage dashboard is busy or still starting. Try again in a moment. If it keeps happening, run /doctor", "error");
 });
 
 it.each(["usage-dashboard-missing", "usage-dashboard-invalid"])("%s gives path-free rebuild guidance", async code => {
-  const { registerUsageDashboardCommand } = await import("../dashboard-command.js");
   const h = harness(); registerUsageDashboardCommand(h.pi, "file:///synthetic/extension.js");
   launch.mockRejectedValue(new Error(code)); await h.commands.get("usage")!("", h.ctx);
   expect(h.exec).not.toHaveBeenCalled();

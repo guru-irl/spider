@@ -52,6 +52,8 @@ it("reopens a Linux linked store after a same-major device renumber only with it
     const update = (value: unknown) => inconsistent.prepare('UPDATE roam_ledger_upgrade SET proof=? WHERE k=?')
       .run(canonicalScopedJson(value), '["store"]');
     update(proof);
+    expect(() => verifyStoreLink(global, repoKey)).not.toThrow();
+    update({ ...proof, instance: "0".repeat(64) });
     expect(() => verifyStoreLink(global, repoKey)).toThrow();
     update({ ...proof, instance: hash(physical.birthtimeNs), machine: "peer.example.invalid" });
     expect(() => verifyStoreLink(global, repoKey)).toThrow();

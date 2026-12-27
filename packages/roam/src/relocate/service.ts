@@ -60,6 +60,9 @@ export interface V0SessionControlServices {
   start(request: StartRequest): Promise<SessionOutcome>;
   sessionStatus(request: { sessionId: SessionId }): Promise<SessionStatus>;
 }
+/** Internal-only hook; symbol properties are never serialized to the control client. */
+export const afterRelocateReply: unique symbol = Symbol("afterRelocateReply");
+
 export class V0ControlTimeoutError extends Error {
   constructor() { super("V0 control timed out"); }
 }
@@ -263,15 +266,23 @@ export async function serveV0Control(root: string, services: V0HubControlService
       const max = bytes.subarray(0, INTERCOM_PREFIX.length).equals(INTERCOM_PREFIX) ? V0_INTERCOM_BYTES : MAX_REQUEST;
       if (end < 0 && bytes.length < max) return;
       received = true; socket.pause();
-      const send = async (value: unknown, withoutDiagnostics?: () => unknown) => {
+      const send = async (value: unknown, withoutDiagnostics?: () => unknown, afterSend?: () => void) => {
         let encoded = JSON.stringify(value) + "\n";
         if (Buffer.byteLength(encoded) > MAX_REPLY && withoutDiagnostics) encoded = JSON.stringify(withoutDiagnostics()) + "\n";
         if (socket.destroyed) return;
+        const fits = Buffer.byteLength(encoded) <= MAX_REPLY;
         // Drain includes flushing the reply, even if it exceeds the socket's write buffer.
         await new Promise<void>(done => {
-          const finish = () => { socket.off("close", finish); done(); };
-          socket.once("close", finish);
-          socket.end(Buffer.byteLength(encoded) <= MAX_REPLY ? encoded : "{}\n", finish);
+          let active = true;
+          const closed = () => { active = false; done(); };
+          socket.once("close", closed);
+          socket.end(fits ? encoded : "{}\n", (error?: Error | null) => {
+            if (!active) return;
+            active = false; socket.off("close", closed);
+            try { if (fits && !error && !socket.destroyed) afterSend?.(); }
+            catch { /* The reply is already sent. */ }
+            finally { done(); }
+          });
         });
       };
       let request: Request;
@@ -329,7 +340,8 @@ export async function serveV0Control(root: string, services: V0HubControlService
           return;
         }
         const result = request.kind === "relocate" ? await services.relocate(request.request) : await services.setHome(request.request);
-        await send({ version: 1, kind: request.kind, result });
+        const afterSend = request.kind === "relocate" ? (result as typeof result & { [afterRelocateReply]?: () => void })[afterRelocateReply] : undefined;
+        await send({ version: 1, kind: request.kind, result }, undefined, afterSend);
       })().catch(() => send({ version: 1, error: "home-unavailable" })).finally(() => requests.delete(task));
       requests.add(task);
     });

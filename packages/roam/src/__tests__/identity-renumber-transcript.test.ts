@@ -1,12 +1,12 @@
 import { createHash } from "node:crypto";
-import { appendFileSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, onTestFinished } from "vitest";
 import { assertParkedGeneration } from "../relocate/prepared-transcript";
 
 it("refuses an old transcript generation after a renumber without saved birth time", () => {
-  const root = mkdtempSync(join(tmpdir(), "renumber-transcript-")), path = join(root, "session.jsonl");
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "renumber-transcript-"))), path = join(root, "session.jsonl");
   onTestFinished(() => rmSync(root, { recursive: true, force: true }));
   writeFileSync(path, "original transcript\n");
   const stat = statSync(path, { bigint: true });

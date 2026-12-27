@@ -47,4 +47,15 @@ it("reopens a Linux linked store after a same-major device renumber only with it
     expect(() => readScopedStoreIdentity(malformed)).toThrow();
   } finally { malformed.close(); }
   expect(() => verifyStoreLink(global, repoKey)).toThrow();
+  const inconsistent = openDb(link.file, { fileMustExist: true });
+  try {
+    const update = (value: unknown) => inconsistent.prepare('UPDATE roam_ledger_upgrade SET proof=? WHERE k=?')
+      .run(canonicalScopedJson(value), '["store"]');
+    update(proof);
+    expect(() => verifyStoreLink(global, repoKey)).toThrow();
+    update({ ...proof, instance: hash(physical.birthtimeNs), machine: "22222222-2222-4222-8222-222222222222" });
+    expect(() => verifyStoreLink(global, repoKey)).toThrow();
+    update({ ...proof, instance: hash(physical.birthtimeNs), stream: "22222222-2222-4222-8222-222222222222" });
+    expect(() => verifyStoreLink(global, repoKey)).toThrow();
+  } finally { inconsistent.close(); }
 });

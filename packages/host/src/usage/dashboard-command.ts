@@ -57,7 +57,9 @@ export function createUsageDashboardHandler(pi: ExtensionAPI, bundleUrl: string 
       const code = error instanceof Error ? error.message : "";
       ctx.ui.notify(code === "usage-dashboard-missing" || code === "usage-dashboard-invalid"
         ? "Usage dashboard assets are missing or invalid. Rebuild or reinstall spider, then run /usage again"
-        : "Usage dashboard could not open. Run /doctor for diagnostics", "error");
+        : code === "usage-server-busy"
+          ? "Usage dashboard is busy or still starting. Try again in a moment. If it keeps happening, run /doctor"
+          : "Usage dashboard could not open. Run /doctor for diagnostics", "error");
     }
   };
 }

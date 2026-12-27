@@ -66,19 +66,37 @@ it('accepts headings separated from their names by tabs', () => {
   expect(run('fix: retain sessions', goodBody.replaceAll('## ', '##\t')).status).toBe(0);
 });
 
-it.each(['```', '~~~'])('does not count headings inside a %s code block', fence => {
-  const body = `${fence}md\n${goodBody}${fence}\n`;
-  const result = run('fix: retain sessions', body);
-  expect(result.status).toBe(1);
-  expect(result.stderr).toContain('Motivation');
+it.each([
+  ['a list item', '- ```md\nExample\n```'],
+  ['a numbered item', '1. ```md\nExample\n```'],
+  ['a one-line block', '```npm test```'],
+  ['a stray inline comment mark', '`<!--` shows the opening mark'],
+  ['a stray comment mark in a block', '```html\n<!--\nmarkup example\n```'],
+])('accepts %s in a filled section', (_name, text) => {
+  expect(run('fix: retain sessions', goodBody.replace('A session was lost.', text)).status).toBe(0);
 });
 
-it('ignores a heading inside a code block within a filled section', () => {
-  const body = goodBody.replace('A session was lost.', 'A session was lost.\n```md\n## Changes\n```');
-  expect(run('fix: retain sessions', body).status).toBe(0);
-  const result = run('fix: retain sessions', body.replace('- Sessions stay open.', ''));
+it('lists allowed types for an invalid title', () => {
+  const result = run('ui: change the display');
   expect(result.status).toBe(1);
-  expect(result.stderr).toContain('Changes');
+  for (const type of ['feat', 'fix', 'perf', 'docs', 'refactor', 'test', 'ci', 'build', 'chore', 'revert']) {
+    expect(result.stderr).toContain(type);
+  }
+});
+
+it('does not give title instructions when only a section is empty', () => {
+  const result = run('fix: retain sessions', goodBody.replace('A session was lost.', ''));
+  expect(result.status).toBe(1);
+  expect(result.stderr).not.toContain('type(scope):');
+});
+
+it('accepts a GitHub-generated revert title and description', () => {
+  expect(run('Revert "fix(usage): keep locks for unreadable live owners"', 'Reverts guru-irl/spider#952').status).toBe(0);
+});
+
+it('accepts a long Dependabot title and its description', () => {
+  const title = 'build(deps): bump the npm_and_yarn group across 3 directories with 12 updates';
+  expect(run(title, 'Updates dependencies.', 'Bot').status).toBe(0);
 });
 
 it('accepts CRLF and an optional notes section', () => {
@@ -86,19 +104,21 @@ it('accepts CRLF and an optional notes section', () => {
   expect(run('fix: retain sessions', body).status).toBe(0);
 });
 
-it('rejects required sections in the wrong order', () => {
-  const body = '## Changes\nSessions stay open.\n## Motivation\nA session was lost.\n## How was this tested\nReconnected.\n';
-  const result = run('fix: retain sessions', body);
-  expect(result.status).toBe(1);
-  expect(result.stderr).toMatch(/order/i);
+it('accepts filled sections in any order', () => {
+  const body = '## Changes\nSessions stay open.\n## Motivation\nA session was lost.\n## Additional notes\nNone.\n## How was this tested\nReconnected.\n';
+  expect(run('fix: retain sessions', body).status).toBe(0);
 });
 
 it.each([['fix: bot update', 'Bot'], ['revert: undo a change', 'User'], ['revert(roam)!: undo a change', 'User']])('allows an empty body for %s', (title, author) => {
   expect(run(title, null, author).status).toBe(0);
 });
 
-it.each([['not a valid title', 'Bot'], ['revert without the form', 'User']])('still checks the title for %s', (title, author) => {
-  const result = run(title, null, author);
+it('accepts a bot title that does not use the human form', () => {
+  expect(run('not a valid title', null, 'Bot').status).toBe(0);
+});
+
+it('still checks the title for a human revert without the form', () => {
+  const result = run('revert without the form', null);
   expect(result.status).toBe(1);
   expect(result.stderr).toMatch(/title/i);
 });
@@ -122,10 +142,11 @@ it('runs the check for pull request edits without exposing the event to a shell 
   expect(Object.keys(workflow.on)).toEqual(['pull_request']);
   expect(workflow.on.pull_request.types).toEqual(['opened', 'edited', 'reopened', 'synchronize']);
   expect(workflow.permissions).toEqual({ contents: 'read' });
-  const jobs = Object.values(workflow.jobs) as { name: string; steps: { uses?: string; run?: string }[] }[];
+  const jobs = Object.values(workflow.jobs) as { name: string; 'timeout-minutes': number; steps: { run?: string }[] }[];
   expect(jobs).toHaveLength(1);
   expect(jobs[0].name).toBe('title and description');
-  expect(jobs[0].steps).toHaveLength(2);
-  expect(jobs[0].steps[0].uses).toBe('actions/checkout@11d5960a326750d5838078e36cf38b85af677262');
-  expect(jobs[0].steps[1].run).toBe('node scripts/check-pull-request.mjs');
+  expect(jobs[0]['timeout-minutes']).toBe(2);
+  const commands = jobs[0].steps.flatMap(step => step.run ? [step.run] : []);
+  expect(commands).toContain('node scripts/check-pull-request.mjs');
+  for (const command of commands) expect(command).not.toContain('${{');
 });

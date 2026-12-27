@@ -88,8 +88,6 @@ Never paste the whole plan or past conversation. A genuinely small batch of
 independent same-shape edits may share one brief and review, but name every
 file explicitly. Implementers must not dispatch nested workers or reviewers.
 
-The brief opens with the shared plan header. Global Constraints bind the task; the rest of the header is context.
-
 Dispatch `spider run` with `agent:"worker"`, `context:"fresh"` and a concrete task. For a required step, bind `ledger:{id,stepId,expectedRevision}` using the stable work ID, current revision, and step ID. The host appends the result or blocker and a run-event reference to history. The worker reports additional evidence for the parent to review and attach; it cannot change the promise or deliver it. Ask for TDD RED/GREEN evidence, covering tests, self-review and report status. No two workers edit this branch at once. After dispatch, continue local work; process its terminal message when it arrives.
 
 ### 2. Handle the report

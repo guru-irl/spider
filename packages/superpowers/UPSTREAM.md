@@ -11,7 +11,7 @@ For the next `dev` check, compare `42a6c37ec9ed9cc05fb68186188886d5de3a0421` wit
 | `0ed2bdea1934610d6a54e230d2b1201ec7495630`, `61cfd61e3da3bd38f89e18c295ec7c8074614ecc` | Record explicit choices and prevent metadata from replacing the selection. |
 | `e3076d759293432a0f7733fa784b4d009a197595` | Include shared plan context in task briefs and preserve a phase-titled plan header while excluding phase introductions. |
 | `2c6a1a3fc30fcd459eb1f860a579b0fce46f2889` | Separate applicable lists, labels, examples and template fields in the skills Spider ships. Omit changes to unshipped files or content Spider has replaced. |
-| `cb7032186be3bfb72efb0aab135c9a405f1c2ee6` | Not taken. It changes an upstream-only Windows test, not a shipped skill. |
+| `fd2e6aa`, `8de0ff8`, `fe4a5dd`, `cb7032186be3bfb72efb0aab135c9a405f1c2ee6` | Not taken. These change upstream-only tests or packaging, not shipped skills. |
 
 | Skill | What Spider takes | What stays local or deferred |
 |---|---|---|

@@ -87,7 +87,11 @@ content=$(awk -v n="$n" '
       planTitle = !seenContent && $0 ~ /^#[ \t]/ && !(secondGroupLine && secondGroupLine < lastTaskLine)
       if ($0 ~ /[^ \t]/) seenContent = 1
       if (!planTitle && !fence && phase_heading($0)) inPhaseIntro = 1
-      if (!inPhaseIntro) {
+      if (inPhaseIntro && !fence && match($0, /^#+[ \t]/)) {
+        if ($0 ~ /^#+[ \t]+Global Constraints[ \t]*$/) constraintDepth = RLENGTH
+        else if (RLENGTH <= constraintDepth) constraintDepth = 0
+      }
+      if (!inPhaseIntro || constraintDepth) {
         if (!fence && $0 ~ /^>[ \t]*\*\*For agentic workers:\*\*/) { inWorkerQuote = 1; next }
         if (inWorkerQuote && !fence && $0 ~ /^>/) next
         inWorkerQuote = 0
@@ -108,7 +112,7 @@ content=$(awk -v n="$n" '
         if (id == n) {
           taskDepth = depth
           found = 1
-          emit_header()
+          if (!headerEmitted++) emit_header()
         }
       }
     } else if (taskDepth && FNR > lastTaskLine && depth <= taskDepth && $0 ~ /^#+[ \t]+[^ \t]/) {

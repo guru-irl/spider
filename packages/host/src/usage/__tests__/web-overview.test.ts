@@ -56,11 +56,13 @@ describe("Overview v4", () => {
     expect(row("choice").textContent).toContain("4,800"); expect(row("choice").textContent).toContain("8");
     expect(row("choice").textContent).toContain("Microsoft Decision 1"); expect(row("choice").textContent).toContain("—");
     expect(row("choice").textContent).toContain("calls");
+    expect(descendants(row("choice")).find(n => n.hasAttribute("data-trend-unit"))!.getAttribute("data-trend-unit")).toBe("calls");
     for (const purpose of ["warming", "status", "choice"]) {
       expect(descendants(row(purpose)).find(n => n.hasAttribute("data-trend-unit"))!.getAttribute("preserveAspectRatio")).toBe("none");
     }
     expect(row("status").textContent).toContain("10%"); expect(row("status").textContent).toContain("1 unpriced call");
     expect(row("learning").textContent).toContain("<0.1");
+    expect(row("learning").textContent).toContain("<0.1%");
     expect(row("other").textContent).toContain("unavailable");
     expect(s.root.textContent).toContain("Other includes calls without a recorded purpose");
     d.range.unit = "tokens"; await s.page.refresh();
@@ -93,6 +95,8 @@ describe("Overview v4", () => {
     expect(s.doc.activeElement?.getAttribute("data-trend-unit")).toBe("credits");
     d.range.buckets = []; d.background![0]!.points = [{ key: first, credits: 1.2345, tokens: 1, calls: 1, unpricedCalls: 0 }]; await s.page.refresh();
     expect(trend().getAttribute("aria-label")).toContain("1.2345 credits");
+    d.background![0]!.points = [{ key: first, credits: 3795.6285399999997, tokens: 1, calls: 1, unpricedCalls: 0 }]; await s.page.refresh();
+    expect(trend().getAttribute("aria-label")).toContain("3,795.63 credits");
     expect(marks()).toHaveLength(3);
     expect(marks()[1]!.textContent).toContain("0 calls");
     expect(descendants(marks()[1]!).some(n => n.getAttribute("class") === "background-hit")).toBe(true);

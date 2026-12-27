@@ -93,6 +93,13 @@ it("shows corrected background purpose totals without Session points", () => {
   expect(sumValues(data.background!.map(row => row.value))).toEqual(sumValues(data.flow.edges.filter(edge => edge.role === "background").map(edge => edge.value)));
 });
 
+it("separates same-model background purposes without corrections", () => {
+  seed([call("ledger", S, 8, { actor: "aux", auxPurpose: "todo-review" }),
+    call("status", S + 1, 4, { actor: "aux", auxPurpose: "ledger-report" })]);
+  const rows = querySession(ctx, H, "UTC").background!;
+  expect(rows.map(row => [row.purpose, row.value.credits, row.value.calls]).sort()).toEqual([["ledger", 8, 1], ["status", 4, 1]]);
+});
+
 it("canonical reports copies and covered descendants never reappear in the lifetime span or run totals", () => {
   seed([call("own", S, 2), call("native", S + 1, 3, { actor: "subagent", runId: "a", responseId: "same" }), call("copy", S + 1, 3, { copied: true, responseId: "same", sourceFile: "synthetic/copy", sessionId: "copy-session" }), call("report", S + 100 * D, 99, { actor: "subagent", runId: "a", aggregate: true, sourceKind: "report" }), call("cover", S + 2, 5, { actor: "subagent", runId: "cover", aggregate: true, sourceKind: "report" }), call("covered", S + 200 * D, 77, { actor: "subagent", runId: "covered" })], [run("a"), run("cover"), run("covered", { parentRunId: "cover" })]);
   f.ledger.apply(dashboardBatch([], { coverageEdges: [{ reportRunId: "cover", includedRunId: "covered", evidence: "transcript" }] })); refresh();

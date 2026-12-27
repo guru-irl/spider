@@ -68,6 +68,22 @@ it('does not count an empty list item as section text', () => {
   expect(result.stderr).toContain('Motivation');
 });
 
+it('keeps headings inside a code block as section content', () => {
+  const body = goodBody.replace('A session was lost.', '```\n## Example\n## Changes\n```');
+  expect(run('fix: retain sessions', body).status).toBe(0);
+});
+
+it.each(['```one line```', '- ```sh\n  npm test\n  ```'])('keeps later sections after a code block: %s', code => {
+  const body = goodBody.replace('A session was lost.', code).replace('- Sessions stay open.', '```\nopen\n```');
+  expect(run('fix: retain sessions', body).status).toBe(0);
+});
+
+it('does not count headings inside a code block as sections', () => {
+  const result = run('fix: retain sessions', `\`\`\`\n${goodBody}\`\`\`\n`);
+  expect(result.status).toBe(1);
+  expect(result.stderr).toContain('Motivation');
+});
+
 it('accepts headings separated from their names by tabs', () => {
   expect(run('fix: retain sessions', goodBody.replaceAll('## ', '##\t')).status).toBe(0);
 });

@@ -206,13 +206,38 @@ it("preserves real field headings and shows an expanded history page", async () 
   expect(text("history", history, 100, true)).toContain("Build verified");
 });
 
-it("shows a field value without the work context heading", async () => {
+it("shows the work heading above other field values", async () => {
   const { execute } = fixture();
   await execute(add, "create");
   const field = await execute({ op: "field", id: "L1", field: "next" });
-  const body = text("field", field, 100, true);
-  expect(body).toContain("Inspect release");
-  expect(body).not.toContain("Ship widgets");
+  const card = renderSpiderResult(field, { expanded: true }, theme,
+    { args: { action: "ledger", op: "field", field: "next" }, isError: field.isError, iconStyle: "text" });
+  const output = card.render(100).map(stripTerminalSequences);
+  expect(output[0]).toContain("Ship widgets");
+  expect(output.slice(1).join("\n")).toContain("Inspect release");
+});
+
+it("uses each goal-field page as the heading without repeating it", async () => {
+  const { execute } = fixture();
+  const goal = "序".repeat(900) + "結".repeat(900);
+  expect((await execute({ ...add, goal }, "create")).isError).not.toBe(true);
+  const fragments: string[] = [];
+  let cursor: string | undefined;
+  do {
+    const page = await execute({ op: "field", id: "L1", field: "goal", ...(cursor ? { cursor } : {}) });
+    expect(page.isError).not.toBe(true);
+    const fragment = page.details.rows[0].text;
+    fragments.push(fragment);
+    const card = renderSpiderResult(page, { expanded: true }, theme,
+      { args: { action: "ledger", op: "field", field: "goal" }, isError: page.isError, iconStyle: "text" });
+    const output = card.render(100).map(stripTerminalSequences);
+    expect(output[0]).toContain("○");
+    expect(output[0]).toContain(fragment.slice(0, 8));
+    expect(output.join("\n").replace(/[^序結]/gu, "")).toBe(fragment);
+    cursor = page.details.cursor;
+  } while (cursor);
+  expect(fragments.length).toBeGreaterThan(1);
+  expect(fragments.join("")).toBe(goal);
 });
 
 it("distinguishes empty, incomplete and error results", async () => {

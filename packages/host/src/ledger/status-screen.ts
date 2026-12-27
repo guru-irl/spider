@@ -4,6 +4,7 @@ import { coverTranscript, FULLSCREEN_READER_OVERLAY, renderOpaquePill, type Icon
 import { fitReply, type Owner, type Page, readReport, readReportHistory } from "@spider/ledger";
 import { briefingOrder, renderLedgerStatus, type StatusHint, type StatusItem, type StatusPage } from "../../../ui/src/screens/ledger-status";
 import { reportTableRow } from "../../../ui/src/screens/report-table";
+import { plain } from "../../../ui/src/screens/work-rows";
 import { piTheme } from "../agents/theme-adapter";
 import type { LedgerSelection } from "./screen-read";
 import { readOwned } from "./owner-read";
@@ -119,9 +120,16 @@ function section(id: string, reportId: string, text: string, view: View) {
   if (part.kind === "paused") return;
   const state = workStates.get(part.state);
   if (!state || typeof part.goal !== "string" || !Array.isArray(part.references)) throw new Error("Invalid work section");
+  const reason = optional(part.blocker), waiting = optional(part.waitingFor);
+  const reasonText = reason ? plain(reason) : "";
+  const waitText = waiting ? `Waiting for ${plain(waiting)}` : "";
+  const blocked = state === "Blocked" && waitText &&
+    !reasonText.replace(/waiting for:\s*/giu, "waiting for ").toLowerCase().includes(waitText.toLowerCase())
+    ? [reasonText && (/[.!?]["')\]]*$/u.test(reasonText) ? reasonText : `${reasonText}.`), waitText].filter(Boolean).join(" ")
+    : reason;
   view.items.push({ id, lines: optional(part.text) ? [part.text] : [], target: { kind: "work", reportId, workId: id }, work: {
-    state, goal: part.goal, links: part.references.length, blocker: optional(part.blocker), next: optional(part.nextAction),
-    resume: optional(part.resumeWhen), outcome: optional(part.outcome),
+    state, goal: part.goal, links: part.references.length, blocker: state === "Paused" ? optional(part.reason) : blocked,
+    next: optional(part.nextAction), resume: optional(part.resumeWhen), outcome: optional(part.outcome),
   } });
 }
 

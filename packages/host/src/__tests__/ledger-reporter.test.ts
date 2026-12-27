@@ -192,6 +192,18 @@ it("calls the overview once for 1,060 items and publishes every bound section", 
   expect(f.row(1, 1).text).toBe("Done when: The result is verified");
 });
 
+it("instructs the overview writer to prioritize blockers within three sentences and 440 characters", async () => {
+  const f = fixture();
+  f.add("Release");
+  let system = "";
+  const result = await f.run(async (instructions) => { system = instructions; return answer; });
+  expect(result.status).toBe("staged");
+  expect(system).toContain("every blocked item");
+  expect(system).toContain("three short sentences");
+  expect(system).toContain("440 characters");
+  expect(system).toContain("each keeps its own reason");
+});
+
 it("passes preferences only to the overview, after the current facts", async () => {
   const f = fixture();
   f.add("Release");
@@ -304,7 +316,7 @@ it("folds unchanged pauses but keeps changed pauses and their evidence in the pu
   expect(publishReport(f.db, owner, result).version).toBe(2);
   const published = [1, 2, 3].map(i => f.row(2, i));
   expect(published).toContainEqual(expect.objectContaining({ kind: "paused", id: old.id }));
-  expect(published).toContainEqual(expect.objectContaining({ kind: "section", id: changed.id, text: "Done when: The result is verified" }));
+  expect(published).toContainEqual(expect.objectContaining({ kind: "section", id: changed.id, text: "Waiting. Resumes when Capacity." }));
   expect(published).toContainEqual(expect.objectContaining({ kind: "section", id: active.id, text: "Tests passed",
     references: [expect.objectContaining({ label: "Tests", destination: "fixture:check" })] }));
 });

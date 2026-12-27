@@ -150,19 +150,28 @@ export function renderLedgerStatus(page: StatusPage, index: number, offset: numb
         body.push(row((n ? indent : mark) + theme.bold(heading), n || !links ? "" : theme.fg("muted", links), selected));
       }
       if (work.state === "Paused") {
-        if (work.resume && (selected || (/^\d{4}-\d\d-\d\d/u.test(work.resume) && Date.parse(work.resume) <= now))) {
-          body.push(...fieldRows("Resumes when", plain(work.resume), inner - 2, 14, theme).map(line => row(indent + line, "", selected)));
+        for (const [label, value] of [["Reason", work.blocker], ["Resumes when", work.resume]] as const) {
+          if (value) body.push(...fieldRows(label, plain(value), inner - 2, 14, theme).map(line => row(indent + line, "", selected)));
         }
       } else {
         const fields = [
           ["Blocked by", plain(work.blocker ?? ""), "warning"], ["Next", plain(work.next ?? ""), "text"],
           ["Outcome", plain(work.outcome ?? ""), "text"], ["Resumes when", plain(work.resume ?? ""), "text"],
         ] as const;
-        const compare = (text: string) => text.replace(/[.!?]+$/u, "");
+        const compare = (text: string) => (work.state === "Blocked" ? text.replace(/^Waiting for:\s*/iu, "Waiting for ") : text)
+          .replace(/[.!?]+$/u, "");
         const repeated = new Set(fields.flatMap(([label, text]) => text ? [compare(text), `${label}: ${compare(text)}`] : []));
+        if (work.state === "Blocked" && work.blocker) {
+          for (const sentence of splitSentences(plain(work.blocker))) repeated.add(compare(sentence));
+        }
         const text = plain(lines.join(" "));
         const prose = work.state === "Delivered" && work.outcome && plain(work.outcome).startsWith(text.replace(/…$/u, "").trimEnd())
-          ? "" : splitSentences(text).filter(sentence => !repeated.has(compare(sentence))).join(" ");
+          ? "" : splitSentences(text).filter(sentence => {
+            const value = compare(sentence);
+            if (repeated.has(value)) return false;
+            const prefix = work.state === "Blocked" && value.endsWith("…") ? value.slice(0, -1).trimEnd() : "";
+            return !prefix || ![...repeated].some(field => field.startsWith(prefix));
+          }).join(" ");
         if (prose) body.push(...wrap(prose, inner - 2).map(line => row(indent + line, "", selected)));
         for (const [label, text, token] of fields) {
           body.push(...fieldRows(label, text, inner - 2, label === "Resumes when" ? 14 : 12, theme, token)

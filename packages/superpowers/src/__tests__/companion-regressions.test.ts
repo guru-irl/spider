@@ -135,7 +135,8 @@ it("preserves a durable session whose project is nested under a scratch director
   const dir = root();
   const project = path.join(dir, ".spider/scratch/superpowers/brainstorm/11-22");
   fs.mkdirSync(project, { recursive: true });
-  const started = spawnSync("bash", [path.join(scripts, "start-server.sh"), "--project-dir", project, "--port", "0"], { cwd: dir, encoding: "utf8" });
+  const env = { ...process.env, BRAINSTORM_OPEN: "", BRAINSTORM_OPEN_CMD: "", BRAINSTORM_TOKEN: "", BRAINSTORM_IDLE_TIMEOUT_MS: "", BRAINSTORM_LIFECYCLE_CHECK_MS: "", NODE_OPTIONS: "", SUPERPOWERS_DISABLE_TELEMETRY: "1" };
+  const started = spawnSync("bash", [path.join(scripts, "start-server.sh"), "--project-dir", project, "--port", "0"], { cwd: dir, encoding: "utf8", env });
   expect(started.status, started.stderr).toBe(0);
   const info = JSON.parse(started.stdout);
   const session = path.dirname(info.state_dir);

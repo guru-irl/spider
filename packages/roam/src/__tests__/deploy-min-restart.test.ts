@@ -83,7 +83,7 @@ function restartFixture() {
   return { ports, launches, restored, messages };
 }
 
-it.each(['idle', 'login-prefix', 'plain-bash', 'closed', 'child', 'pid', 'foreground', 'no-foreground', 'argv', 'script', 'birth', 'lost-replacement', 'kill-error', 'failed', 'already-running'] as const)(
+it.each(['idle', 'login-prefix', 'plain-bash', 'closed', 'child', 'late-exec', 'pid', 'foreground', 'no-foreground', 'argv', 'script', 'birth', 'lost-replacement', 'kill-error', 'failed', 'already-running'] as const)(
   'cleans up a captured shell only after a confirmed replay (%s)', async scenario => {
     const row = item('saved', 'deploy');
     const shell = { pid: 70, birth: 'shell-birth', program: scenario === 'plain-bash' ? 'bash' : 'zsh', coreId: 'core' };
@@ -91,6 +91,7 @@ it.each(['idle', 'login-prefix', 'plain-bash', 'closed', 'child', 'pid', 'foregr
     Object.assign(row.agent, { shell });
     const { ports, launches, messages } = restartFixture();
     const killed: string[] = [], events: string[] = [];
+    let checked = false;
     ports.observe = async () => scenario === 'already-running' || launches.length
       ? { kind: 'live', pid: 71, birth: 'new', address: 'new-1' } : { kind: 'free' };
     ports.terminal = async () => scenario === 'failed' ? { state: 'finished' } : { state: 'live', pid: 71 };
@@ -99,16 +100,16 @@ it.each(['idle', 'login-prefix', 'plain-bash', 'closed', 'child', 'pid', 'foregr
       await closeCapturedShell(row.agent, {
         coreId: 'core',
         async record() { return { address: 'old', state: scenario === 'closed' ? 'finished' : 'live',
-          pid: scenario === 'pid' ? 72 : 70, argv: scenario === 'argv' ? ['vim'] : scenario === 'script' ? ['/bin/zsh', 'job.sh'] : scenario === 'login-prefix' ? ['-zsh'] : scenario === 'plain-bash' ? ['/bin/bash'] : ['/bin/zsh', '-l'],
+          pid: scenario === 'pid' ? 72 : 70, argv: scenario === 'argv' || scenario === 'late-exec' && checked ? ['vim'] : scenario === 'script' ? ['/bin/zsh', 'job.sh'] : scenario === 'login-prefix' ? ['-zsh'] : scenario === 'plain-bash' ? ['/bin/bash'] : ['/bin/zsh', '-l'],
           ...(scenario === 'no-foreground' ? {} : { foreground: { pid: scenario === 'foreground' ? 73 : 70 } }) }; },
         birth: () => scenario === 'birth' ? 'other' : 'shell-birth',
-        async children() { return scenario === 'child'; },
+        async children() { checked = true; return scenario === 'child'; },
         async confirmed() { return scenario !== 'lost-replacement'; },
         async kill(address: string) { if (scenario === 'kill-error') throw Error('fixture failure'); killed.push(address); },
       });
     } });
     const failures = await restartSaved([row], ports);
-    expect(killed).toEqual(closes ? ['old'] : []);
+    expect(killed).toEqual(closes ? ['core/old'] : []);
     if (scenario === 'failed') expect(failures).toMatchObject([{ session: 'saved' }]);
     else expect(failures).toEqual([]);
     if (scenario === 'failed' || scenario === 'already-running') {
@@ -522,7 +523,7 @@ it('does not need a signal journal when a saved agent has already exited', async
   expect(kill).not.toHaveBeenCalled();
 });
 
-it.each(['custom', 'defaults', 'unset', 'agent-only', 'root-only', 'unrelated'] as const)('captures the %s install for a shell-hosted Pi without copying other environment', async install => {
+it.each(['custom', 'defaults', 'captured', 'unset', 'agent-only', 'root-only', 'unrelated'] as const)('captures the %s install for a shell-hosted Pi without copying other environment', async install => {
   const base = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, 'shell-config-'));
   onTestFinished(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); rmSync(base, { recursive: true, force: true }); });
   vi.stubEnv('HOME', base);
@@ -534,6 +535,8 @@ it.each(['custom', 'defaults', 'unset', 'agent-only', 'root-only', 'unrelated'] 
   vi.stubEnv('SPIDER_GLOBAL_ROOT', install === 'unset' || install === 'agent-only' ? undefined : root);
   vi.stubEnv('SPIDER_ROAM_PI', '/fixture/bin/pi');
   vi.stubEnv('SECRET_FOR_TEST', 'must-not-copy');
+  // Settings Herdr saved for this terminal win over those of the deploy.
+  const restart_env: Record<string, string> = install === 'captured' ? { PI_CODING_AGENT_DIR: '/own/agent', SPIDER_GLOBAL_ROOT: '/own/spider' } : {};
   writeFileSync(file, JSON.stringify({ type: 'session', id: 'saved', cwd: '/work', version: 3 }) + '\n');
   await createProcessPresence(join(root, 'herdr')).record({ sessionId: 'saved' as PresenceRecord['sessionId'],
     sessionFile: file, pid, startIdentity: 'birth', kind: 'top-level', sessionName: null,
@@ -543,7 +546,7 @@ it.each(['custom', 'defaults', 'unset', 'agent-only', 'root-only', 'unrelated'] 
   vi.spyOn(local, 'probeLocalProcess').mockResolvedValue({ kind: 'live', pi: true, startIdentity: 'birth' });
   vi.spyOn(hc, 'observeCoreIdentity').mockResolvedValue({ coreId: 'fixture', socket: 'fixture', sessionNamespace: 'fixture' } as Awaited<ReturnType<typeof hc.observeCoreIdentity>>);
   vi.spyOn(hc, 'getTerminalRecord').mockResolvedValue({ pid: pid + 1, state: 'live', keep: false,
-    argv: ['/bin/zsh', '-l'], cwd: '/work', labels: { 'herdr.space': 'space-a', 'herdr.tab': 'tab-a' }, restart_env: {} });
+    argv: ['/bin/zsh', '-l'], cwd: '/work', labels: { 'herdr.space': 'space-a', 'herdr.tab': 'tab-a' }, restart_env });
   vi.spyOn(localShellInspection, 'shell').mockResolvedValue('shell-birth');
   vi.spyOn(localShellInspection, 'tree').mockResolvedValue({ descendants: [{ pid: install === 'unrelated' ? pid + 2 : pid, startIdentity: 'birth', command: 'pi' }], groups: [] });
   vi.spyOn(console, 'warn').mockImplementation(() => {});
@@ -555,8 +558,7 @@ it.each(['custom', 'defaults', 'unset', 'agent-only', 'root-only', 'unrelated'] 
   const saved = JSON.parse(readFileSync(join(dir, 'agents.json'), 'utf8'));
   expect(saved).toHaveLength(1);
   expect(saved[0].record.argv).toEqual(['/usr/bin/env', expect.stringMatching(/^PATH=/),
-    ...(install === 'unset' || install === 'root-only' ? [] : [`PI_CODING_AGENT_DIR=${agentDir}`]),
-    ...(install === 'unset' || install === 'agent-only' ? [] : [`SPIDER_GLOBAL_ROOT=${root}`]),
+    ...(install === 'captured' ? [] : [`PI_CODING_AGENT_DIR=${agentDir}`, `SPIDER_GLOBAL_ROOT=${root}`]),
     '/fixture/bin/pi', '-e', '/fixture/extension.ts', '--session', file]);
   expect(saved[0].record.cwd).toBe('/work');
   expect(saved[0].record.labels).toEqual({ 'herdr.space': 'space-a', 'herdr.tab': 'tab-a' });
@@ -564,7 +566,7 @@ it.each(['custom', 'defaults', 'unset', 'agent-only', 'root-only', 'unrelated'] 
     expect(saved[0].shell).toBeUndefined();
     expect(readFileSync(join(dir, 'stop-warnings.json'), 'utf8')).toContain('left open');
   } else expect(saved[0].shell).toEqual({ pid: pid + 1, birth: 'shell-birth', program: 'zsh', coreId: 'fixture' });
-  expect(saved[0].record.restart_env).toEqual({});
+  expect(saved[0].record.restart_env).toEqual(restart_env);
   expect(JSON.stringify(saved[0].record)).not.toContain('must-not-copy');
 });
 
@@ -622,7 +624,7 @@ it.each(['darwin', 'linux'])('closes the captured idle shell through Herdr after
   await site.stop();
   await site.restart(false);
   expect(kill).toHaveBeenCalledOnce();
-  expect(kill).toHaveBeenCalledWith('old');
+  expect(kill).toHaveBeenCalledWith('fixture/old');
   expect(time).toBeGreaterThanOrEqual(35_000);
   expect(JSON.parse(readFileSync(join(root, 'restart-failures.json'), 'utf8'))).toEqual([]);
 });

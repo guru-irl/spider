@@ -59,13 +59,15 @@ export async function closeCapturedShell(agent: Agent, ports: ShellCleanupPorts)
   const shell = agent.shell;
   if (!shell || shell.coreId !== ports.coreId) throw Error('old shell identity unavailable');
   if (!await ports.confirmed()) throw Error('replacement Pi is no longer confirmed');
+  if (await ports.children(shell.pid)) throw Error('old shell has children');
+  // Read the terminal last, so anything started during the checks above still shows.
   const row = await ports.record(agent.address) as { address?: unknown; state?: unknown; pid?: unknown; argv?: unknown; foreground?: { pid?: unknown } | null };
   // The supervisor may have closed it already.
   if (row?.state === 'finished') return;
   if (row?.address !== agent.address || row.state !== 'live' || row.pid !== shell.pid || shellProgram(row.argv) !== shell.program ||
       row.foreground?.pid !== shell.pid || await ports.birth(shell.pid, shell.program) !== shell.birth) throw Error('old shell changed or is not in the foreground');
-  if (await ports.children(shell.pid)) throw Error('old shell has children');
-  await ports.kill(agent.address);
+  // The full address keeps a replaced Herdr, which reuses short ones, from closing another pane.
+  await ports.kill(`${shell.coreId}/${agent.address}`);
 }
 
 async function readIntercomRoster(scopeId: string) {
@@ -736,8 +738,9 @@ export function agents(root: string, dir: string, alias: string, controller: str
         } catch { /* Missing process evidence only prevents cleanup. */ }
         if (!shell) { const warning = `${header.id}: old shell could not be verified; it will be left open`; warnings.push(warning); console.warn(warning); }
         // A shell's argv would reopen only the shell, not its interactive Pi.
+        const { restart_env: own } = record;
         const install = ['PI_CODING_AGENT_DIR', 'SPIDER_GLOBAL_ROOT'].flatMap(key =>
-          process.env[key] === undefined ? [] : [`${key}=${process.env[key]}`]);
+          own[key] !== undefined || env[key] === undefined ? [] : [`${key}=${env[key]}`]);
         record.argv = ['/usr/bin/env', `PATH=${env.PATH}`, ...install, process.env.SPIDER_ROAM_PI || join(dirname(process.execPath), 'pi'), ...p.extensionArguments, '--session', file];
         record.cwd = header.cwd;
       } else {

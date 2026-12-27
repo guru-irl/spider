@@ -4,11 +4,13 @@ import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { openDb } from "@spider/db-core";
+import { commitChange } from "@spider/ledger";
 import { createReplica as createCurrentReplica } from "@spider/db-core/testutil";
 import { assignStoreKey } from "@spider/db-core/roam/ledger-seed";
 import { seedSession } from "@spider/db-core/roam/seed";
 import { writeSessionStart } from "@spider/db-core/roam/session-start";
 import { readPeerRowSkips } from "@spider/db-core/roam/apply";
+import * as roamApply from "@spider/db-core/roam/apply";
 import { unresolvedDependencies } from "@spider/db-core/roam/upgrade-readback";
 import { linkVerifiedStore, readStoreLink } from "@spider/db-core/roam/store-links";
 import { localEntries, readLocal, writeLocal } from "@spider/db-core/roam/local-state";
@@ -100,6 +102,8 @@ try {
       streamId, dev: String(stat.dev), ino: String(stat.ino) });
   }
   f.addOldWork();
+  commitChange(work, { project: WORK_KEY, sessionId: PARENT }, { op: "add", operationId: "admitted-work",
+    goal: "admitted work", doneWhen: "Verified", next: "Check" });
   let seeded;
   do { seeded = seedSession(work, OLD, 1, WORK_KEY, 65536, global); } while (!seeded.complete && !seeded.retryable);
   expect(seeded.complete).toBe(true);
@@ -121,11 +125,14 @@ try {
   return f;
 }
 
-it.each(["pair committed", "pending before staging", "partial artifact", "committed reply lost"] as const)(
+it.each(["pair committed", "pending before staging", "partial artifact", "committed reply lost", "bulk window",
+  "acknowledged batch", "published before push", "writes during fill"] as const)(
   "recovers an in-process restart after %s", async fault => {
     const f = await interruptedFixture();
-    const limit = { targetBatchBytes: 2200, hardBatchBytes: 4096, chunkBytes: 1024, manifestBytes: 1024, bulkCutoffBytes: 512 * 1024,
-      bulkMaxBytes: 512 * 1024, peerConcurrency: 1, retryDelaysMs: [] };
+    const bulk = fault === "bulk window";
+    const limit = { targetBatchBytes: 2200, hardBatchBytes: 4096, chunkBytes: bulk ? 2048 : 1024,
+      manifestBytes: bulk ? 2048 : 1024, bulkCutoffBytes: bulk ? 1 : 512 * 1024,
+      bulkMaxBytes: 512 * 1024, bulkApplyRows: bulk ? 1 : 20_000, peerConcurrency: 1, retryDelaysMs: [] };
     for (const runtime of f.runtimes.values()) Object.assign(runtime.options.config.limits, limit);
     const source = f.hub.options.ledger!.open(KEY), seal = sealedThrough(source);
     const sourceStream = source.prepare("SELECT stream_id FROM roam_meta").pluck().get() as string;
@@ -153,11 +160,15 @@ it.each(["pair committed", "pending before staging", "partial artifact", "commit
         expect(records).not.toContain(OLD);
         expect(records).not.toContain("excluded-run");
         expect(records).not.toContain("excluded-event");
+        expect(records).not.toContain("current-work");
+        expect(records).not.toContain("current-checkpoint");
+        expect(records).not.toContain("fixture-evidence");
         observedWorkFrames++;
       }
       return artifact;
     });
     let stageSpy: ReturnType<typeof vi.spyOn> | undefined, wireSpy: ReturnType<typeof vi.spyOn> | undefined;
+    let bulkSpy: ReturnType<typeof vi.spyOn> | undefined;
     if (fault === "pending before staging" && !disabled) {
       const stage = artifacts.stageArtifact;
       stageSpy = vi.spyOn(artifacts, "stageArtifact").mockImplementation(async (...args) => {
@@ -177,6 +188,28 @@ it.each(["pair committed", "pending before staging", "partial artifact", "commit
         return exec(peer, argv, options);
       });
     }
+    if (fault === "bulk window" && !disabled) {
+      const apply = roamApply.applyBulkBatch;
+      bulkSpy = vi.spyOn(roamApply, "applyBulkBatch").mockImplementation((db, artifact, raw, options) => {
+        if (artifact.header.storeKey !== KEY || artifact.header.senderMachine !== HUB) return apply(db, artifact, raw, options);
+        return apply(db, artifact, raw, { ...options, async beforeApply() {
+          await options.beforeApply?.();
+          const n = db.prepare("SELECT count(*) FROM memory").pluck().get() as number;
+          if (n > 0 && n < 14) { fired = true; throw new Error("fixture stopped after bulk window"); }
+        } });
+      });
+    }
+    if ((fault === "acknowledged batch" || fault === "writes during fill" || fault === "published before push") && !disabled)
+      f.onCall((kind, operation) => {
+        if (kind !== "data" || operation?.args.storeKey !== KEY) return;
+        if (fault === "published before push" && operation.kind === "inventory" &&
+            readLocal(source, "repo-memory-start-v1", JSON.stringify([sourceStream, seal])) !== undefined) {
+          fired = true; throw new Error("fixture stopped after publication");
+        }
+        if (fault !== "published before push" && operation.kind === "cursor" && cursor() > seal && count() > 0 && count() < 14) {
+          fired = true; throw new Error("fixture stopped after acknowledged batch");
+        }
+      });
     if (fault === "committed reply lost" && !disabled) f.onReply((kind, value) => {
       const p = pending();
       if (kind !== "data" || !p || !value || typeof value !== "object" || !("value" in value)) return;
@@ -193,37 +226,70 @@ it.each(["pair committed", "pending before staging", "partial artifact", "commit
       expect(fired, JSON.stringify(stopped)).toBe(true);
       expect(stopped.some(row => row.code !== 0)).toBe(true);
       const p = pending();
-      expect(p?.batch).toBeTruthy();
-      if (!p?.batch) throw new Error("Missing durable pending batch");
-      if (fault === "pending before staging") {
-        expect(cursor()).toBe(seal);
-        expect(target.prepare("SELECT 1 FROM roam_receipts WHERE batch_id=?").get(p.id)).toBeUndefined();
-        const root = join(f.hub.options.root, "roam", "staging");
-        if (existsSync(join(root, "outgoing", "quota.db"))) {
-          const outgoing = openOutgoingStaging(root, f.hub.options.config.limits, false);
-          try { expect(outgoing.inspect(p.id).current).toBeNull(); } finally { outgoing.close(); }
-        }
-      } else if (fault === "partial artifact") {
-        expect(acknowledged).toBe(1);
+      if (fault === "published before push") {
+        expect(p).toBeUndefined();
         expect(cursor()).toBe(seal);
         expect(count()).toBe(0);
-        const staging = openStaging(join(f.runtimes.get(OTHER)!.options.root, "roam", "staging"), HUB, f.runtimes.get(OTHER)!.options.config.limits);
-        try {
-          const manifest = staging.manifestFor(`send-${p.id}`), missing = staging.missing(manifest);
-          expect(manifest.chunks.length).toBeGreaterThan(1);
-          expect(missing.length).toBeGreaterThan(0);
-          expect(missing.length).toBeLessThan(manifest.chunks.length);
-        } finally { staging.close(); }
-      } else {
-        expect(cursor()).toBe(p.batch.header.through);
-        expect(target.prepare("SELECT through_seq,sha256 FROM roam_receipts WHERE batch_id=?").get(p.id))
-          .toEqual({ through_seq: p.batch.header.through, sha256: p.batch.sha256 });
+        expect(readLocal(source, "repo-memory-start-v1", JSON.stringify([sourceStream, seal]))).toBeDefined();
+      } else if (fault === "acknowledged batch" || fault === "writes during fill") {
+        expect(p).toBeUndefined();
+        expect(cursor()).toBeGreaterThan(seal);
         expect(count()).toBeGreaterThan(0);
         expect(count()).toBeLessThan(14);
+        expect(target.prepare("SELECT count(*) FROM roam_receipts WHERE peer_machine=? AND peer_stream=? AND through_seq=?").pluck().get(HUB, sourceStream, cursor())).toBe(1);
+        if (fault === "writes during fill") {
+          const present = target.prepare("SELECT uuid FROM memory WHERE uuid LIKE 'old-%' ORDER BY uuid LIMIT 1").pluck().get() as string;
+          const missing = (source.prepare("SELECT uuid FROM memory WHERE uuid LIKE 'old-%' ORDER BY uuid").pluck().all() as string[])
+            .find(uuid => !target.prepare("SELECT 1 FROM memory WHERE uuid=?").get(uuid));
+          expect(present).toBeTruthy(); expect(missing).toBeTruthy();
+          source.prepare("UPDATE memory SET content='changed during fill' WHERE uuid=?").run(present);
+          source.prepare("DELETE FROM memory WHERE uuid=?").run(missing);
+          source.prepare("INSERT INTO memory(uuid,category,content,status,source,created_at) VALUES ('during-new','insight','created during fill','staged','user',3)").run();
+        }
+      } else {
+        expect(p?.batch).toBeTruthy();
+        if (!p?.batch) throw new Error("Missing durable pending batch");
+        if (fault === "pending before staging") {
+          expect(cursor()).toBe(seal);
+          expect(target.prepare("SELECT 1 FROM roam_receipts WHERE batch_id=?").get(p.id)).toBeUndefined();
+          const root = join(f.hub.options.root, "roam", "staging");
+          if (existsSync(join(root, "outgoing", "quota.db"))) {
+            const outgoing = openOutgoingStaging(root, f.hub.options.config.limits, false);
+            try { expect(outgoing.inspect(p.id).current).toBeNull(); } finally { outgoing.close(); }
+          }
+        } else if (fault === "partial artifact") {
+          expect(acknowledged).toBe(1);
+          expect(cursor()).toBe(seal);
+          expect(count()).toBe(0);
+          const staging = openStaging(join(f.runtimes.get(OTHER)!.options.root, "roam", "staging"), HUB, f.runtimes.get(OTHER)!.options.config.limits);
+          try {
+            const manifest = staging.manifestFor(`send-${p.id}`), missing = staging.missing(manifest);
+            expect(manifest.chunks.length).toBeGreaterThan(1);
+            expect(missing.length).toBeGreaterThan(0);
+            expect(missing.length).toBeLessThan(manifest.chunks.length);
+          } finally { staging.close(); }
+        } else if (fault === "bulk window") {
+          expect(p.batch.bulk?.rawBytes).toBeGreaterThan(0);
+          expect(cursor()).toBe(seal);
+          expect(count()).toBeGreaterThan(0);
+          expect(count()).toBeLessThan(14);
+          const progress = readLocal<{ batchId: string; after: number; appliedThrough: number; through: number }>(target, "bulk-apply", JSON.stringify([HUB, sourceStream]));
+          expect(progress?.batchId).toBe(p.id);
+          expect(progress?.after).toBe(seal);
+          expect(progress!.appliedThrough).toBeGreaterThan(seal);
+          expect(progress!.appliedThrough).toBeLessThan(progress!.through);
+          expect(target.prepare("SELECT 1 FROM roam_receipts WHERE batch_id=?").get(p.id)).toBeUndefined();
+        } else {
+          expect(cursor()).toBe(p.batch.header.through);
+          expect(target.prepare("SELECT through_seq,sha256 FROM roam_receipts WHERE batch_id=?").get(p.id))
+            .toEqual({ through_seq: p.batch.header.through, sha256: p.batch.sha256 });
+          expect(count()).toBeGreaterThan(0);
+          expect(count()).toBeLessThan(14);
+        }
       }
     }
     expect(fired).toBe(true);
-    stageSpy?.mockRestore(); wireSpy?.mockRestore();
+    stageSpy?.mockRestore(); wireSpy?.mockRestore(); bulkSpy?.mockRestore(); f.onCall(() => {});
     const artifactRefusals: unknown[] = [];
     f.onReply((kind, value) => { if (kind === "artifact" && value && typeof value === "object" && "ok" in value && value.ok === false) artifactRefusals.push(value); });
     const root = f.runtimes.get(OTHER)!.options.root;
@@ -251,6 +317,7 @@ it.each(["pair committed", "pending before staging", "partial artifact", "commit
       .toEqual(boxRepo.prepare("SELECT uuid FROM memory WHERE status IN ('active','staged') ORDER BY uuid").pluck().all());
     const hubWork = f.hub.options.ledger!.open(WORK_KEY), boxWork = restarted.options.ledger!.open(WORK_KEY);
     expect(sessionData(boxWork.raw.name, PARENT)).toEqual(sessionData(hubWork.raw.name, PARENT));
+    expect(boxWork.prepare("SELECT count(*) FROM ledger_work WHERE session_id=?").pluck().get(PARENT)).toBeGreaterThan(0);
     expect(boxWork.prepare("SELECT id FROM runs WHERE session_id=?").pluck().all(PARENT)).toEqual(["admitted-run"]);
     expect(boxWork.prepare("SELECT uuid FROM run_events WHERE session_id=?").pluck().all(PARENT)).toEqual(["admitted-event"]);
     expect(boxWork.prepare("SELECT id FROM sessions WHERE id=?").all(OLD)).toEqual([]);

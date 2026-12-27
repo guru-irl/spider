@@ -1,4 +1,4 @@
-import { visibleWidth } from "@earendil-works/pi-tui";
+import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { icon, cardDetailIndent, cardMarker, CARD_TEXT_COLUMN, cutWords, fitResultLines, terminalOutput, type Component, type IconStyle } from "@spider/ui";
 
 interface Theme {
@@ -51,7 +51,7 @@ export function renderLedgerResult(result: { details?: unknown; content?: unknow
     const done = count(info.done), total = count(info.total);
     if (done === undefined || total === undefined || !total) return "";
     if (!done) return `${total} ${total === 1 ? "step" : "steps"}, none done`;
-    if (done === total) return `All ${total} ${total === 1 ? "step" : "steps"} done`;
+    if (done === total) return "All steps done";
     return `${done} of ${total} steps done`;
   };
 
@@ -79,9 +79,8 @@ export function renderLedgerResult(result: { details?: unknown; content?: unknow
         const info = row.info ?? {};
         const match = /^(L[1-9]\d*, revision \d+)(?:\. ([\s\S]*))?$/u.exec(clean(row.text));
         const sourceGoal = typeof info.goal === "string" && info.goal.trim() ? info.goal : args?.goal;
-        const goal = expanded && typeof sourceGoal === "string" ? clean(sourceGoal) : inline(sourceGoal);
         const fallback = positive(info.displayNumber) ? `L${info.displayNumber}` : match?.[1]?.replace(/, revision \d+$/u, "") || inline(row.text);
-        add(mark(inline(info.state), operation === "add"), goal || fallback);
+        add(mark(inline(info.state), operation === "add" || !inline(info.state)), sourceGoal || fallback);
         const warning = match?.[2] ? warningText(match[2]) : "";
         if (warning) add(cardMarker(theme.fg("warning", icon(theme.iconStyle, "warning"))), warning, "warning");
         if (operation === "update") {
@@ -102,7 +101,6 @@ export function renderLedgerResult(result: { details?: unknown; content?: unknow
         if (operation === "abandon") detail("Reason", info.reason);
         if (operation === "deliver") { detail("Outcome", info.outcome); detail("Evidence", info.verification); }
         if (operation !== "update") detail("Next", info.next);
-        if (expanded && typeof info.preview === "string") detail("Preview", "Use view, field or history for full details", "muted");
         detail("", progress(info), "muted");
       } else if (operation === "list") {
         for (const row of reply.rows) {
@@ -110,7 +108,7 @@ export function renderLedgerResult(result: { details?: unknown; content?: unknow
           const display = positive(info.displayNumber);
           const prefix = mark(inline(info.state));
           const goal = expanded ? clean(row.text) : inline(row.text);
-          const next = expanded && typeof info.next === "string" ? clean(info.next) : inline(info.next);
+          const next = !expanded && width < 60 ? "" : expanded && typeof info.next === "string" ? clean(info.next) : inline(info.next);
           const number = display ? `L${display}  ` : "";
           const full = `${number}${goal}${next ? `  ·  Next: ${next}` : ""}`;
           if (expanded || !next || visibleWidth(prefix + full) <= width) add(prefix, full);
@@ -121,27 +119,22 @@ export function renderLedgerResult(result: { details?: unknown; content?: unknow
             const action = cutWords(next, Math.max(0, room - visibleWidth(title)));
             add(prefix, `${number}${title}  ·  Next: ${action}`);
           }
-          if (expanded && typeof info.preview === "string") detail("Preview", `Use field for full ${info.preview}`, "muted");
         }
       } else {
         const work = reply.work ?? {};
         const fallback = operation === "view" ? reply.rows[0]?.text : undefined;
         const sourceGoal = typeof work.goal === "string" && work.goal ? work.goal : fallback;
-        const goal = expanded && typeof sourceGoal === "string" ? clean(sourceGoal) : inline(sourceGoal);
-        if (goal) add(mark(inline(work.state)), goal);
-        if (expanded && work.goalPreview === true) detail("Preview", "Use field for full goal", "muted");
+        if (sourceGoal) add(mark(inline(work.state ?? (operation === "view" ? reply.rows[0]?.info?.state : undefined))), sourceGoal);
         if (operation === "view") {
           const info = reply.rows[0]?.info ?? {};
-          detail("State", work.state ?? info.state, "muted");
+          detail("", [inline(work.state ?? info.state), progress(work)].filter(Boolean).join(" · "), "muted");
           detail("Next", info.next);
-          detail("", progress(work), "muted");
           if (expanded) {
             detail("Done when", info.doneWhen);
             detail("Now", info.checkpoint);
             detail("Reason", info.reason);
             detail("Waiting for", info.waitingFor);
             if (typeof info.warning === "string") detail("Warning", warningText(info.warning), "warning");
-            if (typeof info.preview === "string") detail("Preview", `Use field for full ${info.preview}`, "muted");
           }
           if (Array.isArray(work.steps)) for (const item of work.steps) {
             const step = record(item);
@@ -167,8 +160,9 @@ export function renderLedgerResult(result: { details?: unknown; content?: unknow
       }
       if (!reply.rows.length) detail("", reply.incomplete ? "No results in available coverage." : "No results.", "muted");
       if (reply.cursor) detail("", "More available · use cursor", "muted");
-      if (!expanded && lines.length > 4) {
-        lines.splice(3, lines.length - 3, indent + theme.fg("muted", "… more in expanded view"));
+      if (!expanded && operation !== "list" && lines.length > 5) {
+        lines.splice(5);
+        lines[4] = truncateToWidth(lines[4], Math.max(0, width - 2), "", true) + theme.fg("muted", " …");
       }
       return fitResultLines(lines, width, expanded, CARD_TEXT_COLUMN);
     },

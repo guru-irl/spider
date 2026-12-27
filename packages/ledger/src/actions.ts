@@ -5,8 +5,8 @@ import { fitReply, type ToolReply } from "./pages";
 import { readPage, type Reader, type ReadRequest } from "./query";
 import { replayReviewedAdd } from "./reviewed-add";
 import { isRetryableLedgerError } from "./retry";
-import { commitChange, receiptCard, resolveWorkId } from "./store";
-import type { Add, Owner, Receipt } from "./types";
+import { commitChange, readWork, resolveWorkId } from "./store";
+import type { Add, Change, Owner, Receipt, Work } from "./types";
 
 export interface LedgerWrites {
   reviewedAdd(db: Db, owner: Owner, input: Add, signal?: AbortSignal): Promise<Receipt>;
@@ -43,9 +43,7 @@ function read(db: Db, reader: Reader, request: ReadRequest, onError?: (error: un
   }
   if (request.op === "view" || request.op === "field") return fitReply({ error: missing });
   // An empty filtered history or child collection is valid for existing work.
-  const work = readPage(db, reader, { op: "view", id: request.id }, onError);
-  if ("error" in work) return fitReply(work);
-  return fitReply(work.rows.length ? page : { error: missing });
+  return fitReply(page.work ? page : { error: missing });
 }
 
 // Warnings may contain long text. Keep the reference and revision intact.
@@ -58,25 +56,47 @@ function warningPreview(warning: string): string {
   return result;
 }
 
-function receipt(result: Receipt): ToolReply {
+function receipt(result: Receipt, work?: Work, command?: Change, previous?: Work): ToolReply {
   const { revision, ownerRevision } = result;
   const info: Record<string, string | number | boolean | null> = { revision, ownerRevision, displayNumber: result.displayNumber };
-  for (const [key, value] of Object.entries(receiptCard(result) ?? {})) {
-    if (typeof value === "string" || typeof value === "number") info[key] = value;
+  if (work && command) {
+    const steps = work.steps.filter(step => step.disposition !== "removed");
+    Object.assign(info, { goal: work.goal, state: work.state, currentRevision: work.revision,
+      done: steps.filter(step => step.disposition === "completed").length, total: steps.length });
+    if (work.next) info.next = work.next;
+    if (command.op === "record" || command.op === "resume" || command.op === "reopen") info.now = work.checkpoint;
+    if (command.op === "block") info.waitingFor = work.waitingFor;
+    if (command.op === "pause") info.resumeWhen = work.resumeWhen;
+    if (command.op === "abandon") info.reason = work.reason;
+    if (command.op === "deliver") {
+      info.outcome = work.outcome;
+      if (previous && work.revision !== previous.revision) info.verification = command.verification.label;
+    }
+    if (command.op === "update" && previous && work.revision !== previous.revision) {
+      const changes: string[] = [];
+      if (work.goal !== previous.goal) changes.push("Goal changed");
+      if (work.doneWhen !== previous.doneWhen) changes.push("Done condition changed");
+      for (const step of work.steps.slice(previous.steps.length)) changes.push(`Added step: ${step.requiredResult}`);
+      if (work.next !== previous.next && work.next) changes.push(`New next step: ${work.next}`);
+      for (let i = 0; i < previous.steps.length; i++) {
+        if (previous.steps[i].disposition !== work.steps[i].disposition) {
+          changes.push(`${work.steps[i].disposition === "completed" ? "Completed" : "Removed"} step: ${work.steps[i].requiredResult}`);
+        }
+      }
+      if (command.references?.length || command.dependency) changes.push("Evidence updated");
+      if (changes.length) info.changes = changes.join("\n");
+    }
   }
   const row: ToolReply["details"]["rows"][number] = {
     id: result.id, text: `L${result.displayNumber}, revision ${revision}${result.warning ? `. ${warningPreview(result.warning)}` : ""}`, info,
   };
   const reply: ToolReply = { content: [{ type: "text", text: `${row.id}: ${row.text}` }], details: { rows: [row] } };
-  const shortened = new Set<string>();
   while (Buffer.byteLength(JSON.stringify(reply)) > 8192) {
-    const largest = Object.entries(info).filter(([key, value]) => key !== "state" && key !== "preview" && typeof value === "string" && value.length > 1)
+    const largest = Object.entries(info).filter(([key, value]) => key !== "state" && typeof value === "string" && value.length > 1)
       .sort((a, b) => String(b[1]).length - String(a[1]).length)[0];
     if (!largest) return fitReply({ error: "Receipt too large. Refresh the Ledger." });
     const scalars = Array.from(largest[1] as string);
     info[largest[0]] = `${scalars.slice(0, Math.floor(scalars.length / 2)).join("")}…`;
-    shortened.add(largest[0]);
-    info.preview = [...shortened].join(", ");
   }
   return reply;
 }
@@ -129,15 +149,24 @@ async function executeParsed(
     if (request.op === "add") {
       if (!recheck()) return fitReply({ error: denied });
       const prior = replayReviewedAdd(db, owner, request, assertCanWrite);
-      return receipt(prior ?? await writes.reviewedAdd(db, owner, request, writes.signal));
+      const result = prior ?? await writes.reviewedAdd(db, owner, request, writes.signal);
+      let work: Work | undefined;
+      try { if (recheck()) work = readWork(db, owner, result.id); } catch { /* The write already succeeded. */ }
+      return receipt(result, work, request);
     }
     // Reserve the writer before checking the grant or resolving a display
     // number. A deferred WAL snapshot can go stale before the first write.
     const result = db.transaction(() => {
       if (!recheck()) return;
-      return commitChange(db, owner, { ...request, id: resolveWorkId(db, owner, request.id) });
+      const command = { ...request, id: resolveWorkId(db, owner, request.id) };
+      let previous: Work | undefined;
+      try { previous = readWork(db, owner, command.id); } catch { /* The write does its own checks. */ }
+      const result = commitChange(db, owner, command);
+      let work: Work | undefined;
+      try { work = readWork(db, owner, result.id); } catch { /* Do not discard a successful write. */ }
+      return receipt(result, work, command, previous);
     }, "immediate")();
-    return result ? receipt(result) : fitReply({ error: denied });
+    return result ?? fitReply({ error: denied });
   } catch (error) {
     if (writes?.signal?.aborted) return fitReply({ error: "Ledger request cancelled." });
     return failure(error, onError);

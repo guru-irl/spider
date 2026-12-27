@@ -208,6 +208,57 @@ it("shows a full next action on expansion when it fits in the reply", async () =
   expect((await execute({ op: "field", id: "L1", field: "next" })).details.rows[0].text).toBe(next);
 });
 
+it("keeps all five long-next items in a page and marks shortened next actions", async () => {
+  const { execute } = fixture();
+  for (let n = 1; n <= 5; n++) await execute({ ...add, goal: `Ship item ${n}`, next: `Inspect ${"output ".repeat(150)}` }, `long-${n}`);
+  const page = await execute({ op: "list" });
+  expect(page.details.rows).toHaveLength(5);
+  const compact = text("list", page, 130);
+  for (const row of page.details.rows) expect(compact).toContain(row.text);
+  expect(text("list", page, 130, true)).toContain("…");
+});
+
+it("prioritizes the goal in narrow list rows", async () => {
+  const { execute } = fixture();
+  await execute({ ...add, goal: "Ship the catalog", next: "Inspect the checkout output" }, "create");
+  const body = text("list", await execute({ op: "list" }), 40);
+  expect(body).toContain("Ship the catalog");
+  expect(body).not.toContain("Next:");
+});
+
+it("uses the same completion wording for one or more steps", async () => {
+  const { execute } = fixture();
+  await execute({ ...add, steps: ["Verify build"] }, "create");
+  const step = (await execute({ op: "steps", id: "L1" })).details.rows[0].id;
+  const result = await execute({ op: "record", id: "L1", expectedRevision: 1, checkpoint: "Checked",
+    dispositions: [{ stepId: step, disposition: "completed", result: "Passed" }] }, "record");
+  expect(text("record", result)).toContain("All steps done");
+});
+
+it("uses the historical success sign and the saved view state", () => {
+  const old: ToolReply = { content: [{ type: "text", text: "work: L8, revision 1" }], details: { rows: [
+    { id: "work", text: "L8, revision 1", info: { displayNumber: 8, revision: 1 } },
+  ] } };
+  for (const op of ["add", "record", "block", "deliver"]) expect(lines(op, old)[0], op).toContain("✓");
+  const view: ToolReply = { content: [{ type: "text", text: "Old work" }], details: { rows: [
+    { id: "work", text: "Old work", info: { state: "ongoing" } },
+  ] } };
+  expect(lines("view", view)[0]).toContain("●");
+});
+
+it("shows progress and two steps on compact work cards", async () => {
+  const { execute } = fixture();
+  await execute({ ...add, steps: ["First check", "Second check", "Third check"] }, "create");
+  const step = (await execute({ op: "steps", id: "L1" })).details.rows[0].id;
+  await execute({ op: "record", id: "L1", expectedRevision: 1, checkpoint: "Checked", dispositions: [{ stepId: step, disposition: "completed", result: "Passed" }] }, "record");
+  for (const op of ["view", "steps"]) {
+    const body = text(op, await execute({ op, id: "L1" }), 100);
+    expect(body).toContain("1 of 3 steps done");
+    expect(body).toContain("First check");
+    expect(body).toContain("Second check");
+  }
+});
+
 it("renders only the real page, not rows past its cursor, and leaves clicks to Pi", async () => {
   const { execute } = fixture();
   for (let n = 1; n <= 6; n++) await execute({ ...add, goal: `Deliver item ${n}` }, `create-${n}`);
@@ -217,7 +268,11 @@ it("renders only the real page, not rows past its cursor, and leaves clicks to P
   const card = component("list", page);
   const compact = card.render(100).map(stripTerminalSequences).join("\n");
   expect(compact).toMatch(/more/i);
-  expect(card.render(100).length).toBeLessThanOrEqual(4);
+  for (const row of page.details.rows) expect(compact).toContain(row.text);
+  const larger = await execute({ op: "list", limit: 6 });
+  expect(larger.details.rows).toHaveLength(6);
+  const largerCard = text("list", larger, 100);
+  for (const row of larger.details.rows) expect(largerCard).toContain(row.text);
   const output = text("list", page, 100, true);
   for (const row of page.details.rows) expect(output).toContain(row.text);
   expect(output.match(/Deliver item \d/g)).toHaveLength(5);

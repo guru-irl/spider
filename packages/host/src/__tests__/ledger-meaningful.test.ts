@@ -4,7 +4,7 @@ import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import { installLedgerSchema, installLedgerReviewSchema, openDb, WORKTREE_SCHEMA, type Db } from "@spider/db-core";
 import { addRoamSchema } from "@spider/db-core/roam/schema";
 import { scratchDbPath } from "@spider/db-core/testutil";
-import { commitPreparedAdd, makeLedger, prepareAdd, type ToolReply } from "@spider/ledger";
+import { commitChange, commitPreparedAdd, makeLedger, prepareAdd, type ToolReply } from "@spider/ledger";
 import { expect, it, onTestFinished } from "vitest";
 import { renderSpiderCall, renderSpiderResult } from "../render-result";
 
@@ -68,15 +68,20 @@ it("describes each stored change and the selected work at every card width", asy
   const allSteps = await execute({ op: "steps", id: "L1" });
   const third = allSteps.details.rows[2].id;
   const fourth = allSteps.details.rows[3].id;
-  await take({ op: "deliver", id: "L1", expectedRevision: 7, outcome: "Checkout passed in staging", verification: { kind: "check", destination: "https://example.org/report", label: "Checkout test report" }, dispositions: [{ stepId: second, disposition: "completed", result: "Passed" }, { stepId: third, disposition: "completed", result: "Checked" }, { stepId: fourth, disposition: "completed", result: "Checked" }] }, [create.goal, "Checkout passed in staging", "Checkout test report", "4 steps done"], "deliver");
+  const delivery = await take({ op: "deliver", id: "L1", expectedRevision: 7, outcome: "Checkout passed in staging", verification: { kind: "check", destination: "https://example.org/report", label: "Checkout test report" }, dispositions: [{ stepId: second, disposition: "completed", result: "Passed" }, { stepId: third, disposition: "completed", result: "Checked" }, { stepId: fourth, disposition: "removed", reason: "Not needed" }] }, [create.goal, "Checkout passed in staging", "Checkout test report", "All steps done"], "deliver");
+  expect(delivery.details.rows[0].info).toMatchObject({ done: 3, total: 3 });
+  expect((await execute({ op: "view", id: "L1" })).details.work).toMatchObject({ done: 3, total: 3 });
   await take({ op: "reopen", id: "L1", expectedRevision: 8, reason: "Checkout changed", next: "Retest the checkout" }, [create.goal, "Checkout changed", "Retest the checkout"], "reopen");
   await take({ op: "abandon", id: "L1", expectedRevision: 9, reason: "Replaced by a new service" }, [create.goal, "Replaced by a new service"], "abandon");
   for (const { args, reply, words } of cases) {
     const output = shown(args, reply);
+    const signs: Record<string, string> = { add: "✓", update: "○", record: "●", block: "▲", resume: "●", pause: "■", deliver: "✓", reopen: "●", abandon: "×" };
+    const sign = signs[String(args.op)];
+    expect(render(args, reply, 130, true)[1], String(args.op)).toContain(sign);
     for (const word of words) expect(output, `${args.op}: ${word}`).toContain(word);
     for (const width of [40, 58, 78, 130]) for (const expanded of [false, true]) {
       const rows = render(args, reply, width, expanded);
-      if (!expanded) expect(rows.length, String(args.op)).toBeLessThanOrEqual(5);
+      if (!expanded) expect(rows.length, String(args.op)).toBeLessThanOrEqual(6);
       expect(rows.join("\n")).not.toMatch(/revision \d/i);
     }
   }
@@ -89,6 +94,7 @@ it("describes each stored change and the selected work at every card width", asy
 
 it("shows the work and named steps on reads without exposing another session", async () => {
   const { execute, db } = fixture();
+  commitChange(db, { project: "example", sessionId: "other" }, { ...create, op: "add", operationId: "foreign", goal: "Private foreign work" });
   await execute(create, "add");
   const step = (await execute({ op: "steps", id: "L1" })).details.rows[0].id;
   await execute({ op: "record", id: "L1", expectedRevision: 1, checkpoint: "Deploy complete", dispositions: [{ stepId: step, disposition: "completed", result: "done" }] }, "record");
@@ -97,6 +103,7 @@ it("shows the work and named steps on reads without exposing another session", a
     const reply = await execute(args);
     const output = shown(args, reply);
     expect(output, op).toContain(create.goal);
+    expect(JSON.stringify(reply), op).not.toContain("Private foreign work");
     if (op === "list") {
       expect(output).toContain(create.next);
       const compact = shown(args, reply, 78, false);
@@ -110,7 +117,26 @@ it("shows the work and named steps on reads without exposing another session", a
     for (const width of [40, 78, 130]) for (const expanded of [false, true]) render(args, reply, width, expanded);
   }
   const foreign = makeLedger({ db, reader: { kind: "parent", owner: { project: "example", sessionId: "other" }, indexRevision: 1 } });
-  expect(JSON.stringify(await foreign.execute({ op: "view", id: "L1" }))).not.toContain(create.goal);
+  for (const op of ["view", "steps", "history", "evidence", "field"]) {
+    const reply = await foreign.execute({ op, id: "L1", ...(op === "field" ? { field: "goal" } : {}) });
+    expect(JSON.stringify(reply), op).toContain("Private foreign work");
+    expect(JSON.stringify(reply), op).not.toContain(create.goal);
+  }
+});
+
+it("distinguishes completed and removed steps in update descriptions", async () => {
+  const { execute } = fixture();
+  await execute(create, "add");
+  const [first, second] = (await execute({ op: "steps", id: "L1" })).details.rows.map(row => row.id);
+  const args = { op: "update", id: "L1", expectedRevision: 1, reason: "Scope changed", dispositions: [
+    { stepId: first, disposition: "completed", result: "Passed" },
+    { stepId: second, disposition: "removed", reason: "Not needed" },
+  ] };
+  const reply = await execute(args, "update-steps");
+  const body = shown(args, reply);
+  expect(body).toContain("Completed step: Deploy shop API");
+  expect(body).toContain("Removed step: Verify checkout");
+  expect(reply.details.rows[0].info).toMatchObject({ done: 1, total: 1 });
 });
 
 it("describes the surviving work on duplicate adds and shows current work on retry", async () => {
@@ -192,25 +218,9 @@ it("keeps large read pages bounded and signals that steps and text need continua
   const view = await execute(args);
   expect(view.isError).not.toBe(true);
   expect(Buffer.byteLength(JSON.stringify(view))).toBeLessThanOrEqual(8192);
+  expect(shown(args, view, 130, true)).toContain("…");
   expect(view.details.cursor).toBeTruthy();
   expect(shown(args, view, 130, true)).toMatch(/more.*(?:steps|cursor)/i);
-});
-
-it("labels reply previews and points to the full work", async () => {
-  const { execute } = fixture();
-  const args = { ...create, goal: "🛒".repeat(950), next: "界".repeat(1900) };
-  const created = await execute(args, "preview");
-  expect(Buffer.byteLength(JSON.stringify(created))).toBeLessThanOrEqual(8192);
-  expect(created.details.rows[0].info?.preview).toBeTruthy();
-  expect(shown(args, created, 130, true)).toMatch(/preview.*(?:view|field|history)/i);
-  const viewArgs = { op: "view", id: "L1" };
-  const view = await execute(viewArgs);
-  expect(view.details.work?.goalPreview).toBe(true);
-  expect(shown(viewArgs, view, 130, true)).toMatch(/preview.*field/i);
-  const listArgs = { op: "list" };
-  const list = await execute(listArgs);
-  expect(list.details.rows[0].info?.preview).toContain("next");
-  expect(shown(listArgs, list, 130, true)).toMatch(/preview.*field/i);
 });
 
 it("keeps receipts bounded and supports historical receipts", async () => {

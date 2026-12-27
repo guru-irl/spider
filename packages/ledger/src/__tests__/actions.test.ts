@@ -1,6 +1,6 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { expect, it, onTestFinished } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
 import { installLedgerSchema, openDb, WORKTREE_SCHEMA, type Db, installLedgerReviewSchema } from "@spider/db-core";
 import { addRoamSchema } from "@spider/db-core/roam/schema";
 import { scratchDbPath } from "@spider/db-core/testutil";
@@ -36,6 +36,105 @@ function fixture(ports = writes) {
   installLedgerReviewSchema(db);
   return { db, ...makeLedger({ db, reader, writes: ports }) };
 }
+
+it("builds an add card from stored work even when the receipt is copied", async () => {
+  const { execute } = fixture({ ...writes, async reviewedAdd(db, grant, input) {
+    return { ...commitReviewedAdd(db, grant, input, { kind: "add" }) };
+  } });
+  const reply = await execute(add, "copied");
+  expect(reply.isError).not.toBe(true);
+  expect(reply.details.rows[0].info).toMatchObject({ goal: "Ship widgets", next: "Inspect release" });
+});
+
+it("returns a successful receipt when the post-commit add card cannot be read", async () => {
+  const { db, execute } = fixture({ ...writes, async reviewedAdd(db, grant, input) {
+    const result = commitReviewedAdd(db, grant, input, { kind: "add" });
+    const prepare = db.prepare.bind(db);
+    const spy = vi.spyOn(db, "prepare").mockImplementation(sql => {
+      if (sql.startsWith("SELECT id, display_number AS displayNumber")) throw new Error("card read failed");
+      return prepare(sql);
+    });
+    onTestFinished(() => spy.mockRestore());
+    return result;
+  } });
+  const reply = await execute(add, "read-fails");
+  expect(reply.isError).not.toBe(true);
+  expect(reply.details.rows[0].info).toMatchObject({ displayNumber: 1, revision: 1 });
+  expect(reply.details.rows[0].info?.goal).toBeUndefined();
+  expect(db.prepare("SELECT goal FROM ledger_work WHERE display_number=1").pluck().get()).toBe(add.goal);
+});
+
+it("returns the receipt without card data when add access ends after commit", async () => {
+  let granted = true;
+  const { db, execute } = fixture({
+    assertCanWrite() { if (!granted) throw new Error("Ledger authority changed."); },
+    async reviewedAdd(db, grant, input) {
+      const result = commitReviewedAdd(db, grant, input, { kind: "add" });
+      granted = false;
+      return result;
+    },
+  });
+  const reply = await execute(add, "grant-ended");
+  expect(reply.isError).not.toBe(true);
+  expect(reply.details.rows[0].info).toMatchObject({ displayNumber: 1, revision: 1 });
+  expect(reply.details.rows[0].info?.goal).toBeUndefined();
+  expect(db.prepare("SELECT goal FROM ledger_work WHERE display_number=1").pluck().get()).toBe(add.goal);
+});
+
+it("returns a successful receipt when a transition card cannot be read", async () => {
+  const { db, execute } = fixture();
+  await execute(add, "create");
+  const prepare = db.prepare.bind(db);
+  let workReads = 0;
+  const spy = vi.spyOn(db, "prepare").mockImplementation(sql => {
+    if (sql.startsWith("SELECT id, display_number AS displayNumber") && ++workReads === 3) throw new Error("card read failed");
+    return prepare(sql);
+  });
+  onTestFinished(() => spy.mockRestore());
+  const reply = await execute({ op: "record", id: "L1", expectedRevision: 1, checkpoint: "Built" }, "record");
+  expect(reply.isError).not.toBe(true);
+  expect(reply.details.rows[0].info).toMatchObject({ displayNumber: 1, revision: 2 });
+  expect(reply.details.rows[0].info?.goal).toBeUndefined();
+  expect(db.prepare("SELECT revision FROM ledger_work WHERE display_number=1").pluck().get()).toBe(2);
+});
+
+it("suggests only unambiguous safe operations and names missing verification fields", async () => {
+  const { execute } = fixture();
+  for (const [input, message] of [
+    [{ op: "record", id: "L1", expectedRevision: 1, checkpoint: "done", goal: "new" }, "Ledger record doesn't take goal; use update."],
+    [{ op: "update", id: "L1", expectedRevision: 1, reason: "scope", steps: ["new"] }, "Ledger update doesn't take steps."],
+    [{ op: "pause", id: "L1", expectedRevision: 1, reason: "wait", resumeWhen: "soon", next: "later" }, "Ledger pause doesn't take next."],
+    [{ ...add, reason: "later" }, "Ledger add doesn't take reason."],
+    [{ op: "view", id: "L1", expectedRevision: 1 }, "Ledger view doesn't take expectedRevision."],
+    [{ op: "deliver", id: "L1", expectedRevision: 1, outcome: "done", verification, next: "later" }, "Ledger deliver doesn't take next."],
+    [{ op: "record", id: "L1", expectedRevision: 1, checkpoint: "done", addSteps: ["new"] }, "Ledger record doesn't take addSteps; use update."],
+    [{ op: "deliver", id: "L1", expectedRevision: 1, outcome: "done", verification: { kind: "check", label: "Proof" } }, "Ledger deliver needs verification.destination."],
+  ] as const) {
+    const reply = await execute(input, "invalid-fields");
+    expect(reply.isError).toBe(true);
+    expect(reply.content[0].text).toBe(message);
+  }
+});
+
+it("keeps long next actions from crowding work out of a list page", async () => {
+  const { execute } = fixture();
+  for (let n = 1; n <= 20; n++) await execute({ ...add, goal: `Ship item ${n}`, next: "Inspect ".repeat(112) }, `create-${n}`);
+  const page = await execute({ op: "list", limit: 20 });
+  expect(page.details.rows.length).toBeGreaterThanOrEqual(15);
+  expect(page.details.rows[0].info?.next).toMatch(/…$/);
+  expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThanOrEqual(8192);
+});
+
+it("does not sacrifice step rows to a large work heading", async () => {
+  const { execute } = fixture();
+  await execute({ ...add, goal: "界".repeat(1900), steps: ["a".repeat(1500), "b".repeat(1500), "c".repeat(1500)] }, "create");
+  const page = await execute({ op: "steps", id: "L1" });
+  expect(page.details.rows).toHaveLength(2);
+  expect(page.details.rows[0].text).toBe("a".repeat(1500));
+  expect(page.details.rows[1].text).toBe("b".repeat(1500));
+  expect(page.details.cursor).toBeTruthy();
+  expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThanOrEqual(8192);
+});
 
 it("rejects stale calls without listing or writing", async () => {
   const { db, execute } = fixture();
@@ -175,6 +274,8 @@ it("routes each transition and pages steps, evidence and history for the selecte
   ] }, "finish");
   expect(result.isError).not.toBe(true);
   expect(readWork(db, owner, id).state).toBe("delivered");
+  expect(result.details.rows[0].info).toMatchObject({ done: 1, total: 1 });
+  expect((await execute({ op: "view", id })).details.work).toMatchObject({ done: 1, total: 1 });
   expect((await execute({ op: "list", state: "active" })).details.rows).toEqual([]);
   expect((await execute({ op: "view", id: "L1" })).details.rows[0].info?.state).toBe("delivered");
   expect((await execute({ op: "field", field: "outcome", id })).details.rows[0].text).toBe("verified");

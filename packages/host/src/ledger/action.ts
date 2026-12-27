@@ -60,9 +60,7 @@ export async function executeLedger(
         },
       };
     }
-    const reply = await makeLedger({ db, reader, writes, onError: error => logLedgerError("ledger", error) }).execute(input, toolCallId);
-    if (reader.kind === "parent") assertCanWrite?.();
-    return reply;
+    return await makeLedger({ db, reader, writes, onError: error => logLedgerError("ledger", error) }).execute(input, toolCallId);
   } catch (error) {
     if (signal?.aborted) return fitReply({ error: "Ledger request cancelled." });
     if (isRetryableLedgerError(error)) return fitReply({ error: "Ledger busy or changed. Refresh and retry." });

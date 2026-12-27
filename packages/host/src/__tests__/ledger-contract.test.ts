@@ -139,16 +139,17 @@ it("checks the current grant for reads, transitions and replay without trusting 
   expect(db.prepare("SELECT total_changes()").pluck().get()).toBe(before);
 });
 
-it("does not return work text if the current grant is revoked before a read returns", async () => {
+it("returns a committed transition even if a later grant check would fail", async () => {
   const { db, execute, host, scope } = fixture();
   await execute(validate({ action: "ledger", ...add }), "create");
   let checks = 0;
   host.authorize = () => ({ db, reader: scope.reader, assertCanWrite() {
-    if (++checks > 1) throw new Error("Ledger authority changed.");
+    if (++checks > 2) throw new Error("Ledger authority changed.");
   } });
-  const reply = await execute(validate({ action: "ledger", op: "list" }), "read");
-  expect(reply.isError).toBe(true);
-  expect(JSON.stringify(reply)).not.toContain(add.goal);
+  const reply = await execute(validate({ action: "ledger", ...edit, op: "record", checkpoint: "Checked" }), "record");
+  expect(reply.isError).not.toBe(true);
+  expect(reply.details.rows[0].info?.revision).toBe(2);
+  expect(db.prepare("SELECT revision FROM ledger_work WHERE display_number=1").pluck().get()).toBe(2);
 });
 
 it("rejects invalid call IDs, cancellation and lost ownership during review without committing", async () => {

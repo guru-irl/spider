@@ -17,7 +17,6 @@ export interface PageRow extends Summary {
 export interface PageWork {
   displayNumber: number;
   goal: string;
-  goalPreview?: boolean;
   state: string;
   done: number;
   total: number;
@@ -108,7 +107,6 @@ export function fitReply(page: Page, budget = 8192): ToolReply {
       work.moreSteps = true;
     }
     while (work.goal && Buffer.byteLength(JSON.stringify(work)) > budget) {
-      work.goalPreview = true;
       const scalars = Array.from(work.goal);
       if (scalars.length <= 1) { work.goal = ""; break; }
       work.goal = `${scalars.slice(0, Math.floor(scalars.length / 2)).join("")}…`;
@@ -140,18 +138,25 @@ export function fitReply(page: Page, budget = 8192): ToolReply {
     return fragment(prefix(page.error, cap), part => failure(`${part}…`));
   }
 
-  const count = Math.min(page.rows.length, pageLimit(page.limit));
-  let best = render([], page);
+  let selectedPage: Exclude<Page, { error: string }> = page;
+  const count = Math.min(selectedPage.rows.length, pageLimit(selectedPage.limit));
+  let best = render([], selectedPage);
   if (!fits(best)) return tooLarge;
   for (let i = 0; i < count; i++) {
-    const { id, sortKey, info, text, offset = 0, moreText } = page.rows[i];
-    const candidate = (part: string, next: number) => {
-      const cursor = next || i + 1 < page.rows.length ? page.cursors.seal({ id, sortKey, offset: next }) : undefined;
-      return render([...best.details.rows, { id, text: part, info }], page, cursor);
+    const { id, sortKey, info, text, offset = 0, moreText } = selectedPage.rows[i];
+    const candidate = (part: string, next: number, context = selectedPage) => {
+      const cursor = next || i + 1 < selectedPage.rows.length ? selectedPage.cursors.seal({ id, sortKey, offset: next }) : undefined;
+      return render([...best.details.rows, { id, text: part, info }], context, cursor);
     };
     if (moreText && !text) return i ? best : tooLarge;
     if (text.length <= cap) {
-      const whole = candidate(text, moreText ? offset + Array.from(text).length : 0);
+      const next = moreText ? offset + Array.from(text).length : 0;
+      let whole = candidate(text, next);
+      if (!fits(whole) && selectedPage.work) {
+        const lean = { ...selectedPage, work: undefined };
+        const withoutWork = candidate(text, next, lean);
+        if (fits(withoutWork)) { selectedPage = lean; whole = withoutWork; }
+      }
       if (fits(whole)) {
         if (moreText) return whole;
         best = whole;

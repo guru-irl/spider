@@ -192,8 +192,9 @@ for (const style of ["text", "nerd"] as const) {
       expect(titleColumns(title, "ledger", style === "nerd" ? "\u{F082E}" : "◆", "dim")).toEqual(grid);
       expect(stripTerminalSequences(title)).toContain("ledger  list · active");
       expect([column(rows.find(row => row.includes("L1")), "●"), column(rows.find(row => row.includes("L1")), "L1")]).toEqual([2, 5]);
-      expect(rows.join("\n")).toContain("Check the…");
-      expect(rows.join("\n")).toContain("Read the logs");
+      expect(rows.join("\n")).toContain("Check the manifest");
+      expect(rows.join("\n")).not.toContain("Read the logs");
+      expect(spiderCard({ action: "ledger", op: "list", state: "active" }, page, style, 78).join("\n")).toContain("Read the logs");
 
       const receipt = { rows: [{ id: "work-one", text: "L1, revision 1", info: { displayNumber: 1, revision: 1, ownerRevision: 1 } }] } satisfies ToolReply["details"];
       const receiptRows = spiderCard({ action: "ledger", op: "add", goal: "Check the manifest", doneWhen: "Manifest verified", next: "Read the logs" }, receipt, style, 50);

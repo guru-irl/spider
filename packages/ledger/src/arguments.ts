@@ -1,6 +1,6 @@
 import type { ReadRequest } from "./query";
 import { MAX_ENTRY_LENGTH } from "./review-context";
-import type { Add, Change, Disposition, Reference } from "./types";
+import type { Change, Disposition, Reference } from "./types";
 
 type Read = Exclude<ReadRequest, { op: "search" }>;
 export type LedgerRequest = Read | Change;
@@ -79,14 +79,6 @@ function array<T>(parse: (value: unknown) => T) {
 function reference(value: unknown): Reference {
   return fields(object(value), { kind: text, destination: text, label: text }, { state: text });
 }
-function verification(value: unknown): Reference {
-  try { return reference(value); }
-  catch (error) {
-    if (error instanceof LedgerInputError) throw new LedgerInputError(
-      "Delivery requires verification with kind, destination and label. If work is Next, record a checkpoint first.");
-    throw error;
-  }
-}
 function disposition(value: unknown): Disposition {
   const { disposition, ...rest } = object(value);
   if (disposition === "completed") return { disposition, ...fields(rest, { stepId: text, result: text }, {}) };
@@ -119,13 +111,9 @@ const writeRules = {
   pause: { required: { ...edit, reason: text, resumeWhen: text }, optional: facts },
   resume: { required: { ...edit, reason: text, next: text }, optional: facts },
   reopen: { required: { ...edit, reason: text, next: text }, optional: facts },
-  deliver: { required: { ...edit, outcome: text, verification }, optional: { ...facts, dispositions } },
+  deliver: { required: { ...edit, outcome: text, verification: reference }, optional: { ...facts, dispositions } },
   abandon: { required: { ...edit, reason: text }, optional: { ...facts, replacement: reference } },
 } as const;
-
-function parseAdd(input: Record<string, unknown>, operationId: string): Add {
-  return { op: "add", operationId, ...fields(input, writeRules.add.required, writeRules.add.optional) };
-}
 
 function field(input: Record<string, unknown>): Read {
   const base = { id: text };
@@ -151,11 +139,11 @@ function parse(input: unknown, toolCallId?: string): LedgerRequest {
       const { state, ...filters } = fields(args, readRules.list.required, readRules.list.optional);
       return state === undefined || state === "active" ? { op, ...filters } : { op, state, ...filters };
     }
-    case "view": return { op, ...fields(args, readRules.view.required, readRules.view.optional) };
-    case "steps": return { op, ...fields(args, readRules.steps.required, readRules.steps.optional) };
-    case "history": return { op, ...fields(args, readRules.history.required, readRules.history.optional) };
-    case "evidence": return { op, ...fields(args, readRules.evidence.required, readRules.evidence.optional) };
     case "field": return field(args);
+  }
+  if (Object.hasOwn(readRules, op)) {
+    const { required, optional } = readRules[op as keyof typeof readRules];
+    return { op, ...fields(args, required, optional) } as LedgerRequest;
   }
   const { operationId: explicit, ...body } = args;
   let operationId: string;
@@ -164,18 +152,8 @@ function parse(input: unknown, toolCallId?: string): LedgerRequest {
     if (error instanceof LedgerInputError) throw new FieldInputError("operationId", explicit === undefined && toolCallId === undefined ? "missing" : "invalid");
     throw error;
   }
-  switch (op) {
-    case "add": return parseAdd(body, operationId);
-    case "update": return { op, operationId, ...fields(body, writeRules.update.required, writeRules.update.optional) };
-    case "record": return { op, operationId, ...fields(body, writeRules.record.required, writeRules.record.optional) };
-    case "block": return { op, operationId, ...fields(body, writeRules.block.required, writeRules.block.optional) };
-    case "pause": return { op, operationId, ...fields(body, writeRules.pause.required, writeRules.pause.optional) };
-    case "resume": return { op, operationId, ...fields(body, writeRules.resume.required, writeRules.resume.optional) };
-    case "reopen": return { op, operationId, ...fields(body, writeRules.reopen.required, writeRules.reopen.optional) };
-    case "deliver": return { op, operationId, ...fields(body, writeRules.deliver.required, writeRules.deliver.optional) };
-    case "abandon": return { op, operationId, ...fields(body, writeRules.abandon.required, writeRules.abandon.optional) };
-    default: return invalid();
-  }
+  const { required, optional } = writeRules[op as keyof typeof writeRules];
+  return { op, operationId, ...fields(body, required, optional) } as LedgerRequest;
 }
 
 export function parseLedger(input: unknown, toolCallId?: string): LedgerRequest {
@@ -186,11 +164,12 @@ export function parseLedger(input: unknown, toolCallId?: string): LedgerRequest 
     const op = typeof value.op === "string" && (Object.hasOwn(writeRules, value.op) ||
       Object.hasOwn(readRules, value.op) || value.op === "field") ? value.op : "operation";
     if (error.issue === "unexpected") {
-      const target = Object.entries({ ...writeRules, ...readRules }).find(([name, rules]) => name !== op &&
-        (Object.hasOwn(rules.required, error.field) || Object.hasOwn(rules.optional, error.field)))?.[0]
-        ?? (Object.hasOwn(selector, error.field) && op !== "field" ? "field" : undefined);
-      if (target) throw new LedgerInputError(`Ledger ${op} doesn't take ${error.field}; use ${target}.`);
-      throw new LedgerInputError(`Ledger ${op} has an unsupported field.`);
+      const takers = Object.entries({ ...writeRules, ...readRules }).filter(([, rules]) =>
+        Object.hasOwn(rules.required, error.field) || Object.hasOwn(rules.optional, error.field)).map(([name]) => name);
+      if (Object.hasOwn(selector, error.field) || error.field === "field") takers.push("field");
+      if (!takers.length) throw new LedgerInputError(`Ledger ${op} has an unsupported field.`);
+      const alternatives = takers.filter(name => name !== op && name !== "add");
+      throw new LedgerInputError(`Ledger ${op} doesn't take ${error.field}${alternatives.length === 1 ? `; use ${alternatives[0]}` : ""}.`);
     }
     const message = error.issue === "missing" ? `needs ${error.field}` : `has an invalid ${error.field}`;
     throw new LedgerInputError(`Ledger ${op} ${message}.`);

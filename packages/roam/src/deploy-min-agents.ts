@@ -565,9 +565,12 @@ export function agents(root: string, dir: string, alias: string, controller: str
         const running = () => { try { process.kill(pid, 0); return true; } catch { return false; } };
         if (pid > 0) await waitFor(async () => !running(), 'Roaming hub did not exit');
       }
-    } else if (active(supervisor)) {
-      writeFileSync(service, supervisor);
-      system('stop', [supervisor]);
+    } else {
+      const state = spawnSync(systemctlBinary(), ['--user', 'is-active', supervisor], { encoding: 'utf8' });
+      if (state.status === 0 || ['activating', 'reloading'].includes(state.stdout?.trim() ?? '')) {
+        writeFileSync(service, supervisor);
+        system('stop', [supervisor]);
+      }
     }
   }
   const hubJob = () => existsSync(service) ? readFileSync(service, 'utf8') : `${domain}/${hubServiceLabel(root, 'v0')}`;

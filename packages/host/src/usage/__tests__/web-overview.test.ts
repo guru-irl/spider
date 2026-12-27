@@ -64,6 +64,7 @@ describe("Overview v4", () => {
     expect(row("other").textContent).toContain("unavailable");
     expect(s.root.textContent).toContain("Other includes calls without a recorded purpose");
     d.range.unit = "tokens"; await s.page.refresh();
+    expect(row("choice").textContent).toContain("0.7%");
     expect(row("choice").textContent).not.toContain("—");
     expect(descendants(row("choice")).find(n => n.hasAttribute("data-trend-unit"))!.getAttribute("data-trend-unit")).toBe("tokens");
     d.background = [d.background![2]!]; d.range.unit = "credits";

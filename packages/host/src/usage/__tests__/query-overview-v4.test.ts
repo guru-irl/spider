@@ -4,7 +4,7 @@ import { withChargeFactor } from "./fixtures/query-correction.js";
 import type { DashboardQueryContext, DashboardReader } from "../dashboard-contract.js";
 import type { OverviewDataV4, RangeQuery } from "../dashboard-v4-contract.js";
 import type { RunMeta, SessionMeta } from "../ledger.js";
-import { OVERVIEW_V4_ROUTES, queryOverviewV4 } from "../query-overview-v4.js";
+import { OVERVIEW_V4_ROUTES, queryOverviewV4, querySessions } from "../query-overview-v4.js";
 import { sumValues } from "../query-redesign-shared.js";
 import { querySession } from "../query-session.js";
 import { createDashboardFixture, dashboardBatch, dashboardCall, DASHBOARD_DAY as D,
@@ -385,4 +385,8 @@ it("uses bounded indexed canonical reads for the range and unpriced reasons", ()
       expect(steps.some(step => /SCAN x\b/.test(step.detail))).toBe(false);
     }
   }
+  plans.length = 0;
+  querySessions(ctx, { ...q(), sort: "credits", offset: 0, limit: 10 });
+  expect(plans).toHaveLength(1);
+  expect(plans[0]!.sql).not.toContain("purposeKey");
 });

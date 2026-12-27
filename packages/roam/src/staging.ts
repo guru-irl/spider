@@ -386,7 +386,7 @@ function sweepCandidates(db: ReturnType<typeof openDb>, table: "outgoing_artifac
 }
 
 /** Reserve each outgoing chunk before writing it, in a pool local to this staging root. */
-export function openOutgoingStaging(root: string, limits: Limits, create = true): OutgoingStore {
+export function openOutgoingStaging(root: string, limits: Limits, create = true, busyTimeoutMs?: number): OutgoingStore {
   if (!isAbsolute(root) || !Number.isSafeInteger(limits.stagingBytes) || limits.stagingBytes <= 0 ||
       !Number.isSafeInteger(limits.retentionMs) || limits.retentionMs <= 0) throw new Error("Invalid outgoing staging root or quota");
   const directory = join(root, "outgoing");
@@ -394,7 +394,7 @@ export function openOutgoingStaging(root: string, limits: Limits, create = true)
   privateDirectory(root); privateDirectory(directory);
   const database = join(directory, "quota.db");
   privateSqliteFiles(database, create);
-  const db = withRetry(() => openDb(database, { fileMustExist: true, checkpointOnClose: false }));
+  const db = withRetry(() => openDb(database, { fileMustExist: true, checkpointOnClose: false, busyTimeoutMs }), busyTimeoutMs === 0 ? [] : undefined);
   try {
     db.pragma("synchronous = FULL");
     if (create) db.exec(`
@@ -646,7 +646,7 @@ export function verifyStagedFile(file: string, manifest: Pick<ArtifactManifest, 
 }
 
 /** Store immutable incoming artifacts under a separately accounted peer directory. */
-export function openStaging(root: string, peer: string, limits: Limits): StagingStore {
+export function openStaging(root: string, peer: string, limits: Limits, busyTimeoutMs?: number): StagingStore {
   if (!isAbsolute(root) || !isMachineId(peer)) throw new Error("Invalid staging root or peer identity");
   if (!Number.isSafeInteger(limits.stagingBytes) || limits.stagingBytes <= 0 ||
       !Number.isSafeInteger(limits.retentionMs) || limits.retentionMs <= 0) throw new Error("Invalid staging limits");
@@ -656,7 +656,7 @@ export function openStaging(root: string, peer: string, limits: Limits): Staging
   secure();
   const database = join(directory, "quota.db");
   privateSqliteFiles(database, true);
-  const db = withRetry(() => openDb(database, { fileMustExist: true, checkpointOnClose: false }));
+  const db = withRetry(() => openDb(database, { fileMustExist: true, checkpointOnClose: false, busyTimeoutMs }), busyTimeoutMs === 0 ? [] : undefined);
   try {
     db.pragma("synchronous = FULL");
     db.exec(`

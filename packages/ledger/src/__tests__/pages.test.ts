@@ -109,3 +109,11 @@ it("asks for refresh on changes to reader, authority, project, filters, revision
     expect(reply.details.rows).toEqual([]);
   }
 });
+
+it("drops a long goal from the card context when the budget is too small", () => {
+  const cursors = createCursors()(scope);
+  const reply = fitReply({ cursors, rows: [{ ...first, text: "Done" }],
+    work: { displayNumber: 7, goal: "Ship widgets ".repeat(20), state: "ongoing", done: 0, total: 1 } }, 128);
+  bounded(reply, 128);
+  expect(reply.details).not.toHaveProperty("work");
+});

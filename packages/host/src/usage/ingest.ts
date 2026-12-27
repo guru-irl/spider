@@ -420,6 +420,7 @@ export async function ingestOnce(ledger: UsageLedger, discovery: Discovery, at: 
     preserveCalls?: boolean;
   }[] = [];
   const errors = [...sharedErrors];
+  const clearUnknownAuxErrors: string[] = [];
   const sessions: SessionMeta[] = [];
   const savedSessions = new Map(ledger.getSessions().map(session => [session.id, session]));
   try {
@@ -679,6 +680,13 @@ export async function ingestOnce(ledger: UsageLedger, discovery: Discovery, at: 
     for (const d of discovery.runEvents?.unknown ?? [])
       errors.push({ path: `${d.path}#unknown-aux:${d.purpose}`, code: `unknown-aux-purpose:${d.purpose}:${d.count}` });
     const unavailable = new Set(discovery.errors.map(e => e.path));
+    if (discovery.runEvents) {
+      const current = new Set(discovery.runEvents.unknown.map(d => `${d.path}#unknown-aux:${d.purpose}`));
+      const scanned = (discovery.runDbs ?? []).filter(path => !unavailable.has(path));
+      for (const error of savedErrors.values())
+        if (error.code.startsWith("unknown-aux-purpose:") && !current.has(error.path)
+          && scanned.some(path => error.path.startsWith(`${path}#unknown-aux:`))) clearUnknownAuxErrors.push(error.path);
+    }
     for (const dbPath of discovery.runDbs ?? [])
       if (!auxByDb.has(dbPath) && !unavailable.has(dbPath)
         && ledger.getImportState(`${dbPath}#spider-aux`))
@@ -746,7 +754,7 @@ export async function ingestOnce(ledger: UsageLedger, discovery: Discovery, at: 
       return health();
     try {
       const committed = ledger.apply({
-        ...batch, calls, runCompletions, duplicateCandidates, states, sessions, resetSources: resets, sourceErrors: errors,
+        ...batch, calls, runCompletions, duplicateCandidates, states, sessions, resetSources: resets, sourceErrors: errors, clearUnknownAuxErrors,
         coverageEdges: proof.edges, sourceContexts, pendingReports: pendingUpdates,
         removePendingReports: removePending, incompleteReports: incomplete, completeReports: complete
       });

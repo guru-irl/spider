@@ -1,6 +1,6 @@
 import { sanitizeQuery, type Db } from "@spider/db-core";
 import { createCursors, type Position } from "./cursor.js";
-import { pageLimit, type Page, type PageRow } from "./pages.js";
+import { pageLimit, type Page, type PageRow, type PageWork } from "./pages.js";
 import { searchSql, type SearchQuery } from "./search.js";
 import { assertOwner } from "./store.js";
 import type { Owner, Work } from "./types.js";
@@ -87,10 +87,10 @@ function projection(request: ReadRequest): Projection | undefined {
     case "view": {
       const state = request.op !== "list" || request.state === "all" ? "" : request.state === undefined
         ? " AND w.state IN ('next','ongoing','blocked')" : " AND w.state=@state";
-      const details = request.op === "view" ? `, substr(w.done_when,1,128) AS doneWhen, substr(w.checkpoint,1,96) AS checkpoint,
-        substr(w.reason,1,96) AS reason, substr(w.waiting_for,1,96) AS waitingFor, substr(w.warning,1,96) AS warning` : "";
+      const details = request.op === "view" ? `, w.done_when AS doneWhen, w.checkpoint AS checkpoint, w.outcome AS outcome,
+        w.reason AS reason, w.waiting_for AS waitingFor, w.warning AS warning` : "";
       return { descending: true, sql: `SELECT w.id, w.updated_at AS sortKey, ${chunk("w.id", "w.goal")},
-        w.display_number AS displayNumber, w.state, w.revision, substr(w.next,1,96) AS next${details}
+        w.display_number AS displayNumber, w.state, w.revision, ${request.op === "list" ? "CASE WHEN length(w.next)>96 THEN substr(w.next,1,96)||'…' ELSE w.next END" : "w.next"} AS next${details}
         ${from()}${state} AND (@since IS NULL OR w.updated_at>=@since) AND (@until IS NULL OR w.updated_at<@until)` };
     }
     case "history":
@@ -143,6 +143,15 @@ function rows(db: Db, scope: { project: string; session: string }, request: Read
     match: request.op === "search" ? sanitizeQuery(request.query, "OR") : null,
   }) as StoredRow[];
   return result.map(({ id, sortKey, text, ...info }) => {
+    if (request.op === "list" || request.op === "view") {
+      while (Buffer.byteLength(JSON.stringify(info)) > 2500) {
+        const longest = Object.entries(info).filter(([key, value]) => key !== "state" && typeof value === "string" && value.length > 1)
+          .sort((a, b) => Buffer.byteLength(JSON.stringify(b[1])) - Buffer.byteLength(JSON.stringify(a[1])))[0];
+        if (!longest) break;
+        const scalars = Array.from(longest[1] as string);
+        info[longest[0]] = `${scalars.slice(0, Math.floor(scalars.length / 2)).join("")}…`;
+      }
+    }
     const resumed = position?.id === id && position.sortKey === String(sortKey) ? offset : 0;
     const scalars = Array.from(text);
     if (request.op === "search") {
@@ -154,6 +163,23 @@ function rows(db: Db, scope: { project: string; session: string }, request: Read
     return { id, sortKey: String(sortKey), info, text: scalars.slice(0, chunkSize).join(""),
       offset: resumed, moreText: scalars.length > chunkSize };
   });
+}
+
+function workContext(db: Db, scope: { project: string; session: string }, request: ReadRequest): PageWork | undefined {
+  if (request.op === "list" || request.op === "search") return;
+  const number = /^L[1-9]\d*$/.test(request.id) ? request.id.slice(1) : null;
+  const work = db.prepare(`SELECT id, display_number AS displayNumber, goal, state FROM ledger_work
+    WHERE project=? AND session_id=? AND (id=? OR display_number=?)`).get(scope.project, scope.session, request.id, number) as
+      { id: string; displayNumber: number; goal: string; state: string } | undefined;
+  if (!work) return;
+  const progress = db.prepare(`SELECT count(*) AS total, coalesce(sum(disposition='completed'),0) AS done
+    FROM ledger_steps WHERE work_id=? AND disposition<>'removed'`).get(work.id) as { total: number; done: number };
+  const context: PageWork = { displayNumber: work.displayNumber, goal: work.goal, state: work.state, ...progress };
+  if (request.op === "view") {
+    context.steps = db.prepare(`SELECT required_result AS text, disposition FROM ledger_steps
+      WHERE work_id=? ORDER BY position LIMIT 100`).all(work.id) as PageWork["steps"];
+  }
+  return context;
 }
 
 /** Call fitReply exactly once at the response boundary. Never return the raw page. */
@@ -192,10 +218,13 @@ export function readPage(db: Db, reader: Reader, request: ReadRequest, onError?:
       revision: snapshot?.revision ?? 0,
     });
     const position = cursor === undefined ? undefined : cursors.open(cursor);
-    if (position && "error" in position) return position;
+    if (position && "error" in position) return request.op === "search" ? position
+      : { error: `Ledger ${request.op} has an invalid cursor. ${position.error}` };
     const selected = request.sessionId === undefined || request.sessionId === sessionId;
+    const scope = { project, session: sessionId };
     return { cursors, limit, incomplete: reader.incomplete, unverified: reader.unverified,
-      rows: selected ? rows(db, { project, session: sessionId }, request, plan, limit, position) : [] };
+      work: selected ? workContext(db, scope, request) : undefined,
+      rows: selected ? rows(db, scope, request, plan, limit, position) : [] };
   };
   // openDbReadOnly disables the writer wrapper. SQLite still supports a
   // deferred read transaction so the revision and rows share one snapshot.

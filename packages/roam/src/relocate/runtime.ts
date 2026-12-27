@@ -8,6 +8,7 @@ import { createLinkDispatcher } from "./intercom";
 import { isDeepStrictEqual } from "node:util";
 import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { openDb, openDbReadOnly, type Db } from "@spider/db-core";
 import { openRoamPathReadOnly } from "@spider/db-core/roam/reads";
@@ -23,7 +24,7 @@ import { createSync } from "../sync";
 import { createConversationSender } from "../conversation-feed-send";
 import { createStoppedReturnIndexer } from "../conversation-return";
 import type { Clock, GitPorts, Peer, RoamConfig, Transport } from "../contracts";
-import { openOutgoingStaging } from "../staging";
+import { openOutgoingStaging, openStaging } from "../staging";
 import { createHomeStore, readManagedHome, sameManagedHome, type HubHomeStore } from "./home";
 import { moveMachineLabel } from "./move-progress";
 import { readInterruptedMoves } from "./move-progress-recovery";
@@ -45,12 +46,13 @@ import { checkHello, createV0SyncTransport, createV0ArtifactTransport, dispatchR
   refusal, type RelocateAgentRequest } from "./remote";
 import { lowerBoxDeparturePriority } from "./box-departure-priority";
 import { checkMacSourceWriters, exactHome, localHerdrConnection } from "./local";
-import { createRelocateJournal, parseCaptured, parseCheckpoint, parseContextPlan, pendingRelocateCheckpoints } from "./journal";
-import { resolveVerifiedArtifact } from "./transfer";
+import { createRelocateJournal, errorDiagnostic, parseCaptured, parseCheckpoint, parseContextPlan, pendingRelocateCheckpoints, preparedDeltaId } from "./journal";
+import { resolveVerifiedArtifact, stagingRoot } from "./transfer";
+import { scheduleOldMoveCopies } from "./move-copies";
 import { observeLinkManagerStartup, startManagedIntercomLinks, type ManagedIntercomLinks } from "./relay-service";
 import { createHomeSupervisor } from "./supervisor";
 import { serveV0Control, summarizeSync, type V0HubControlServices, type V0PlacementControlServices, type V0PresentationControl, type V0ProgressControl, type V0SessionControlServices, type V0SyncOutcome } from "./service";
-import type { RelocateAdapterOptions, HomeStore, RelocateHome, RelocateRequest, RelayPlan, RunningHome, SessionId, SetHomeRequest, V0Result } from "./types";
+import type { ContextRelocatePlan, RelocateAdapterOptions, HomeStore, RelocateHome, RelocateRequest, RelayPlan, RunningHome, SessionId, SetHomeRequest, V0Result } from "./types";
 
 export interface V0RuntimeOverrides {
   openCore?: (root: string) => LocalCore;
@@ -86,6 +88,19 @@ const runGit: GitPorts["run"] = (cwd, argv, options) => new Promise((done, rejec
     else done(stdout);
   }).stdin?.end(options?.stdin);
 });
+
+function releaseMoveFiles(plan: ContextRelocatePlan, ids: readonly string[], options: RelocateAdapterOptions): void {
+  const root = stagingRoot(options);
+  if (existsSync(join(root, "outgoing", "quota.db"))) {
+    const outgoing = openOutgoingStaging(root, options.limits, false);
+    try { for (const id of ids) outgoing.remove(id); } finally { outgoing.close(); }
+  }
+  for (const peer of new Set([plan.source.machineId, options.config.hubMachineId])) {
+    if (!existsSync(join(root, "incoming", peer, "quota.db"))) continue;
+    const incoming = openStaging(root, peer, options.limits);
+    try { for (const id of ids) incoming.discard(id, () => true); } finally { incoming.close(); }
+  }
+}
 
 /** Each machine opens only its own stores. No legacy hub or supervisor runs. */
 export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}): V0Runtime {
@@ -373,6 +388,7 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
       },
       async relocate(request) {
         type Leg = { kind: "first"; expected: RelocateHome | null } | { kind: "second"; expected: RelocateHome; relay: RelayPlan };
+        const used: { plan: ContextRelocatePlan; ids: string[]; done?: boolean }[] = [];
         const runLeg = async (legRequest: RelocateRequest, leg?: Leg) => {
           const outcome = await operations.relocate(legRequest, async (mark, progress) => {
             if (sessionBlocked(request.sessionId) || core.cutover?.globalBlockers.length)
@@ -427,9 +443,24 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
               return { ok: true, value: plan };
             };
             return relocate(legRequest, { ...relocatePorts, check, homes: moveHomes, initializeMoveHome: moveHomes.initialize,
+              async pullSource(plan) {
+                const result = await relocatePorts.pullSource(plan);
+                if (result.ok && plan.version === 1 && "sourceCuts" in result.value) used.push({ plan,
+                  ids: [result.value.transcriptArtifact.id, ...(plan.preparedBase ? [preparedDeltaId(plan.moveId)] : []),
+                    ...(plan.destinationPlacement.machineId === config.hubMachineId ? [plan.moveId] : [])] });
+                return result;
+              },
               stoppedPlacements, stoppedStatus: home => cachedStatus(home, home.sessionId) },
               { clock: localClock, timeoutMs: config.limits.readyMs }, progress);
           }, () => homes.read(request.sessionId));
+          if (outcome.ok && outcome.value.disposition === "relocated") {
+            for (const item of used) if (item.plan.moveId === outcome.value.moveId) item.done = true;
+            // Every result is saved: a repeat answers from it and needs none of these files.
+            if (outcome.value.home.state === "running") for (const item of used) if (item.done) {
+              try { releaseMoveFiles(item.plan, item.ids, options); }
+              catch (error) { console.error("Roaming move artifact cleanup failed", errorDiagnostic(error)); }
+            }
+          }
           // Reconciliation can take both locks, so it runs after the leg releases them.
           const home = outcome.ok ? outcome.value.home : outcome.home;
           if (liveHub && reconciler && home?.state === "stopped" &&
@@ -692,10 +723,11 @@ async function startLockedV0Hub(root: string, overrides: V0RuntimeOverrides): Pr
       cancelConfigCheck = runtime.options.clock.later(1_000, checkConfig);
     };
     checkConfig();
+    const stopMoveCleanup = scheduleOldMoveCopies(root, runtime.options.config, runtime.options.clock);
     let stopping:Promise<void>|undefined;
     return { intercomLinks, stop(){return stopping ??= (async()=>{
       cancelConfigCheck?.(); runtime.sync.stop();
-      try { await Promise.all([intercomLinks?.stop(), socket.close()]); } finally { await runtime.close(); }
+      try { await Promise.all([intercomLinks?.stop(), socket.close(), stopMoveCleanup()]); } finally { await runtime.close(); }
     })();}};
   } catch(error) { await intercomLinks?.stop(); await runtime.close(); throw error; }
 }
@@ -706,7 +738,8 @@ export async function startV0Supervisor(root: string, overrides: V0RuntimeOverri
       pauseGeneration: () => readPauseGeneration(root) };
     const supervisor = createHomeSupervisor(ports);
     supervisor.start();
+    const stopMoveCleanup = scheduleOldMoveCopies(root, runtime.options.config, runtime.options.clock);
     let stopping:Promise<void>|undefined;
-    return {stop(){return stopping ??= (async()=>{try{await supervisor.stop();}finally{await runtime.close();}})();}};
+    return {stop(){return stopping ??= (async()=>{try{await supervisor.stop();}finally{try{await stopMoveCleanup();}finally{await runtime.close();}}})()}};
   } catch(error) {await runtime.close();throw error;}
 }

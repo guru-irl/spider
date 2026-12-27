@@ -183,6 +183,7 @@ export type ImportBatch = {
   detailedRunIds: readonly string[]; restoreAggregateRunIds: readonly string[];
   resetSources: readonly { path: string; generation: number; preserveCalls?: boolean }[];
   sourceErrors: readonly SourceError[]; at: number;
+  clearUnknownAuxErrors?: readonly string[];
   sourceContexts?: readonly { path: string; context: SourceContext }[];
   pendingReports?: readonly PendingReport[];
   removePendingReports?: readonly { path: string; runId: string }[];
@@ -499,6 +500,7 @@ function createLedger(db: Db): UsageLedger {
     last_ingest_at=MAX(import_state.last_ingest_at, excluded.last_ingest_at)
     WHERE import_state.source_error_code IS NOT excluded.source_error_code
       OR import_state.source_error_paths IS NOT excluded.source_error_paths`);
+  const clearUnknownAuxError = db.prepare("DELETE FROM import_state WHERE path=? AND inode IS NULL AND source_error_code LIKE 'unknown-aux-purpose:%'");
   const clearMetadataError = db.prepare("DELETE FROM import_state WHERE path=? AND source_error_code='metadata-invalid'");
   const clearMetadataSourceError = db.prepare("DELETE FROM import_state WHERE path=? AND source_error_code IN ('metadata-missing-source','metadata-source-changed','metadata-read-error')");
   const putRun = db.prepare(`INSERT INTO runs_meta
@@ -723,6 +725,7 @@ function createLedger(db: Db): UsageLedger {
         for (const item of batch.pendingReports ?? []) putPending.run({ ...item, calls: JSON.stringify({ calls: item.calls, partial: item.partial }) });
         for (const item of batch.completeReports ?? []) removeIncomplete.run(item.path, item.runId);
         for (const item of batch.incompleteReports ?? []) putIncomplete.run(item.path, item.runId);
+        for (const path of batch.clearUnknownAuxErrors ?? []) clearUnknownAuxError.run(path);
         for (const error of batch.sourceErrors) {
           if (error.code === "metadata-parse-error") continue; // Billing owns malformed-line counts.
           putError.run({ ...error, path: error.code.startsWith("metadata-") ? `metadata:source:${error.path}` : error.path,

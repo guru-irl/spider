@@ -17,7 +17,7 @@ import { stageArtifact } from "../artifacts";
 import { storedManifestLimits } from "../artifact-layout";
 import { createStorePort } from "../stores";
 import { arrivalNoteBytes, checkArrivalNote, finalizeArrivalNote, inspectSession, stageSession, installSession, SessionNoteError } from "../session-file";
-import { openOutgoingStaging, openStaging, readPrivate, sourceChunk, validateManifest } from "../staging";
+import { MissingStagedArtifactError, openOutgoingStaging, openStaging, readPrivate, sourceChunk, validateManifest } from "../staging";
 import { sameManagedHome } from "./home";
 import { createLocalRuntime, probeLocalProcess, relocationStopTimeout, seedLocalPlacement, type LocalRuntime } from "./local";
 import { arrivalNoteTarget, errorDiagnostic, json, parseContextCapture, parseLegacyPlan, parsePreparedCapture, parseStoreCuts,
@@ -46,14 +46,29 @@ export async function resolveVerifiedArtifact(manifest: ArtifactManifest, source
   const root=stagingRoot(options),store=openStaging(root,sourceMachine,limits);
   try {
     try {return store.assemble(manifest);}
-    catch {
+    catch (incomingError) {
       // A local capture has immutable outgoing chunks but no incoming assembly.
       const outgoing=openOutgoingStaging(root,limits);
       try {
         const current=outgoing.inspect(manifest.id).current;
-        if (!current || current.sha256!==manifest.sha256 || current.byteLength!==manifest.byteLength || JSON.stringify(current.chunks)!==JSON.stringify(manifest.chunks)) throw new Error("Verified artifact is unavailable");
+        if (!current) {
+          if (incomingError instanceof Error && ["Artifact manifest has not been declared", "Missing artifact chunks"].includes(incomingError.message))
+            throw new MissingStagedArtifactError("Staged artifact is missing");
+          throw incomingError;
+        }
+        if (current.sha256!==manifest.sha256 || current.byteLength!==manifest.byteLength || JSON.stringify(current.chunks)!==JSON.stringify(manifest.chunks)) throw new Error("Verified artifact is unavailable");
         store.declare(manifest,`v0-local-${manifest.id}`);
-        for(const chunk of manifest.chunks)store.receive(manifest,chunk.index,readPrivate(sourceChunk(root,manifest.id,chunk.index,chunk.sha256),chunk.rawLength));
+        for(const chunk of manifest.chunks) {
+          const file = sourceChunk(root,manifest.id,chunk.index,chunk.sha256);
+          let bytes: Buffer;
+          try { bytes = readPrivate(file,chunk.rawLength); }
+          catch (error) {
+            if ((error as NodeJS.ErrnoException).code === "ENOENT" && (error as NodeJS.ErrnoException).path === file)
+              throw new MissingStagedArtifactError("Staged artifact chunk is missing");
+            throw error;
+          }
+          store.receive(manifest,chunk.index,bytes);
+        }
         return store.assemble(manifest);
       } finally {outgoing.close();}
     }
@@ -225,7 +240,13 @@ export async function stageContextArrival(plan: ContextRelocatePlan, captured: C
       } else if (boxSessionFile(placement.sessionId, options) !== placement.file) {
         throw new MoveRefusal("destination-not-provisioned", "The destination Pi agent directory changed.");
       }
-      const transcript = await resolveVerifiedArtifact(captured.transcriptArtifact, options.config.hubMachineId, options);
+      let transcript: string;
+      try { transcript = await resolveVerifiedArtifact(captured.transcriptArtifact, options.config.hubMachineId, options); }
+      catch (error) {
+        if (error instanceof MissingStagedArtifactError) return refusal("install-failed", "The staged artifact is unavailable.",
+          "Undo this move by relocating back to the source machine; retrying cannot restore the missing copy.");
+        throw error;
+      }
       const staged = await stageSession({ source: { ...captured.session, file: transcript }, destinationCwd: placement.cwd,
         destinationParent: null, preserveBody: true, limits: options.limits,
         segment: { version: 1, moveId: plan.moveId, epoch: plan.source.epoch + 2, previousMachine: plan.source.machineId,

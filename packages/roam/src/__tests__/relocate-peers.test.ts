@@ -582,7 +582,8 @@ it("scheduled replication follows configuration changes without a hub restart", 
     tick(ms => ms > 0); tick(ms => ms === 0);
     await new Promise<void>(done => setImmediate(done));
     expect(f.requests).toHaveLength(previous);
-    expect([...f.scheduled.values()]).toEqual([1_000]);
+    // The other timer is the daily cleanup of old move copies.
+    expect([...f.scheduled.values()].filter(delay => delay !== 24 * 60 * 60_000)).toEqual([1_000]);
   } finally { await hub.stop(); f.replica.close(); rmSync(root,{recursive:true,force:true}); }
 });
 

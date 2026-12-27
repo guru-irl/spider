@@ -59,7 +59,11 @@ it("reports a skipped check on its add, not on later writes or their old replays
   // Old installations stored the old warning in the operation receipt too.
   db.prepare("UPDATE ledger_operations SET receipt_json=json_set(receipt_json,'$.warning',?) WHERE operation_id='update'").run(warning);
   expect((await execute(update, "update")).content[0].text).not.toContain("Duplicate review skipped");
-  expect(await execute({ op: "add", goal: "Publish notes", doneWhen: "Link works", next: "Check" }, "add")).toEqual(added);
+  const replay = await execute({ op: "add", goal: "Publish notes", doneWhen: "Link works", next: "Check" }, "add");
+  expect(replay.content).toEqual(added.content);
+  expect(replay.details.rows[0]).toMatchObject({ id, text: added.details.rows[0].text,
+    info: { revision: 1, ownerRevision: 1, currentRevision: 3, state: "ongoing", next: "Proofread" } });
+  expect(readWork(db, owner, id).warning).toBe(warning);
 });
 
 it.each([

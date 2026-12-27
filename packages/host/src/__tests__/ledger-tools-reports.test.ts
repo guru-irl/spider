@@ -7,6 +7,7 @@ import { makeStatusAction } from "../ledger/status-action";
 import { convertNative } from "./fixtures/ledger-upgrade";
 import { add, fixture, machine, sessionId } from "./ledger-parent-fixture";
 import { executeLedger } from "../ledger/action";
+import { renderLedgerResult } from "../ledger/render";
 
 async function setup(converted: boolean) {
   const f = converted ? fixture(14, false, false, true) : fixture();
@@ -52,20 +53,41 @@ it("guides a converted Next item through checkpoint and verified delivery", asyn
   expect(direct.isError).toBe(true);
   expect.soft(direct.content[0].text).toMatch(/record.*checkpoint/i);
   expect.soft(direct.content[0].text).toMatch(/new revision/i);
+  expect.soft(direct.content[0].text).toMatch(/verification.*kind.*destination.*label/i);
+  const missingOutcome = await f.executePrepared({ action: "ledger", op: "deliver", id, expectedRevision: 1,
+    verification }, "missing-outcome");
+  expect.soft(missingOutcome.content[0].text).toMatch(/verification.*kind.*destination.*label/i);
+  expect.soft(missingOutcome.content[0].text).toMatch(/record.*checkpoint.*new revision/i);
   const resume = await f.executePrepared({ action: "ledger", op: "resume", id, expectedRevision: 1,
     reason: "Finished elsewhere" }, "resume-missing-next");
   expect(resume.isError).toBe(true);
   expect.soft(resume.content[0].text).toMatch(/resume.*reason.*next/i);
   expect.soft(resume.content[0].text).toMatch(/record.*checkpoint/i);
+  expect.soft(resume.content[0].text).toMatch(/new revision/i);
+  expect.soft(resume.content[0].text.split("\n")[0]).toBe("Ledger resume needs next.");
   const resumeNext = await f.executePrepared({ action: "ledger", op: "resume", id, expectedRevision: 1,
     reason: "Finished elsewhere", next: "Verify" }, "resume-next");
   expect(resumeNext.isError).toBe(true);
   expect.soft(resumeNext.content[0].text).toMatch(/record.*checkpoint/i);
+  expect.soft(resumeNext.content[0].text).toMatch(/new revision/i);
+  expect.soft(resumeNext.content[0].text).toMatch(/resume.*reason.*next/i);
   const missing = await f.executePrepared({ action: "ledger", op: "deliver", id, expectedRevision: 1,
     outcome: "Already completed" }, "missing-verification");
   expect(missing.isError).toBe(true);
   expect.soft(missing.content[0].text).toMatch(/verification.*kind.*destination.*label/i);
   expect.soft(missing.content[0].text).toMatch(/record.*checkpoint/i);
+  expect.soft(missing.content[0].text).toMatch(/new revision/i);
+  expect.soft(missing.content[0].text.split("\n")[0]).toBe("Ledger deliver needs verification.");
+  const card = (expanded: boolean) => renderLedgerResult(missing, "deliver", true, expanded,
+    { fg: (_token, text) => text })!.render(160).join("\n");
+  expect.soft(card(false)).toContain("Ledger deliver needs verification.");
+  expect.soft(card(false)).not.toContain("Delivery requires");
+  expect.soft(card(true)).toContain("Delivery requires verification with kind, destination and label.");
+  const invalid = await f.execute({ action: "ledger", op: "deliver", id, expectedRevision: 1,
+    outcome: "Already completed", verification: { kind: "check", label: "Verified" } } as never, "invalid-verification");
+  expect(invalid.isError).toBe(true);
+  expect.soft(invalid.content[0].text).toMatch(/verification.*kind.*destination.*label/i);
+  expect.soft(invalid.content[0].text).toMatch(/record.*checkpoint.*new revision/i);
   expect((await view()).details.rows[0].info).toMatchObject({ state: "next", revision: 1 });
   const progress = await f.executePrepared({ action: "ledger", op: "record", id, expectedRevision: 1,
     checkpoint: "Work completed elsewhere; verifying the outcome" }, "record-completion");
@@ -99,6 +121,7 @@ it("directs blocked and paused work to resume before delivery", async () => {
     expect(reply.isError).toBe(true);
     expect(reply.content[0].text).toMatch(/resume.*reason.*next/i);
     expect(reply.content[0].text).toMatch(/new revision/i);
+    expect(reply.content[0].text).toMatch(/verification.*kind.*destination.*label/i);
   };
   await checkRefusal(3);
   const resumed = await f.executePrepared({ action: "ledger", op: "resume", id, expectedRevision: 3,

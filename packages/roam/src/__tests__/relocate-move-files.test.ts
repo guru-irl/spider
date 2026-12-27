@@ -12,6 +12,16 @@ import { relocate } from "../relocate/relocate";
 import { v0SocketPath } from "../relocate/control-socket";
 import { requestV0Services, serveV0Control } from "../relocate/service";
 import { createV0ArtifactTransport } from "../relocate/remote";
+import type { RelocateId } from "../relocate/types";
+
+/** Look at the files as they are when the move's final result is saved. */
+function whenSaved(f: Awaited<ReturnType<typeof contextRelocateFixture>>, look: (moveId: RelocateId) => void) {
+  const journal = f.runtime.options.journal, record = journal.record.bind(journal);
+  vi.spyOn(journal, "record").mockImplementation((moveId, action, data) => {
+    if (action === "done") look(moveId as RelocateId);
+    return record(moveId, action, data);
+  });
+}
 
 it("replays a saved move and a public repeat after staged bytes are removed", async () => {
   const f = await contextRelocateFixture();
@@ -30,23 +40,16 @@ it("replays a saved move and a public repeat after staged bytes are removed", as
   expect(f.calls.slice(before).some(call => ["capture", "stage-transcript"].includes(call.input.kind))).toBe(false);
 });
 
-it("removes only this move's hub files after returning its recorded result", async () => {
+it("removes only this move's hub files once its result is saved", async () => {
   const f = await contextRelocateFixture(), root = join(f.hub.root, "roam", "staging");
   const other = await stageArtifact(f.file, "session", f.config.limits, { root, artifactId: "another-move" });
-  let stagedBeforeReply = false, doneBeforeReply = false;
-  const server = await serveV0Control(f.hub.root, { ...f.runtime.services, async relocate(request) {
-    const result = await f.runtime.services.relocate(request);
-    if (result.ok && result.value.moveId) {
-      stagedBeforeReply = existsSync(join(root, "outgoing", sessionArtifactForMove(result.value.moveId)));
-      doneBeforeReply = f.runtime.options.journal.lookupOperation!(result.value.moveId)?.state === "done";
-    }
-    return result;
-  } });
-  f.onClose(() => server.close());
+  let staged = false;
+  whenSaved(f, moveId => { staged = existsSync(join(root, "outgoing", sessionArtifactForMove(moveId))); });
+  const server = await serveV0Control(f.hub.root, f.runtime.services); f.onClose(() => server.close());
   const result = await requestV0Services(f.hub.root).relocate({ sessionId: id, destinationMachine: destination });
   if (!result.ok || !result.value.moveId) throw new Error(`Expected a completed move: ${JSON.stringify(result)}`);
   await server.close();
-  expect({ stagedBeforeReply, doneBeforeReply }).toEqual({ stagedBeforeReply: true, doneBeforeReply: true });
+  expect(staged).toBe(true);
   const pool = openOutgoingStaging(root, f.config.limits);
   try {
     expect(pool.inspect(sessionArtifactForMove(result.value.moveId)).current).toBeNull();
@@ -105,25 +108,21 @@ it("removes the hub's incoming and outgoing files and their quota on return", as
       store.assemble(other);
     } finally { store.close(); }
   }
-  let incomingBeforeReply: string[] = [], preparedBeforeReply = false;
-  const second = await serveV0Control(f.hub.root, { ...f.runtime.services, async relocate(request) {
-    const result = await f.runtime.services.relocate(request);
-    if (result.ok && result.value.moveId) {
-      const artifact = sessionArtifactForMove(result.value.moveId);
-      preparedBeforeReply = existsSync(join(root, "outgoing", result.value.moveId));
-      incomingBeforeReply = [join(root, "incoming", destination, "artifacts", artifact),
-        join(root, "incoming", destination, "artifacts", `tail-${artifact}`), join(root, "incoming", mac, "artifacts", artifact)]
-        .filter(path => existsSync(path));
-    }
-    return result;
-  } });
-  f.onClose(() => second.close());
+  let incoming: string[] = [], prepared = false;
+  whenSaved(f, moveId => {
+    const artifact = sessionArtifactForMove(moveId);
+    prepared = existsSync(join(root, "outgoing", moveId));
+    incoming = [join(root, "incoming", destination, "artifacts", artifact),
+      join(root, "incoming", destination, "artifacts", `tail-${artifact}`), join(root, "incoming", mac, "artifacts", artifact)]
+      .filter(path => existsSync(path));
+  });
+  const second = await serveV0Control(f.hub.root, f.runtime.services); f.onClose(() => second.close());
   const result = await requestV0Services(f.hub.root).relocate({ sessionId: id, destinationMachine: mac });
   if (!result.ok || !result.value.moveId) throw new Error(`Expected a completed return: ${JSON.stringify(result)}`);
-  expect(incomingBeforeReply.length).toBe(2);
-  expect(preparedBeforeReply).toBe(true);
+  expect(incoming.length).toBe(2);
+  expect(prepared).toBe(true);
   await second.close();
-  for (const path of incomingBeforeReply) expect(existsSync(path)).toBe(false);
+  for (const path of incoming) expect(existsSync(path)).toBe(false);
   const artifact = sessionArtifactForMove(result.value.moveId);
   for (const peer of [destination, mac]) {
     const file = join(root, "incoming", peer, "quota.db");
@@ -158,21 +157,16 @@ it("removes a prepared return delta used by the completed running move", async (
   const first = await serveV0Control(f.hub.root, f.runtime.services); f.onClose(() => first.close());
   expect(await requestV0Services(f.hub.root).relocate({ sessionId: id, destinationMachine: destination })).toMatchObject({ ok: true });
   await first.close();
-  let deltaBeforeReply = "";
-  const second = await serveV0Control(f.hub.root, { ...f.runtime.services, async relocate(request) {
-    const result = await f.runtime.services.relocate(request);
-    if (result.ok && result.value.moveId) {
-      deltaBeforeReply = join(root, "incoming", destination, "artifacts", `tail-${sessionArtifactForMove(result.value.moveId)}`);
-      expect(existsSync(deltaBeforeReply)).toBe(true);
-    }
-    return result;
-  } });
-  f.onClose(() => second.close());
+  let delta = "", staged = false;
+  whenSaved(f, moveId => {
+    delta = join(root, "incoming", destination, "artifacts", `tail-${sessionArtifactForMove(moveId)}`); staged = existsSync(delta);
+  });
+  const second = await serveV0Control(f.hub.root, f.runtime.services); f.onClose(() => second.close());
   const result = await requestV0Services(f.hub.root).relocate({ sessionId: id, destinationMachine: mac });
   expect(result).toMatchObject({ ok: true, value: { home: { state: "running", machineId: mac } } });
   await second.close();
-  expect(deltaBeforeReply).not.toBe("");
-  expect(existsSync(deltaBeforeReply)).toBe(false);
+  expect(staged).toBe(true);
+  expect(existsSync(delta)).toBe(false);
 });
 
 it("keeps staged files when a relocation ends at a stopped home", async () => {
@@ -270,7 +264,7 @@ it("keeps staged bytes while destination confirmation is pending", async () => {
   expect(f.runtime.options.journal.lookupOperation!(result.moveId)?.state).toBe("pending");
 });
 
-it("keeps staged bytes when the requester disconnects before the result is sent", async () => {
+it("removes the files and still answers a repeat when the requester disconnects early", async () => {
   const f = await contextRelocateFixture(), root = join(f.hub.root, "roam", "staging");
   let entered!: () => void, release!: () => void;
   const reached = new Promise<void>(resolve => { entered = resolve; });
@@ -293,10 +287,8 @@ it("keeps staged bytes when the requester disconnects before the result is sent"
   if (!home?.moveId) throw new Error("Expected the recorded move");
   expect(f.runtime.options.journal.lookupOperation!(home.moveId)?.state).toBe("done");
   const staged = join(root, "outgoing", sessionArtifactForMove(home.moveId));
-  expect(existsSync(staged)).toBe(true);
+  expect(existsSync(staged)).toBe(false);
   const repeatServer = await serveV0Control(f.hub.root, f.runtime.services); f.onClose(() => repeatServer.close());
   expect(await requestV0Services(f.hub.root).relocate({ sessionId: id, destinationMachine: destination }))
     .toMatchObject({ ok: true, value: { moveId: home.moveId, disposition: "already-home" } });
-  await repeatServer.close();
-  expect(existsSync(staged)).toBe(true);
 });

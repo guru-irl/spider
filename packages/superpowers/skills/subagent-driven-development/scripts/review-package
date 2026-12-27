@@ -15,7 +15,10 @@ git rev-parse --verify --quiet "${base}^{commit}" >/dev/null || { echo "bad BASE
 git rev-parse --verify --quiet "${head}^{commit}" >/dev/null || { echo "bad HEAD: $head" >&2; exit 2; }
 git merge-base --is-ancestor "$base" "$head" || { echo "HEAD is not a descendant of BASE: ${base}..${head}" >&2; exit 3; }
 [ "$(git rev-list --count "${base}..${head}")" -gt 0 ] || { echo "empty commit range: ${base}..${head}" >&2; exit 3; }
-if [ -e "$out" ] || [ -L "$out" ]; then
+# Repeating the command after an interruption replaces only a package for the same range.
+if [ -f "$out" ] && [ ! -L "$out" ] && [ "$(head -n 1 -- "$out")" = "# Review package: ${base}..${head}" ]; then
+  rm -f -- "$out"
+elif [ -e "$out" ] || [ -L "$out" ]; then
   echo "review-package: output already exists: $out" >&2
   exit 2
 fi

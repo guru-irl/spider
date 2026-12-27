@@ -103,6 +103,11 @@ describe("plan artifacts", () => {
     const okay = script(root, sdd, "review-package", "plan-a.md", base, head, dest);
     expect(okay.status, okay.stderr).toBe(0);
     expect(fs.readFileSync(dest, "utf8")).toContain("+## Task 1: Updated");
+    // An interrupted plan repeats the command for the same range.
+    fs.writeFileSync(dest, `${fs.readFileSync(dest, "utf8").split("\n")[0]}\nunfinished`);
+    const again = script(root, sdd, "review-package", "plan-a.md", base, head, dest);
+    expect(again.status, again.stderr).toBe(0);
+    expect(fs.readFileSync(dest, "utf8")).toContain("+## Task 1: Updated");
     const rejected = path.join(root, "rejected.diff");
     for (const [from, to, exit, error] of [
       [head, head, 3, "empty commit range"],

@@ -7,7 +7,7 @@ import { assertOwner } from "../store";
 import { required } from "../transitions";
 import type { Owner, Work } from "../types";
 import type { RequestId } from "./requests";
-import { countReportScope, reportScope } from "./scope";
+import { countReportScope, pauseIsDue, reportScope } from "./scope";
 
 export interface PreviousReport {
   readonly version: number;
@@ -136,8 +136,6 @@ const projections = [
   ["work", "ledger_work", "t.id", `json_object('kind','work','goal',goal,'doneWhen',done_when,'state',state,'next',next,
     'revision',revision,'checkpoint',checkpoint,'reason',reason,'waitingFor',waiting_for,'resumeWhen',resume_when,
     'outcome',outcome,'warning',warning,
-    'lastWorker',json(CASE WHEN state='next' THEN (SELECT json_object('stepId',e.step_id,'result',e.result,'late',e.late,'revision',e.revision)
-      FROM ledger_events e WHERE e.work_id=t.id AND e.phase IN ('result','blocker') ORDER BY e.owner_revision DESC LIMIT 1) END),
     'recentWorker',json((SELECT json_object('stepId',e.step_id,'result',e.result,'late',e.late,'revision',e.revision)
       FROM ledger_events e WHERE e.work_id=t.id AND e.owner_revision>@since AND e.phase IN ('result','blocker')
       ORDER BY e.owner_revision DESC LIMIT 1)))`],
@@ -268,7 +266,8 @@ const partLimit = 8192;
 export function readSnapshotWorks(snapshot: Snapshot): {
   id: string; sourceRevision: number; state: Work["state"]; goal: string; changed: boolean; folded: boolean;
   checkpoint: string | null; outcome: string | null; doneWhen: string; reason: string | null;
-  waitingFor: string | null; next: string | null;
+  waitingFor: string | null; next: string | null; resumeWhen: string | null; pauseDue: boolean;
+  workerResultSinceCheckpoint: string | null;
 }[] {
   const { db, owner } = binding(snapshot);
   return db.transaction(() => {
@@ -276,14 +275,20 @@ export function readSnapshotWorks(snapshot: Snapshot): {
     const since = snapshot.previous?.coveredRevision ?? 0;
     const rows = db.prepare(`${reportScope} SELECT w.id, s.source_revision AS sourceRevision, w.state, w.goal,
       s.changed_at>@since AS changed, s.fold_pause AS folded, w.checkpoint, w.outcome, w.done_when AS doneWhen,
-      w.reason, w.waiting_for AS waitingFor, w.next FROM report_scope s JOIN ledger_work w ON w.id=s.work_id
+      w.reason, w.waiting_for AS waitingFor, w.next, w.resume_when AS resumeWhen, ${pauseIsDue("w")} AS pauseDue,
+      (SELECT e.result FROM ledger_events e WHERE e.work_id=w.id AND e.phase IN ('result','blocker')
+        AND e.owner_revision > coalesce((SELECT max(p.owner_revision) FROM ledger_events p
+          WHERE p.work_id=w.id AND p.phase IN ('record','resume','reopen','deliver')), 0)
+        ORDER BY e.owner_revision DESC LIMIT 1) AS workerResultSinceCheckpoint
+      FROM report_scope s JOIN ledger_work w ON w.id=s.work_id
       WHERE s.inclusion='section' ORDER BY w.id`).all({ lease: snapshot.leaseId, since, now: snapshot.scopeTime }) as {
         id: string; sourceRevision: number; state: Work["state"]; goal: string; changed: number; folded: number;
         checkpoint: string | null; outcome: string | null; doneWhen: string; reason: string | null;
-        waitingFor: string | null; next: string | null;
+        waitingFor: string | null; next: string | null; resumeWhen: string | null; pauseDue: number;
+        workerResultSinceCheckpoint: string | null;
       }[];
     if (rows.length !== snapshot.requiredWorkCount) throw Error("Missing report work");
-    return rows.map(row => ({ ...row, changed: Boolean(row.changed), folded: Boolean(row.folded) }));
+    return rows.map(row => ({ ...row, changed: Boolean(row.changed), folded: Boolean(row.folded), pauseDue: Boolean(row.pauseDue) }));
   })();
 }
 
@@ -300,10 +305,10 @@ export function stageFoldedPauses(snapshot: Snapshot): void {
 }
 
 /** The same factual text is used for bulk and individual digest sections. */
-export function digestSectionText(checkpoint: string | null, excerpt: (text: string, width: number) => string, width = 200): string {
-  const cleaned = checkpoint === null ? "No checkpoint yet." : stripVTControlCharacters(excerpt(checkpoint, width))
+export function digestSectionText(checkpoint: string | null, excerpt: (text: string, width: number) => string): string {
+  const cleaned = checkpoint === null ? "No checkpoint yet." : stripVTControlCharacters(excerpt(checkpoint, 200))
     .replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, " ").replace(/\s+/gu, " ").trim() || "…";
-  return cleaned.length <= width ? cleaned : cleaned.slice(0, width - 1).replace(/[\uD800-\uDBFF]$/u, "") + "…";
+  return cleaned.length <= 200 ? cleaned : cleaned.slice(0, 199).replace(/[\uD800-\uDBFF]$/u, "") + "…";
 }
 
 /** For backlogs larger than the model budget, use current facts rather than
@@ -314,19 +319,15 @@ export function stageLedgerDigest(snapshot: Snapshot, excerpt: (text: string, wi
   db.transaction(() => {
     assertSnapshotCurrent(db, owner, snapshot);
     const since = snapshot.previous?.coveredRevision ?? 0;
-    const rows = db.prepare(`${reportScope} SELECT w.id, s.source_revision, w.state, w.goal, COALESCE(w.checkpoint, w.outcome) AS checkpoint, s.fold_pause,
-      CASE WHEN w.state='next' AND w.checkpoint IS NULL AND w.outcome IS NULL
-        AND NOT EXISTS (SELECT 1 FROM ledger_events e WHERE e.work_id=w.id AND e.phase IN ('result','blocker'))
-        AND NOT EXISTS (SELECT 1 FROM ledger_steps t WHERE t.work_id=w.id AND t.disposition='completed')
-        THEN w.done_when END AS completion
+    const rows = db.prepare(`${reportScope} SELECT w.id, s.source_revision, w.state, w.goal, COALESCE(w.checkpoint, w.outcome) AS checkpoint, s.fold_pause
       FROM report_scope s JOIN ledger_work w ON w.id=s.work_id
       WHERE s.inclusion='section' ORDER BY s.changed_at DESC, w.id`)
       .all({ lease: snapshot.leaseId, since, now: snapshot.scopeTime }) as {
-        id: string; source_revision: number; state: DigestState; goal: string; checkpoint: string | null; fold_pause: number; completion: string | null;
+        id: string; source_revision: number; state: DigestState; goal: string; checkpoint: string | null; fold_pause: number;
       }[];
     const summaries = new Map<DigestState, { count: number; goals: string[] }>();
     let total = 0;
-    for (const { id, source_revision: sourceRevision, state, goal, checkpoint, fold_pause, completion } of rows) {
+    for (const { id, source_revision: sourceRevision, state, goal, checkpoint, fold_pause } of rows) {
       let summary = summaries.get(state);
       if (!summary) summaries.set(state, summary = { count: 0, goals: [] });
       summary.count++;
@@ -340,8 +341,7 @@ export function stageLedgerDigest(snapshot: Snapshot, excerpt: (text: string, wi
       if (unchanged) {
         submitDraft(snapshot, { kind: "paused", id, sourceRevision });
       } else {
-        const text = completion === null ? digestSectionText(checkpoint, excerpt) : digestSectionText(`Done when: ${completion}`, excerpt, 240);
-        submitDraft(snapshot, { kind: "section", id, sourceRevision, text, referenceIds: "all" });
+        submitDraft(snapshot, { kind: "section", id, sourceRevision, text: digestSectionText(checkpoint, excerpt), referenceIds: "all" });
       }
     }
     const totals: string[] = [], topics: string[] = [];

@@ -42,7 +42,7 @@ export function decideReportRequest(
       qualifies = true;
       break;
     case "ordinary-progress":
-      qualifies = context.lastPublishedAt !== undefined && Date.now() - Date.parse(context.lastPublishedAt) >= 30 * 60_000;
+      qualifies = !!context.pending || (context.lastPublishedAt !== undefined && Date.now() - Date.parse(context.lastPublishedAt) >= 30 * 60_000);
       break;
     case "check": case "merge":
       qualifies = event.material;

@@ -9,7 +9,7 @@ import { seedSession } from "@spider/db-core/roam/seed";
 import { commitChange, previous, previousRow, publishReport, requestReport, unresolved } from "@spider/ledger";
 import { runReporter } from "../ledger/reporter";
 
-it("exports and imports clean literal sections including missing checkpoints", async () => {
+it.each([false, true])("exports literal sections and preserves notice acknowledgement (silent=%s)", async silent => {
   const machine = "11111111-1111-4111-8111-111111111111";
   const source = createReplica("worktree", machine);
   const dest = createReplica("worktree", "22222222-2222-4222-8222-222222222222");
@@ -32,7 +32,7 @@ it("exports and imports clean literal sections including missing checkpoints", a
     signal: new AbortController().signal, maxTurns: 64 });
   expect(result.status).toBe("staged");
   if (result.status !== "staged") return;
-  publishReport(db, owner, result);
+  const publication = publishReport(db, owner, { ...result, silent });
   while (!seedSession(db, owner.sessionId, 1, source.storeKey, HARD_BATCH_BYTES).complete) { /* seed all rows */ }
   const policy = createExportPolicy((_path, origin) => ({ machineId: origin, reference: "fixture" }));
   let after = 0;
@@ -44,6 +44,8 @@ it("exports and imports clean literal sections including missing checkpoints", a
     applyBatch(dest.db, batch, { hubMachine: machine, now: Date.now(), effects: createReplicaEffects(() => {}), sessionHome: () => ({ sessionId: owner.sessionId, machineId: machine, epoch: 1, moveId: null, updatedAt: 1 }) });
     after = artifact.header.through;
   }
+  expect(dest.db.prepare("SELECT acknowledged_at FROM ledger_notice_intents WHERE publication_id=?").pluck().get(publication.publicationId))
+    .toBe(silent ? publication.publishedAt : null);
   const sections = dest.db.prepare("SELECT payload FROM ledger_report_sections WHERE position>0 ORDER BY position").all() as { payload: string }[];
   expect(sections).toHaveLength(64);
   const texts = sections.map(row => JSON.parse(row.payload).text as string);

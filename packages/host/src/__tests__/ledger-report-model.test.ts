@@ -184,5 +184,5 @@ it("sends only current work facts to one authenticated overview completion", asy
   const content = (calls[0].context.messages[0] as { content: string }).content;
   expect(content).not.toMatch(/assigned|private-op|unresolvedReviewCount/);
   expect(JSON.parse(content)).toEqual({ sections: [{ state: "ongoing", goal: "Check", changed: true,
-    checkpoint: "Checking", agentWillDoNext: "Test" }] });
+    checkpoint: "Checking", agentWillDoNext: "The agent will: Test" }] });
 });

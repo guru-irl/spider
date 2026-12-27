@@ -124,6 +124,12 @@ it("starts one new report for ordinary progress once the last report is 30 minut
   expect(f.jobs).toHaveLength(2);
   expect(await f.jobs[1]).toMatchObject({ status: "published", publication: { version: 2, coveredRevision: 7 } });
   expect(f.db.prepare("SELECT count(*) FROM ledger_publications").pluck().get()).toBe(2);
+  expect(f.notices()).toHaveLength(1);
+  expect(await f.flow.reconcile()).toEqual({ pending: 0 });
+  vi.setSystemTime(new Date("2026-01-01T12:31:00Z"));
+  commitChange(f.db, f.grant.owner, { op: "record", id: work.id, expectedRevision: 7,
+    operationId: "after-second-report", checkpoint: "Another result" });
+  expect(f.jobs).toHaveLength(2);
 });
 
 it("publishes only the latest report when progress arrives during a draft", async () => {
@@ -147,9 +153,9 @@ it("publishes only the latest report when progress arrives during a draft", asyn
     if (first) { first = false; notify(); return delayed; }
     return summary();
   } });
-  vi.setSystemTime(new Date("2026-01-01T12:30:00Z"));
+  vi.setSystemTime(new Date("2026-01-01T12:01:00Z"));
   commitChange(f.db, f.grant.owner, { op: "record", id: work.id, expectedRevision: 2,
-    operationId: "first", checkpoint: "First result" });
+    operationId: "first", checkpoint: "First result", milestone: true });
   await entered;
   f.db.transaction(() => {
     for (let revision = 3; revision < 6; revision++) commitChange(f.db, f.grant.owner, {
@@ -161,6 +167,128 @@ it("publishes only the latest report when progress arrives during a draft", asyn
   expect(outcomes).toMatchObject([{ status: "published" }, { status: "pending" },
     { status: "published", publication: { version: 2, coveredRevision: 6 } }]);
   expect(f.db.prepare("SELECT count(*) FROM ledger_publications").pluck().get()).toBe(2);
+  expect(f.notices()).toHaveLength(2);
+});
+
+it("keeps a milestone notification when a routine update joins its draft", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  onTestFinished(() => { vi.useRealTimers(); });
+  vi.setSystemTime(new Date("2026-01-01T12:00:00Z"));
+  const f = fixture(), work = f.add();
+  const started = commitChange(f.db, f.grant.owner, { op: "record", id: work.id, expectedRevision: 1,
+    operationId: "start-mixed", checkpoint: "Started" });
+  f.flow.request(refresh, { revision: started.ownerRevision, parts: [overview, section(started)] });
+  await f.jobs[0];
+  const unbind = bindReportMilestones(f.db, f.grant.owner, f.flow.request);
+  onTestFinished(unbind);
+  f.model.resolve = () => models(async () => summary("Mixed update"));
+  vi.setSystemTime(new Date("2026-01-01T12:30:00Z"));
+  f.db.transaction(() => {
+    commitChange(f.db, f.grant.owner, { op: "record", id: work.id, expectedRevision: 2,
+      operationId: "routine-mixed", checkpoint: "Progress" });
+    commitChange(f.db, f.grant.owner, { op: "record", id: work.id, expectedRevision: 3,
+      operationId: "milestone-mixed", checkpoint: "Milestone", milestone: true });
+  })();
+  expect(await f.jobs[1]).toMatchObject({ status: "published" });
+  expect(f.notices().map(notice => notice.message)).toEqual(["Mixed update", "Waiting for review"]);
+});
+
+it("notifies when a blocker replaces an already-running routine draft", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  onTestFinished(() => { vi.useRealTimers(); });
+  vi.setSystemTime(new Date("2026-01-01T12:00:00Z"));
+  const f = fixture(), work = f.add();
+  const started = commitChange(f.db, f.grant.owner, { op: "record", id: work.id, expectedRevision: 1,
+    operationId: "start-active", checkpoint: "Started" });
+  f.flow.request(refresh, { revision: started.ownerRevision, parts: [overview, section(started)] });
+  await f.jobs[0];
+  const unbind = bindReportMilestones(f.db, f.grant.owner, f.flow.request);
+  onTestFinished(unbind);
+  let notify!: () => void, release!: (text: string) => void;
+  const entered = new Promise<void>(resolve => { notify = resolve; });
+  const delayed = new Promise<string>(resolve => { release = resolve; });
+  onTestFinished(() => release(summary()));
+  let first = true;
+  f.model.resolve = () => models(async () => { if (first) { first = false; notify(); return delayed; } return summary("Blocked"); });
+  vi.setSystemTime(new Date("2026-01-01T12:30:00Z"));
+  commitChange(f.db, f.grant.owner, { op: "record", id: work.id, expectedRevision: 2,
+    operationId: "routine-active", checkpoint: "Progress" });
+  await entered;
+  commitChange(f.db, f.grant.owner, { op: "block", id: work.id, expectedRevision: 3,
+    operationId: "block-active", reason: "Access needed", waitingFor: "Access", next: "Request access" });
+  release(summary("Obsolete"));
+  expect(await Promise.all(f.jobs)).toMatchObject([{ status: "published" }, { status: "pending" }, { status: "published" }]);
+  expect(f.notices().map(notice => notice.message)).toEqual(expect.arrayContaining(["Blocked", "Waiting for review"]));
+  expect(f.notices()).toHaveLength(2);
+});
+
+it("retries a failed first report when another progress note arrives", async () => {
+  const f = fixture(), work = f.add();
+  const unbind = bindReportMilestones(f.db, f.grant.owner, f.flow.request);
+  onTestFinished(unbind);
+  f.model.resolve = () => models(async () => "not json");
+  commitChange(f.db, f.grant.owner, { op: "record", id: work.id, expectedRevision: 1,
+    operationId: "first-start", checkpoint: "Started" });
+  expect(await f.jobs[0]).toEqual({ status: "pending" });
+  f.model.resolve = () => models(async () => summary("Retried"));
+  commitChange(f.db, f.grant.owner, { op: "record", id: work.id, expectedRevision: 2,
+    operationId: "retry-progress", checkpoint: "Finished the first check" });
+  expect(await f.jobs[1]).toMatchObject({ status: "published", publication: { version: 1, coveredRevision: 3 } });
+  expect(f.notices()).toHaveLength(1);
+});
+
+it("notifies conservatively when a pending report outlives its activation", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  onTestFinished(() => { vi.useRealTimers(); });
+  vi.setSystemTime(new Date("2026-01-01T12:00:00Z"));
+  const f = fixture(), work = f.add();
+  const started = commitChange(f.db, f.grant.owner, { op: "record", id: work.id, expectedRevision: 1,
+    operationId: "start-restart", checkpoint: "Started" });
+  f.flow.request(refresh, { revision: started.ownerRevision, parts: [overview, section(started)] });
+  await f.jobs[0];
+  const unbind = bindReportMilestones(f.db, f.grant.owner, f.flow.request);
+  onTestFinished(unbind);
+  vi.setSystemTime(new Date("2026-01-01T12:30:00Z"));
+  commitChange(f.db, f.grant.owner, { op: "record", id: work.id, expectedRevision: 2,
+    operationId: "failed-routine", checkpoint: "Progress" });
+  expect(await f.jobs[1]).toEqual({ status: "pending" });
+  unbind();
+  const jobs: Promise<ReportOutcome>[] = [];
+  const replacement = createReportFlow(f.grant, { historyDbPath: f.db.raw.name, noticeAuthor: () => "Quill",
+    signal: f.lifetime.signal, maxTurns: 12, timeoutMs: 30_000,
+    skills: { "status-report": "Report", unslop: "Edit", bro: "Plain" },
+    resolveModel: () => models(async () => summary("Recovered")), track: job => jobs.push(job) });
+  const stop = bindReportMilestones(f.db, f.grant.owner, replacement.request);
+  onTestFinished(stop);
+  commitChange(f.db, f.grant.owner, { op: "record", id: work.id, expectedRevision: 3,
+    operationId: "after-restart", checkpoint: "More progress" });
+  expect(await jobs[0]).toMatchObject({ status: "published", delivery: "acknowledged" });
+  expect(f.notices().map(notice => notice.message)).toEqual(expect.arrayContaining(["Recovered", "Waiting for review"]));
+});
+
+it.each(["blocked", "status-request"] as const)("keeps a %s notice when it joins a routine report", async kind => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  onTestFinished(() => { vi.useRealTimers(); });
+  vi.setSystemTime(new Date("2026-01-01T12:00:00Z"));
+  const f = fixture(), work = f.add();
+  const started = commitChange(f.db, f.grant.owner, { op: "record", id: work.id, expectedRevision: 1,
+    operationId: "start-urgent", checkpoint: "Started" });
+  f.flow.request(refresh, { revision: started.ownerRevision, parts: [overview, section(started)] });
+  await f.jobs[0];
+  const unbind = bindReportMilestones(f.db, f.grant.owner, f.flow.request);
+  onTestFinished(unbind);
+  f.model.resolve = () => models(async () => summary("Urgent update"));
+  vi.setSystemTime(new Date("2026-01-01T12:30:00Z"));
+  f.db.transaction(() => {
+    commitChange(f.db, f.grant.owner, { op: "record", id: work.id, expectedRevision: 2,
+      operationId: "routine-urgent", checkpoint: "Progress" });
+    if (kind === "blocked") commitChange(f.db, f.grant.owner, { op: "block", id: work.id, expectedRevision: 3,
+      operationId: "block-urgent", reason: "Access needed", waitingFor: "Access", next: "Request access" });
+    else f.flow.request({ kind, eventId: "requested-urgent" });
+  })();
+  expect(await f.jobs[1]).toMatchObject({ status: "published" });
+  expect(f.notices().map(notice => notice.message)).toEqual(expect.arrayContaining(["Urgent update", "Waiting for review"]));
+  expect(f.notices()).toHaveLength(2);
 });
 
 function addBacklog({ db, grant }: ReturnType<typeof fixture>): Receipt[] {

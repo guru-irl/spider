@@ -389,7 +389,7 @@ it("leaves unavailable work dormant across activation and recovers only committe
   expect(calls).toHaveLength(1);
 });
 
-it("distinguishes material progress and state changes from repeated observations", async () => {
+it("coalesces ordinary observations into a pending report and keeps blockers urgent", async () => {
   const { activate, db, add, grant, causes, fake } = fixture();
   fake.available = false;
   const runtime = activate()!;
@@ -400,7 +400,7 @@ it("distinguishes material progress and state changes from repeated observations
   }
   commitChange(db, grant.owner, { id, op: "block", operationId: "hold", expectedRevision: 4,
     reason: "Needs review", waitingFor: "Reviewer", next: "Check" });
-  expect(causes()).toEqual(["parent:add", "parent:hold", "parent:milestone", "parent:start"]);
+  expect(causes()).toEqual(["parent:add", "parent:hold", "parent:milestone", "parent:observation", "parent:start"]);
   expect(db.prepare("SELECT urgent FROM ledger_pending").pluck().all()).toEqual([1]);
   await runtime.drain();
 });

@@ -150,8 +150,8 @@ export function renderLedgerStatus(page: StatusPage, index: number, offset: numb
         body.push(row((n ? indent : mark) + theme.bold(heading), n || !links ? "" : theme.fg("muted", links), selected));
       }
       if (work.state === "Paused") {
-        if (selected && work.resume) {
-          body.push(...fieldRows("Resumes when", plain(work.resume), inner - 2, 14, theme).map(line => row(indent + line, "", true)));
+        if (work.resume && (selected || (/^\d{4}-\d\d-\d\d/u.test(work.resume) && Date.parse(work.resume) <= now))) {
+          body.push(...fieldRows("Resumes when", plain(work.resume), inner - 2, 14, theme).map(line => row(indent + line, "", selected)));
         }
       } else {
         const fields = [
@@ -160,7 +160,9 @@ export function renderLedgerStatus(page: StatusPage, index: number, offset: numb
         ] as const;
         const compare = (text: string) => text.replace(/[.!?]+$/u, "");
         const repeated = new Set(fields.flatMap(([label, text]) => text ? [compare(text), `${label}: ${compare(text)}`] : []));
-        const prose = splitSentences(reportText(lines.join(" "))).filter(sentence => !repeated.has(compare(sentence))).join(" ");
+        const text = plain(lines.join(" "));
+        const prose = work.state === "Delivered" && work.outcome && plain(work.outcome).startsWith(text.replace(/…$/u, "").trimEnd())
+          ? "" : splitSentences(text).filter(sentence => !repeated.has(compare(sentence))).join(" ");
         if (prose) body.push(...wrap(prose, inner - 2).map(line => row(indent + line, "", selected)));
         for (const [label, text, token] of fields) {
           body.push(...fieldRows(label, text, inner - 2, label === "Resumes when" ? 14 : 12, theme, token)

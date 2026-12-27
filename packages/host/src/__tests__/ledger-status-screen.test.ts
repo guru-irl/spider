@@ -813,14 +813,15 @@ it("keeps the report accessible if the separate current PR page fails", async ()
   await p.close();
 });
 
-it("shows report text without literal Markdown emphasis", async () => {
+it("removes overview emphasis but preserves section text", async () => {
   const { selection, publish } = fixture();
   publish(1, 1, "Proof", "Ship", { overview: "**Release is ready.** Work continues.",
     work: { 1: { text: "**Checks passed.** Deploy follows." } } });
   const p = panel(() => selection);
   expect(p.text()).toContain("Release is ready.");
   expect(p.text()).toContain("Checks passed.");
-  expect(p.text()).not.toContain("**");
+  expect(p.text()).not.toContain("**Release");
+  expect(p.text()).toContain("**Checks passed.");
   await p.close();
 });
 
@@ -1048,6 +1049,38 @@ it("lays out the briefing with safe text, blocked work first, and only useful ac
   expect(p.text()).toContain("6 links");
   p.press(down, down);
   expect(p.text()).toMatch(/■ Task 2\s+▌ +Resumes when +After release/);
+  await p.close();
+});
+
+it("shows the resume date of an unselected pause that is due", async () => {
+  const { publish, selection } = fixture();
+  publish(1, 2, "Proof", "Ship", { unresolved: 0, pausedCount: 1,
+    work: { 2: { state: "paused", resumeWhen: "2000-01-01" } } });
+  const p = panel(() => selection);
+  expect(p.text(130)).toMatch(/Resumes when +2000-01-01/);
+  await p.close();
+});
+
+it("keeps literal asterisks in stored section text", async () => {
+  const { publish, selection } = fixture();
+  publish(1, 1, "Proof", "Ship", { unresolved: 0, overview: "**Summary** is ready.",
+    work: { 1: { text: "Checked packages/**/src and 2**10 calls." } } });
+  const p = panel(() => selection);
+  expect(p.text(130)).toContain("Checked packages/**/src and 2**10 calls.");
+  expect(p.text(130)).toContain("Summary is ready.");
+  await p.close();
+});
+
+it("shows a delivered outcome once when the section repeats its excerpt", async () => {
+  const { publish, selection } = fixture();
+  publish(1, 1, "Proof", "Ship", { unresolved: 0, work: { 1: {
+    state: "delivered", text: "Installed on all machines. Sessions restored.",
+    outcome: "Installed on all machines. Sessions restored. The deployment passed.",
+  } } });
+  const p = panel(() => selection);
+  const text = p.text(130);
+  expect(text.match(/Installed on all machines/g)).toHaveLength(1);
+  expect(text).toContain("The deployment passed.");
   await p.close();
 });
 

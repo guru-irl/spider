@@ -93,7 +93,7 @@ You have **superpowers** with \`spider\`. For non-trivial work, load and follow 
     expect(instructions).toMatch(/For progress questions or missed milestones, use `op: "refresh"`/i);
     expect(instructions).toMatch(/reporter.*(read.only|snapshot)/i);
     expect(instructions).toMatch(/ordinary children.*cannot.*status.*decision/i);
-    expect(instructions).toMatch(/Milestones trigger reports\. Startup, resume and compaction do not\./i);
+    expect(instructions).toMatch(/Milestones trigger reports\. Ordinary progress refreshes a pending report or one at least 30 minutes old\. Startup, resume and compaction do not\./i);
     expect(instructions).toMatch(/status.*op: "pr".*add.*when you open.*merged or closed.*drop/i);
     expect(instructions).not.toContain("`spider notify`");
     expect(Buffer.byteLength(buildSpiderBlock())).toBeLessThanOrEqual(8500);

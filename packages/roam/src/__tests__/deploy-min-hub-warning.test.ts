@@ -25,21 +25,22 @@ vi.mock('node:net', async original => {
   } };
 });
 
-async function scenario(mode: 'missing' | 'refused' | 'returns' | 'busy' | 'timeout' | 'permission' | 'refusal') {
+async function scenario(mode: 'missing' | 'refused' | 'returns' | 'busy' | 'timeout' | 'permission' | 'refusal' | 'reply') {
   const root = process.env.SPIDER_GLOBAL_ROOT!;
   const site: Site = { root, dir: root, machine: 'fixture.invalid', alias: 'hub', agentDir: root, pkg: root, trial: true, controller: '', run: 'fixture' };
   let time = 0, checks = 0;
-  socket.calls = 0; socket.mode = mode === 'refused' ? 'refused' : mode === 'timeout' ? 'timeout' : 'connected';
+  socket.calls = 0; socket.mode = mode === 'refused' || mode === 'busy' ? 'refused' : mode === 'timeout' ? 'timeout' : 'connected';
   vi.spyOn(performance, 'now').mockImplementation(() => time);
   vi.spyOn(timers, 'setTimeout').mockImplementation(async ms => { time += Number(ms); });
   syncBuiltinESMExports();
-  const privateCheck = vi.spyOn(control, 'assertPrivateV0Socket').mockImplementation(() => {
+  vi.spyOn(control, 'assertPrivateV0Socket').mockImplementation(() => {
     checks++;
     if (mode === 'missing' || mode === 'returns' && time < 4000) throw Object.assign(Error('missing'), { code: 'ENOENT' });
     if (mode === 'permission') throw Object.assign(Error('denied'), { code: 'EACCES' });
   });
   vi.spyOn(service, 'requestV0Services').mockReturnValue({ sync: async () => {
     if (mode === 'busy') throw new service.V0ControlTimeoutError();
+    if (mode !== 'refusal' && mode !== 'reply') throw Error('early connection failed');
     return { code: mode === 'refusal' ? 1 : 0, reason: mode === 'refusal' ? 'roaming-disabled' : 'ok',
       value: null, operationId: '', home: null, epoch: null, repairCommand: null };
   } } as never);
@@ -49,19 +50,16 @@ async function scenario(mode: 'missing' | 'refused' | 'returns' | 'busy' | 'time
   const events: Step[] = [];
   const error = await deployFleet([site, { ...site, alias: 'box' }], true, async (current, step) => {
     events.push(step);
-    if (step === 'warm-sync' || String(step) === 'hub-check') await runDeploySite(current, step);
+    if (step === 'warm-sync') await runDeploySite(current, step);
   }).then(() => undefined, error => error as Error);
-  expect(privateCheck).toHaveBeenCalled();
+  if (mode !== 'busy' && mode !== 'refusal' && mode !== 'reply') expect(checks).toBeGreaterThan(0);
   expect(signals).not.toHaveBeenCalled();
   return { error, events, time, checks, root };
 }
 
 it.each(['missing', 'refused'] as const)('leaves everyone running when the hub stays %s', async mode => {
   const result = await scenario(mode);
-  expect(result.error?.message).toMatch(/hub.*not running/i);
-  expect(result.error?.message).toMatch(/nobody.*stopped/i);
-  expect(result.error?.message).toContain(join(result.root, 'roam/logs/hub-v0.err.log'));
-  expect(result.error?.message).toMatch(/start.*hub.*(?:submit|deploy).*again/i);
+  expect(result.error?.message).toBe(`The hub isn't answering. Nobody was stopped. Check the hub (log: ${join(result.root, 'roam/logs/hub-v0.err.log')}) and submit the deploy again.`);
   expect(result.time).toBeGreaterThanOrEqual(10_000);
   expect(result.events).not.toContain('stop');
   expect(result.events).not.toContain('quiet');
@@ -76,18 +74,19 @@ it('continues when the hub comes back during its restart window', async () => {
   expect(result.events).toContain('stop');
 });
 
-it('continues if the check itself has an unexpected failure', async () => {
+it('continues if the early sync step itself has an unexpected failure', async () => {
   const events: Step[] = [];
   await expect(deployFleet(['hub'], true, async (_site, step) => {
     events.push(step);
-    if (String(step) === 'hub-check') throw Error('fixture check failed');
+    if (step === 'warm-sync') throw Error('fixture sync failed');
   })).resolves.toBeUndefined();
   expect(events).toContain('stop');
 });
 
-it.each(['busy', 'timeout', 'permission', 'refusal'] as const)('continues normally when the hub is %s', async mode => {
+it.each(['busy', 'timeout', 'permission', 'refusal', 'reply'] as const)('continues normally when the hub is %s', async mode => {
   const result = await scenario(mode);
   expect(result.error).toBeUndefined();
   expect(result.events).toContain('stop');
   expect(result.events.indexOf('warm-sync')).toBeLessThan(result.events.indexOf('stop'));
+  if (mode === 'busy' || mode === 'refusal' || mode === 'reply') expect(result.checks).toBe(0);
 });

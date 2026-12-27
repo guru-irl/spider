@@ -6,6 +6,7 @@ import { BOX } from '../../../db-core/src/__tests__/fixtures/upgrade-plan';
 import { deployFleet, type Step } from '../deploy-min';
 import { runDeploySite, type Site } from '../deploy-min-site';
 import * as service from '../relocate/service';
+import * as control from '../relocate/control-socket';
 
 function hubSite(): Site {
   const root = process.env.SPIDER_GLOBAL_ROOT!;
@@ -105,9 +106,11 @@ it.each(['roaming-disabled', 'mac-hub-required'])('logs the early hub refusal %s
   expect(log()).toContain(`sync round=early Synchronization needs attention code=1. ${reason}`);
 });
 
-it('reports an unavailable hub without printing the socket path', async () => {
+it('reports an unavailable sync without printing the socket path when the socket check is uncertain', async () => {
   const log = captureLog();
-  const site = hubSite(); // No control socket in this test's isolated root.
+  const site = hubSite();
+  const check = vi.spyOn(control, 'assertPrivateV0Socket').mockImplementation(() => { throw Object.assign(Error('denied'), { code: 'EACCES' }); });
+  onTestFinished(() => check.mockRestore());
   expect(await deployWithEarlySync(site)).toContain('stop');
   expect(log()).toMatch(/sync round=early end=.* status=unavailable peerTiming=unavailable/);
   expect(log()).not.toContain(site.root);

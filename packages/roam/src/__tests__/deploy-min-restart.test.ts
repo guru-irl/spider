@@ -27,12 +27,12 @@ import { BOX, HUB } from '../../../db-core/src/__tests__/fixtures/upgrade-plan';
 import { supervisorOwnsHome } from '../relocate/supervisor';
 import type { RelocateHome } from '../relocate/types';
 
-it('restarts despite an unreadable advisory warning list', async () => {
+it('restarts without replaying an unreadable stop warning list', async () => {
   const root = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, 'bad-stop-warning-'));
   onTestFinished(() => rmSync(root, { recursive: true, force: true }));
   writeFileSync(join(root, 'stop-warnings.json'), '[');
   await expect(agents(root, root, 'fixture.invalid', '', 'fixture.invalid').restart(false)).resolves.toBeUndefined();
-  expect(readFileSync(join(root, 'restart-warnings.json'), 'utf8')).toContain('warning');
+  expect(JSON.parse(readFileSync(join(root, 'restart-warnings.json'), 'utf8'))).toEqual([]);
 });
 
 it('writes a restart failure report when the exited-agent list is incomplete', async () => {

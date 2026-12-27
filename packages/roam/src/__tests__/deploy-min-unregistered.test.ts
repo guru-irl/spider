@@ -1,14 +1,11 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { execFileSync } from 'node:child_process';
-import { pathToFileURL } from 'node:url';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import * as hc from '@spider/herdr/client/hc';
 import * as handoff from '@spider/herdr/jobs/handoff';
 import * as local from '../relocate/local';
 import { createProcessPresence, type PresenceRecord } from '@spider/herdr/sessions/presence';
 import { agents } from '../deploy-min-agents';
-import { stepScript } from '../deploy-min-site';
 
 const fake = vi.hoisted(() => ({ list: vi.fn(), readlink: vi.fn() }));
 vi.mock('node:child_process', async original => {
@@ -21,7 +18,7 @@ vi.mock('node:fs/promises', async original => {
   return { ...fs, readlink: fake.readlink };
 });
 
-type Case = 'unregistered' | 'registered' | 'child' | 'subagent' | 'reused' | 'unreadable' | 'unknown';
+type Case = 'unregistered' | 'registered' | 'child' | 'subagent' | 'unreadable-subagent' | 'reused' | 'unreadable' | 'unknown';
 async function scenario(mode: Case) {
   const root = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, 'inventory-'));
   onTestFinished(() => { vi.restoreAllMocks(); fake.list.mockReset(); fake.readlink.mockReset(); rmSync(root, { recursive: true, force: true }); });
@@ -52,11 +49,15 @@ async function scenario(mode: Case) {
       if (mode === 'registered') expect(stopped).toBe(true);
       if (mode === 'unreadable') throw Error('fixture process list unavailable');
       const uid = process.getuid!();
-      const another = ['child', 'subagent', 'reused'].includes(mode);
-      return { stderr: '', stdout: `42 1 42 ${uid} S pi\n` + (another ? `43 ${mode === 'subagent' ? 60 : 1} 43 ${uid} S pi\n` : '') +
-        (mode === 'subagent' ? `60 1 60 ${uid} S node\n` : '') };
+      const subagent = mode === 'subagent' || mode === 'unreadable-subagent';
+      const another = ['child', 'subagent', 'unreadable-subagent', 'reused'].includes(mode);
+      return { stderr: '', stdout: `42 1 42 ${uid} S pi\n` + (another ? `43 ${subagent ? 60 : 1} 43 ${uid} S pi\n` : '') +
+        (subagent ? `60 1 60 ${uid} S node\n` : '') };
     }
-    if (binary === '/bin/ps') return { stderr: '', stdout: `/fixture/node /fixture/subagent-supervisor.mjs ${directory}/request.json\n` };
+    if (binary === '/bin/ps') {
+      if (mode === 'unreadable-subagent') throw Error('supervisor exited');
+      return { stderr: '', stdout: `/fixture/node /fixture/subagent-supervisor.mjs ${directory}/request.json\n` };
+    }
     return { stderr: '', stdout: `p42\0fcwd\0${mode === 'unknown' ? '' : 'n/work/a\0'}\np43\0fcwd\0n/work/b\0\n` };
   });
   fake.readlink.mockImplementation(async (path: string) => {
@@ -86,6 +87,12 @@ it.each(['registered', 'child', 'subagent'] as const)('does not report a %s Pi a
   expect(inventory.join(' ')).not.toMatch(/PID 43/);
 });
 
+it('keeps the other Pi warning when a subagent supervisor becomes unreadable', async () => {
+  const { rows } = await scenario('unreadable-subagent');
+  expect(rows).toEqual([expect.stringMatching(/site-a.*PID 42.*\/work\/a.*not registered/i)]);
+  expect(rows.join(' ')).not.toMatch(/PID 43|inventory unavailable/i);
+});
+
 it('reports a reused PID when its birth differs from the old presence', async () => {
   const { rows } = await scenario('reused');
   expect(rows.join('\n')).toMatch(/site-a.*PID 43.*\/work\/b.*not registered/i);
@@ -97,18 +104,6 @@ it('warns once when the process list cannot be read', async () => {
   expect(rows).toHaveLength(1);
   expect(rows[0]).toMatch(/site-a.*(?:process|inventory).*(?:unavailable|could not|cannot)/i);
   expect(log).toContain(rows[0]);
-});
-
-it('forwards an inventory warning at stop even if restart never runs', () => {
-  const dir = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, 'stop-output-'));
-  onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
-  const message = 'site-a: PID 42 /work/a: not registered, not updated; restart it yourself';
-  writeFileSync(join(dir, 'stop-warnings.json'), JSON.stringify([message]));
-  const module = join(dir, 'step.mjs');
-  writeFileSync(module, 'export async function runDeploySite() {}\n');
-  const output = execFileSync(process.execPath, ['--input-type=module', '-e', stepScript,
-    pathToFileURL(module).href, JSON.stringify({ dir, alias: 'site-a' }), 'stop', 'fixture'], { encoding: 'utf8' });
-  expect(output.split('\n').filter(line => line.includes(message))).toHaveLength(1);
 });
 
 it('reports an unknown folder without inventing one', async () => {

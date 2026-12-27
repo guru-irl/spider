@@ -65,6 +65,24 @@ it('refuses after the admission lock remains busy for the bounded wait', async (
   expect(claims).toBe(0);
 });
 
+it('releases the claimed session if the maintenance lock fails on exit', async () => {
+  let attempts = 0, claims = 0, releases = 0;
+  vi.spyOn(deploy, 'withDeployAdmission').mockImplementation(async (_root, work) => { attempts++; await work(); throw busy(); });
+  const f = fixture(async () => { claims++; return async () => { releases++; }; });
+  await f.emit('session_start', { reason: 'startup' });
+  expect(f.gate.inspect()).toMatchObject({ kind: 'blocked', setupFailure: { causeCode: 'session-id-claim' } });
+  expect([attempts, claims, releases]).toEqual([1, 1, 1]);
+});
+
+it.each(['invalid-lock-ticket', 'EACCES'])('does not retry an unrelated lock error: %s', async code => {
+  let attempts = 0;
+  vi.spyOn(deploy, 'withDeployAdmission').mockImplementation(async () => { attempts++; throw busy(code); });
+  const f = fixture(async () => async () => {});
+  await f.emit('session_start', { reason: 'startup' });
+  expect(f.gate.inspect()).toMatchObject({ kind: 'blocked', setupFailure: { causeCode: 'admission-lock' } });
+  expect(attempts).toBe(1);
+});
+
 it('does not retry a refused session claim', async () => {
   let claims = 0;
   const f = fixture(async () => { claims++; throw busy(); });

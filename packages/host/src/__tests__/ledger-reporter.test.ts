@@ -90,6 +90,41 @@ it("publishes literal checkpoints, outcomes and completion conditions with one o
   expect(input.sections).toContainEqual(expect.objectContaining({ goal: "Outcome", checkpoint: "The outcome is verified. All machines are installed." }));
 });
 
+it("stores blocker and pause facts before useful checkpoints", async () => {
+  const f = fixture();
+  const blocked = f.add("Blocked"), repeated = f.add("Repeated"), long = f.add("Long"), paused = f.add("Paused");
+  for (const [work, operationId] of [[blocked, "b"], [repeated, "r"], [long, "l"]] as const) {
+    commitChange(f.db, owner, { op: "record", id: work.id, expectedRevision: 1, operationId: `${operationId}-record`, checkpoint: "Checked once." });
+    commitChange(f.db, owner, { op: "block", id: work.id, expectedRevision: 2, operationId: `${operationId}-block`,
+      reason: "Key expired.", waitingFor: "A new key", next: "Renew" });
+  }
+  commitChange(f.db, owner, { op: "pause", id: paused.id, expectedRevision: 1, operationId: "paused",
+    reason: "Release freeze.", resumeWhen: "The window opens" });
+  f.db.prepare("UPDATE ledger_work SET reason=?, waiting_for=? WHERE id=?").run("Key\nexpired.\u001b[31m", "A new\tkey\u0000", blocked.id);
+  f.db.prepare("UPDATE ledger_work SET checkpoint=? WHERE id=?").run("Key expired.", repeated.id);
+  f.db.prepare("UPDATE ledger_work SET checkpoint=? WHERE id=?").run("Additional ".repeat(40), long.id);
+  const result = await f.run();
+  if (result.status !== "staged") throw Error("Report did not stage");
+  const parts = f.parts(result.snapshot.leaseId);
+  expect(parts.find(part => part.id === blocked.id).text).toBe("Key expired. Waiting for A new key. Checked once.");
+  expect(parts.find(part => part.id === repeated.id).text).toBe("Key expired. Waiting for A new key.");
+  expect(parts.find(part => part.id === long.id).text).toBe("Key expired. Waiting for A new key.");
+  expect(parts.find(part => part.id === paused.id).text).toBe("Release freeze. Resumes when The window opens.");
+  publishReport(f.db, owner, result);
+  expect([1, 2, 3, 4].map(position => f.row(1, position))).toContainEqual(
+    expect.objectContaining({ id: blocked.id, text: "Key expired. Waiting for A new key. Checked once." }));
+});
+
+it("limits long blocker text at a Unicode scalar boundary", async () => {
+  const f = fixture(), work = f.add("Long blocker");
+  commitChange(f.db, owner, { op: "record", id: work.id, expectedRevision: 1, operationId: "start-long", checkpoint: "Started." });
+  commitChange(f.db, owner, { op: "block", id: work.id, expectedRevision: 2, operationId: "block-long",
+    reason: "𝄞".repeat(400), waitingFor: "A new key", next: "Renew" });
+  const result = await f.run();
+  if (result.status !== "staged") throw Error("Report did not stage");
+  expect(f.parts(result.snapshot.leaseId).find(part => part.id === work.id).text).toBe("𝄞".repeat(319) + "…");
+});
+
 it("cuts long words and Unicode at a scalar boundary while keeping a longer overview checkpoint", async () => {
   const f = fixture();
   const work = f.add("Long result");

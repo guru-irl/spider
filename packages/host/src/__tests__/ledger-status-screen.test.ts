@@ -1071,6 +1071,39 @@ it("keeps literal asterisks in stored section text", async () => {
   await p.close();
 });
 
+it("shows blocker and pause facts once and retains missing facts from old reports", async () => {
+  const { publish, selection } = fixture();
+  publish(1, 4, "Proof", "New blocker", { unresolved: 0, work: {
+    1: { state: "blocked", text: "Key expired. Waiting for New key. Checked once.", blocker: "Key expired.", waitingFor: "New key" },
+    2: { state: "blocked", text: "Checked again.", blocker: "Approval missing.", waitingFor: "The editor" },
+    3: { state: "paused", text: "Release freeze. Resumes when Window opens.", reason: "Release freeze.", resumeWhen: "Window opens" },
+    4: { state: "paused", text: "Earlier result.", reason: "Budget paused.", resumeWhen: "Funds arrive" },
+  } });
+  const p = panel(() => selection);
+  p.terminal.rows = 50;
+  const text = p.text(130);
+  for (const fact of ["Key expired", "New key", "Approval missing", "The editor", "Release freeze", "Window opens", "Budget paused", "Funds arrive"]) {
+    expect(text.split(fact)).toHaveLength(2);
+  }
+  expect(text).toContain("Checked once.");
+  expect(text).toContain("Checked again.");
+  await p.close();
+});
+
+it("does not repeat a truncated blocker excerpt beside the full raw fields", async () => {
+  const { publish, selection } = fixture();
+  publish(1, 1, "Proof", "Ship", { unresolved: 0, work: { 1: {
+    state: "blocked", text: "Access expired. Waiting for A replacement access…", blocker: "Access expired.",
+    waitingFor: "A replacement access token from the vendor",
+  } } });
+  const p = panel(() => selection);
+  const text = p.text(130);
+  expect(text.split("Access expired")).toHaveLength(2);
+  expect(text.split("A replacement access")).toHaveLength(2);
+  expect(text).toContain("token from the vendor");
+  await p.close();
+});
+
 it("shows a delivered outcome once when the section repeats its excerpt", async () => {
   const { publish, selection } = fixture();
   publish(1, 1, "Proof", "Ship", { unresolved: 0, work: { 1: {

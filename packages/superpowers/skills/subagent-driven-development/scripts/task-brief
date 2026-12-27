@@ -55,37 +55,71 @@ content=$(awk -v n="$n" '
     }
     if (fence && line ~ /^#+[ \t]+Task[ \t]+/) hidden = 1
   }
+  function phase_heading(line) {
+    return line ~ /^#+[ \t]+(Chunk|Phase|Wave|Stage|Part|Milestone|Batch|Group)([ \t]+[0-9IVXivxA-Za-z]+|[ \t]*(:|—|–|-))/
+  }
+  function emit_header(    i, start, end) {
+    start = 1
+    while (start <= headerLength && header[start] ~ /^[ \t]*$/) start++
+    end = headerLength
+    while (end >= start && (header[end] ~ /^[ \t]*$/ || header[end] ~ /^---[ \t]*$/)) end--
+    if (start > end) return
+    print "> **From the plan header.** Global Constraints bind this task."
+    print "> Other header content is context; only the task below is assigned."
+    print ""
+    for (i = start; i <= end; i++) print header[i]
+    print "\n---\n"
+  }
   FNR == 1 { fence = ""; hidden = 0 }
   { sub(/\r$/, ""); fence_step($0) }
-  # Bound the final task only after the last visible task heading, including sub-tasks.
+  # Bound the last task and distinguish a phase title from sibling H1 phases.
   NR == FNR {
+    if (!fence && $0 ~ /^#[ \t]/ && phase_heading($0)) {
+      h1Groups++
+      if (h1Groups == 2 && lastTaskLine) secondGroupLine = FNR
+    }
     if (!fence && task_id($0) != "") lastTaskLine = FNR
     next
+  }
+  {
+    id = fence ? "" : task_id($0)
+    if (!seen && id == "") {
+      planTitle = !seenContent && $0 ~ /^#[ \t]/ && !(secondGroupLine && secondGroupLine < lastTaskLine)
+      if ($0 ~ /[^ \t]/) seenContent = 1
+      if (!planTitle && !fence && phase_heading($0)) inPhaseIntro = 1
+      if (inPhaseIntro && !fence && match($0, /^#+[ \t]/)) {
+        if ($0 ~ /^#+[ \t]+Global Constraints[ \t]*$/) constraintDepth = RLENGTH
+        else if (RLENGTH <= constraintDepth) constraintDepth = 0
+      }
+      if (!inPhaseIntro || constraintDepth) {
+        if (!fence && $0 ~ /^>[ \t]*\*\*For agentic workers:\*\*/) { inWorkerQuote = 1; next }
+        if (inWorkerQuote && !fence && $0 ~ /^>/) next
+        inWorkerQuote = 0
+        header[++headerLength] = $0
+      }
+      next
+    }
   }
   !fence && /^#+[ \t]+/ {
     hidden = 0
     match($0, /^#+/)
     depth = RLENGTH
-    if (depth <= constraintDepth) constraintDepth = 0
-    id = task_id($0)
     subtask = taskDepth && depth > taskDepth && substr(id, 1, length(n)) == n && substr(id, length(n) + 1, 1) ~ /[A-Za-z.]/
     if (id != "") {
       if (!subtask) {
-        constraintDepth = 0
         seen = 1
         taskDepth = 0
         if (id == n) {
           taskDepth = depth
           found = 1
-          if (constraints != "") print constraints "\n---\n"
+          if (!headerEmitted++) emit_header()
         }
       }
     } else if (taskDepth && FNR > lastTaskLine && depth <= taskDepth && $0 ~ /^#+[ \t]+[^ \t]/) {
       print "task-brief: Task " n " is the last task; its brief ends before \"" $0 "\"" > "/dev/stderr"
       taskDepth = 0
-    } else if (!seen && /^#+[ \t]+Global Constraints[ \t]*$/) constraintDepth = depth
+    }
   }
-  constraintDepth { constraints = constraints $0 "\n" }
   taskDepth { print }
   END {
     if (fence && hidden) exit 4

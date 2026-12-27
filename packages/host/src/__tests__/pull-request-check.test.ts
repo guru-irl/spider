@@ -1,0 +1,104 @@
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { expect, it, onTestFinished } from 'vitest';
+import { parse } from 'yaml';
+
+const root = process.cwd();
+const script = join(root, 'scripts/check-pull-request.mjs');
+const goodBody = '## Motivation\nA session was lost.\n\n## Changes\n- Sessions stay open.\n\n## How was this tested\n- Tried reconnecting.\n';
+
+// Each call launches the real command: process startup is the behavior under test.
+function run(title: string, body: string | null = goodBody, author = 'User') {
+  const dir = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, 'pr-check-'));
+  onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+  const event = join(dir, 'event.json');
+  writeFileSync(event, JSON.stringify({ pull_request: { title, body, user: { type: author } } }));
+  const result = spawnSync(process.execPath, [script], {
+    cwd: dir, env: { ...process.env, GITHUB_EVENT_PATH: event }, encoding: 'utf8',
+  });
+  return { ...result, dir };
+}
+
+it.each(['feat', 'fix', 'perf', 'docs', 'refactor', 'test', 'ci', 'build', 'chore', 'revert'])('accepts a %s title', type => {
+  expect(run(`${type}: explain the change`).status).toBe(0);
+});
+
+it.each(['fix(roam): retain sessions', 'feat(ui)!: change the display', `fix: ${'a'.repeat(67)}`, `fix: ${'🐙'.repeat(67)}`])('accepts a valid title: %s', title => {
+  expect(run(title).status).toBe(0);
+});
+
+it.each(['Fix(roam): uppercase type', 'update(roam): unknown type', 'fix(): empty scope', 'fix(roam) missing colon', 'fix: ', `fix: ${'a'.repeat(68)}`, 'fix: one\ntwo'])('rejects a malformed title: %s', title => {
+  const result = run(title);
+  expect(result.status).toBe(1);
+  expect(result.stderr).toMatch(/title/i);
+  expect(result.stderr).toContain('type(scope):');
+});
+
+it.each(['Motivation', 'Changes', 'How was this tested'])('names a missing %s section', section => {
+  const result = run('fix: retain sessions', goodBody.replace(`## ${section}`, `## Other ${section}`));
+  expect(result.status).toBe(1);
+  expect(result.stderr).toContain(section);
+  expect(result.stderr).not.toContain('A session was lost.');
+});
+
+it.each(['Motivation', 'Changes', 'How was this tested'])('rejects an empty %s section', section => {
+  const body = goodBody.replace(new RegExp(`(## ${section}\\n)[^#]*`), '$1\n');
+  const result = run('fix: retain sessions', body);
+  expect(result.status).toBe(1);
+  expect(result.stderr).toContain(section);
+});
+
+it('ignores multiline comments when checking section content', () => {
+  const result = run('fix: retain sessions', goodBody.replace('A session was lost.', '<!-- secret\nonly a hint -->'));
+  expect(result.status).toBe(1);
+  expect(result.stderr).toContain('Motivation');
+  expect(result.stderr).not.toContain('secret');
+});
+
+it('accepts CRLF and an optional notes section', () => {
+  const body = `${goodBody}\n## Additional notes\nMore context.\n`.replace(/\n/g, '\r\n');
+  expect(run('fix: retain sessions', body).status).toBe(0);
+});
+
+it('rejects required sections in the wrong order', () => {
+  const body = '## Changes\nSessions stay open.\n## Motivation\nA session was lost.\n## How was this tested\nReconnected.\n';
+  const result = run('fix: retain sessions', body);
+  expect(result.status).toBe(1);
+  expect(result.stderr).toMatch(/order/i);
+});
+
+it.each([['fix: bot update', 'Bot'], ['revert: undo a change', 'User'], ['revert(roam)!: undo a change', 'User']])('allows an empty body for %s', (title, author) => {
+  expect(run(title, null, author).status).toBe(0);
+});
+
+it.each([['not a valid title', 'Bot'], ['revert without the form', 'User']])('still checks the title for %s', (title, author) => {
+  const result = run(title, null, author);
+  expect(result.status).toBe(1);
+  expect(result.stderr).toMatch(/title/i);
+});
+
+it('treats shell characters as body text without running or printing them', () => {
+  const result = run('fix: retain sessions', goodBody.replace('A session was lost.', '$(touch injected) `touch injected` ; & | $HOME'));
+  expect(result.status).toBe(0);
+  expect(existsSync(join(result.dir, 'injected'))).toBe(false);
+  expect(result.stdout + result.stderr).not.toContain('touch injected');
+});
+
+it('rejects the unchanged pull request template', () => {
+  const body = readFileSync(join(root, '.github/PULL_REQUEST_TEMPLATE.md'), 'utf8');
+  const result = run('fix: retain sessions', body);
+  expect(result.status).toBe(1);
+  for (const section of ['Motivation', 'Changes', 'How was this tested']) expect(result.stderr).toContain(section);
+});
+
+it('runs the check for pull request edits without exposing the event to a shell expression', () => {
+  const workflow = parse(readFileSync(join(root, '.github/workflows/pull-request.yml'), 'utf8'));
+  expect(workflow.on.pull_request.types).toEqual(['opened', 'edited', 'reopened', 'synchronize']);
+  expect(workflow.permissions).toEqual({ contents: 'read' });
+  const jobs = Object.values(workflow.jobs) as { name: string; steps: { uses?: string; run?: string }[] }[];
+  expect(jobs).toHaveLength(1);
+  expect(jobs[0].name).toBe('title and description');
+  expect(jobs[0].steps[0].uses).toBe('actions/checkout@11d5960a326750d5838078e36cf38b85af677262');
+  expect(jobs[0].steps[1].run).toBe('node scripts/check-pull-request.mjs');
+});

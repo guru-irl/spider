@@ -66,6 +66,10 @@ function searchTime(value: unknown): string | undefined {
   if (Number.isFinite(time) && new Date(time).toISOString() === canonical) return canonical;
 }
 
+function bounded(column: string, length: number): string {
+  return `CASE WHEN length(${column})>${length} THEN substr(${column},1,${length})||'…' ELSE ${column} END`;
+}
+
 function projection(request: ReadRequest): Projection | undefined {
   if (request.op === "search") {
     if (request.kind !== undefined && request.kind !== "ledger" && request.kind !== "status") return;
@@ -96,15 +100,18 @@ function projection(request: ReadRequest): Projection | undefined {
     case "history":
       return { descending: true, numeric: true, sql: `SELECT e.id, e.owner_revision AS sortKey, ${chunk("e.id", "e.decision")},
         e.time, substr(e.phase,1,48) AS phase, e.late, e.revision, e.step_id AS stepId,
-        substr(e.reason,1,96) AS reason, substr(e.result,1,96) AS result
+        ${bounded("e.reason", 96)} AS reason, ${bounded("e.result", 96)} AS result,
+        (coalesce(length(e.reason)>96,0) OR coalesce(length(e.result)>96,0)) AS cutValues
         ${from(events)} AND (@since IS NULL OR e.time>=@since) AND (@until IS NULL OR e.time<@until)` };
     case "steps":
       return { numeric: true, sql: `SELECT s.id, s.position AS sortKey, ${chunk("s.id", "s.required_result")},
-        s.disposition, substr(s.result,1,96) AS result, substr(s.reason,1,96) AS reason ${from(steps)}` };
+        s.disposition, ${bounded("s.result", 96)} AS result, ${bounded("s.reason", 96)} AS reason,
+        (coalesce(length(s.result)>96,0) OR coalesce(length(s.reason)>96,0)) AS cutValues ${from(steps)}` };
     case "evidence":
       return { child: request.eventId, sql: `SELECT r.id, r.event_id AS sortKey, ${chunk("r.id", "r.label")},
-        r.event_id AS eventId, substr(r.role,1,32) AS role, substr(r.kind,1,48) AS kind,
-        substr(r.state,1,48) AS state, CASE WHEN length(r.destination)<=160 THEN r.destination END AS destination
+        r.event_id AS eventId, substr(r.role,1,32) AS role, ${bounded("r.kind", 48)} AS kind,
+        ${bounded("r.state", 48)} AS state, CASE WHEN length(r.destination)<=160 THEN r.destination END AS destination,
+        (length(r.destination)>160) AS destinationCut
         ${from(refs)} AND (@child IS NULL OR r.event_id=@child)` };
     case "field": {
       const { field } = request;
@@ -163,9 +170,11 @@ function workContext(db: Db, scope: { project: string; session: string }, reques
     WHERE project=? AND session_id=? AND (id=? OR display_number=?)`).get(scope.project, scope.session, request.id, number) as
       { id: string; displayNumber: number; goal: string; state: string } | undefined;
   if (!work) return;
-  const progress = db.prepare(`SELECT count(*) AS total, coalesce(sum(disposition='completed'),0) AS done
-    FROM ledger_steps WHERE work_id=? AND disposition<>'removed'`).get(work.id) as { total: number; done: number };
-  const context: PageWork = { displayNumber: work.displayNumber, goal: work.goal, state: work.state, ...progress };
+  const { removed, ...progress } = db.prepare(`SELECT coalesce(sum(disposition<>'removed'),0) AS total,
+    coalesce(sum(disposition='completed'),0) AS done, coalesce(sum(disposition='removed'),0) AS removed
+    FROM ledger_steps WHERE work_id=?`).get(work.id) as { total: number; done: number; removed: number };
+  const context: PageWork = { displayNumber: work.displayNumber, goal: work.goal, state: work.state, ...progress,
+    ...(request.op === "view" ? { removed } : {}) };
   if (request.op === "view") {
     context.steps = db.prepare(`SELECT id, required_result AS text, disposition FROM ledger_steps
       WHERE work_id=? ORDER BY position LIMIT 100`).all(work.id) as PageWork["steps"];
@@ -213,7 +222,7 @@ export function readPage(db: Db, reader: Reader, request: ReadRequest, onError?:
       : { error: `Ledger ${request.op} has an invalid cursor. ${position.error}` };
     const selected = request.sessionId === undefined || request.sessionId === sessionId;
     const scope = { project, session: sessionId };
-    return { cursors, limit, incomplete: reader.incomplete, unverified: reader.unverified,
+    return { op: request.op, cursors, limit, incomplete: reader.incomplete, unverified: reader.unverified,
       work: selected ? workContext(db, scope, request) : undefined,
       rows: selected ? rows(db, scope, request, plan, limit, position) : [] };
   };

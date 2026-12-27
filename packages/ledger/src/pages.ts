@@ -20,6 +20,7 @@ export interface PageWork {
   state: string;
   done: number;
   total: number;
+  removed?: number;
   steps?: { id?: string; text: string; disposition: string }[];
   moreSteps?: boolean;
 }
@@ -32,6 +33,8 @@ interface CoverageNotice {
 }
 
 export type Page = { error: string } | (CoverageNotice & {
+  /** Selects the labelled lines below each row. Without it a row is its text only. */
+  op?: string;
   cursors: Cursors;
   /** Already authorized and ordered by sort key and stable ID, with one lookahead. */
   rows: readonly PageRow[];
@@ -52,135 +55,66 @@ function failure(text: string): ToolReply {
   return { content: [{ type: "text", text }], details: { rows: [] }, isError: true };
 }
 
-const viewFields = [
-  ["doneWhen", "Done when"], ["next", "Next"], ["checkpoint", "Checkpoint"],
-  ["reason", "Reason"], ["waitingFor", "Waiting for"], ["resumeWhen", "Resume when"],
-  ["outcome", "Outcome"], ["warning", "Warning"],
-] as const;
+const labels: Readonly<Record<string, readonly (readonly [field: string, label: string])[]>> = {
+  view: [["state", "State"], ["doneWhen", "Done when"], ["next", "Next"], ["checkpoint", "Checkpoint"], ["reason", "Reason"],
+    ["waitingFor", "Waiting for"], ["resumeWhen", "Resume when"], ["outcome", "Outcome"], ["warning", "Warning"]],
+  list: [["state", "State"], ["next", "Next"]],
+  steps: [["disposition", "Disposition"], ["result", "Result"], ["reason", "Reason"]],
+  evidence: [["role", "Role"], ["kind", "Kind"], ["state", "State"], ["destination", "Destination"]],
+  history: [["time", "Time"], ["phase", "Phase"], ["result", "Result"], ["reason", "Reason"]],
+};
 
-function rowKind(row: PageRow): "view" | "list" | "steps" | "evidence" | "history" | undefined {
-  const info = row.info ?? {};
-  if ("doneWhen" in info && "displayNumber" in info) return "view";
-  if ("displayNumber" in info && "revision" in info && "state" in info && "next" in info) return "list";
-  if ("disposition" in info) return "steps";
-  if ("eventId" in info && "role" in info && "kind" in info) return "evidence";
-  if ("phase" in info && "time" in info) return "history";
-}
+const size = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
 
 // Stored values may contain line breaks that look like labels in the reply.
-function oneLine(value: unknown): string {
-  return String(value ?? "").replace(/[\s\u0085]+/gu, " ").trim();
+const oneLine = (value: unknown) => String(value).replace(/[\s\p{Cc}]+/gu, " ");
+
+function rowLines(op: string | undefined, { id, text, info = {}, offset }: PageRow): string[] {
+  const { displayNumber, revision } = info;
+  const work = typeof displayNumber === "number" && typeof revision === "number"
+    ? `L${displayNumber}, revision ${revision}: ` : "";
+  const fields = op ? labels[op] : undefined;
+  if (!fields) return [`${id}: ${work}${text}`];
+  const lines = [`${oneLine(id)}: ${work}${oneLine(text)}`];
+  // A resumed row already showed its labels on the page before.
+  if (offset) return lines;
+  for (const [field, label] of fields) {
+    const value = field === "disposition" && info[field] === "pending" ? "open"
+      : field === "destination" && info.destinationCut ? `[cut; use op field referenceId ${oneLine(id)} field destination]`
+      : info[field] || (field === "next" || field === "checkpoint" ? "(none)" : "");
+    if (value) lines.push(`${label}: ${oneLine(value)}`);
+  }
+  return lines;
 }
 
-function render(rows: readonly PageRow[], { incomplete, unverified, work }: CoverageNotice, cursor?: string,
-  cap = 8192, cutText = false): ToolReply {
-  const cuts = new Set<string>();
-  const open = work?.steps?.filter(step => step.disposition === "pending") ?? [];
-  let stepLimit = open.length;
-  const view = rows.length === 1 && rowKind(rows[0]) === "view" && !rows[0].offset;
-  const build = (): ToolReply => {
-    const lines: string[] = [];
-    for (const row of rows) {
-      const info = row.info ?? {};
-      const kind = rowKind(row);
-      const { displayNumber, revision } = info;
-      const heading = typeof displayNumber === "number" && typeof revision === "number"
-        ? `L${displayNumber}, revision ${revision}: ` : "";
-      lines.push(`${kind ? oneLine(row.id) : row.id}: ${heading}${kind ? oneLine(row.text) : row.text}`);
-      if (row.offset || !kind) continue;
-      const line = (label: string, value: unknown) => lines.push(`${label}: ${oneLine(value)}`);
-      if (kind === "view" || kind === "list") {
-        line("State", info.state);
-        if (kind === "list") {
-          line("Next", info.next ?? "(none)");
-        } else {
-          if (row.moreText) lines.push("Goal continued; use op field field goal or the cursor.");
-          for (const [field, label] of viewFields) {
-            const value = info[field];
-            if (value == null && field !== "next" && field !== "checkpoint") continue;
-            line(label, cuts.has(field) ? `[cut; use op field field ${field}]` : value ?? "(none)");
-          }
-          if (work) {
-            line("Steps", `${work.done}/${work.total} completed`);
-            for (const step of open.slice(0, stepLimit)) line(`Open step ${oneLine(step.id)}`, step.text);
-            const omitted = Math.max(0, work.total - work.done - stepLimit);
-            if (omitted) lines.push(`${omitted} open steps omitted; use op steps.`);
-          }
-        }
-      } else if (kind === "steps") {
-        line("Disposition", info.disposition === "pending" ? "open" : info.disposition);
-        if (info.result) line("Result", info.result);
-        if (info.reason) line("Reason", info.reason);
-      } else if (kind === "evidence") {
-        if (info.kind) line("Kind", info.kind);
-        if (info.state) line("State", info.state);
-        if (info.destination) line("Destination", info.destination);
-      } else {
-        line("Time", info.time);
-        line("Phase", info.phase);
-        if (info.result) line("Result", info.result);
-        if (info.reason) line("Reason", info.reason);
-      }
-    }
-    const details: ToolReply["details"] = {
-      rows: rows.map(({ id, text, info }) => ({ id, text, info: info && { ...info } })),
-      ...(work ? { work: { ...work, steps: work.steps?.map(step => ({ ...step })) } } : {}),
-    };
-    if (incomplete) {
-      lines.unshift("Incomplete results.");
-      details.incomplete = true;
-    }
-    if (unverified) {
-      lines.unshift("Ledger history unverified: check limit reached.");
-      details.incomplete = !!incomplete;
-      details.unverified = true;
-    }
-    if (cursor) {
-      lines.push(`Cursor: ${cursor}`);
-      details.cursor = cursor;
-    }
-    if (!lines.length) lines.push("No results for this selection.");
-    const reply: ToolReply = { content: [{ type: "text", text: lines.join("\n") }], details };
-    // The card is secondary to the model's text. Only compact details when
-    // both representations together would exceed the response budget.
-    if (rows.some(row => rowKind(row))) {
-      const fits = () => Buffer.byteLength(JSON.stringify(reply)) <= cap;
-      while (!fits() && details.work?.steps?.length) {
-        details.work.steps.pop();
-        details.work.moreSteps = true;
-      }
-      while (!fits() && details.work && details.work.goal.length > 32) {
-        const scalars = Array.from(details.work.goal);
-        details.work.goal = `${scalars.slice(0, Math.floor(scalars.length / 2)).join("")}…`;
-      }
-      for (const row of details.rows) {
-        const info = row.info as Record<string, string | number | boolean | null> | undefined;
-        if (!info) continue;
-        while (!fits()) {
-          const longest = Object.entries(info).filter(([key, value]) => key !== "state" && typeof value === "string" && value.length > 32)
-            .sort((a, b) => Buffer.byteLength(JSON.stringify(b[1])) - Buffer.byteLength(JSON.stringify(a[1])))[0];
-          if (!longest) break;
-          const scalars = Array.from(longest[1] as string);
-          info[longest[0]] = `${scalars.slice(0, Math.floor(scalars.length / 2)).join("")}…`;
-        }
-      }
-      if (!fits() && details.work) delete details.work;
-    }
-    return reply;
+function render(rows: readonly PageRow[], { op, incomplete, unverified, work }: CoverageNotice & { op?: string }, cursor?: string,
+  body = rows.flatMap(row => rowLines(op, row))): ToolReply {
+  const lines = [...body];
+  const details: ToolReply["details"] = {
+    rows: rows.map(({ id, text, info }) => {
+      if (!info || (!Object.hasOwn(info, "cutValues") && !Object.hasOwn(info, "destinationCut"))) return { id, text, info };
+      const { cutValues: _cutValues, destinationCut: _destinationCut, ...card } = info;
+      return { id, text, info: card };
+    }), ...(work ? { work } : {}),
   };
-  let reply = build();
-  while (cutText && view && Buffer.byteLength(JSON.stringify(reply)) > cap) {
-    const info = rows[0].info ?? {};
-    const fields = viewFields.filter(([field]) => !cuts.has(field) && typeof info[field] === "string" && !!info[field]);
-    const largest = fields.sort((a, b) => Buffer.byteLength(JSON.stringify(info[b[0]])) - Buffer.byteLength(JSON.stringify(info[a[0]])))[0];
-    const fieldSize = largest ? Buffer.byteLength(JSON.stringify(info[largest[0]])) : 0;
-    const stepSize = stepLimit ? Buffer.byteLength(JSON.stringify(open[stepLimit - 1])) : 0;
-    if (!fieldSize && !stepSize) break;
-    if (stepSize > fieldSize) stepLimit--;
-    else cuts.add(largest![0]);
-    reply = build();
+  if (incomplete) {
+    lines.unshift("Incomplete results.");
+    details.incomplete = true;
   }
-  return reply;
+  if (unverified) {
+    lines.unshift("Ledger history unverified: check limit reached.");
+    details.incomplete = !!incomplete;
+    details.unverified = true;
+  }
+  if ((op === "steps" || op === "history") && rows.some(row => !row.offset && row.info?.cutValues)) {
+    lines.push(`Cut values: use op field ${op === "steps" ? "stepId" : "eventId"} <id> field result or reason.`);
+  }
+  if (cursor) {
+    lines.push(`Cursor: ${cursor}`);
+    details.cursor = cursor;
+  }
+  if (!lines.length) lines.push("No results for this selection.");
+  return { content: [{ type: "text", text: lines.join("\n") }], details };
 }
 
 /** A new session may have no store from which to read a page. */
@@ -198,27 +132,91 @@ function prefix(text: string, cap: number): string[] {
   return scalars;
 }
 
+/** Keep short values whole and let the longest share the bytes that are left. */
+function share(info: NonNullable<Summary["info"]>, room: number, note: (field: string) => string): NonNullable<Summary["info"]> {
+  const result = { ...info };
+  const values = Object.entries(info).filter(([field, value]) => field !== "state" && typeof value === "string")
+    .sort((a, b) => size(a[1]) - size(b[1])) as [string, string][];
+  for (const [i, [field, value]] of values.entries()) {
+    const limit = Math.floor(room / (values.length - i));
+    if (size(value) > limit) {
+      let left = limit - size(note(field));
+      const kept = prefix(value, 8192).filter(scalar => (left -= size(scalar) - 2) >= 0);
+      result[field] = kept.join("") + note(field);
+    }
+    room -= size(result[field]);
+  }
+  return result;
+}
+
+/** The longest run of leading items that fits, with one separator each. */
+function leading<T>(items: readonly T[], room: number): T[] {
+  const end = items.findIndex(item => (room -= size(item) + 1) < 0);
+  return items.slice(0, end < 0 ? items.length : end);
+}
+
+/** The agent's text comes first: its fields, then open steps. The card gets the room that is left. */
+function fitView(page: Exclude<Page, { error: string }>, row: PageRow, cap: number): ToolReply {
+  const { info = {}, text, offset = 0, moreText } = row;
+  const { steps = [], ...work } = page.work ?? { displayNumber: 0, goal: "", state: "", done: 0, total: 0 };
+  const scalars = Array.from(text);
+  const cursor = moreText ? page.cursors.seal({ id: row.id, sortKey: row.sortKey, offset: offset + scalars.length }) : undefined;
+  const build = (lines: string[], card: PageRow["info"], cardSteps: PageWork["steps"] = []) => render([{ ...row, info: card }],
+    // The card takes the goal from its row.
+    { ...page, work: { ...work, goal: "", steps: cardSteps, ...(cardSteps.length < steps.length ? { moreSteps: true } : {}) } }, cursor, lines);
+  const bare = share(info, 0, () => "…");
+  const shown = share(info, (cap - size(build([oneLine(text)], bare))) * 0.6, field => `… [cut; use op field field ${field}]`);
+  const lines = rowLines("view", { ...row, info: shown });
+  let complete = Object.keys(info).every(field => shown[field] === info[field]);
+  if (!offset) {
+    if (moreText) lines.splice(1, 0, "Goal continued; use op field field goal or the cursor.");
+    lines.push(`Steps: ${work.done}/${work.total} completed${work.removed ? `, ${work.removed} removed` : ""}`);
+    const omitted = (count: number) => `${count} open steps omitted; use op steps.`;
+    const open = leading(steps.filter(step => step.disposition === "pending").map(step => `Open step ${oneLine(step.id)}: ${oneLine(step.text)}`),
+      cap - size(build([...lines, omitted(work.total)], bare)));
+    const missing = work.total - work.done - open.length;
+    lines.push(...open, ...(missing ? [omitted(missing)] : []));
+    complete &&= !missing;
+  }
+  const room = cap - size(build(lines, bare));
+  // Give a long goal less of the page before cutting anything else.
+  if (scalars.length > 512 && (offset ? room < 0 : !complete)) {
+    return fitView(page, { ...row, text: scalars.slice(0, 512).join(""), moreText: true }, cap);
+  }
+  const cardSteps = steps.map(({ text, disposition }) => ({ text, disposition }));
+  // Match the original card's one-third context limit before spending the
+  // remaining room on it. IDs and removed count were not in that context.
+  const { removed: _removed, ...originalWork } = work;
+  const original = { ...originalWork, goal: page.work?.goal ?? "", steps: cardSteps };
+  const cardLimit = Math.floor(cap / 3);
+  const limited = size(original) <= cardLimit ? cardSteps
+    : leading(cardSteps, cardLimit - size({ ...original, steps: [], moreSteps: true }) + 1);
+  const fullCard = build(lines, info, limited);
+  if (size(fullCard) <= cap) return fullCard;
+  const card = share(info, room / 2, () => "…");
+  return build(lines, card, leading(limited, cap - size(build(lines, card))));
+}
+
 export function fitReply(page: Page, budget = 8192): ToolReply {
   if (!Number.isInteger(budget) || budget < 128) throw new RangeError("Expected at least 128 bytes");
   const cap = Math.min(8192, budget);
-  const fits = (reply: ToolReply) => Buffer.byteLength(JSON.stringify(reply)) <= cap;
+  const fits = (reply: ToolReply) => size(reply) <= cap;
   const tooLarge = failure("Result too large. Narrow the request.");
+  if (!("error" in page) && page.op === "view" && page.rows.length) {
+    const view = fitView(page, page.rows[0], cap);
+    return fits(view) ? view : tooLarge;
+  }
   // Leave room for the actual row and its continuation. Context is only an
   // aid to the card; the field and steps operations retain their full pages.
-  // View needs the original context to render its open steps first.
-  if (!("error" in page) && page.work && rowKind(page.rows[0] ?? { id: "", sortKey: "", text: "" }) !== "view") {
-    const work: PageWork = { ...page.work, steps: page.work.steps?.map(step => ({ ...step })) };
+  if (!("error" in page) && page.work) {
+    const work: PageWork = { ...page.work };
     const budget = Math.floor(cap / 3);
-    while (work.steps?.length && Buffer.byteLength(JSON.stringify(work)) > budget) {
-      work.steps.pop();
-      work.moreSteps = true;
-    }
-    while (work.goal && Buffer.byteLength(JSON.stringify(work)) > budget) {
+    while (work.goal && size(work) > budget) {
       const scalars = Array.from(work.goal);
       if (scalars.length <= 2) { work.goal = ""; break; }
       work.goal = `${scalars.slice(0, Math.floor(scalars.length / 2)).join("")}…`;
     }
-    page = { ...page, work: Buffer.byteLength(JSON.stringify(work)) <= budget ? work : undefined };
+    page = { ...page, work: size(work) <= budget ? work : undefined };
   }
   // The encoded length grows monotonically for partial replies: cursor size
   // depends on the number of offset digits, not the random ciphertext.
@@ -247,47 +245,33 @@ export function fitReply(page: Page, budget = 8192): ToolReply {
 
   let selectedPage: Exclude<Page, { error: string }> = page;
   const count = Math.min(selectedPage.rows.length, pageLimit(selectedPage.limit));
-  const selected: PageRow[] = [];
-  let best = render([], rowKind(selectedPage.rows[0] ?? { id: "", sortKey: "", text: "" }) === "view"
-    ? { ...selectedPage, work: undefined } : selectedPage, undefined, cap);
+  let best = render([], selectedPage);
   if (!fits(best)) return tooLarge;
   for (let i = 0; i < count; i++) {
     const row = selectedPage.rows[i];
     const { id, sortKey, text, offset = 0, moreText } = row;
-    const candidate = (part: string, next: number, context = selectedPage, cutText = false) => {
+    const candidate = (part: string, next: number, context = selectedPage) => {
       const cursor = next || i + 1 < selectedPage.rows.length ? selectedPage.cursors.seal({ id, sortKey, offset: next }) : undefined;
-      return render([...selected, { ...row, text: part, moreText: !!next }], context, cursor, cap, cutText);
+      return render([...selectedPage.rows.slice(0, i), { ...row, text: part }], context, cursor);
     };
     if (moreText && !text) return i ? best : tooLarge;
     if (text.length <= cap) {
       const next = moreText ? offset + Array.from(text).length : 0;
       let whole = candidate(text, next);
-      if (!fits(whole) && selectedPage.work && rowKind(row) !== "view") {
+      if (!fits(whole) && selectedPage.work) {
         const lean = { ...selectedPage, work: undefined };
         const withoutWork = candidate(text, next, lean);
         if (fits(withoutWork)) { selectedPage = lean; whole = withoutWork; }
       }
-      if (!fits(whole) && !i && rowKind(row) === "view" && !offset) {
-        const scalars = Array.from(text);
-        // A cursor can carry the rest of a long goal; reserve room for the
-        // current state and steps instead of omitting more of that context.
-        if (scalars.length > 512) {
-          const length = Math.floor(scalars.length / 2);
-          const partial = candidate(scalars.slice(0, length).join(""), length, selectedPage, true);
-          if (fits(partial)) return partial;
-        }
-      }
-      if (!fits(whole) && !i) whole = candidate(text, next, selectedPage, true);
       if (fits(whole)) {
         if (moreText) return whole;
-        selected.push(row);
         best = whole;
         continue;
       }
     }
     // Defer later rows intact. The first row must advance even on its own.
     if (i) return best;
-    return fragment(prefix(text, cap), (part, length) => candidate(part, offset + length, selectedPage, true));
+    return fragment(prefix(text, cap), (part, length) => candidate(part, offset + length));
   }
   return best;
 }

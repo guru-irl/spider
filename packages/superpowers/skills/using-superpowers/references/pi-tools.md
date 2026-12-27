@@ -13,22 +13,18 @@ Skills speak in actions ("dispatch a subagent", "track work", "run a command", "
 | Dispatch a subagent | `spider run` (single/chain/parallel/pipeline, all run in the background; `context:"fresh"\|"fork"`) | — |
 | Observe subagent completion | asynchronous `spider.subagent_done` message, no wait/poll | — |
 | Hand a finished stage to the next agent | `spider run { pipeline:[...], handoff:"intercom" }` | — |
-| Track a promised outcome | `spider ledger` and `/ledger` | plan file / `TODO.md` |
+| Track a promised outcome | `spider ledger` and `/ledger` | — |
 | Invoke / distill a skill | `spider skill` | `read` the `SKILL.md` |
 | Import a past session | `spider import` | — |
 | Admin (stats/doctor/memory/config) | `spider control <command>` | — |
 
 ## Track work with the Ledger
 
-Create one workstream for each outcome the parent can independently verify and deliver. Use required steps for tasks that contribute to that outcome, not a separate workstream for every checklist item. A short fix can have no steps. Add the promise deliberately with `goal`, `doneWhen`, and the first `next` action:
-
-```json
-{"action":"ledger","op":"add","goal":"Ship the tools to both targets","doneWhen":"A live check passes on both targets","next":"Verify target A","steps":["Verify target A","Verify target B"]}
-```
+Create one workstream for each outcome the parent can independently verify and deliver. Use required steps for tasks that contribute to that outcome, not a separate workstream for every checklist item. A short fix can have no steps. Add the promise deliberately with `goal`, `doneWhen`, and the first `next` action.
 
 Use `list` for active work, `view` for one ID, and `steps` to get step IDs. The default is five summaries, at most 20 per page, with at most 8 KiB for text and details together. Use targeted `history`, `evidence`, or `field` reads when needed. Never automatically follow cursors into the conversation; request another page only for a specific need.
 
-Every work write after `add` needs the work ID and last observed `expectedRevision`. Refresh the work and reconsider the change after a stale-revision error. Retry the same operation with the same input and `operationId`. If a new tool call may retry it, supply an explicit `operationId` from the start. When omitted, the host uses `tool:<toolCallId>`. Use `record` for a checkpoint and `next`, `block` for a blocker, `pause` for a deliberate pause, and `update` with a reason for changes to scope. To complete a required step, the parent supplies a `dispositions` entry with `stepId`, `disposition:"completed"`, and `result`; to remove one, use `disposition:"removed"` and `reason`.
+Every work write after `add` needs the work ID and last observed `expectedRevision`. Retry a write with an uncertain outcome using the same input and `operationId`. After a stale-revision error, refresh the work and steps before issuing a still-needed change with the new revision. If a new tool call may retry it, supply an explicit `operationId` from the start. When omitted, the host uses `tool:<toolCallId>`. Use `record` for a checkpoint and `next`, `block` for a blocker, `pause` for a deliberate pause, and `update` with a reason for changes to scope. To complete a required step, the parent supplies a `dispositions` entry with `stepId`, `disposition:"completed"`, and `result`; to remove one, use `disposition:"removed"` and `reason`.
 
 To bind a worker to a step, put `ledger:{id,stepId,expectedRevision}` on the single run request. For a group, put the binding on each assigned task, chain step, or pipeline stage, never on the group. Replace the placeholders below with the stable work ID, step ID, and current revision obtained from the Ledger:
 
@@ -40,7 +36,31 @@ In one parallel request, assign each step at most once, use the same observed re
 
 A merged change or completed plan task is not necessarily delivered. Only the owning parent can deliver, after verifying `doneWhen`. Use `deliver` with `id`, current `expectedRevision`, `outcome`, and a `verification` reference containing `kind`, `destination`, and `label`. Every required step must already be completed or explicitly removed with a reason, or be given a disposition in that call. Keep the work active with its next action until verification meets the promise.
 
-Without Spider, keep the outcome, steps, next action, and verification evidence in the plan file or `TODO.md` instead.
+## Plan execution
+
+The owning parent records progress only in the Ledger. The saved plan defines requirements; git and test logs are evidence. If the parent lacks Ledger access, restore access or escalate. Never keep a second progress record or update plan checkboxes to track work.
+
+Find before adding: `ledger {op:"list",state:"all"}` or `search {kinds:["ledger"],query:"plan-a"}` (search matches reference labels, not destinations). Match the exact plan path and promised outcome using `view {id}`, `evidence {id}` and `field {id,referenceId,field:"destination"}`. Check the branch and recorded merge base in git. Resolve ambiguity before writing, including paused or delivered work. Reopen the owning session first; a session filter cannot grant access to another parent's work.
+
+Use the canonical absolute saved plan path, even if it is outside the execution worktree. Record the full branch merge-base SHA and one required step per numbered task, not one per checkbox:
+
+```json
+{"action":"ledger","op":"add","goal":"Ship retry handling","doneWhen":"Retry passes live verification","next":"Start Task 1","steps":["Task 1: Retry once","Task 2: Stop at limit"],"references":[{"kind":"plan","destination":"/repo/docs/plan-a.md","label":"Plan: docs/plan-a.md"},{"kind":"merge-base","destination":"<full merge-base SHA>","label":"Feature branch merge base"}]}
+```
+
+Check the add receipt, then read `steps {id}` for real step IDs. Reuse existing steps; use `update {id,expectedRevision,reason,references,addSteps}` for missing references or steps only. On resume read `view`, `steps` and `history` with `id`. Use `field {id,field:"checkpoint"}`, `field {id,stepId,field:"result"}`, `field {id,eventId,field:"decision"}` and `evidence {id,eventId}` for full facts. Each `record.checkpoint` is also an event decision; the latest checkpoint alone cannot recover earlier rounds. Follow a cursor only for the needed page or field fragment.
+
+Before edits, run `git rev-parse --verify HEAD`. Use `record {id,expectedRevision,checkpoint:"Task 1: BASE <full SHA>; checked producer and consumer",next:"Implement Task 1"}`. Keep task BASE and each FIX_BASE distinct from the branch merge base. Record interface checks, deviations, and any missing spec or provisional ruling in checkpoints.
+
+Complete a step only after verification. Replace the example IDs, revision, full SHAs, test command, exit code, result summary, log path and applicable review verdict with observed values:
+
+```json
+{"action":"ledger","op":"record","id":"stable-work-id","expectedRevision":2,"checkpoint":"Task 1 verified","next":"Start Task 2","references":[{"kind":"test-log","destination":"/repo/.spider/scratch/plan.X/task-1-green.log","label":"Task 1 covering tests"}],"dispositions":[{"stepId":"step-id","disposition":"completed","result":"<BASE>..<HEAD>; npm test; exit 0; 2 passed; log: /repo/.spider/scratch/plan.X/task-1-green.log; review clean"}]}
+```
+
+For failed tests record the exit code, log and next fix without dispositions. For silent success record `exit 0 (no output)`. Use nonblank fields of at most 2,000 UTF-16 units and at most 100 entries per array. Split long facts into numbered records or attach evidence; the step result must still make sense without the log.
+
+`record` starts Next work or advances Ongoing work. Resume Blocked or Paused work only after clearing the blocker with `resume {id,expectedRevision,reason,next}`. Refresh `view` after binds, settlements and conflicts. Check the steps before retrying; never resolve a step twice. For plan work, deliver from Ongoing only after all steps are resolved and the closing checks satisfy `doneWhen`. Otherwise keep `next` current.
 
 ## Read vs edit
 

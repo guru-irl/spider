@@ -94,8 +94,16 @@ describe("packaged planning guidance keeps the parent's outcome visible", () => 
     const md = guide(guides[1]);
     const blocks = [...md.matchAll(/```json\n([\s\S]*?)\n```/g)].map((m) => JSON.parse(m[1]));
     expect(blocks).toContainEqual(expect.objectContaining({ action: "ledger", op: "add", goal: expect.any(String), doneWhen: expect.any(String), next: expect.any(String), steps: expect.arrayContaining([expect.any(String)]) }));
-    const add = blocks.find((call) => call.action === "ledger" && call.op === "add");
-    expect(() => parseLedger(add, "example-call")).not.toThrow();
+    for (const call of blocks.filter((call) => call.action === "ledger")) {
+      expect(() => parseLedger(call, "example-call")).not.toThrow();
+    }
+    expect(blocks).toContainEqual(expect.objectContaining({
+      action: "ledger", op: "record",
+      references: [expect.objectContaining({ kind: "test-log" })],
+      dispositions: [expect.objectContaining({ disposition: "completed", result: expect.stringContaining("exit 0") })],
+    }));
+    expect(md).toMatch(/exact plan path.*outcome/i);
+    expect(md).toMatch(/owning session/i);
     const assignment = blocks.find((call) => call.action === "run");
     expect(assignment).toBeDefined();
     expect(Value.Check(RunLedgerParams, assignment.ledger)).toBe(true);
@@ -110,7 +118,16 @@ describe("packaged planning guidance keeps the parent's outcome visible", () => 
     expect(md).toMatch(/(?:never|do not) (?:automatically )?follow cursors/i);
     expect(md).toMatch(/verification.*reference/i);
     expect(md).toMatch(/(?:only the|the owning) parent.*deliver/i);
-    expect(md).toMatch(/plan file\s*\/\s*`TODO\.md`/);
+  });
+
+  it.each([0, 1])("does not teach a fallback record in %s", (index) => {
+    expect(guide(guides[index])).not.toMatch(/TODO\.md|without Spider|non-Spider fallback/i);
+  });
+
+  it("uses plan checkboxes to structure tasks, not to track progress", () => {
+    const header = guide(path.join(skillsDir, "writing-plans/SKILL.md")).match(/^> \*\*For agentic workers:\*\*.*$/m)?.[0];
+    expect(header).toContain("checkbox");
+    expect(header).not.toContain("syntax for tracking");
   });
 
   it.each([2, 3])("preserves plan recovery and separates task completion from delivery in %s", (index) => {

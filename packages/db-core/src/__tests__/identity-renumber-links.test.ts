@@ -1,11 +1,11 @@
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, statSync } from "node:fs";
+import { mkdirSync, mkdtempSync, renameSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it, onTestFinished } from "vitest";
-import { openDb } from "../db";
+import { openDb, openDbReadOnly } from "../db";
 import { migrate } from "../migrate";
 import { canonicalScopedJson, readScopedStoreIdentity, scopedFileIdentity } from "../roam/scoped-prefix";
-import { linkVerifiedStore, verifyAssociatedFolder, verifyStoreLink, type FolderAssociation } from "../roam/store-links";
+import { linkVerifiedStore, openLinkedStore, StoreProofError, verifyAssociatedFolder, verifyStoreLink, type FolderAssociation } from "../roam/store-links";
 import { repoKey, storeFixture, worktreeKey } from "./fixtures/store-links";
 
 it("reopens a Linux linked store after a same-major device renumber only with its file proof", () => {
@@ -58,4 +58,37 @@ it("reopens a Linux linked store after a same-major device renumber only with it
     update({ ...proof, instance: hash(physical.birthtimeNs), stream: "22222222-2222-4222-8222-222222222222" });
     expect(() => verifyStoreLink(global, repoKey)).toThrow();
   } finally { inconsistent.close(); }
+});
+
+it("reopens a Linux link saved after the store proof across another renumber", () => {
+  const scratch = join(process.cwd(), ".spider", "scratch"); mkdirSync(scratch, { recursive: true });
+  const root = mkdtempSync(join(scratch, "renumber-link-twice-")), global = openDb(join(root, "global.db"));
+  const descriptor = Object.getOwnPropertyDescriptor(process, "platform")!;
+  onTestFinished(() => { Object.defineProperty(process, "platform", descriptor); global.close(); rmSync(root, { recursive: true, force: true }); });
+  migrate(global, "global", { machineId: "11111111-1111-4111-8111-111111111111", globalRoot: root });
+  const link = storeFixture(global, repoKey);
+  linkVerifiedStore(global, link);
+  const physical = scopedFileIdentity(link.file), current = BigInt(physical.dev);
+  expect(physical.birthtimeNs).not.toBeNull();
+  const major = current & 0xfffff000000fff00n;
+  const [proofDevice, linkDevice] = [1n, 2n, 3n].map(minor => major | minor).filter(dev => dev !== current).map(String);
+  const instance = createHash("sha256")
+    .update(JSON.stringify([physical.path, proofDevice, physical.ino, physical.birthtimeNs])).digest("hex");
+  const store = openDb(link.file, { fileMustExist: true });
+  try {
+    const proof = JSON.parse(store.prepare('SELECT proof FROM roam_ledger_upgrade WHERE k=?').pluck().get('["store"]') as string);
+    store.prepare('UPDATE roam_ledger_upgrade SET proof=? WHERE k=?').run(canonicalScopedJson({ ...proof, instance }), '["store"]');
+  } finally { store.close(); }
+  global.prepare("UPDATE roam_store_links SET dev=? WHERE store_key=?").run(linkDevice, repoKey);
+  Object.defineProperty(process, "platform", { ...descriptor, value: "linux" });
+
+  expect(() => verifyStoreLink(global, repoKey)).not.toThrow();
+  const savedLink = { ...link, dev: linkDevice };
+  expect(() => openLinkedStore(global, { ...savedLink, ino: String(BigInt(link.ino) + 1n) }, openDbReadOnly)).toThrow(StoreProofError);
+  expect(() => openLinkedStore(global, { ...savedLink, dev: String(major | 256n) }, openDbReadOnly)).toThrow(StoreProofError);
+  const moved = join(root, "moved.db");
+  renameSync(link.file, moved);
+  try {
+    expect(() => openLinkedStore(global, { ...savedLink, file: moved, storage: "native" }, openDbReadOnly)).toThrow(StoreProofError);
+  } finally { renameSync(moved, link.file); }
 });

@@ -294,22 +294,38 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
         if (launch === null || launch && launch.sessionId !== id) { publishResult("blocked", null, VERIFY); return; }
         if (!id) { publishResult(handoffRequired || pinId ? "blocked" : "ordinary", null, handoffRequired ? VERIFY : pinId ? ID_LOCK : undefined); return; }
         if (pinId && !pinned && !held) {
-          let causeCode: IdLockCause = "admission-lock";
-          try {
-            const release = await withMaintenanceLock(paths.globalRoot, async () => {
-              causeCode = "admission-state";
-              checkAdmission();
-              causeCode = "session-id-claim";
-              const unlock = await pinId.call(ports, id);
-              causeCode = "admission-lock";
-              return unlock;
-            });
-            pinned = { sessionId: id, release, valid: true };
-            if (ticket !== generation) { await releasePinnedId(); return; }
-          } catch {
-            setupFailure = { stage: "ownership", causeCode };
-            if (ticket === generation) publishResult("blocked", null, ID_LOCK);
-            return;
+          // Leave room for the maintenance lock's final five-second acquisition.
+          const retryUntil = performance.now() + ADMISSION_WAIT_MS - 5_000;
+          for (;;) {
+            let causeCode: IdLockCause = "admission-lock";
+            let claimed: (() => Promise<void>) | undefined;
+            try {
+              const release = await withMaintenanceLock(paths.globalRoot, async () => {
+                if (ticket !== generation) return undefined;
+                causeCode = "admission-state";
+                checkAdmission();
+                causeCode = "session-id-claim";
+                claimed = await pinId.call(ports, id);
+                return claimed;
+              });
+              if (!release) return;
+              pinned = { sessionId: id, release, valid: true };
+              if (ticket !== generation) { await releasePinnedId(); return; }
+              break;
+            } catch (error) {
+              // A failure releasing the maintenance lock can follow a successful ID claim.
+              if (claimed) { try { await claimed(); } catch { /* Keep admission closed. */ } }
+              if (ticket !== generation) return;
+              const code = (error as { code?: unknown } | null)?.code;
+              if (causeCode === "admission-lock" && (code === "lock-occupied" || code === "lock-owner-uncertain") && performance.now() < retryUntil) {
+                await new Promise<void>(resolve => setTimeout(resolve, Math.min(250, retryUntil - performance.now())));
+                if (ticket !== generation) return;
+                if (performance.now() < retryUntil) continue;
+              }
+              setupFailure = { stage: "ownership", causeCode };
+              publishResult("blocked", null, ID_LOCK);
+              return;
+            }
           }
         }
         v0Managed = false;

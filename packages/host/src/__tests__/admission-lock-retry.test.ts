@@ -1,10 +1,11 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { paths } from '@spider/db-core';
 import { claimIdLock } from '@spider/herdr/sessions/id-lock';
 import * as deploy from '@spider/roam/deploy-admission';
+import { withMaintenanceLock } from '@spider/roam/maintenance';
 import * as processIdentity from '../../../subagents/src/process-identity';
 import { createHostSessionFixture } from './fixtures/pi-events';
 import { registerAdmission, type AdmissionPorts, type AdmissionGate } from '../roam/admission';
@@ -95,6 +96,38 @@ it('stops waiting when the session shuts down', async () => {
   await vi.advanceTimersByTimeAsync(30_000);
   await starting;
   expect(attempts).toBe(1);
+  expect(claims).toBe(0);
+});
+
+it('claims a session after a real maintenance lock holder releases it', async () => {
+  mkdirSync(join(root, 'roam'), { mode: 0o700 });
+  writeFileSync(join(root, 'roam', 'config.json'), '{}', { mode: 0o600 });
+  let release!: () => void, entered!: () => void, claims = 0;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const locked = new Promise<void>(resolve => { entered = resolve; });
+  const holder = withMaintenanceLock(root, async () => { entered(); await held; });
+  await locked;
+  const f = fixture(async () => { claims++; return async () => {}; });
+  const starting = f.emit('session_start', { reason: 'startup' });
+  try {
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(f.gate.inspect().kind).toBe('pending');
+  } finally { release(); await holder; }
+  await starting;
+  expect(f.gate.inspect().kind).toBe('ordinary');
+  expect(claims).toBe(1);
+});
+
+it('does not claim after shutdown while an admission lock is in flight', async () => {
+  let release!: () => void, entered!: () => void, claims = 0;
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  const waiting = new Promise<void>(resolve => { entered = resolve; });
+  vi.spyOn(deploy, 'withDeployAdmission').mockImplementation(async (_root, work) => { entered(); await blocked; return work(); });
+  const f = fixture(async () => { claims++; return async () => {}; });
+  const starting = f.emit('session_start', { reason: 'startup' });
+  await waiting;
+  await f.emit('session_shutdown', { reason: 'quit' });
+  release(); await starting;
   expect(claims).toBe(0);
 });
 

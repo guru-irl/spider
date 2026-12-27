@@ -71,7 +71,8 @@ export async function processContainsCaller(pid: unknown, env: Readonly<NodeJS.P
   const deadline = performance.now() + 10_000;
   let output: string | null = null;
   while (performance.now() < deadline) {
-    const timeout = Math.min(1000, deadline - performance.now());
+    const timeout = Math.min(5000, deadline - performance.now());
+    let missing = false;
     output = await new Promise<string | null>(resolve => {
       let child: childProcess.ChildProcess | undefined, settled = false;
       const finish = (value: string | null) => { if (!settled) { settled = true; clearTimeout(timer); resolve(value); } };
@@ -81,10 +82,13 @@ export async function processContainsCaller(pid: unknown, env: Readonly<NodeJS.P
         try { child?.kill(); child?.stdout?.destroy(); child?.stderr?.destroy(); child?.unref(); } catch { /* The probe is already unavailable. */ }
       }, timeout);
       try {
-        child = childProcess.execFile(windows ? 'powershell.exe' : 'ps', argv, { env: { ...env, LC_ALL: 'C' }, encoding: 'utf8', timeout, maxBuffer: 4 * 1024 * 1024, windowsHide: true }, (error, stdout) => finish(error ? null : stdout));
-      } catch { finish(null); }
+        child = childProcess.execFile(windows ? 'powershell.exe' : 'ps', argv, { env: { ...env, LC_ALL: 'C' }, encoding: 'utf8', timeout, maxBuffer: 4 * 1024 * 1024, windowsHide: true }, (error, stdout) => {
+          if (!settled && (error as NodeJS.ErrnoException | null)?.code === 'ENOENT') missing = true;
+          finish(error ? null : stdout);
+        });
+      } catch (error) { missing = (error as NodeJS.ErrnoException | null)?.code === 'ENOENT'; finish(null); }
     });
-    if (output !== null) break;
+    if (output !== null || missing) break;
     const remaining = deadline - performance.now();
     if (remaining > 0) await new Promise(resolve => setTimeout(resolve, Math.min(250, remaining)));
   }

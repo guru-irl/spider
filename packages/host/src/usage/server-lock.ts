@@ -71,7 +71,7 @@ export async function writeServerRecord(file: string, record: object, exclusive 
   } finally { try { unlinkSync(temporary); } catch (error) { if (!missing(error)) throw error; } }
 }
 
-/** Dead or recycled owners are stale immediately. Uncertain identities get a grace period. */
+/** Dead or recycled owners are stale immediately; unreadable live identities with a usable recorded identity stay fenced. */
 export async function reclaimStaleServerRecord(file: string, identity: (pid: number) => Promise<string | undefined>): Promise<boolean> {
   let fd: number | undefined;
   try {
@@ -108,6 +108,7 @@ export async function reclaimStaleServerRecord(file: string, identity: (pid: num
           confirmedStale = true;
         } else {
           const current = await identity(pid);
+          if (!current && typeof record?.processIdentity === "string" && record.processIdentity) return false;
           if (current && typeof record?.processIdentity === "string") {
             if (current === record.processIdentity) return false;
             confirmedStale = true;

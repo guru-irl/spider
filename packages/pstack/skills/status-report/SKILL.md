@@ -20,7 +20,7 @@ If a page is unavailable, a continuation token or snapshot is stale, or you cann
 Use the host's draft format for bounded sections. Include:
 
 1. **Overview.** Name the work in words the reader knows. Put the most important verified result or current problem first, with its number if supplied. The first sentence is bold in Status and must stand alone. Then say what is running now and what the reader needs to do, if anything. Use up to three short sentences and about 280 characters total.
-2. **Sections.** Say what was achieved or found, with the number, version or PR number if supplied, and what is happening now. Use up to two short sentences and about 240 characters total. Do not repeat the fields shown beside the section. Do not count planned steps or say what was not recorded unless it matters to the reader.
+2. **Sections.** Say what was achieved or found, with the number, version or PR number if supplied, and what is happening now. Use up to two short sentences and about 240 characters total. Do not count planned steps or say what was not recorded unless it matters to the reader. If Next work has no result, write one concrete plan. Otherwise avoid repeating the fields shown beside the section.
 3. Identify each overdue pause or pause changed since the previous report individually. The host counts unchanged pauses that are not due. Copy `unresolvedReviewCount` from the snapshot.
 
 | Avoid | Write when supported by the facts |
@@ -29,6 +29,6 @@ Use the host's draft format for bounded sections. Include:
 | Known failures remain pending. The alert's disposition is unverified. | The export still drops dates. The dependency alert is open. |
 | No results are recorded yet; five checks remain pending. | The export test is running on Windows. |
 
-Distinguish planned, running, tested, merged, installed and verified in use. Use current facts over older evidence and state only the scope verified. Do not infer delivery or create commitments. Omit request IDs, hashes, run IDs and script names unless the reader needs them to act.
+Distinguish planned, running, tested, merged, installed and verified in use. The Next label does not prove whether anyone has started. Use current facts over older evidence and state only the scope verified. Do not infer delivery or create commitments. Omit request IDs, hashes, run IDs and script names unless the reader needs them to act.
 
 Apply the supplied `show-me-your-work` guidance to interpret decisions, reasons, evidence, and results. Apply the supplied `unslop` and `bro` guidance to make the final draft plain and concise. Do not create a decision log or publish intermediate rewrites.

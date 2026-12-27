@@ -122,7 +122,7 @@ export function collectInputs(snapshot: Snapshot, check: () => void): SectionInp
     const value: Facts = JSON.parse(text, (_, field) => field === null ? undefined : field);
     if (!info?.kind && id.startsWith("previous:")) {
       const group = typeof value.id === "string" && groups.get(value.id);
-      if (group && value.kind === "section" && typeof value.state === "string" && typeof value.text === "string") {
+      if (group && group.state !== "next" && value.kind === "section" && typeof value.state === "string" && typeof value.text === "string") {
         group.input.previous = { state: value.state, text: value.text };
       }
       continue;
@@ -150,6 +150,8 @@ export function collectInputs(snapshot: Snapshot, check: () => void): SectionInp
     } else if ((kind === "event" || kind === "step") && value.kind === kind) {
       delete value.kind;
       // Links name event IDs, and events and worker results name step IDs.
+      // A pending step for Next work is a plan, not a result or evidence that work has started.
+      if (kind === "step" && group.state === "next" && value.disposition === "pending") continue;
       const facts = kind === "event" ? group.input.events : group.input.steps;
       facts.push({ id, ...value });
     } else throw Error("Invalid report fact");

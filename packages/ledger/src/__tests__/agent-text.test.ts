@@ -51,6 +51,31 @@ it("shows a full ordinary view including all seven full step IDs within the repl
   expect(text).not.toMatch(/omitted|cut/i);
 });
 
+it("preserves the original bounded view card when both representations fit", () => {
+  const db = fixture();
+  const word = (prefix: string) => `${prefix}${" ordinary words here".repeat(20)}`.slice(0, 300);
+  const steps = Array.from({ length: 7 }, (_, i) => word(`${i}`));
+  const { id } = commitChange(db, owner, { ...add, goal: word("Goal "), doneWhen: word("Done "), next: word("Next "), steps });
+  const initial = readWork(db, owner, id).steps;
+  commitChange(db, owner, { op: "record", id, operationId: "record", expectedRevision: 1, checkpoint: word("Checkpoint "),
+    dispositions: initial.slice(0, 6).map(step => ({ stepId: step.id, disposition: "completed", result: "Done" })) });
+  const result = reply(db, { op: "view", id });
+  expect(result.content[0].text).toContain(`Open step ${initial[6].id}: ${steps[6]}`);
+  expect(result.details.work?.steps?.map(step => step.text)).toEqual(steps.slice(0, 6));
+  expect(result.details.work?.moreSteps).toBe(true);
+});
+
+it("keeps full view card fields when both representations fit", () => {
+  const db = fixture();
+  const goal = "g".repeat(1000), doneWhen = "d".repeat(1000), next = "n".repeat(1000);
+  const { id } = commitChange(db, owner, { ...add, goal, doneWhen, next });
+  const result = reply(db, { op: "view", id });
+  expect(result.content[0].text).toContain(`Done when: ${doneWhen}`);
+  expect(result.content[0].text).toContain(`Next: ${next}`);
+  expect(result.details.rows[0].info?.doneWhen).toBe(doneWhen);
+  expect(result.details.rows[0].info?.next).toBe(next);
+});
+
 it.each([40, 60, 100])("keeps resume fields whole before adding %i open steps", count => {
   const db = fixture();
   const doneWhen = "d".repeat(300), next = "n".repeat(250), checkpoint = "c".repeat(600);
@@ -61,6 +86,14 @@ it.each([40, 60, 100])("keeps resume fields whole before adding %i open steps", 
   expect(text).toContain(`Done when: ${doneWhen}`);
   expect(text).toContain(`Next: ${next}`);
   expect(text).toContain(`Checkpoint: ${checkpoint}`);
+});
+
+it.each([128, 512, 1024])("never exceeds a %i byte view budget", budget => {
+  const db = fixture();
+  const { id } = commitChange(db, owner, { ...add, goal: "g".repeat(1000), doneWhen: "d".repeat(1000),
+    next: "n".repeat(1000), steps: ["Prepare"] });
+  const result = fitReply(readPage(db, reader, { op: "view", id }), budget);
+  expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(budget);
 });
 
 it("bounds serialization work for a huge view with escaped text", () => {
@@ -109,6 +142,20 @@ it("keeps stored newlines from impersonating labels while field reads preserve t
   expect(reply(db, { op: "field", id, field: "doneWhen" }).details.rows[0].text).toBe(value);
 });
 
+it("keeps control characters in projected IDs from forging labels", () => {
+  const db = fixture();
+  const { id } = commitChange(db, owner, { ...add, steps: ["Stock"] });
+  const page = readPage(db, reader, { op: "view", id });
+  if ("error" in page || !page.work?.steps?.[0]) throw new Error("missing view fixture");
+  page.rows[0].id = "work\nNext: forged";
+  page.work.steps[0].id = "step\u001cNext: forged";
+  const text = fitReply(page).content[0].text;
+  expect(text).toContain("work Next: forged: L1");
+  expect(text).toContain("Open step step Next: forged: Stock");
+  expect(text).not.toContain("\nNext: forged");
+  expect(text).not.toContain("\u001c");
+});
+
 it("shows open, completed and removed step dispositions with their result or reason", () => {
   const db = fixture();
   const { id } = commitChange(db, owner, { ...add, steps: ["Stock shelves", "Order bags", "Unlock door"] });
@@ -123,6 +170,14 @@ it("shows open, completed and removed step dispositions with their result or rea
   const view = reply(db, { op: "view", id }).content[0].text;
   expect(view).toMatch(/Steps: 1\/2/);
   expect(view).toContain(c.id); expect(view).not.toContain(a.id); expect(view).not.toContain(b.id);
+});
+
+it("keeps a previously whole work heading on a steps card", () => {
+  const db = fixture();
+  const goal = "g".repeat(2660);
+  const { id } = commitChange(db, owner, { ...add, goal, steps: ["Stock"] });
+  const result = reply(db, { op: "steps", id });
+  expect(result.details.work?.goal).toBe(goal);
 });
 
 it("counts removed steps separately from completed steps in a view", () => {
@@ -147,7 +202,9 @@ it.each(["steps", "history"] as const)("marks cut %s values and gives one field-
   commitChange(db, owner, { op: "resume", id, operationId: "resume", expectedRevision: 3, reason: "Stock arrived", next: "Open" });
   commitChange(db, owner, { op: "deliver", id, operationId: "deliver", expectedRevision: 4, outcome: result,
     verification: { kind: "check", destination: "shop.example", label: "Opening check" } });
-  const text = reply(db, { op, id }).content[0].text;
+  const resultPage = reply(db, { op, id });
+  const text = resultPage.content[0].text;
+  expect(resultPage.details.rows.every(row => !Object.hasOwn(row.info ?? {}, "cutValues"))).toBe(true);
   expect(text).toContain(`Result: ${result.slice(0, 96)}…`);
   expect(text).toContain(`Reason: ${reason.slice(0, 96)}…`);
   expect(text.match(/use op field/g)).toHaveLength(1);
@@ -169,6 +226,7 @@ it("marks cut evidence metadata and points to a long destination by reference ID
   const { id } = commitChange(db, owner, { ...add, references: [{ kind, state, destination, label: "Till check" }] });
   const evidence = reply(db, { op: "evidence", id });
   const referenceId = evidence.details.rows[0].id;
+  expect(evidence.details.rows[0].info).not.toHaveProperty("destinationCut");
   const text = evidence.content[0].text;
   expect(text).toContain("Role: evidence");
   expect(text).toContain(`Kind: ${kind.slice(0, 48)}…`);
@@ -177,6 +235,23 @@ it("marks cut evidence metadata and points to a long destination by reference ID
   expect(reply(db, { op: "field", id, referenceId, field: "destination" }).details.rows[0].text).toBe(destination);
   expect(reply(db, { op: "field", id, referenceId, field: "kind" }).details.rows[0].text).toBe(kind);
   expect(reply(db, { op: "field", id, referenceId, field: "state" }).details.rows[0].text).toBe(state);
+});
+
+it("does not mark metadata that is exactly at the display limit as cut", () => {
+  const db = fixture();
+  const result = "r".repeat(96), kind = "k".repeat(48), state = "s".repeat(48), destination = "d".repeat(160);
+  const { id } = commitChange(db, owner, { ...add, steps: ["Stock"], references: [{ kind, state, destination, label: "Till check" }] });
+  const [step] = readWork(db, owner, id).steps;
+  commitChange(db, owner, { op: "record", id, operationId: "record", expectedRevision: 1, checkpoint: "Checked",
+    dispositions: [{ stepId: step.id, disposition: "completed", result }] });
+  const stepText = reply(db, { op: "steps", id }).content[0].text;
+  expect(stepText.split("\n")).toContain(`Result: ${result}`);
+  expect(stepText).not.toContain("use op field");
+  const evidenceText = reply(db, { op: "evidence", id }).content[0].text;
+  expect(evidenceText).toContain(`Kind: ${kind}\n`);
+  expect(evidenceText).toContain(`State: ${state}\n`);
+  expect(evidenceText).toContain(`Destination: ${destination}`);
+  expect(evidenceText).not.toContain("[cut;");
 });
 
 it("adds the state and the bounded next action to each list row", () => {

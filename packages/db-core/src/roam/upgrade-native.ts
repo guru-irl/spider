@@ -6,7 +6,7 @@ import { assertTestConfigPath, openDbReadOnly, type Db } from "../db";
 import { isRoamUuid, parseRoamJson } from "./codec";
 import { GENERATED_V15_TRIGGERS } from "./generate";
 import { STORE_LINK_SCHEMA } from "./schema";
-import { scopedFileIdentity } from "./scoped-prefix";
+import { scopedStoreFileIdentity } from "./scoped-prefix";
 import { classifyHistory, collectChildBindings, inspectLegacyFile, resolveRoot, type LegacyInventory, type StoreEvidence } from "./upgrade-input";
 import { evidenceDigest, type CollectedFile, type Owner, type ReplayedCut } from "./upgrade-evidence";
 import type { HomeProof } from "./upgrade-contracts";
@@ -26,7 +26,7 @@ function safe(path: string, directory = false) {
 
 /** A previously converted sibling must still have its verified v14 backup. */
 function originalFile(db: Db, scope: Scope, project: string | null, globalRoot: string): LegacyInventory {
-  const path = db.raw.name, physical = scopedFileIdentity(path);
+  const path = db.raw.name, physical = scopedStoreFileIdentity(db);
   if (Number(db.pragma("user_version")) === 15) {
     assertStartupUpgradeSafe(db, 15, undefined, scope);
     const proof = readUpgrade(db);

@@ -14,7 +14,7 @@ import { seedConvertedWork } from "./roam/seed";
 import { checkNativeRows, nativeLedgerDigest } from "./roam/ledger-seed";
 import { describeSeed } from "./roam/upgrade-readback";
 import type { Scope } from "./roam/types";
-import { canonicalScopedJson, scopedFileIdentity } from "./roam/scoped-prefix";
+import { canonicalScopedJson, matchingSavedFileIdentity, scopedFileIdentity } from "./roam/scoped-prefix";
 import { preserveHeldTodos } from "./roam/upgrade-deploy";
 import { validUnicode } from "./roam/hlc";
 import type { CheckedFile, HomeCut, HomeProof, Mapping, RootProof, Selected } from "./roam/upgrade-contracts";
@@ -40,9 +40,11 @@ function selectedDigest(row: Omit<Selected, "digest">): string {
 }
 
 /** Map only the sources already selected by the checked migration input. */
-export function copyOpenTodos(db: Db, roots: readonly HomeCut[]): void {
+export function copyOpenTodos(db: Db, roots: readonly HomeCut[], savedInstance?: string): void {
   if (!db.raw.inTransaction) throw new Error("Todo conversion requires a transaction");
-  const instance = scopedFileIdentity(db.raw.name).instance;
+  const file = scopedFileIdentity(db.raw.name);
+  const instance = savedInstance ? matchingSavedFileIdentity(file, savedInstance)?.instance : file.instance;
+  if (!instance) throw new Error("Todo source identity changed");
   let read: ReturnType<Db["prepare"]> | undefined;
   const seenRoots = new Set<string>();
   const seenSources = new Set<string>();
@@ -255,7 +257,7 @@ function selectedMapping(db: Db, cut: Exclude<HomeCut, { kind: "waiting" }>): Ma
 }
 
 function commitSelectedRoots(db: Db, checked: CheckedFile): void {
-  copyOpenTodos(db, checked.roots);
+  copyOpenTodos(db, checked.roots, checked.inventory.file.instance);
   const roots = [...checked.roots].sort((a, b) => compare(a.project, b.project) || compare(a.root, b.root));
   for (const cut of roots) {
     if (cut.kind === "waiting") {
@@ -288,7 +290,7 @@ export function upgradeLedgerV15(db: Db, scope: Scope, options: {
   else {
     if (!db.raw.inTransaction || from === "fresh" || upgrade.inventory.scope !== scope ||
         upgrade.inventory.version !== Number(db.pragma("user_version")) ||
-        scopedFileIdentity(db.raw.name).instance !== upgrade.inventory.file.instance) {
+        !matchingSavedFileIdentity(scopedFileIdentity(db.raw.name), upgrade.inventory.file.instance)) {
       throw new Error("Checked upgrade file identity or transaction changed");
     }
     const meta = db.prepare("SELECT machine_id,stream_id,store_key,capture_enabled,importing FROM roam_meta WHERE id=1").get() as

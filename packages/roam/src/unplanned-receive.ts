@@ -2,7 +2,7 @@ import { openDbReadOnly, type Db } from "@spider/db-core";
 import { isRoamUuid, storeScope } from "@spider/db-core/roam/codec";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { ensurePrivateStoreLink } from "@spider/db-core/roam/repo-map";
-import { scopedFileIdentity } from "@spider/db-core/roam/scoped-prefix";
+import { readScopedStoreIdentity } from "@spider/db-core/roam/scoped-prefix";
 import { openLinkedStore, readStoreLink, withStoreLinkFence } from "@spider/db-core/roam/store-links";
 import { assertPlannedStore, readBinding, readUpgrade, recordHubUnplanned } from "@spider/db-core/roam/upgrade-state";
 import type { JsonObject, StoreKey } from "@spider/db-core/roam/types";
@@ -35,13 +35,18 @@ export function receiveUnplannedJoin(globalDb: Db, config: RoamConfig, operation
       } finally { db.close(); }
     } else {
       if (readLocal(globalDb, "unplanned-join", key) !== undefined) throw new Error("Committed join link is missing");
-      const link = ensurePrivateStoreLink(globalDb, key, config.machineId, receipt);
-      recordHubUnplanned(globalDb, key, { hub: config.hubMachineId, instance: scopedFileIdentity(link.file).instance,
-        stream: link.streamId, file: link.file });
-      writeLocal(globalDb, "unplanned-join", key, receipt);
+      ensurePrivateStoreLink(globalDb, key, config.machineId, receipt);
     }
     const link = readStoreLink(globalDb, key);
     if (!link) throw new Error("Joined store link is missing");
-    return { storeKey: key, through: join.through, receiverStream: link.streamId, receiverInstance: scopedFileIdentity(link.file).instance };
+    const receiver = openLinkedStore(globalDb, link, openDbReadOnly);
+    try {
+      const instance = readScopedStoreIdentity(receiver).instance;
+      if (!prior) {
+        recordHubUnplanned(globalDb, key, { hub: config.hubMachineId, instance, stream: link.streamId, file: link.file });
+        writeLocal(globalDb, "unplanned-join", key, receipt);
+      }
+      return { storeKey: key, through: join.through, receiverStream: link.streamId, receiverInstance: instance };
+    } finally { receiver.close(); }
   });
 }

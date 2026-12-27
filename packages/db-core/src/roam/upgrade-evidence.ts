@@ -6,7 +6,7 @@ import { isRoamUuid, storeScope } from "./codec";
 import { sameMemoryVersion, MEMORY_REPLAY_PREFIX } from "./memory-replay";
 import { checkHomeChain } from "./upgrade-history";
 import type { Home, JsonObject, Scope, StoredRecord, StoreKey } from "./types";
-import { canonicalScopedJson, portableEnvelope, scopedChangeDigest, scopedFileIdentity, type ScopedLedgerRow } from "./scoped-prefix";
+import { canonicalScopedJson, portableEnvelope, scopedChangeDigest, scopedStoreFileIdentity, type ScopedLedgerRow } from "./scoped-prefix";
 import type { CheckedFile, Cut, HomeCut, HomeProof, Pin, Disposition, Selected, Sha } from "./upgrade-contracts";
 import type { LegacyInventory } from "./upgrade-input";
 
@@ -732,7 +732,7 @@ export function inspectNativeStart(db: Db, scope: Scope, globalRoot: string): Ch
     if (facts.hub !== null || facts.writers.length !== 1 || facts.placements.length || facts.pins.length || facts.retired?.length) {
       throw new Error("Unknown native history");
     }
-    const { instance } = scopedFileIdentity(db.raw.name);
+    const { instance } = scopedStoreFileIdentity(db);
     const target = unique(files.filter(f => f.inventory.file.instance === instance && f.inventory.scope === scope &&
       f.globalRoot === globalRoot), "native file");
     assertOriginalLayout(db, target.inventory);

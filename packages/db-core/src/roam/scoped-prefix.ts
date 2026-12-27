@@ -5,10 +5,12 @@ import { isDeepStrictEqual } from "node:util";
 import type { Db } from "../db";
 import { assertStoredRecord, isRoamUuid, normalizeHomeProjection, parseRoamJson, storeScope } from "./codec";
 import { compareHlc } from "./hlc";
+import { canonicalScopedJson, readUpgrade } from "./upgrade-store-proof";
 import type { ValidatedScopedExchange } from "./scoped-codec";
 import type { ScopedCursor, ScopedParent, ScopedPresentReceiver, ScopedStream } from "./scoped-types";
 import type { JsonObject, RecordChange, StoredRecord, StoreKey } from "./types";
 
+export { canonicalScopedJson } from "./upgrade-store-proof";
 
 function snapshot<T>(db: Db, read: () => T): T {
   return db.raw.inTransaction ? read() : db.raw.transaction(read)();
@@ -26,6 +28,63 @@ export function scopedFileIdentity(name: string): { path: string; dev: string; i
   return { path, dev, ino, birthtimeNs, instance };
 }
 
+function deviceMajor(dev: bigint, platform: string): bigint | null {
+  return platform === "darwin" ? dev & ~0xffffffn : platform === "linux" ? dev & 0xfffff000000fff00n : null;
+}
+
+export function possibleDeviceRenumber(previous: string, current: string, platform: string = process.platform): boolean {
+  if (!/^(0|[1-9][0-9]*)$/.test(previous) || !/^(0|[1-9][0-9]*)$/.test(current)) return false;
+  const old = BigInt(previous), now = BigInt(current), major = deviceMajor(now, platform);
+  return major !== null && deviceMajor(old, platform) === major && (old & ~major) < 256n;
+}
+
+export function matchingSavedFileIdentity(file: ReturnType<typeof scopedFileIdentity>, saved: string,
+  platform: string = process.platform): ReturnType<typeof scopedFileIdentity> | undefined {
+  if (file.instance === saved) return file;
+  if (file.birthtimeNs === null || !/^[0-9a-f]{64}$/.test(saved) || !/^(0|[1-9][0-9]*)$/.test(file.dev)) return;
+  const major = deviceMajor(BigInt(file.dev), platform);
+  if (major === null) return;
+  // a block-level copy of the whole volume can't be told apart, before or after this change
+  for (let minor = 0n; minor < 256n; minor++) {
+    const previous = String(major | minor);
+    const instance = createHash("sha256").update(JSON.stringify([file.path, previous, file.ino, file.birthtimeNs])).digest("hex");
+    if (instance === saved) return { ...file, dev: previous, instance };
+  }
+}
+
+/** Compare a saved inode across publication's temporary-to-final rename. */
+export function samePublishedFile(previous: ReturnType<typeof scopedFileIdentity>, current: ReturnType<typeof scopedFileIdentity>): boolean {
+  if (previous.ino !== current.ino || previous.birthtimeNs !== current.birthtimeNs) return false;
+  if (previous.dev === current.dev) return true;
+  if (previous.birthtimeNs === null) return false;
+  const saved = matchingSavedFileIdentity({ ...current, path: previous.path, instance: "" }, previous.instance);
+  return saved?.dev === previous.dev;
+}
+
+function savedFileIdentity(db: Db, file: ReturnType<typeof scopedFileIdentity>): ReturnType<typeof scopedFileIdentity> | undefined {
+  if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='roam_ledger_upgrade'").get()) return;
+  if (!db.prepare("SELECT 1 FROM main.roam_ledger_upgrade WHERE k=?").get('["store"]')) return;
+  const proof = readUpgrade(db), saved = matchingSavedFileIdentity(file, proof.instance);
+  if (!saved) return;
+  const meta = db.prepare("SELECT machine_id,stream_id,store_key FROM roam_meta WHERE id=1").get() as
+    { machine_id: string; stream_id: string | null; store_key: string | null } | undefined;
+  if (!meta || proof.machine !== meta.machine_id || proof.stream !== meta.stream_id ||
+      proof.kind === "upgrade" && proof.key !== meta.store_key ||
+      meta.store_key !== null && proof.scope !== storeScope(meta.store_key)) throw new Error("Store proof does not match local metadata");
+  return saved;
+}
+
+/** A matching proof is needed when accepting a renumbered saved locator. */
+export function scopedSavedFileIdentity(db: Db, source: string = db.raw.name): ReturnType<typeof scopedFileIdentity> | undefined {
+  return savedFileIdentity(db, scopedFileIdentity(source));
+}
+
+/** Retain the saved instance only when it describes this physical file. */
+export function scopedStoreFileIdentity(db: Db, source: string = db.raw.name): ReturnType<typeof scopedFileIdentity> {
+  const file = scopedFileIdentity(source);
+  return savedFileIdentity(db, file) ?? file;
+}
+
 export function readScopedStoreIdentity(db: Db): ScopedPresentReceiver {
   return snapshot(db, () => {
     if (!db.raw.name || db.raw.name === ":memory:" || db.pragma("user_version") !== SCHEMA_VERSION) throw new Error(`Scoped exchange requires a file-backed schema ${SCHEMA_VERSION} store`);
@@ -37,7 +96,7 @@ export function readScopedStoreIdentity(db: Db): ScopedPresentReceiver {
     }
     const { machineId, stream, storeKey } = meta;
     storeScope(storeKey);
-    return { kind: "present", store: { machineId, stream, storeKey }, instance: scopedFileIdentity(db.raw.name).instance };
+    return { kind: "present", store: { machineId, stream, storeKey }, instance: scopedStoreFileIdentity(db).instance };
   });
 }
 
@@ -75,11 +134,6 @@ export function portableEnvelope(row: ScopedLedgerRow, storeKey: StoreKey): Stor
   const record = envelope(row);
   assertStoredRecord(record, storeKey);
   return record;
-}
-
-export function canonicalScopedJson(value: unknown): string {
-  return JSON.stringify(value, (_key, item) => item && typeof item === "object" && !Array.isArray(item)
-    ? Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]])) : item);
 }
 
 function canonicalEnvelope({ seq: _localSequence, ...change }: StoredRecord): string {

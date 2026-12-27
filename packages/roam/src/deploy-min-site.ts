@@ -4,6 +4,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { processStartIdentity } from '@spider/herdr/jobs/handoff';
 import { privateDirectory } from '@spider/herdr/sessions/registry';
 import { join } from 'node:path';
+import { createConnection } from 'node:net';
 // @ts-expect-error The shim is an executable JavaScript build helper.
 import { extensionShim } from '../../../scripts/extension-shim.mjs';
 import { gzipSync, gunzipSync } from 'node:zlib';
@@ -13,6 +14,7 @@ import { convertUsage, restoreUsage, stopUsageDashboard } from './deploy-min-usa
 import { once, type Step } from './deploy-min';
 import type { Part } from './deploy-min-facts';
 import { requestV0Services, V0ControlTimeoutError, type V0SyncOutcome } from './relocate/service';
+import { assertPrivateV0Socket, v0SocketPath } from './relocate/control-socket';
 import { safeControlOutcome } from './commands';
 import { isPeerFailureReason, recoveryRefusalCode } from './peer-errors';
 import { fixedSyncReasons, globalChanged, globalIncomplete, holderUnavailable } from './sync-reason';
@@ -297,6 +299,28 @@ async function warmSync(root: string): Promise<void> {
   try { result = await requestV0Services(root, 5 * 60_000).sync({}); }
   catch (error) { timedOut = error instanceof V0ControlTimeoutError; }
   logSyncResult(prefix, started, result, timedOut);
+  if (!result && !timedOut) await checkHub(root);
+}
+
+async function checkHub(root: string): Promise<void> {
+  const end = performance.now() + 10_000;
+  for (;;) {
+    try {
+      const path = v0SocketPath(root);
+      assertPrivateV0Socket(path);
+      await new Promise<void>((resolve, reject) => {
+        const socket = createConnection({ path });
+        socket.setTimeout(1000, () => { socket.destroy(); reject(Error('timeout')); });
+        socket.once('error', reject);
+        socket.once('connect', () => { socket.destroy(); resolve(); });
+      });
+      return;
+    } catch (error) {
+      if (!['ENOENT', 'ECONNREFUSED'].includes((error as NodeJS.ErrnoException)?.code ?? '')) return;
+    }
+    if (performance.now() >= end) throw Object.assign(Error(`The hub isn't answering. Nobody was stopped. Check the hub (log: ${join(root, 'roam/logs/hub-v0.err.log')}) and submit the deploy again.`), { code: 'hub-not-running' });
+    await delay(Math.min(1000, end - performance.now()));
+  }
 }
 
 async function syncDeploy(site: Site): Promise<void> {

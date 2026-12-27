@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
+import childProcess from 'node:child_process';
+import { once } from 'node:events';
 import { writeFile, readFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createAppClient } from '../client/app.js';
 import { parseFeed } from '../../assets/shared/feed.js';
 import type { SpaceId, TabId, PaneId } from '../contracts.js';
-import { afterEach, test, expect, vi } from 'vitest';
+import { afterEach, onTestFinished, test, expect, vi } from 'vitest';
 import { createHcClient } from '../client/hc.js';
 import { createClientFixture, terminal, type ClientFixture } from './testutil.js';
 import type { HcEvent, HcEventStream } from '../contracts.js';
@@ -211,7 +214,13 @@ test('steady fifteen-second heartbeats tolerate one second of delivery lag witho
 });
 
 test('heartbeat timeout resubscribes once and reconciles the replacement snapshot', async () => {
-  vi.useFakeTimers(); const { h, client, stream } = await fixture();
+  const spawn = vi.spyOn(childProcess, 'spawn');
+  syncBuiltinESMExports();
+  onTestFinished(() => { spawn.mockRestore(); syncBuiltinESMExports(); });
+  vi.useFakeTimers();
+  const { h, client, stream } = await fixture();
+  const child = spawn.mock.results[0].value;
+  const closed = once(child, 'close');
   const second = client.events(); streams.push(second);
   const firstSeen: HcEvent[] = [], secondSeen: HcEvent[] = [];
   let resolveReconnected!: () => void;
@@ -219,7 +228,10 @@ test('heartbeat timeout resubscribes once and reconciles the replacement snapsho
   stream.subscribe(event => { firstSeen.push(event); if (firstSeen.length === 2) resolveReconnected(); });
   second.subscribe(event => secondSeen.push(event));
   await h.configure({ terminals: [h.finishedTerminal('t1', 17)] });
-  await vi.advanceTimersByTimeAsync(31000); vi.useRealTimers();
+  vi.advanceTimersByTime(30_000);
+  // The backoff starts when the child closes, not when the watchdog signals it.
+  await closed;
+  vi.advanceTimersByTime(250);
   await reconnected;
   expect((await h.calls()).filter(c => c.argv[0] === 'events').length).toBe(2);
   expect(await stream.lookup(h.address('t1'))).toMatchObject({ state: 'finished', exitCode: 17 });

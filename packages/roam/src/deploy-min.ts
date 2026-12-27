@@ -110,9 +110,12 @@ export async function deployFleet<Site>(sites: Site[], trial: boolean,
       else errors.push(result.reason);
     }
   }
+  try { await run(sites[0], 'warm-sync', false); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === 'hub-not-running') throw error;
+    console.log('sync round=early status=unavailable; continuing');
+  }
   try {
-    try { await run(sites[0], 'warm-sync', false); }
-    catch { console.log('sync round=early status=unavailable; continuing'); }
     await keepNames?.('save');
     // Box supervisors relaunch homed sessions, so they stop before the Pis.
     // The hub keeps its service for the final sync.

@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
 import { fstatSync, readdirSync, statSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
-import { openDiagnosticSnapshot } from "../../diagnostic-snapshot.ts";
+import { createDiagnosticSnapshotReader, openDiagnosticSnapshot } from "../../diagnostic-snapshot.ts";
 
 const [role, file] = process.argv.slice(2);
 const db = new DatabaseSync(file);
 if (role === "closer") {
   assert.equal(db.prepare("SELECT value FROM fixture").get().value, "committed");
+  db.close();
+} else if (role === "checkpoint") {
+  assert.equal(db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get().busy, 1, "the reader's index lock must still hold back a checkpoint");
   db.close();
 } else {
   db.exec("PRAGMA journal_mode=WAL; CREATE TABLE fixture(value TEXT); INSERT INTO fixture VALUES ('committed')");
@@ -35,6 +38,16 @@ if (role === "closer") {
     } finally {
       snapshot.close();
     }
+  } else if (role === "reuse") {
+    db.exec("BEGIN");
+    assert.equal(db.prepare("SELECT value FROM fixture").get().value, "committed");
+    const now = Date.now;
+    Date.now = () => now() + 60_000; // Fresh stamps are never reused.
+    let copies = 0;
+    const reader = createDiagnosticSnapshotReader();
+    const values = reader.memo(copy => { copies++; return copy.prepare("SELECT value FROM fixture").pluck().all(); });
+    for (let read = 0; read < 2; read++) assert.deepEqual(values(file), ["committed"]);
+    assert.equal(copies, 1, "the second read must take the reuse path");
   } else {
     assert.equal(role, "control");
   }

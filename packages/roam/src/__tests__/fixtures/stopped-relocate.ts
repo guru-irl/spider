@@ -18,6 +18,8 @@ import * as brokerSpawn from "@spider/intercom/broker/spawn";
 import * as hc from "@spider/herdr/client/hc";
 import * as handoff from "@spider/herdr/jobs/handoff";
 import * as idLock from "@spider/herdr/sessions/id-lock";
+import { createSessionLeases } from "@spider/herdr/sessions/lease";
+import type { CoreIdentity } from "@spider/herdr/contracts";
 import * as processIdentity from "../../../../subagents/src/process-identity";
 import * as nativePaths from "../../../../db-core/src/native-paths";
 import { DEFAULT_LIMITS, disabledIntercom, type Peer, type RoamConfig, type Transport } from "../../contracts";
@@ -86,6 +88,9 @@ interface ContextRelocateFixture {
   onBox<T>(run: () => Promise<T>): Promise<T>;
   setBoxAgentEnv(value: string | undefined): void;
   beforeSpawn(run: () => void): void;
+  afterSpawn(run: () => void): void;
+  onCoreLookup(run: () => void): void;
+  holdFileLease(): void;
   exitOwner(machineId: string): boolean;
   now(): number;
   moveJournal: RelocateJournal;
@@ -185,8 +190,8 @@ function writeWhole(file: string, value: string | Buffer) {
   renameSync(`${file}.new`, file);
 }
 
-export async function contextRelocateFixture({ stopped = false, baseline, nativeEffects = false, siblingAgent = false, startupRows = false, overlapBoxCalls = false }: {
-  stopped?: boolean; baseline?: VisitedSnapshot; nativeEffects?: boolean; siblingAgent?: boolean; startupRows?: boolean; overlapBoxCalls?: boolean;
+export async function contextRelocateFixture({ stopped = false, baseline, nativeEffects = false, realNativeLaunch = false, siblingAgent = false, startupRows = false, overlapBoxCalls = false }: {
+  stopped?: boolean; baseline?: VisitedSnapshot; nativeEffects?: boolean; realNativeLaunch?: boolean; siblingAgent?: boolean; startupRows?: boolean; overlapBoxCalls?: boolean;
 } = {}): Promise<ContextRelocateFixture> {
   if (stopped && baseline) throw new Error("Visited snapshots start running");
   const caseRoot = fixtureRoot("mv-");
@@ -342,13 +347,28 @@ export async function contextRelocateFixture({ stopped = false, baseline, native
     return { kind: "residentFence", sessionId: request.sessionId, fenceId: request.fenceId, ok };
   });
   vi.spyOn(processes, "locklessPiInCheckout").mockResolvedValue([]);
+  let currentNative: { home: import("../../relocate/types").RunningHome; placement: import("../../relocate/types").SessionPlacement } | undefined;
+  let coreLookup: (() => void) | undefined, leaseHeld = false;
+  if (realNativeLaunch) vi.spyOn(hc, "observeCoreIdentity").mockImplementation(async () => {
+    if (currentNative) coreLookup?.();
+    return { coreId: "fixture-core", sessionNamespace: "fixture", socket: "/fixture.sock" } as CoreIdentity;
+  });
   vi.spyOn(hc, "invokeCli").mockImplementation(async (_binary, argv) => {
     if (argv[0] === "ls") return { terminals: [] };
+    if (argv[0] === "run" && currentNative) {
+      const { home, placement } = currentNative, machine = home.machineId;
+      expect(owners.has(machine)).toBe(false);
+      owners.set(machine, { pid: 83008, launch: { sessionId: id, machineId: machine, epoch: home.epoch,
+        cwd: placement.cwd, file: placement.file } });
+      launches.push(machine);
+      afterSpawn?.();
+      return { address: "fixture-terminal" };
+    }
     throw new Error(`Unexpected Core operation: ${argv[0]}`);
   });
   const calls: Call[] = [], launches: string[] = [];
   const stops: ContextRelocateFixture["stops"] = [];
-  let beforeSpawn: (() => void) | undefined;
+  let beforeSpawn: (() => void) | undefined, afterSpawn: (() => void) | undefined;
   let oldBox = false, observeArrival = true;
   let fixtureNow = Date.now();
   const timers = new Set<{ at: number; fn: () => void }>();
@@ -476,6 +496,9 @@ export async function contextRelocateFixture({ stopped = false, baseline, native
         },
         async tree() { return { descendants: [], groups: [] }; },
         async groupBlockers() { return []; },
+        ...(realNativeLaunch ? { async fileLease(file: string) {
+          return leaseHeld ? { pid: process.pid, startIdentity: "context-fixture-process", bootId } : createSessionLeases(join(options.root, "herdr")).get(file);
+        } } : {}),
         async signal() { throw new Error("Unexpected fallback signal"); },
         async shutdown(operation, timeoutMs) {
           expect(operation).toMatchObject({ machineId: machine, kind: "session-shutdown", args: { sessionId: id } });
@@ -483,13 +506,19 @@ export async function contextRelocateFixture({ stopped = false, baseline, native
           stops.push({ machine, timeoutMs });
           return { delivered: true };
         },
-        async launch({ home, placement }, guard) {
+        async launch({ home, placement }, guard, remaining, admitSpawn) {
+          if (realNativeLaunch) {
+            currentNative = { home, placement };
+            try { return await base.launch({ home, placement }, async () => { beforeSpawn?.(); await guard?.(); }, remaining, admitSpawn); }
+            finally { currentNative = undefined; }
+          }
           beforeSpawn?.();
           await guard?.();
           expect(owners.has(machine)).toBe(false);
           owners.set(machine, { pid: 83008, launch: { sessionId: id, machineId: machine, epoch: home.epoch,
             cwd: placement.cwd, file: placement.file } });
           launches.push(machine);
+          afterSpawn?.();
           return { terminal: "fixture-terminal" };
         },
       });
@@ -575,6 +604,7 @@ export async function contextRelocateFixture({ stopped = false, baseline, native
   return { runtime, target, hub, box, config, cwd, bound, arrival, boxHome, boxAgent, boxTranscript, file, body, originalFolder, project, repo, calls, launches, approve,
     moveJournal: createRelocateJournal(runtime.options.journal, mac), stopStore, membership, writeBoxHome, stops,
     onBox: withBoxEnv, setBoxAgentEnv(value) { boxAgentEnv = value; }, now: clock.now, beforeSpawn(run) { beforeSpawn = run; },
+    afterSpawn(run) { afterSpawn = run; }, onCoreLookup(run) { coreLookup = run; }, holdFileLease() { leaseHeld = true; },
     exitOwner: machineId => owners.delete(machineId),
     holdArrivalObservation() { observeArrival = false; }, observeArrival() { observeArrival = true; advance(1); }, advance,
     setBoxEnabled(enabled: boolean) { Object.assign(boxConfig, { enabled }); },

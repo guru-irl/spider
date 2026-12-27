@@ -1,5 +1,5 @@
 import * as childProcess from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { USAGE_PROCESS_CHECK_TIMEOUT_MS } from "../server-lifecycle.js";
@@ -54,6 +54,20 @@ it("reports busy when a live launcher holds the guard for the entire budget", as
 
   await expect(ensureUsageServer(options, { deadlineMs: 600 })).rejects.toThrow(/^usage-server-busy$/);
   expect(await readServerRecord(guard)).toEqual(owner);
+});
+
+it.each(["unknown version", "unsafe mode"])("keeps a live lock with %s and reports busy", async kind => {
+  const owner = { version: kind === "unknown version" ? 2 : 1, instanceId: "a".repeat(32), pid: process.pid,
+    processIdentity: await usageProcessIdentity(process.pid), createdAt: Date.now() - 20_000,
+    port: null, secret: "s".repeat(43) };
+  expect(owner.processIdentity).toBeDefined();
+  await writeServerRecord(options.lockFile, owner);
+  if (kind === "unsafe mode") await chmod(options.lockFile, 0o644);
+  const spawn = vi.spyOn(childProcess, "spawn");
+
+  await expect(ensureUsageServer(options, { deadlineMs: 1200 })).rejects.toThrow(/^usage-server-busy$/);
+  expect(JSON.parse(await readFile(options.lockFile, "utf8"))).toEqual(owner);
+  expect(spawn.mock.calls.filter(([, args]) => Array.isArray(args) && args.includes("--spider-usage-server"))).toHaveLength(0);
 });
 
 it("publishes no intent and reports not ready when its deadline has already passed", async () => {

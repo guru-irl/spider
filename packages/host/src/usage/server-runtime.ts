@@ -1,6 +1,6 @@
 import { execFile, spawn } from "node:child_process";
 import { readFile } from "node:fs/promises";
-import { constants, closeSync, fstatSync, openSync, readSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { constants, closeSync, fstatSync, lstatSync, openSync, readSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { promisify } from "node:util";
 import { randomBytes } from "node:crypto";
 import { request } from "node:http";
@@ -281,9 +281,17 @@ async function ensureServer(options: UsageServerLaunchOptions, until: number, sa
   // null means yield the guard to a pending newer launcher, not permission to spawn.
   const reuse = async (): Promise<UsageServerLaunch | null | undefined> => {
     let lock: UsageServerLock | undefined;
-    try { lock = await readUsageServerLock(options.lockFile); }
-    catch { await reclaimStaleServerRecord(options.lockFile, pid => usageProcessIdentity(pid, until)); return undefined; }
-    if (!lock) { await reclaimStaleServerRecord(options.lockFile, pid => usageProcessIdentity(pid, until)); return undefined; }
+    while (!lock) {
+      try { lock = await readUsageServerLock(options.lockFile); } catch { /* Reclaim only if safe. */ }
+      if (lock) break;
+      if (await reclaimStaleServerRecord(options.lockFile, pid => usageProcessIdentity(pid, until))) continue;
+      try { lstatSync(options.lockFile); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; }
+      sawContention = true;
+      if (Date.now() >= until) throw new Error("usage-server-busy");
+      await refreshGuard();
+      await pause();
+    }
     if (legacyUsageProcessIdentity(lock.processIdentity) &&
       await reclaimStaleServerRecord(options.lockFile, pid => usageProcessIdentity(pid, until))) return undefined;
     let loaded = await authenticatedOwner(lock, until);

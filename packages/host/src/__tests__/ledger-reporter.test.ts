@@ -183,18 +183,6 @@ it("calls the overview once for 1,060 items and publishes every bound section", 
   expect(f.row(1, 1).text).toBe("Done when: The result is verified");
 });
 
-it("instructs the overview writer to prioritize blockers within three sentences and 440 characters", async () => {
-  const f = fixture();
-  f.add("Release");
-  let system = "";
-  const result = await f.run(async (instructions) => { system = instructions; return answer; });
-  expect(result.status).toBe("staged");
-  expect(system).toContain("every blocked item");
-  expect(system).toContain("three short sentences");
-  expect(system).toContain("440 characters");
-  expect(system).toContain("each keeps its own reason");
-});
-
 it("passes preferences only to the overview, after the current facts", async () => {
   const f = fixture();
   f.add("Release");

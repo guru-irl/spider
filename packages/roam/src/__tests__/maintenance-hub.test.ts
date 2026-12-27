@@ -215,3 +215,11 @@ it.each(["hub", "hub-v0"])("exits when the %s maintenance lock is temporarily un
   expect(starts).toBe(0);
   expect(errors.join("")).toContain("lock-owner-uncertain");
 });
+
+it("masks a short bearer value in a start error and keeps the rest", () => {
+  const value = ["ab", "12"].join("");
+  const output = serviceFailure(new Error(`Request refused: Bearer ${value} for the store`));
+  expect(output).not.toContain(value);
+  expect(output).toContain("Request refused");
+  expect(output).toContain("for the store");
+});

@@ -11,7 +11,9 @@ function parked(): Parked {
 // Limit untrusted fields before scrubbing, then truncate only after scrubbing.
 export function serviceFailure(error: unknown): string {
   const clean = (value: unknown) => typeof value === "string" || typeof value === "number"
-    ? scrubSecrets(String(value).slice(0, 4096).replace(/[\x00-\x1f\x7f-\x9f]/g, " ")).text.slice(0, 300) : "";
+    ? scrubSecrets(String(value).slice(0, 4096).replace(/[\x00-\x1f\x7f-\x9f]/g, " ")).text
+        // The scrubber keeps short bearer values, which are often plain words.
+        .replace(/\b(bearer)\s+\S+/gi, "$1 [REDACTED]").slice(0, 300) : "";
   const seen = new Set<unknown>(), details: string[] = [];
   for (let current = error; current && typeof current === "object" && !seen.has(current) && details.length < 4;) {
     seen.add(current);

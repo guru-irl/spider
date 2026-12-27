@@ -1073,7 +1073,7 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
     return ready;
   }
   async function start(home: RunningHome, placement: SessionPlacement, mode?: { waitForSessionRow: true }): Promise<V0Result<{terminal:string}>> {
-    let admissionRefused = false, mayBeIssued = false, transcriptFailed = false;
+    let admissionRefused = false, mayBeIssued = false, transcriptFailed = false, readMs = 0, lastReadMs = 0;
     let diagnostic: Diagnostic | undefined;
     const timeout = () => diagnostic ? refusal("start-pending", `${launchTimedOut().refusal.message} ${diagnostic.message}${diagnostic.code === null ? "" : ` (${diagnostic.code})`}`) : launchTimedOut();
     const generation = readPauseGeneration(options.root);
@@ -1109,6 +1109,11 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
               throw new Error("The exact session file is still leased.");
           }
           if (timeExpired(time)) throw new MoveRefusal("start-pending", timeout().refusal.message);
+          // All attempts share one reading budget, and another read takes about as long as the last one.
+          const assertReadTime = (next = 0) => {
+            if (readMs + next >= transcriptWorkMs(options.limits)) throw new MoveRefusal("start-pending", "The transcript check ran out of time.");
+          };
+          assertReadTime(lastReadMs);
           const left = time?.remaining();
           time?.close();
           const scanStarted = options.clock.now();
@@ -1118,8 +1123,8 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
               if (transcriptFailed) { diagnostic = errorDiagnostic(error); throw new MoveRefusal("start-pending", diagnostic.message); }
               transcriptFailed = true;
               throw error;
-            }
-            if (options.clock.now() - scanStarted >= transcriptWorkMs(options.limits)) throw new MoveRefusal("start-pending", "The transcript check ran out of time.");
+            } finally { readMs += lastReadMs = options.clock.now() - scanStarted; }
+            assertReadTime();
           } finally { if (left !== undefined) resumedTime = resume ? resume(left) : readinessDeadline(options.clock, left); }
           if ((await inspectOwner(home.sessionId,placement,"start")).owner.kind !== "free")
             throw new Error("The session owner changed before the native spawn.");

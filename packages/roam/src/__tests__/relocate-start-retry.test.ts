@@ -6,6 +6,7 @@ import type { CoreIdentity } from "@spider/herdr/contracts";
 import * as hc from "@spider/herdr/client/hc";
 import * as processLocks from "@spider/herdr/sessions/registry";
 import { createLocalIO, createLocalRuntime } from "../relocate/local";
+import { transcriptWorkMs } from "../relocate/local-stop";
 import { createHomeSupervisor } from "../relocate/supervisor";
 import { MoveRefusal } from "../relocate/logical-path";
 import { LedgerRefusal } from "../relocate/ledger-gate";
@@ -426,6 +427,33 @@ it.each([
   expect(scans).toBe(2);
   expect(result).toMatchObject({ ok: false, refusal: { code: "start-pending", message: expected } });
   expect(JSON.stringify(result)).not.toContain("synthetic-file");
+  expect(f.launches).toEqual([destination]);
+});
+
+it.each([
+  { read: "failed", share: 0.6, scans: 1 },
+  { read: "complete", share: 0.4, scans: 2 },
+])("shares one reading budget between attempts when each $read read is slow", async ({ read, share, scans: allowed }) => {
+  const { f, home, placement } = await runningArrival();
+  const inspect = sessionFile.inspectSession, budget = transcriptWorkMs(f.config.limits);
+  let scans = 0, guarding = false;
+  vi.spyOn(sessionFile, "inspectSession").mockImplementation(async (...args) => {
+    if (args[0] !== f.boxTranscript) return inspect(...args);
+    scans++; guarding = true;
+    f.advance(budget * share);
+    if (read === "failed") throw new Error("Transcript read interrupted");
+    return inspect(...args);
+  });
+  const homes = f.target.options.homes, current = homes.read;
+  vi.spyOn(homes, "read").mockImplementation(async (...args) => {
+    // The home check after a complete read fails, so the start tries again.
+    if (guarding) { guarding = false; if (read === "complete") throw new Error("Home read interrupted"); }
+    return current(...args);
+  });
+  advanceRetries(f, 6);
+  const result = await f.onBox(() => f.target.adapters.ports.start(home, placement));
+  expect(scans).toBe(allowed);
+  expect(result).toMatchObject({ ok: false, refusal: { code: "start-pending", message: "The transcript check ran out of time." } });
   expect(f.launches).toEqual([destination]);
 });
 

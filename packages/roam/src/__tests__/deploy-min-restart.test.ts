@@ -567,8 +567,11 @@ it.each(['custom', 'defaults', 'unset', 'agent-only', 'root-only', 'unrelated'] 
   expect(JSON.stringify(saved[0].record)).not.toContain('must-not-copy');
 });
 
-it('closes the captured idle shell through Herdr after the replacement is confirmed', async () => {
+it.each(['darwin', 'linux'])('closes the captured idle shell through Herdr after the replacement is confirmed on %s', async os => {
   const root = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, 'shell-restart-'));
+  // A box reads its home catalog; a session that never moved has no row there.
+  const homes = createReplica('global', BOX);
+  homes.db.close(); renameSync(join(homes.root, 'store.db'), join(root, 'spider.db'));
   onTestFinished(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); syncBuiltinESMExports(); rmSync(root, { recursive: true, force: true }); });
   const file = join(root, 'session.jsonl'), oldPid = 987651, shellPid = 987652, newPid = 987653;
   writeFileSync(file, JSON.stringify({ type: 'session', id: 'saved', cwd: '/work', version: 3 }) + '\n');
@@ -613,7 +616,11 @@ it('closes the captured idle shell through Herdr after the replacement is confir
   vi.spyOn(performance, 'now').mockImplementation(() => time);
   vi.spyOn(timers, 'setTimeout').mockImplementation(async ms => { time += Number(ms); });
   syncBuiltinESMExports();
-  const site = agents(root, root, 'fixture', '', 'fixture');
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+  Object.defineProperty(process, 'platform', { ...platform, value: os });
+  let site: ReturnType<typeof agents>;
+  try { site = agents(root, root, 'fixture', '', BOX); }
+  finally { Object.defineProperty(process, 'platform', platform); }
   await site.stop();
   await site.restart(false);
   expect(kill).toHaveBeenCalledOnce();

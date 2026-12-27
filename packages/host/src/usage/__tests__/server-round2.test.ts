@@ -4,13 +4,13 @@ import { readUsageConfig } from "../config.js";
 import { DASHBOARD_NOW } from "./fixtures/dashboard-ledger.js";
 import { createFixtureDashboard, cleanupFixtureDashboards } from "./fixtures/dashboard-assets.js";
 import { USAGE_LAUNCH_DEADLINE_MS } from "../server-lifecycle.js";
-import { afterAll, afterEach, expect, it, vi } from "vitest";
+import { afterAll, afterEach, expect, it, onTestFinished, vi } from "vitest";
 afterEach(cleanupFixtureDashboards);
-import { readFile, writeFile, rm, utimes, symlink, stat, readdir } from "node:fs/promises";
+import { readFile, writeFile, rm, utimes, symlink, stat, readdir, mkdir, mkdtemp } from "node:fs/promises";
 import * as fs from "node:fs";
 import * as cp from "node:child_process";
 import { promisify } from "node:util";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import * as runtime from "../server-runtime.js";
 import * as lock from "../server-lock.js";
 import { bootUsageServer } from "../server-entry.js";
@@ -71,14 +71,20 @@ it("young dead guard recovers without waiting for grace", async () => {
   await launched(f);
 });
 
-it("identity-mismatched live guards are stale but failed ps waits for grace", async () => {
-  const { f } = await setup(), file = join(f.privateDir, "crash.guard");
+it("identity-mismatched live guards are stale but unreadable identities stay fenced", async () => {
+  const scratch = resolve(".spider/scratch/usage-ui");
+  await mkdir(scratch, { recursive: true });
+  const dir = await mkdtemp(join(scratch, "reclaim-"));
+  onTestFinished(() => rm(dir, { recursive: true, force: true }));
+  await lock.ensurePrivateServerDir(dir);
+  const file = join(dir, "crash.guard");
   for (const identity of [(process.platform === "linux" ? "reused-pid" : "ps-utc:reused-pid"), undefined]) {
     await writeFile(file, JSON.stringify({ pid: process.pid, processIdentity: (process.platform === "linux" ? "old-owner" : "ps-utc:old-owner"), createdAt: Date.now() }), { mode: 0o600 });
     expect(await lock.reclaimStaleServerRecord(file, async () => identity)).toBe(identity !== undefined);
     if (identity === undefined) {
       const old = new Date(Date.now() - 20000); await utimes(file, old, old);
-      expect(await lock.reclaimStaleServerRecord(file, async () => undefined)).toBe(true);
+      expect(await lock.reclaimStaleServerRecord(file, async () => undefined)).toBe(false);
+      expect(JSON.parse(await readFile(file, "utf8")).pid).toBe(process.pid);
     }
   }
 });

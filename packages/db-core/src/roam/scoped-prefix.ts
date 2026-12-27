@@ -5,11 +5,12 @@ import { isDeepStrictEqual } from "node:util";
 import type { Db } from "../db";
 import { assertStoredRecord, isRoamUuid, normalizeHomeProjection, parseRoamJson, storeScope } from "./codec";
 import { compareHlc } from "./hlc";
-import { readUpgrade } from "./upgrade-state";
+import { canonicalScopedJson, readUpgrade } from "./upgrade-store-proof";
 import type { ValidatedScopedExchange } from "./scoped-codec";
 import type { ScopedCursor, ScopedParent, ScopedPresentReceiver, ScopedStream } from "./scoped-types";
 import type { JsonObject, RecordChange, StoredRecord, StoreKey } from "./types";
 
+export { canonicalScopedJson } from "./upgrade-store-proof";
 
 function snapshot<T>(db: Db, read: () => T): T {
   return db.raw.inTransaction ? read() : db.raw.transaction(read)();
@@ -133,11 +134,6 @@ export function portableEnvelope(row: ScopedLedgerRow, storeKey: StoreKey): Stor
   const record = envelope(row);
   assertStoredRecord(record, storeKey);
   return record;
-}
-
-export function canonicalScopedJson(value: unknown): string {
-  return JSON.stringify(value, (_key, item) => item && typeof item === "object" && !Array.isArray(item)
-    ? Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]])) : item);
 }
 
 function canonicalEnvelope({ seq: _localSequence, ...change }: StoredRecord): string {

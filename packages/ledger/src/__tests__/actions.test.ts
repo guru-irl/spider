@@ -183,6 +183,30 @@ it("uses a stable tool call identity, replays before review or revision checks a
   expect(readWork(db, owner, id).revision).toBe(2);
 });
 
+it("keeps delivery evidence on a retry only while that delivery is current", async () => {
+  const { db, execute } = fixture();
+  await execute(add, "create");
+  await execute({ op: "record", id: "L1", expectedRevision: 1, checkpoint: "Built" }, "record");
+  const delivery = { op: "deliver", id: "L1", expectedRevision: 2, outcome: "Verified", verification, operationId: "delivery" };
+  const first = await execute(delivery);
+  expect(first.isError).not.toBe(true);
+  expect(first.details.rows[0].info).toMatchObject({ revision: 3, currentRevision: 3, verification: "Canary" });
+  const saved = db.prepare("SELECT receipt_json FROM ledger_operations WHERE operation_id=?").pluck().get("delivery");
+  const retry = await execute(delivery);
+  expect(retry).toEqual(first);
+  expect(db.prepare("SELECT receipt_json FROM ledger_operations WHERE operation_id=?").pluck().get("delivery")).toBe(saved);
+
+  await execute({ op: "reopen", id: "L1", expectedRevision: 3, reason: "More work", next: "Recheck" }, "reopen");
+  await execute({ op: "deliver", id: "L1", expectedRevision: 4, outcome: "Reverified",
+    verification: { ...verification, label: "New report" } }, "new-delivery");
+  const changes = db.prepare("SELECT total_changes()").pluck().get();
+  const old = await execute(delivery);
+  expect(old.isError).not.toBe(true);
+  expect(old.details.rows[0].info).toMatchObject({ revision: 3, currentRevision: 5, outcome: "Reverified" });
+  expect(old.details.rows[0].info?.verification).toBeUndefined();
+  expect(db.prepare("SELECT total_changes()").pluck().get()).toBe(changes);
+});
+
 it("replays a duplicate add with its original warning after the survivor changes", async () => {
   let modelCalls = 0;
   const { db, execute } = fixture({ ...writes, async reviewedAdd(db, grant, input, signal) {

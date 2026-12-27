@@ -141,6 +141,59 @@ it("shows actual work, state and next action, and page continuation", async () =
   expect(shown).toContain("Inspect release");
 });
 
+it("shows each part of a paged goal on its view card", async () => {
+  const { execute } = fixture();
+  const goal = "序".repeat(900) + "結".repeat(900);
+  expect((await execute({ ...add, goal }, "create")).isError).not.toBe(true);
+  const fragments: string[] = [];
+  let cursor: string | undefined;
+  do {
+    const page = await execute({ op: "view", id: "L1", ...(cursor ? { cursor } : {}) });
+    expect(page.isError).not.toBe(true);
+    const fragment = page.details.rows[0].text;
+    fragments.push(fragment);
+    const body = text("view", page, 100, true);
+    expect(body).toContain(fragment.slice(0, 8));
+    expect(body).toContain(fragment.slice(-8));
+    cursor = page.details.cursor;
+  } while (cursor);
+  expect(fragments.length).toBeGreaterThan(1);
+  expect(fragments.join("")).toBe(goal);
+});
+
+it("shows what blocked work is waiting for before expansion", async () => {
+  const { execute } = fixture();
+  await execute({ ...add, steps: ["First check", "Second check", "Third check"] }, "create");
+  await execute({ op: "record", id: "L1", expectedRevision: 1, checkpoint: "Started" }, "record");
+  await execute({ op: "block", id: "L1", expectedRevision: 2, reason: "Dependency", waitingFor: "Approval", next: "Inspect release" }, "block");
+  const page = await execute({ op: "view", id: "L1" });
+  for (const expanded of [false, true]) {
+    expect(text("view", page, 40, expanded)).toContain("Waiting for  Approval");
+  }
+});
+
+it("shows completed and removed step details only when expanded", async () => {
+  const { execute } = fixture();
+  await execute({ ...add, steps: ["Verify build", "Check docs"] }, "create");
+  const steps = (await execute({ op: "steps", id: "L1" })).details.rows;
+  await execute({ op: "record", id: "L1", expectedRevision: 1, checkpoint: "Checked", dispositions: [
+    { stepId: steps[0].id, disposition: "completed", result: "Build \u001b[31mpassed\u001b[0m" },
+    { stepId: steps[1].id, disposition: "removed", reason: "\u202eNot needed" },
+  ] }, "record");
+  const page = await execute({ op: "steps", id: "L1" });
+  const compact = text("steps", page);
+  expect(compact).not.toContain("Build passed");
+  expect(compact).not.toContain("Not needed");
+  const expanded = text("steps", page, 100, true);
+  expect(expanded).toContain("Result  Build passed");
+  expect(expanded).toContain("Reason  Not needed");
+  for (const width of [8, 20, 80]) for (const open of [false, true]) {
+    const output = component("steps", page, open).render(width);
+    expect(output.every(line => visibleWidth(line) <= width)).toBe(true);
+    expect(output.join("\n")).not.toMatch(/\x1b|\u202e/);
+  }
+});
+
 it("preserves real field headings and shows an expanded history page", async () => {
   const { execute } = fixture();
   await execute({ ...add, goal: "## Release plan\nShip widgets" }, "create");

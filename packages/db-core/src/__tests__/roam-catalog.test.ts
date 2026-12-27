@@ -65,9 +65,17 @@ it.each([["darwin", true], ["linux", false]] as const)("refuses an unproved link
   const global = createReplica("global", local); fixtures.push(global);
   const link = storeFixture(global.db, worktreeKey);
   core.linkVerifiedStore(global.db, link);
+  const current = BigInt(link.dev), major = current & 0xfffff000000fff00n;
+  const linuxOld = (major | 1n) === current ? major | 2n : major | 1n;
   global.db.prepare("UPDATE roam_store_links SET dev=?,ino=? WHERE store_key=?")
-    .run(String(BigInt(link.dev) + 1n), changeInode ? String(BigInt(link.ino) + 1n) : link.ino, worktreeKey);
+    .run(String(platform === "linux" ? linuxOld : current + 1n), changeInode ? String(BigInt(link.ino) + 1n) : link.ino, worktreeKey);
   setPlatform(platform);
+  if (platform === "linux") {
+    expect(() => core.verifyStoreLink(global.db, worktreeKey)).not.toThrow();
+    const store = core.openDb(link.file, { fileMustExist: true });
+    try { store.prepare("DELETE FROM roam_ledger_upgrade WHERE k=?").run('["store"]'); }
+    finally { store.close(); }
+  }
   expect(() => core.verifyStoreLink(global.db, worktreeKey)).toThrow(StoreProofError);
 });
 

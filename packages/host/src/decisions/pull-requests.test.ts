@@ -26,10 +26,10 @@ function fixture(nativeProject = false) {
   const db = openDbAt(nativeProject ? join(dir, ".spider", "project.db") : join(dir, "project.db"), "worktree");
   onTestFinished(() => db.close());
   const changes: string[] = [];
-  const edits: boolean[] = [];
+  const edits: string[] = [];
   const store = openDecisionStore(db, "session");
   const access: DecisionAccess = { store, canPost: false, onChange: change => changes.push(change.kind),
-    pullRequests: { origin: "git@github.com:Example/Repo.git", edited: added => edits.push(added), refresh() {} } };
+    pullRequests: { origin: "git@github.com:Example/Repo.git", edited: () => edits.push("edited"), refresh() {} } };
   const run = (args: Parameters<typeof executeDecisionAction>[0]) => executeDecisionAction(args, access);
   return { dir, db, store, changes, edits, run };
 }
@@ -76,11 +76,11 @@ it("keeps pull requests separate from historical reports, notifications, and oth
   expect(store.viewStatus()).toEqual({ version: 7, report: historical, createdAt: 1000 });
   expect(other.viewStatus()).toMatchObject({ version: 8, report: { headline: "Other session" } });
   expect(reports()).toEqual(before);
-  expect(edits).toEqual([true, true]);
+  expect(edits).toEqual(["edited", "edited"]);
   expect(changes).toEqual([]);
 });
 
-it("shows current PRs separately from published and earlier reports without fetching or writing", async () => {
+it("shows fresh PRs separately from published and earlier reports without fetching or writing", async () => {
   const { run, dir, db, store } = fixture(true);
   vi.stubEnv("GIT_CEILING_DIRECTORIES", dirname(dir));
   onTestFinished(() => { vi.unstubAllEnvs(); });
@@ -106,7 +106,10 @@ it("shows current PRs separately from published and earlier reports without fetc
   expect(run(pr)).toEqual({ text: "#42 Fix the cache (draft)\n!17 title pending (unknown)", details: null });
   run({ ...pr, add: ["https://github.com/example/repo/pull/43"] });
   const hostile = "Safe \x1b]8;;https://evil.example\x1b\\title\x07\u202E";
-  store.savePullRequestResult(store.listPullRequests()[2]!, { kind: "open", title: hostile }, 1);
+  const [first, second, third] = store.listPullRequests();
+  store.savePullRequestResult(first!, { kind: "draft", title: "Fix the cache" }, Date.now());
+  store.savePullRequestResult(second!, { kind: "unavailable" }, Date.now());
+  store.savePullRequestResult(third!, { kind: "open", title: hostile }, Date.now());
 
   let component!: Component;
   const custom: ExtensionUIContext["custom"] = factory => new Promise(resolve => {

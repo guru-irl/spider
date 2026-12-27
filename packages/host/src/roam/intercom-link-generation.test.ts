@@ -48,15 +48,15 @@ async function hubFixture(generation: (socket: Socket) => void, loseDeliveryRepl
     });
   });
   const path = join(roam, "relocate.sock");
-  await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(path, resolve); });
-  chmodSync(path, 0o600);
   onTestFinished(async () => {
     vi.useRealTimers();
     for (const socket of sockets) socket.destroy();
-    await new Promise<void>(resolve => server.close(() => resolve()));
+    if (server.listening) await new Promise<void>(resolve => server.close(() => resolve()));
     vi.unstubAllEnvs();
     rmSync(root, { recursive: true, force: true });
   });
+  await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(path, resolve); });
+  chmodSync(path, 0o600);
   const link = createHostIntercomLink(root, { id: "hub-session", address: { sessionId: "hub-session", scopeId: null },
     endpointEpoch: "hub-epoch", cwd: root, model: "fixture", pid: process.pid, startedAt: 1, lastActivity: 1 });
   return { link, received };
@@ -67,10 +67,15 @@ function answer(socket: Socket, kind: string, result: unknown) {
 }
 
 it("sends once when the hub answers the generation read after one second", async () => {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  onTestFinished(() => { if (timer) clearTimeout(timer); });
-  const { link, received } = await hubFixture(socket => { timer = setTimeout(() => answer(socket, "intercom-link-generation", "current"), 1_200); });
-  const plan = await link.prepareLinkTarget("box.invalid/box-session");
+  let asked!: (socket: Socket) => void;
+  const request = new Promise<Socket>(resolve => { asked = resolve; });
+  const { link, received } = await hubFixture(asked);
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const pending = link.prepareLinkTarget("box.invalid/box-session");
+  const socket = await request;
+  await vi.advanceTimersByTimeAsync(1_200);
+  answer(socket, "intercom-link-generation", "current");
+  const plan = await pending;
   expect(plan).toMatchObject({ kind: "remote", target: { machineId: boxId, id: "box-session" } });
   if (plan.kind !== "remote") throw new Error("Expected a negotiated target");
   expect(await plan.send({ id: "update", timestamp: 1, text: "ready" })).toEqual({ kind: "socket_delivered", id: "update" });

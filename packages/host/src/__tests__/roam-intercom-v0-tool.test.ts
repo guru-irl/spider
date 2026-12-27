@@ -289,7 +289,8 @@ it.each(["send", "ask"] as const)("does not submit %s traffic from an upgraded h
 it("sends through the tool when the hub answers the generation read late", async () => {
   await withConfiguredBoxHost(async execute => {
     const sockets = new Set<Socket>(), deliveries: LinkDispatchOperation[] = [];
-    let delay: ReturnType<typeof setTimeout> | undefined;
+    let asked!: (socket: Socket) => void;
+    const request = new Promise<Socket>(resolve => { asked = resolve; });
     const server = createServer(socket => {
       sockets.add(socket);
       socket.on("error", () => {});
@@ -300,7 +301,7 @@ it("sends through the tool when the hub answers the generation read late", async
         if (!input.endsWith("\n")) return;
         const frame = JSON.parse(input) as { kind: string; request: LinkDispatchOperation };
         const answer = (result: unknown) => socket.end(`${JSON.stringify({ version: 1, kind: frame.kind, result })}\n`);
-        if (frame.kind === "intercom-link-generation") { delay = setTimeout(() => answer("active-link"), 1_200); return; }
+        if (frame.kind === "intercom-link-generation") { asked(socket); return; }
         if (frame.kind !== "intercom-link") throw new Error("Unexpected request");
         const op = frame.request;
         const result = { kind: "result", machineId: hubMachineId, generation: op.generation, operationId: op.operationId };
@@ -317,12 +318,17 @@ it("sends through the tool when the hub answers the generation read late", async
     await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(socketPath, resolve); });
     chmodSync(socketPath, 0o600);
     try {
-      const result = await execute("send", "old-box.invalid/remote-recipient", "delayed message");
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const pending = execute("send", "old-box.invalid/remote-recipient", "delayed message");
+      const socket = await request;
+      await vi.advanceTimersByTimeAsync(1_200);
+      socket.end(`${JSON.stringify({ version: 1, kind: "intercom-link-generation", result: "active-link" })}\n`);
+      const result = await pending;
       expect(result.content[0]).toMatchObject({ text: "Sent to old-box.invalid/remote-recipient (broker accepted the message)." });
       expect(result.details).toMatchObject({ delivered: true, delivery: "socket_delivered", path: "negotiated link" });
       expect(deliveries).toMatchObject([{ message: { id: (result.details as { messageId: string }).messageId, text: "delayed message" } }]);
     } finally {
-      if (delay) clearTimeout(delay);
+      vi.useRealTimers();
       for (const socket of sockets) socket.destroy();
       await new Promise<void>(resolve => server.close(() => resolve()));
     }

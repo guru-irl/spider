@@ -4,7 +4,7 @@ import { isIdLockCause, moveSetupFailure, moveSetupMessage, type IdLockCause, ty
 import { rollbackMoveId } from "@spider/roam/move-recovery";
 import { admitDeploy, deployAdmissionNotice, deployEnrolled, deployGeneration as readPauseGeneration, withDeployAdmission as withMaintenanceLock } from "@spider/roam/deploy-admission";
 import { processStartTime } from "../../../subagents/src/process-identity";
-import { prepareMaintenanceSync } from "@spider/roam/maintenance";
+import { prepareMaintenanceSync, retryMaintenanceLock } from "@spider/roam/maintenance";
 import type { ExtensionAPI, ExtensionContext, SessionHeader, SessionStartEvent } from "@earendil-works/pi-coding-agent";
 import type { Blocker, Home, MachineId, SessionState, StoreKey } from "@spider/db-core/roam/types";
 import { getBinding, openDb, openDbReadOnlyAt, openGlobalReadOnly, openProjectReadOnly, paths, resolveProject, type Db } from "@spider/db-core";
@@ -234,13 +234,16 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
     if (initialLaunch === undefined && reloadLaunch?.sessionId === id) initialLaunch = reloadLaunch;
     reloadLaunch = undefined;
     const ticket = ++generation, launch = initialLaunch, admissionGeneration = readPauseGeneration(paths.globalRoot);
+    const admissionDeadline = performance.now() + ADMISSION_WAIT_MS, retryUntil = admissionDeadline - 5_000;
     const checkAdmission = () => {
       if (admissionGeneration === null || readPauseGeneration(paths.globalRoot) !== admissionGeneration || !admitDeploy(paths.globalRoot, 'session', id)) throw Error('maintenance-paused');
     };
-    const guarded = <T>(work: () => Promise<T>): Promise<T> => withMaintenanceLock(paths.globalRoot, async () => {
-      checkAdmission();
-      return work();
-    });
+    const guarded = <T>(work: () => Promise<T>): Promise<T> => retryMaintenanceLock(
+      operation => withMaintenanceLock(paths.globalRoot, operation), async () => {
+        checkAdmission();
+        return work();
+      }, retryUntil, () => ticket === generation);
+
     let result: Admission | undefined, admitted = false, stage = "eligibility";
     let setupFailure: MoveSetupFailure | undefined;
     let unsafeParticipantStore = false;
@@ -295,27 +298,31 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
         if (!id) { publishResult(handoffRequired || pinId ? "blocked" : "ordinary", null, handoffRequired ? VERIFY : pinId ? ID_LOCK : undefined); return; }
         if (pinId && !pinned && !held) {
           let causeCode: IdLockCause = "admission-lock";
+          let claimed: (() => Promise<void>) | undefined;
           try {
-            const release = await withMaintenanceLock(paths.globalRoot, async () => {
+            const release = await retryMaintenanceLock(operation => withMaintenanceLock(paths.globalRoot, operation), async () => {
+              if (ticket !== generation) return undefined;
               causeCode = "admission-state";
               checkAdmission();
               causeCode = "session-id-claim";
-              const unlock = await pinId.call(ports, id);
-              causeCode = "admission-lock";
-              return unlock;
-            });
+              claimed = await pinId.call(ports, id);
+              return claimed;
+            }, retryUntil, () => ticket === generation);
+            if (!release) return;
             pinned = { sessionId: id, release, valid: true };
             if (ticket !== generation) { await releasePinnedId(); return; }
-          } catch {
+          } catch (error) {
+            // A failure releasing the maintenance lock can follow a successful ID claim.
+            if (claimed) { try { await claimed(); } catch { /* Keep admission closed. */ } }
+            if (ticket !== generation) return;
             setupFailure = { stage: "ownership", causeCode };
-            if (ticket === generation) publishResult("blocked", null, ID_LOCK);
+            publishResult("blocked", null, ID_LOCK);
             return;
           }
         }
         v0Managed = false;
         const lookupHome = () => ports.v0Lookup?.(id as SessionId);
         if (ports.v0Lookup || launch) {
-          const deadline = Date.now() + ADMISSION_WAIT_MS;
           const probeHome = async (): Promise<LocalHomeAdmission> => {
             try { return await lookupHome() ?? { kind: "unavailable" }; }
             catch { return { kind: "unavailable" }; }
@@ -325,9 +332,9 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
           if (ticket === generation && lookup.kind === "unavailable" && !lookup.awayMachine && !lookup.fenceUnreadable && !lookup.retryable) {
             lookup = await probeHome();
           }
-          while (ticket === generation && lookup.kind === "unavailable" && lookup.retryable && Date.now() + HOME_RETRY_MS < deadline) {
+          while (ticket === generation && lookup.kind === "unavailable" && lookup.retryable && performance.now() + HOME_RETRY_MS < admissionDeadline) {
             await new Promise<void>(resolve => setTimeout(resolve, HOME_RETRY_MS));
-            if (ticket !== generation || Date.now() >= deadline) break;
+            if (ticket !== generation || performance.now() >= admissionDeadline) break;
             lookup = await probeHome();
           }
           if (ticket !== generation) return;

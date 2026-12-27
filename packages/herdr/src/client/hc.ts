@@ -65,12 +65,35 @@ export function machineAliases(m: Record<string, unknown>): string[] {
 export async function processContainsCaller(pid: unknown, env: Readonly<NodeJS.ProcessEnv>, callerPid: number = process.pid): Promise<boolean> {
   if (typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid <= 0) return false;
   if (pid === callerPid) return true;
-  // One bounded process snapshot, including shells between the terminal root and pi.
+  // A failed snapshot proves nothing. Retry it, but never retry a successful mismatch.
   const windows = process.platform === 'win32';
   const argv = windows ? ['-NoProfile', '-NonInteractive', '-Command', 'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId)" }'] : ['-eo', 'pid=,ppid='];
-  const output = await new Promise<string>((resolve, reject) => {
-    childProcess.execFile(windows ? 'powershell.exe' : 'ps', argv, { env: { ...env, LC_ALL: 'C' }, encoding: 'utf8', timeout: 1000, maxBuffer: 4 * 1024 * 1024, windowsHide: true }, (error, stdout) => error ? reject(new HerdrError('caller-probe-unavailable', 'Cannot verify the Herdr terminal process ancestry')) : resolve(stdout));
-  });
+  const deadline = performance.now() + 10_000;
+  let output: string | null = null;
+  while (performance.now() < deadline) {
+    // Node refuses a fractional timeout.
+    const timeout = Math.max(1, Math.ceil(Math.min(5000, deadline - performance.now())));
+    let missing = false;
+    output = await new Promise<string | null>(resolve => {
+      let child: childProcess.ChildProcess | undefined, settled = false;
+      const finish = (value: string | null) => { if (!settled) { settled = true; clearTimeout(timer); resolve(value); } };
+      // execFile's timeout only sends a signal: a stuck child may never call back.
+      const timer = setTimeout(() => {
+        finish(null);
+        try { child?.kill(); child?.stdout?.destroy(); child?.stderr?.destroy(); child?.unref(); } catch { /* The probe is already unavailable. */ }
+      }, timeout);
+      try {
+        child = childProcess.execFile(windows ? 'powershell.exe' : 'ps', argv, { env: { ...env, LC_ALL: 'C' }, encoding: 'utf8', timeout, maxBuffer: 4 * 1024 * 1024, windowsHide: true }, (error, stdout) => {
+          if (!settled && (error as NodeJS.ErrnoException | null)?.code === 'ENOENT') missing = true;
+          finish(error ? null : stdout);
+        });
+      } catch (error) { missing = (error as NodeJS.ErrnoException | null)?.code === 'ENOENT'; finish(null); }
+    });
+    if (output !== null || missing) break;
+    const remaining = deadline - performance.now();
+    if (remaining > 0) await new Promise(resolve => setTimeout(resolve, Math.min(250, remaining)));
+  }
+  if (output === null) throw new HerdrError('caller-probe-unavailable', 'Cannot verify the Herdr terminal process ancestry');
   const parents = new Map<number, number>();
   for (const line of output.split('\n')) {
     const match = /^\s*(\d+)\s+(\d+)\s*$/.exec(line);

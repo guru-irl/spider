@@ -173,20 +173,7 @@ it("v0 entry rejects an unsafe marker and a genuine start error", async () => {
   let starts = 0;
   const fail = async () => { starts++; throw new Error("fixture start failure"); };
   const io = { out() {}, err() {} }, args = ["--v0"];
-  const listeners=new Map<string,()=>void>(); let listening!:()=>void;
-  const ready=new Promise<void>(resolve=>{listening=resolve;});
-  const once=process.once.bind(process),off=process.off.bind(process);
-  vi.spyOn(process,"once").mockImplementation(((event:string,fn:()=>void)=>{
-    if(event==="SIGINT" || event==="SIGTERM") {listeners.set(event,fn);if(listeners.size===2) listening();return process;}
-    return once(event,fn);
-  }) as typeof process.once);
-  vi.spyOn(process,"off").mockImplementation(((event:string,fn:()=>void)=>{
-    if(event==="SIGINT" || event==="SIGTERM") {listeners.delete(event);return process;}
-    return off(event,fn);
-  }) as typeof process.off);
-  const denied=main(args,io,{startV0:fail});
-  onTestFinished(async()=>{listeners.get("SIGTERM")?.();await denied;});
-  await ready; listeners.get("SIGTERM")?.(); expect(await denied).toBe(0);
+  expect(await main(args, io, { startV0: fail })).toBe(1);
   expect(starts).toBe(0);
   unlinkSync(marker);
   expect(await main(args, io, { startV0: fail })).toBe(1);

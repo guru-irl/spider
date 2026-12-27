@@ -4,16 +4,16 @@ import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { startV0Supervisor } from "./relocate/runtime";
 import { runV0Service } from "./relocate/service";
-import { startServiceOrPark } from "./maintenance-hub";
+import { serviceFailure, startServiceOrPark } from "./maintenance-hub";
 
 export async function main(argv: readonly string[], io: { out(text: string): void; err(text: string): void }, options?: {startV0?: typeof startV0Supervisor}): Promise<number> {
   if(argv.length===1 && argv[0]==="--v0") {
     const root=process.env.SPIDER_GLOBAL_ROOT || join(homedir(),".pi","agent","spider");
     try {
-      await runV0Service(() => startServiceOrPark(root, () => (options?.startV0 ?? startV0Supervisor)(root)));
+      await runV0Service(() => startServiceOrPark(root, () => (options?.startV0 ?? startV0Supervisor)(root), io.err));
       return 0;
     } catch (error) {
-      io.err("The v0 home supervisor could not start. Check the local roaming configuration.\n"); return 1;
+      io.err(`The v0 home supervisor could not start. Check the local roaming configuration. ${serviceFailure(error)}\n`); return 1;
     }
   }
   if (argv.length === 1 && ["--help", "-h", "help"].includes(argv[0])) {

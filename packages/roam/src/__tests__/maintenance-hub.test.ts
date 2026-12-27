@@ -4,9 +4,12 @@ import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
 import * as processIdentity from "../../../subagents/src/process-identity";
+import * as registry from "@spider/herdr/sessions/registry";
+import { LedgerUpgradeHold } from "@spider/db-core/roam/upgrade-state";
 import { main } from "../cli";
 import * as productionHub from "../production-hub";
 import { beginPause, endPause } from "../maintenance";
+import { serviceFailure, startMaintenanceHub } from "../maintenance-hub";
 
 const run = "a1111111-1111-4111-8111-111111111111";
 function fixture(): string {
@@ -31,10 +34,12 @@ it.each(["hub", "hub-v0"])("does not initialize the %s during a pause", async co
     return { stop: async () => {} };
   };
   vi.spyOn(productionHub, "startProductionHub").mockImplementation(start as typeof productionHub.startProductionHub);
-  const result = main(["roam", command], { out() {}, err() {} }, { v0: { hub: start } });
+  const errors: string[] = [];
+  const result = main(["roam", command], { out() {}, err(text) { errors.push(text); } }, { v0: { hub: start } });
   setImmediate(() => process.emit("SIGTERM"));
   expect(await result).toBe(0);
   expect([opens, recoveries, syncStarts]).toEqual([0, 0, 0]);
+  expect(errors.join("")).toMatch(/parked.*maintenance/i);
 });
 
 it.each(["hub", "hub-v0"])("starts one fresh %s and drains a signal received during initialization", async command => {
@@ -52,9 +57,57 @@ it.each(["hub", "hub-v0"])("starts one fresh %s and drains a signal received dur
 
 it.each(["hub", "hub-v0"])("reports a failed %s initialization", async command => {
   fixture();
-  const start = async () => { throw new Error("fixture startup error"); };
+  const cause = Object.assign(new Error("lock unavailable"), { code: "lock-owner-uncertain" });
+  const failure = Object.assign(new Error("fixture startup error", { cause }), { name: "LedgerUpgradeHold", code: "SQLITE_BUSY" });
+  const start = async () => { throw failure; };
+  const errors: string[] = [];
   vi.spyOn(productionHub, "startProductionHub").mockImplementation(start as typeof productionHub.startProductionHub);
-  expect(await main(["roam", command], { out() {}, err() {} }, { v0: { hub: start } })).toBe(1);
+  expect(await main(["roam", command], { out() {}, err(text) { errors.push(text); } }, { v0: { hub: start } })).toBe(1);
+  expect(errors.join("")).toContain("LedgerUpgradeHold");
+  expect(errors.join("")).toContain("SQLITE_BUSY");
+  expect(errors.join("")).toContain("lock-owner-uncertain");
+  expect(errors.join("")).not.toContain(" at ");
+});
+
+it("identifies the store and action in a migration hold", async () => {
+  fixture();
+  const errors: string[] = [];
+  const start = async () => { throw new LedgerUpgradeHold({ code: "migration-required", machine: "private.invalid", store: "/private/store", root: null, needs: "Inspect the store." }); };
+  expect(await main(["roam", "hub-v0"], { out() {}, err(text) { errors.push(text); } }, { v0: { hub: start } })).toBe(1);
+  expect(errors.join("")).toContain("LedgerUpgradeHold");
+  expect(errors.join("")).toContain("migration-required");
+  expect(errors.join("")).toContain("Ledger migration required for /private/store: Inspect the store.");
+});
+
+it("does not log secrets from a startup failure", async () => {
+  fixture();
+  const errors: string[] = [];
+  const start = async () => { throw new Error("token=supersecret /private/path Bearer abcsecret"); };
+  expect(await main(["roam", "hub-v0"], { out() {}, err(text) { errors.push(text); } }, { v0: { hub: start } })).toBe(1);
+  expect(errors.join("")).not.toMatch(/supersecret|abcsecret/);
+});
+
+it("scrubs tokens in all error fields, preserves useful text, and bounds causes", () => {
+  const secret = 'ghp_' + 'z'.repeat(24);
+  const tail = new Error('fifth cause');
+  const fourth = new Error('fourth cause', { cause: tail });
+  const third = new Error('third cause', { cause: fourth });
+  const second = Object.assign(new Error(`path /fixture/store ${secret}`, { cause: third }), { code: `CUSTOM ${secret}` });
+  const first = Object.assign(new Error(`first\nmessage ${secret} ` + 'x'.repeat(400), { cause: second }), { name: `Custom ${secret}` });
+  const output = serviceFailure(first);
+  expect(output).not.toContain(secret);
+  expect(output).not.toContain('\n');
+  expect(output).toContain('/fixture/store');
+  expect(output).toContain('fourth cause');
+  expect(output).not.toContain('fifth cause');
+  expect(output).not.toContain('x'.repeat(301));
+});
+
+it("retains the cause when reading admission fails", async () => {
+  const root = fixture();
+  writeFileSync(join(root, 'roam', 'deploy-admission.json'), '{', { mode: 0o600 });
+  await expect(startMaintenanceHub(root, async () => ({ stop: async () => {} })))
+    .rejects.toMatchObject({ message: 'Admission state unavailable', cause: expect.any(Error) });
 });
 
 // A real child tests the referenced timer and signal lifecycle, not just callbacks.
@@ -133,14 +186,62 @@ it.each(["SIGTERM", "SIGINT"] as const)("keeps a denied hub parked across releas
   expect(await fresh.exited).toEqual({ code: 0, signal: null });
 });
 
-it.each(["hub", "hub-v0"])("holds %s on a corrupt maintenance marker", async command => {
+it.each(["hub", "hub-v0"])("exits without starting %s on a corrupt maintenance marker", async command => {
   const root = fixture();
   writeFileSync(join(root, "roam", "maintenance.json"), "broken", { mode: 0o600 });
   let starts = 0;
   const start = async () => { starts++; return { stop: async () => {} }; };
   vi.spyOn(productionHub, "startProductionHub").mockImplementation(start as typeof productionHub.startProductionHub);
   const pending = main(["roam", command], { out() {}, err() {} }, { v0: { hub: start } });
-  setImmediate(() => process.emit("SIGTERM"));
-  expect(await pending).toBe(0);
+  const signal = setImmediate(() => process.emit("SIGTERM"));
+  const code = await pending;
+  clearImmediate(signal);
+  expect(code).toBe(1);
   expect(starts).toBe(0);
+});
+
+it.each(["hub", "hub-v0"])("exits when the %s maintenance lock is temporarily unavailable", async command => {
+  fixture();
+  vi.spyOn(registry, "withProcessLock").mockRejectedValue(Object.assign(new Error("lock unavailable"), { code: "lock-owner-uncertain" }));
+  let starts = 0;
+  const errors: string[] = [];
+  const start = async () => { starts++; return { stop: async () => {} }; };
+  vi.spyOn(productionHub, "startProductionHub").mockImplementation(start as typeof productionHub.startProductionHub);
+  const result = main(["roam", command], { out() {}, err(text) { errors.push(text); } }, { v0: { hub: start } });
+  const signal = setImmediate(() => process.emit("SIGTERM"));
+  const code = await result;
+  clearImmediate(signal);
+  expect(code).toBe(1);
+  expect(starts).toBe(0);
+  expect(errors.join("")).toContain("lock-owner-uncertain");
+});
+
+it("masks a short bearer value in a start error and keeps the rest", () => {
+  const value = ["ab", "12"].join("");
+  const output = serviceFailure(new Error(`Request refused: Bearer ${value} for the store`));
+  expect(output).not.toContain(value);
+  expect(output).toContain("Request refused");
+  expect(output).toContain("for the store");
+});
+
+it("masks credentials that span lines and still logs one line", () => {
+  const first = ["qv", "7k", "x2"].join(""), second = ["zr", "4m", "w9"].join("");
+  const output = serviceFailure(new Error(
+    `Start refused\nmachine store.invalid\nlogin reader\npassword ${first}\n`,
+    { cause: new Error(`Bad settings\npassword: |\n  ${second}\nregion: west\n`) }));
+  expect(output).not.toContain(first);
+  expect(output).not.toContain(second);
+  expect(output).not.toContain("\n");
+  expect(output).toContain("Start refused");
+  expect(output).toContain("Bad settings");
+});
+
+it("masks dotted credential values and keeps ordinary start errors", () => {
+  // Dotted words look like a code reference to the first scrubber.
+  const value = ["qx7a", "br3e", "kn0o"].join(".");
+  const output = serviceFailure(new Error(`Start failed password=${value} at boot`, { cause: new Error(`token: ${value}`) }));
+  expect(output).not.toContain(value);
+  expect(output).toContain("Start failed");
+  const plain = "Cannot open /fixture/spider.db: SQLITE_BUSY database is locked";
+  expect(serviceFailure(new Error(plain))).toBe(`Error: ${plain}`);
 });

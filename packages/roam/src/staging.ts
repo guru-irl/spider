@@ -368,7 +368,7 @@ export interface OutgoingStore {
   writeChunk(id: string, version: string, chunk: ArtifactManifest["chunks"][number], bytes: Buffer): void;
   commit(manifest: ArtifactManifest): void;
   get(id: string, version: string): ArtifactManifest | null;
-  sweep(now: number, hasJournalOperation: (artifactId: string, kind: string) => boolean, limit?: number): string[];
+  sweep(now: number, hasJournalOperation: (artifactId: string) => boolean): string[];
   remove(id: string): void;
   close(): void;
 }
@@ -376,12 +376,11 @@ export interface OutgoingStore {
 type OutgoingArtifactRow = { kind: string; current: string | null; pending: string | null };
 type OutgoingVersionRow = { manifest: string; committed: number };
 type SweepCandidate = { id: string; kind: string };
-function sweepCandidates(db: ReturnType<typeof openDb>, table: "outgoing_artifacts" | "staging_artifacts", cutoff: number, limit = 256): SweepCandidate[] {
-  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 256) throw new Error("Invalid staging sweep limit");
+function sweepCandidates(db: ReturnType<typeof openDb>, table: "outgoing_artifacts" | "staging_artifacts", cutoff: number): SweepCandidate[] {
   db.exec("CREATE TABLE IF NOT EXISTS sweep_progress(id INTEGER PRIMARY KEY CHECK(id=1),after_id TEXT NOT NULL)");
   const after = (db.prepare("SELECT after_id FROM sweep_progress WHERE id=1").get() as { after_id: string } | undefined)?.after_id ?? "";
-  let rows = db.prepare(`SELECT id, kind FROM ${table} WHERE updated <= ? AND id > ? ORDER BY id LIMIT ?`).all(cutoff, after, limit) as SweepCandidate[];
-  if (!rows.length && after) rows = db.prepare(`SELECT id, kind FROM ${table} WHERE updated <= ? ORDER BY id LIMIT ?`).all(cutoff, limit) as SweepCandidate[];
+  let rows = db.prepare(`SELECT id, kind FROM ${table} WHERE updated <= ? AND id > ? ORDER BY id LIMIT 256`).all(cutoff, after) as SweepCandidate[];
+  if (!rows.length && after) rows = db.prepare(`SELECT id, kind FROM ${table} WHERE updated <= ? ORDER BY id LIMIT 256`).all(cutoff) as SweepCandidate[];
   db.prepare("INSERT INTO sweep_progress VALUES(1,?) ON CONFLICT(id) DO UPDATE SET after_id=excluded.after_id").run(rows.at(-1)?.id ?? "");
   return rows;
 }
@@ -539,13 +538,13 @@ export function openOutgoingStaging(root: string, limits: Limits, create = true,
     remove(id) {
       db.raw.transaction(() => { discard(id); syncStagingDirectory(directory); }).immediate();
     },
-    sweep(now, hasJournalOperation, limit) {
+    sweep(now, hasJournalOperation) {
       if (!Number.isSafeInteger(now) || now < 0 || typeof hasJournalOperation !== "function") throw new Error("Invalid outgoing staging sweep");
       return db.raw.transaction(() => {
-        const candidates = sweepCandidates(db, "outgoing_artifacts", now - limits.retentionMs, limit);
+        const candidates = sweepCandidates(db, "outgoing_artifacts", now - limits.retentionMs);
         const orphans: string[] = [];
         for (const candidate of candidates) {
-          const referenced = hasJournalOperation(candidate.id, candidate.kind);
+          const referenced = hasJournalOperation(candidate.id);
           if (typeof referenced !== "boolean") throw new Error("Outgoing journal references are unavailable");
           if (!referenced) orphans.push(candidate.id);
         }
@@ -584,7 +583,7 @@ export interface StagingStore {
   promoteValidationCopy(manifest: ArtifactManifest, attemptId: string, file: string): string;
   release(id: string, operationId: string): void;
   discard(id: string, inactive: () => boolean): void;
-  sweep(now: number, hasJournalReference?: (artifactId: string, kind: string) => boolean, limit?: number): string[];
+  sweep(now: number, hasJournalReference?: (artifactId: string) => boolean): string[];
   removeAfterReceipt(manifest: ArtifactManifest, receipt: ArtifactReceipt, verifyReceipt: (receipt: ArtifactReceipt) => boolean): void;
   close(): void;
 }
@@ -1075,16 +1074,16 @@ export function openStaging(root: string, peer: string, limits: Limits, busyTime
         db.prepare("DELETE FROM staging_artifacts WHERE id=?").run(id);
       }).immediate();
     },
-    sweep(now, hasJournalReference, limit) {
+    sweep(now, hasJournalReference) {
       secure();
       if (!Number.isSafeInteger(now) || now < 0) throw new Error("Invalid staging cleanup time");
       const held: Array<() => void> = [];
       try {
         return db.raw.transaction(() => {
-          const rows = sweepCandidates(db, "staging_artifacts", now - limits.retentionMs, limit);
+          const rows = sweepCandidates(db, "staging_artifacts", now - limits.retentionMs);
           const orphans = rows.filter(row => {
             if (hasJournalReference) {
-              const referenced = hasJournalReference(row.id, row.kind);
+              const referenced = hasJournalReference(row.id);
               if (typeof referenced !== "boolean") throw new Error("Incoming journal references are unavailable");
               return !referenced;
             }

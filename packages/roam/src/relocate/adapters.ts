@@ -30,7 +30,8 @@ import { pullArtifact, retryMoveArtifact, stageArtifact, transferArtifact } from
 import { storedManifestLimits } from "../artifact-layout";
 import { safeAgentOperationKind, safeCauseCode } from "../cause-codes";
 import { MovePeerRefusal } from "../peer-errors";
-import type { CallOptions, Peer } from "../contracts";
+import type { ArtifactManifest, CallOptions, Peer } from "../contracts";
+import { sourceChunk } from "../staging";
 import { resolveControlMachine } from "../commands";
 import { createRelocateJournal, errorDiagnostic, json, parseMoveStoreLinks, parseContextCapture, parseContextInstall, parseContextPlan, parseHome, parsePreparedCapture, preparedDeltaLimit, preparedHeaderLimit, parsePlacement, parsePlacementV1, parseStartupRowsProof, text, object } from "./journal";
 import { createV0ArtifactTransport, createV0SyncTransport, decodeStopObservation, handleRelocateAgent, refusal, reviewLocalCheckout } from "./remote";
@@ -123,10 +124,11 @@ export type StopRelocateAdapters = RelocateAdapters & {
   relayDestination(target: MachineId): Promise<V0Result<void>>;
 };
 
-function transcriptTransferRefusal(message: string, reason: string) {
-  const detail = /\bENOENT\b/i.test(reason) ? "The staged artifact is unavailable." : errorDiagnostic(new Error(reason)).message;
+function transcriptTransferRefusal(message: string, reason: string, root: string, manifest: ArtifactManifest) {
+  const missing = manifest.chunks.some(chunk => reason === `ENOENT: no such file or directory, open '${sourceChunk(root, manifest.id, chunk.index, chunk.sha256)}'`);
+  const detail = missing ? "The staged artifact is unavailable." : errorDiagnostic(new Error(reason)).message;
   return refusal("transfer-failed", detail ? `${message} ${detail}` : message,
-    /\bENOENT\b/i.test(reason) ? "Retry after restoring the artifact, or undo by relocating back to the source machine." : undefined);
+    missing ? "Undo this move by relocating back to the source machine; retrying cannot restore the missing copy." : undefined);
 }
 
 export function createRelocateAdapters(options: RelocateAdapterOptions): StopRelocateAdapters {
@@ -840,7 +842,7 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
           return pullArtifact(p, manifest, { transport, journal: options.journal, root: stagingRoot(options),
             limits, operationId: `${plan.moveId}-pull-session`, movePriority: true });
         }, options.limits, options.clock);
-        if (pulled.code !== 0 || !pulled.value) return transcriptTransferRefusal("The exact source transcript could not be pulled.", pulled.reason);
+        if (pulled.code !== 0 || !pulled.value) return transcriptTransferRefusal("The exact source transcript could not be pulled.", pulled.reason, join(p.globalRoot, "roam", "staging"), manifest);
         if (prepared) {
           guard();
           await rebuildContextReturn(plan, captured, prepared, pulled.value.file, options);
@@ -879,7 +881,7 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
           return transferArtifact(p, manifest, { transport, journal: options.journal, root: stagingRoot(options),
             limits, operationId: `${plan.moveId}-push-session`, movePriority: true });
         }, options.limits, options.clock);
-        if (pushed.code !== 0) return transcriptTransferRefusal("The exact destination transcript could not be staged.", pushed.reason);
+        if (pushed.code !== 0) return transcriptTransferRefusal("The exact destination transcript could not be staged.", pushed.reason, stagingRoot(options), manifest);
         const staged = await contextRpc(machine, "stage-transcript", plan, { captured });
         if (!staged.ok) return staged;
         if (startup) {

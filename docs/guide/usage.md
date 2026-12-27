@@ -52,7 +52,7 @@ Overview opens with the last 7 days and Credits selected. You can pick 24 h, 7 d
 - Where it went shows how usage flows from roles to models. Hover over or focus a band or node to see its credits or tokens, its share and its calls. Escape hides the detail. With more than seven models, the smallest are grouped into one node, and the table lists every model. Roles with no usage are left out. A partly priced group shows its priced credits and the number of unpriced calls.
 - Background breaks that role down by purpose, including status updates and worker choice. Its share uses known background credits or all background tokens, not the page total. Each trend has its own scale and follows the selected buckets. Focus a trend to hear its bucket values, or hover over a bar for its time, value and calls. Unpriced-only rows use calls for their credit-mode trend; unknown credits are not zero. Microsoft Decision 1 has no published price in the rate table. Other includes calls without a recorded purpose, including calls imported from other machines. Session shows purpose totals for its selected range without a trend.
 
-The Credits | Tokens switch changes the charts and tables. The pace bar always uses credits. Every chart has a Chart | Table control that shows the same values as a table.
+The Credits | Tokens switch changes the charts and tables. The pace bar always uses credits. The main charts have a Chart | Table control that shows the same values as a table.
 
 The dashboard shows model names from pi's model registry. Hover over a name to see its model ID. If a name is unavailable or an unqualified ID matches different names, the dashboard shows the ID instead.
 

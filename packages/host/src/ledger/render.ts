@@ -60,7 +60,7 @@ export function renderLedgerResult(result: { details?: unknown; content?: unknow
       const lines: string[] = [];
       const add = (prefix: string, value: unknown, token = "text") => {
         if (typeof value !== "string" || !value) return;
-        const parts = clean(value).split("\n");
+        const parts = clean(value).split("\n").filter(part => part.trim());
         if (expanded) {
           for (const [i, part] of parts.entries()) lines.push((i ? indent : prefix) + theme.fg(token, part));
         } else {
@@ -70,7 +70,8 @@ export function renderLedgerResult(result: { details?: unknown; content?: unknow
       };
       const detail = (label: string, value: unknown, token = "text") => add(indent + theme.fg("muted", label ? `${label}  ` : ""), value, token);
       if (isError) {
-        add(cardMarker(theme.fg("error", icon(theme.iconStyle, "failure"))), textBlocks.join("\n").trim() || "Ledger request failed.", "error");
+        const message = textBlocks.join("\n").trim() || "Ledger request failed.";
+        add(cardMarker(theme.fg("error", icon(theme.iconStyle, "failure"))), expanded ? message : message.split("\n")[0], "error");
         return fitResultLines(lines, width, expanded, CARD_TEXT_COLUMN);
       }
       if (reply.incomplete) add(cardMarker(theme.fg("warning", icon(theme.iconStyle, "warning"))), "Incomplete results.", "warning");
@@ -128,7 +129,8 @@ export function renderLedgerResult(result: { details?: unknown; content?: unknow
         if (sourceGoal) add(mark(inline(work.state ?? (operation === "view" ? reply.rows[0]?.info?.state : undefined))), sourceGoal);
         if (operation === "view") {
           const info = reply.rows[0]?.info ?? {};
-          detail("", [inline(work.state ?? info.state), progress(work)].filter(Boolean).join(" · "), "muted");
+          const revision = positive(info.revision);
+          detail("", [inline(work.state ?? info.state), revision ? `revision ${revision}` : "", progress(work)].filter(Boolean).join(" · "), "muted");
           detail("Next", info.next);
           if (expanded) detail("Done when", info.doneWhen);
           if ((work.state ?? info.state) === "delivered") detail("Outcome", info.outcome);

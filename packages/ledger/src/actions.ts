@@ -102,7 +102,16 @@ function receipt(result: Receipt, work?: Work, command?: Change, previous?: Work
 }
 
 function failure(error: unknown, onError?: (error: unknown) => string | void): ToolReply {
-  if (error instanceof LedgerInputError) return fitReply({ error: error.message });
+  if (error instanceof LedgerInputError) {
+    const message = error.message;
+    if (message.startsWith("Ledger deliver ")) {
+      return fitReply({ error: `${message}\nDelivery requires verification with kind, destination and label. If work is Next, record a checkpoint first, then deliver at the new revision.` });
+    }
+    if (message.startsWith("Ledger resume ")) {
+      return fitReply({ error: `${message}\nResume requires reason and next for blocked or paused work. For Next work, record a checkpoint instead, then use the new revision.` });
+    }
+    return fitReply({ error: message });
+  }
   if (isRetryableLedgerError(error)) return fitReply({ error: "Ledger busy or changed. Refresh and retry." });
   const log = () => { try { return onError?.(error); } catch { /* Diagnostics cannot change the reply. */ } };
   // Do not surface database diagnostics or arbitrary reviewer exceptions.
@@ -115,9 +124,9 @@ function failure(error: unknown, onError?: (error: unknown) => string | void): T
     case "Operation ID already used for different input":
       return fitReply({ error: "Operation ID already used for different input." });
     case "Only ongoing work can be delivered":
-      return fitReply({ error: "Only ongoing work can be delivered. For Next work, record a checkpoint; for blocked or paused work, resume with reason and next. Then deliver at the new revision with outcome and verification." });
+      return fitReply({ error: "Only ongoing work can be delivered. For Next work, record a checkpoint; for blocked or paused work, resume with reason and next. Then deliver at the new revision with outcome and verification with kind, destination and label." });
     case "Only blocked or paused work can resume":
-      return fitReply({ error: "Only blocked or paused work can resume. For Next work, record a checkpoint instead." });
+      return fitReply({ error: "Only blocked or paused work can resume. Resume requires reason and next for blocked or paused work. For Next work, record a checkpoint instead, then use the new revision." });
     case "Resolve every required step before delivery":
     case "Resume work before recording progress": case "Only ongoing work can be blocked":
     case "Only ended work can be reopened":

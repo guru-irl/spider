@@ -1038,12 +1038,11 @@ it("lays out the briefing with safe text, blocked work first, and only useful ac
   expect(glyphs.map(line => line.trim().split(/ {2,}/)[0])).toEqual(["▌ ▲ Task 5", "● Task 3", "○ Ship", "✓ Task 4", "■ Task 2"]);
   const rendered = rows.join("\n");
   expect(rendered.match(/Await editor/g)).toHaveLength(1);
-  expect(rendered).toMatch(/Checked once\.\s+▌ +Blocked by +Await editor\s+▌ +Next +Verify/);
+  expect(rendered).toMatch(/Checked once\.\s+▌ +Blocked by +Await editor\.\s+▌ +Next +Verify/);
   expect(rendered).toMatch(/Outcome +Finished cleanly/);
   expect(rendered).toContain("1 unchanged pause");
   expect(rendered).toContain("1 closed item");
-  expect(rendered).toMatch(/Resumes when +After release/);
-  expect(rendered).not.toMatch(/Update 1.2|Parent|River|unresolved|to review|Task 7|v links|p PRs|l earlier reports/);
+  expect(rendered).not.toMatch(/After release|Update 1.2|Parent|River|unresolved|to review|Task 7|v links|p PRs|l earlier reports/);
   expect(rendered).toContain("Enter open in Ledger");
   p.press(down, down);
   expect(p.text()).toContain("v links");
@@ -1072,33 +1071,18 @@ it("keeps literal asterisks in stored section text", async () => {
   await p.close();
 });
 
-it("shows blocker and pause facts once and retains missing facts from old reports", async () => {
+it("shows why blocked work has stopped once and keeps the progress note of older reports", async () => {
   const { publish, selection } = fixture();
-  publish(1, 4, "Proof", "New blocker", { unresolved: 0, work: {
-    1: { state: "blocked", text: "Key expired. Waiting for New key. Checked once.", blocker: "Key expired.", waitingFor: "New key" },
-    2: { state: "blocked", text: "Checked again. Waiting for: The editor.", blocker: "Approval missing.", waitingFor: "The editor" },
-    3: { state: "paused", text: "Release freeze. Resumes when Window opens.", reason: "Release freeze.", resumeWhen: "Window opens" },
-    4: { state: "paused", text: "Earlier result.", reason: "Budget paused.", resumeWhen: "Funds arrive" },
+  publish(1, 2, "Proof", "New blocker", { unresolved: 0, work: {
+    1: { state: "blocked", text: "Key expired. Waiting for a new key.", blocker: "Key expired", waitingFor: "a new key" },
+    2: { state: "blocked", text: "Checked again.", blocker: "Approval missing.", waitingFor: "the editor" },
   } });
   const p = panel(() => selection);
   p.terminal.rows = 50;
   const text = p.text(130);
-  for (const fact of ["Key expired", "New key", "Approval missing", "The editor", "Release freeze", "Window opens", "Budget paused", "Funds arrive"]) {
+  for (const fact of ["Key expired", "a new key", "Approval missing", "the editor", "Checked again"]) {
     expect(text.split(fact)).toHaveLength(2);
   }
-  expect(text).toContain("Checked once.");
-  expect(text).toContain("Checked again.");
-  await p.close();
-});
-
-it("shows a wait once when the blocker reason already contains it", async () => {
-  const { publish, selection } = fixture();
-  publish(1, 1, "Proof", "Ship", { unresolved: 0, work: { 1: {
-    state: "blocked", text: "Waiting for: the vendor. Waiting for the vendor.",
-    blocker: "Waiting for: the vendor.", waitingFor: "the vendor",
-  } } });
-  const p = panel(() => selection);
-  expect(p.text(130).split("the vendor")).toHaveLength(2);
   await p.close();
 });
 

@@ -10,6 +10,7 @@ import type { LedgerSelection } from "./screen-read";
 import { readOwned } from "./owner-read";
 import type { RefreshReceipt, StatusRefresh } from "./report-runtime";
 import type { ReportProgress } from "./report-flow";
+import { stopText } from "./reporter";
 
 export type StatusTarget = { reportId: string; workId: string } & (
   | { kind: "work" }
@@ -120,15 +121,9 @@ function section(id: string, reportId: string, text: string, view: View) {
   if (part.kind === "paused") return;
   const state = workStates.get(part.state);
   if (!state || typeof part.goal !== "string" || !Array.isArray(part.references)) throw new Error("Invalid work section");
-  const reason = optional(part.blocker), waiting = optional(part.waitingFor);
-  const reasonText = reason ? plain(reason) : "";
-  const waitText = waiting ? `Waiting for ${plain(waiting)}` : "";
-  const blocked = state === "Blocked" && waitText &&
-    !reasonText.replace(/waiting for:\s*/giu, "waiting for ").toLowerCase().includes(waitText.toLowerCase())
-    ? [reasonText && (/[.!?]["')\]]*$/u.test(reasonText) ? reasonText : `${reasonText}.`), waitText].filter(Boolean).join(" ")
-    : reason;
   view.items.push({ id, lines: optional(part.text) ? [part.text] : [], target: { kind: "work", reportId, workId: id }, work: {
-    state, goal: part.goal, links: part.references.length, blocker: state === "Paused" ? optional(part.reason) : blocked,
+    state, goal: part.goal, links: part.references.length, blocker: state === "Paused" ? optional(part.reason)
+      : stopText(plain(optional(part.blocker) ?? ""), "Waiting for", plain(optional(part.waitingFor) ?? "")) || undefined,
     next: optional(part.nextAction), resume: optional(part.resumeWhen), outcome: optional(part.outcome),
   } });
 }

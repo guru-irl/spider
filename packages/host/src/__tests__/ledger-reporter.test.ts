@@ -90,29 +90,20 @@ it("publishes literal checkpoints, outcomes and completion conditions with one o
   expect(input.sections).toContainEqual(expect.objectContaining({ goal: "Outcome", checkpoint: "The outcome is verified. All machines are installed." }));
 });
 
-it("stores blocker and pause facts before useful checkpoints", async () => {
+it("stores why blocked and paused work has stopped instead of its last checkpoint", async () => {
   const f = fixture();
-  const blocked = f.add("Blocked"), repeated = f.add("Repeated"), long = f.add("Long"), paused = f.add("Paused");
-  for (const [work, operationId] of [[blocked, "b"], [repeated, "r"], [long, "l"]] as const) {
-    commitChange(f.db, owner, { op: "record", id: work.id, expectedRevision: 1, operationId: `${operationId}-record`, checkpoint: "Checked once." });
-    commitChange(f.db, owner, { op: "block", id: work.id, expectedRevision: 2, operationId: `${operationId}-block`,
-      reason: "Key expired.", waitingFor: "A new key", next: "Renew" });
-  }
-  commitChange(f.db, owner, { op: "pause", id: paused.id, expectedRevision: 1, operationId: "paused",
-    reason: "Release freeze.", resumeWhen: "The window opens" });
-  f.db.prepare("UPDATE ledger_work SET reason=?, waiting_for=? WHERE id=?").run("Key\nexpired.\u001b[31m", "A new\tkey\u0000", blocked.id);
-  f.db.prepare("UPDATE ledger_work SET checkpoint=? WHERE id=?").run("Key expired.", repeated.id);
-  f.db.prepare("UPDATE ledger_work SET checkpoint=? WHERE id=?").run("Additional ".repeat(40), long.id);
+  const blocked = f.add("Blocked"), paused = f.add("Paused");
+  commitChange(f.db, owner, { op: "record", id: blocked.id, expectedRevision: 1, operationId: "start", checkpoint: "Checked once." });
+  commitChange(f.db, owner, { op: "block", id: blocked.id, expectedRevision: 2, operationId: "block",
+    reason: "Key expired", waitingFor: "a new key", next: "Renew" });
+  commitChange(f.db, owner, { op: "pause", id: paused.id, expectedRevision: 1, operationId: "pause",
+    reason: "Release freeze.", resumeWhen: "the window opens" });
+  f.db.prepare("UPDATE ledger_work SET reason=?, waiting_for=? WHERE id=?").run("Key\nexpired\u001b[31m", "a new\tkey\u0000", blocked.id);
   const result = await f.run();
   if (result.status !== "staged") throw Error("Report did not stage");
   const parts = f.parts(result.snapshot.leaseId);
-  expect(parts.find(part => part.id === blocked.id).text).toBe("Key expired. Waiting for A new key. Checked once.");
-  expect(parts.find(part => part.id === repeated.id).text).toBe("Key expired. Waiting for A new key.");
-  expect(parts.find(part => part.id === long.id).text).toBe("Key expired. Waiting for A new key.");
-  expect(parts.find(part => part.id === paused.id).text).toBe("Release freeze. Resumes when The window opens.");
-  publishReport(f.db, owner, result);
-  expect([1, 2, 3, 4].map(position => f.row(1, position))).toContainEqual(
-    expect.objectContaining({ id: blocked.id, text: "Key expired. Waiting for A new key. Checked once." }));
+  expect(parts.find(part => part.id === blocked.id).text).toBe("Key expired. Waiting for a new key.");
+  expect(parts.find(part => part.id === paused.id).text).toBe("Release freeze. Resumes when the window opens.");
 });
 
 it("limits long blocker text at a Unicode scalar boundary", async () => {
@@ -168,7 +159,7 @@ it("keeps blocked work first and preserves all sections when overview input exce
   expect(Buffer.byteLength(prompt)).toBeLessThanOrEqual(8192);
   const input = JSON.parse(prompt);
   expect(input.sections.map((entry: { state: string }) => entry.state)).toEqual(["blocked", "ongoing", "paused"]);
-  expect(input.sections[0]).toMatchObject({ checkpoint: "B".repeat(1000), blocker: "Key expired. Waiting for: A new key",
+  expect(input.sections[0]).toMatchObject({ checkpoint: "B".repeat(1000), blocker: "Key expired. Waiting for A new key.",
     agentWillDoNext: "The agent will: Renew the key" });
   expect(input.sections[1].checkpoint).toBe("O".repeat(1000));
   expect(input.sections[2]).not.toHaveProperty("checkpoint");

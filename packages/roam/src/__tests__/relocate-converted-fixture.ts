@@ -109,7 +109,8 @@ type Fixture = {
 let archivedSeed: readonly ArchiveFile[] | undefined, archiveRoot: string | undefined;
 afterAll(() => { if (archiveRoot) rmSync(archiveRoot, { recursive: true, force: true }); });
 
-async function convertedFixture(options: { orphanBeforeCut?: true | "deleted"; liveHub?: boolean; parentRunBeforeCut?: boolean; threeHolders?: boolean; nativeReportsOnly?: boolean } = {}): Promise<Fixture> {
+async function convertedFixture(options: { orphanBeforeCut?: true | "deleted"; liveHub?: boolean; parentRunBeforeCut?: boolean; threeHolders?: boolean; nativeReportsOnly?: boolean;
+  peerAliases?: readonly string[]; beforeConvert?: (input: ReturnType<typeof roamingInput>) => void | Promise<void> } = {}): Promise<Fixture> {
   if (!archivedSeed) {
     archiveRoot = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, "v14-seed-"));
     archivedSeed = archivedGlobalOnlySeed(archiveRoot);
@@ -268,7 +269,7 @@ ${options.orphanBeforeCut || options.parentRunBeforeCut ? `{
     ...f.sources.map(source => join(source.globalRoot, "spider.db"))], { stdio: "pipe" });
 
   const peers: Peer[] = f.sources.slice(1).map(({ machine, globalRoot }, i) => ({ machineId: machine,
-    alias: `box${i + 1}.invalid`, globalRoot, node: "/fixture/node", cli: "/fixture/cli", pi: "/fixture/pi", core: "/fixture/core" }));
+    alias: options.peerAliases?.[i] ?? `box${i + 1}.invalid`, globalRoot, node: "/fixture/node", cli: "/fixture/cli", pi: "/fixture/pi", core: "/fixture/core" }));
   for (const source of f.sources) {
     const { machine, globalRoot } = source;
     chmodSync(join(globalRoot, "roam"), 0o700);
@@ -320,6 +321,7 @@ ${options.orphanBeforeCut || options.parentRunBeforeCut ? `{
     } finally { global.close(); }
     for (const extra of source.additional) openDb(extra.path, { fileMustExist: true }).close();
   }
+  await options.beforeConvert?.(f);
   // Run the same stopped-store conversion used by deployment, not hand-written v15 proofs.
   const stores = f.sources.map(source => {
     const dir = join(f.control, source.machine); mkdirSync(dir);

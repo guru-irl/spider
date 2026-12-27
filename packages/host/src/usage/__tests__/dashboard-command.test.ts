@@ -15,6 +15,7 @@ import { DASHBOARD_ROUTES as OVERVIEW_ROUTES } from "../api-routes.js";
 import { UsageRuntime } from "../runtime.js";
 import type { UsageRoots } from "../discovery.js";
 import { writeServerRecord } from "../server-lock.js";
+import { registerUsageDashboardCommand } from "../dashboard-command.js";
 const closeServers: (() => Promise<void>)[] = [];
 
 const launch = vi.hoisted(() => vi.fn());
@@ -234,6 +235,14 @@ it("session shutdown clears the fallback widget and cancels expiry", async () =>
   const count = h.setWidget.mock.calls.length;
   await vi.advanceTimersByTimeAsync(60000);
   expect(h.setWidget).toHaveBeenCalledTimes(count);
+});
+
+it("a busy dashboard start tells the user to try again", async () => {
+  const h = harness(); registerUsageDashboardCommand(h.pi, "file:///synthetic/extension.js");
+  launch.mockRejectedValue(new Error("usage-server-busy"));
+  await h.commands.get("usage")!("", h.ctx);
+  expect(h.exec).not.toHaveBeenCalled();
+  expect(h.notify).toHaveBeenCalledWith("Another usage dashboard start is in progress. Try again in a moment", "error");
 });
 
 it.each(["usage-dashboard-missing", "usage-dashboard-invalid"])("%s gives path-free rebuild guidance", async code => {

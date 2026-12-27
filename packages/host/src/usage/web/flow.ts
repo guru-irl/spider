@@ -31,7 +31,7 @@ export function renderFlow(document: Document, flow: FlowData, unit: Unit, id: s
   const roles = [...standardRoles, "other-runs" as const].filter(role => (amount(sumValues(edges.filter(e => e.role === role))) ?? 0) > 0);
   if (!roles.length) {
     const empty = element(document, "div", undefined, "flow-panel");
-    empty.append(element(document, "h2", "Where it went"), element(document, "p", "No calls in this selection.", "notice"));
+    empty.append(element(document, "h2", "Where it went"), element(document, "p", edges.length ? `No measurable ${unit} to chart in this selection.` : "No calls in this selection.", "notice"));
     return empty;
   }
   let chartEdges = edges.filter(e => roles.includes(e.role));

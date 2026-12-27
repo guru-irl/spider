@@ -55,6 +55,30 @@ function drain(db: Db, peers: UsagePeer[], before?: number[]) {
   throw new Error('Projection did not converge');
 }
 
+it("keeps local background purpose private across a published peer projection", () => {
+  const hub = fixture(), remote = fixture(), peers = [remote.peer];
+  hub.project();
+  call(hub.db, "local-status", null, 2);
+  hub.db.exec("UPDATE calls SET actor='aux',aux_purpose='ledger-report' WHERE id='local-status'");
+  call(remote.db, "remote-status", null, 3);
+  call(remote.db, "remote-warmer", null, 5);
+  remote.db.exec("UPDATE calls SET actor='aux',aux_purpose='private-purpose-sentinel' WHERE id='remote-status'; UPDATE calls SET actor='warmer' WHERE id='remote-warmer'");
+  publish(hub.db); publish(remote.db);
+  const request = prepareUsageRequest(hub.db, remote.peer), page = readUsagePage(remote.db, request.request, 1048576);
+  expect(JSON.stringify(page)).not.toContain("private-purpose-sentinel");
+  expect(applyUsagePage(hub.db, request, page, () => true, start)).toBe("applied");
+  drain(hub.db, peers);
+  const reader = openDashboardReader(hub.file, { instanceId: "fixture", serverBuild: "fixture", now: () => start + 11000,
+    accountPolicy: () => ({ agents: peers, aliases: new Map() }), calibrationMode: () => "off" })!;
+  onTestFinished(() => reader.close());
+  const data = reader.snapshot(ctx => DASHBOARD_ROUTES.find(route => route.path === "/api/overview")!.handle(ctx, new URLSearchParams()) as OverviewDataV4);
+  expect(data.background).toBeDefined();
+  expect(data.background!.find(row => row.purpose === "status")!.value).toMatchObject({ calls: 1, tokens: { input: 2 } });
+  expect(data.background!.find(row => row.purpose === "other")!.value).toMatchObject({ calls: 1, tokens: { input: 3 } });
+  expect(data.background!.find(row => row.purpose === "warming")!.value).toMatchObject({ calls: 1, tokens: { input: 5 } });
+  expect(JSON.stringify(data)).not.toContain("private-purpose-sentinel");
+});
+
 it('falls back to local usage with an explicit incomplete status when a cross-source graph is too large', () => {
   const hub = fixture(), remote = fixture();
   let db = hub.db, peers = [remote.peer];

@@ -4,7 +4,9 @@ import { withChargeFactor } from "./fixtures/query-correction.js";
 import type { DashboardQueryContext, DashboardReader } from "../dashboard-contract.js";
 import type { OverviewDataV4, RangeQuery } from "../dashboard-v4-contract.js";
 import type { RunMeta, SessionMeta } from "../ledger.js";
-import { OVERVIEW_V4_ROUTES, queryOverviewV4 } from "../query-overview-v4.js";
+import { OVERVIEW_V4_ROUTES, queryOverviewV4, querySessions } from "../query-overview-v4.js";
+import { sumValues } from "../query-redesign-shared.js";
+import { querySession } from "../query-session.js";
 import { createDashboardFixture, dashboardBatch, dashboardCall, DASHBOARD_DAY as D,
   DASHBOARD_MONTH as S, type DashboardFixture } from "./fixtures/dashboard-ledger.js";
 
@@ -75,6 +77,46 @@ it("corrected totals reconcile range bars models sessions and flow across UTC da
   for (const values of [data.buckets.map(b => b.total), data.models.map(m => m.value), data.sessions.rows.map(s => s.value), data.flow.edges.map(e => e.value)])
     expect(values.reduce((n, v) => n + (v.credits ?? 0), 0)).toBeCloseTo(25, 10);
   expect(data.total.tokens.total).toBe(140);
+});
+
+it("reconciles purpose totals with selected background edges", () => {
+  const aux = (auxPurpose: string | null) => ({ actor: "aux" as const, auxPurpose });
+  f.ledger.apply(dashboardBatch([
+    call("status-a", S + H, 2, { ...aux("ledger-report"), model: "model-a" }),
+    call("status-b", S + H, 4, { ...aux("ledger-report"), model: "model-b" }),
+    call("status-unknown", S + H, 0, { ...aux("ledger-report"), price: { status: "unpriced", reason: "unknown-model" } }),
+    call("choice", S + H, 0, { ...aux("worker-routing"), model: "microsoft-decision-1", price: { status: "unpriced", reason: "unknown-model" } }),
+    call("other", S + 2 * D + H, 2, aux(null)),
+    call("warm", S + 2 * D + H, 10, { actor: "warmer" }),
+    call("excluded", S + D + H, 20, aux("ledger-report")),
+    call("parent", S + H, 20, { auxPurpose: "ledger-report" }),
+  ], { sessions: [human()] })); refresh();
+  ctx = withChargeFactor(ctx, () => 0.5);
+  for (const unit of ["credits", "tokens"] as const) {
+    const data = queryOverviewV4(ctx, q({ unit, buckets: [S, S + 2 * D] }));
+    expect(data.background).toBeDefined();
+    const rows = data.background!;
+    expect(rows.find(row => row.purpose === "choice")).toMatchObject({ decisionOnly: true, value: { credits: null, calls: 1, unpricedCalls: 1 } });
+    const status = rows.find(row => row.purpose === "status")!;
+    expect(status.value).toMatchObject({ credits: 3, calls: 3, unpricedCalls: 1 });
+    expect(status.points!.map(point => point.key)).toEqual([S]);
+    expect(sumValues(rows.map(row => row.value))).toEqual(sumValues(data.flow.edges.filter(edge => edge.role === "background").map(edge => edge.value)));
+    expect(rows.find(row => row.purpose === "warming")!.value.credits).toBe(5);
+    expect(rows.find(row => row.purpose === "other")!.value.credits).toBe(1);
+  }
+  const overview = queryOverviewV4(ctx, q()), session = querySession(ctx, "parent-session", "UTC", { from: S, to: S + 3 * D });
+  const totals = (rows: NonNullable<OverviewDataV4["background"]>) => Object.fromEntries(rows.map(row => [row.purpose, row.value]));
+  expect(totals(session.background!)).toEqual(totals(overview.background!));
+  expect(session.background!.every(row => row.points === undefined)).toBe(true);
+});
+
+it("keeps repeated local hours as distinct background points", () => {
+  const first = Date.parse("2026-11-01T05:30:00Z"), second = Date.parse("2026-11-01T06:30:00Z");
+  f.ledger.apply(dashboardBatch([call("first", first, 1, { actor: "aux", auxPurpose: "ledger-report" }),
+    call("second", second, 2, { actor: "aux", auxPurpose: "ledger-report" })], { sessions: [human()] })); refresh();
+  const data = queryOverviewV4(ctx, q({ from: first - H, to: second + H, tz: "America/New_York" }));
+  expect(data.background).toBeDefined();
+  expect(data.background![0]!.points!.map(point => point.key)).toEqual([first - H / 2, second - H / 2]);
 });
 
 it("role splits reconcile and model notes name the strongest actual source", () => {
@@ -269,26 +311,71 @@ it("empty data has honest null measures and present empty lists", () => {
   expect(data.pace.projected).toBeNull();
 });
 
+it("bounds purpose lookups to selected auxiliary calls and output groups", () => {
+  f.ledger.apply(dashboardBatch([
+    ...Array.from({ length: 50 }, (_, i) => call(`parent-${i}`, S, 1)),
+    call("status-1", S + H, 1, { actor: "aux", auxPurpose: "ledger-report" }),
+    call("status-2", S + H, 1, { actor: "aux", auxPurpose: "ledger-report" }),
+    call("choice", S + H, 1, { actor: "aux", auxPurpose: "worker-routing" }),
+  ], { sessions: [human()] })); refresh();
+  let lookups = 0;
+  ctx.db.raw.function("purpose_visit", (id: number) => { lookups++; return id; });
+  const original = ctx.db.prepare.bind(ctx.db), statements: string[] = [];
+  vi.spyOn(ctx.db, "prepare").mockImplementation(sql => {
+    if (sql.includes("AS purposeKey")) {
+      statements.push(sql);
+      sql = sql.replace("x.rowid=c.rowid", "x.rowid=purpose_visit(c.rowid)");
+    }
+    return original(sql);
+  });
+  expect(queryOverviewV4(ctx, q({ to: S + 1 })).background).toBeUndefined();
+  expect(lookups).toBe(0);
+  lookups = 0; statements.length = 0;
+  expect(queryOverviewV4(ctx, q()).background).toHaveLength(2);
+  expect(statements).toHaveLength(1);
+  expect(lookups).toBeGreaterThan(0);
+  expect(lookups).toBeLessThanOrEqual(5); // three aux inputs plus two output groups
+});
+
 it("uses bounded indexed canonical reads for the range and unpriced reasons", () => {
   f.ledger.apply(dashboardBatch([call("unknown", S + H, 0, { price: { status: "unpriced", reason: "unknown-model" } })], { sessions: [human()] })); refresh();
   const original = ctx.db.prepare.bind(ctx.db), plans: { sql: string; args: unknown[] }[] = [];
-  vi.spyOn(ctx.db, "prepare").mockImplementation((...args: Parameters<typeof ctx.db.prepare>) => {
-    const statement = original(...args);
-    if (args[0].includes("calls_period_read")) {
+  const withoutPurpose = (sql: string) => sql.replace("CASE WHEN c.actor='aux' THEN (SELECT x.aux_purpose FROM calls x WHERE x.rowid=c.rowid) END AS purposeKey,", "").replace(",purposeKey", "");
+  let baseline = false;
+  vi.spyOn(ctx.db, "prepare").mockImplementation((sql: string) => {
+    const actual = baseline ? withoutPurpose(sql) : sql, statement = original(actual);
+    if (actual.includes("calls_period_read")) {
       const all = statement.all.bind(statement);
       vi.spyOn(statement, "all").mockImplementation((...bindings: Parameters<typeof statement.all>) => {
-        plans.push({ sql: args[0], args: bindings }); return all(...bindings);
+        plans.push({ sql: actual, args: bindings }); return all(...bindings);
       });
     }
     return statement;
   });
-  queryOverviewV4(ctx, q({ buckets: [S] }));
-  expect(plans.length).toBeGreaterThanOrEqual(4);
+  const measure = (query: RangeQuery) => { plans.length = 0; queryOverviewV4(ctx, query); return plans.length; };
+  const cases = [q({ buckets: [S] }), q({ from: S, to: now }), q({ from: S, to: S + 1 }), q({ from: S, to: now, buckets: [S + D] })];
+  baseline = true; const beforeCounts = cases.map(measure);
+  baseline = false; const afterCounts = cases.map(measure);
+  expect(beforeCounts).toEqual([4, 4, 3, 3]); expect(afterCounts).toEqual(beforeCounts);
+  measure(cases[0]!);
+  expect(plans.filter(plan => plan.sql.includes("AS purposeKey"))).toHaveLength(1);
   for (const plan of plans) {
     const steps = original(`EXPLAIN QUERY PLAN ${plan.sql}`).all(...plan.args) as { id: number; parent: number; detail: string }[];
     const rawReads = steps.filter(step => /SEARCH c USING (?:COVERING )?INDEX calls_period_read/.test(step.detail));
     expect(rawReads).toHaveLength(1);
     expect(rawReads[0]!.detail).toMatch(/ts>\?.*ts<\?/);
     if (plan.sql.includes("c.unpriced_reason")) expect(steps.some(step => step.detail === "MATERIALIZE window")).toBe(false);
+    if (plan.sql.includes("AS purposeKey")) {
+      const baselineSql = withoutPurpose(plan.sql);
+      const baseline = original(`EXPLAIN QUERY PLAN ${baselineSql}`).all(...plan.args) as { detail: string }[];
+      const before = baseline.find(step => /SEARCH c USING (?:COVERING )?INDEX calls_period_read/.test(step.detail))!;
+      expect(rawReads[0]!.detail).toBe(before.detail);
+      expect(steps.some(step => /SEARCH x USING INTEGER PRIMARY KEY/.test(step.detail))).toBe(true);
+      expect(steps.some(step => /SCAN x\b/.test(step.detail))).toBe(false);
+    }
   }
+  plans.length = 0;
+  querySessions(ctx, { ...q(), sort: "credits", offset: 0, limit: 10 });
+  expect(plans).toHaveLength(1);
+  expect(plans[0]!.sql).not.toContain("purposeKey");
 });

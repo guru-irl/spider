@@ -1,5 +1,6 @@
 import type { ApiEnvelope, ApiErrorBody, Period, TokenTotals } from "./dashboard-contract.js";
 import type { DashboardClient } from "./web/client.js";
+import type { BackgroundPurpose } from "./background-purpose.js";
 
 export type { DashboardClient } from "./web/client.js";
 
@@ -36,6 +37,8 @@ export type ModelRow = { id: string; value: Value; share: number; note: string; 
 export type RoleValue = { role: Role; value: Value; share: number; runs: number };
 export type FlowEdge = { role: FlowRole; model: string; value: Value; share: number };
 export type FlowData = { total: Value; edges: readonly FlowEdge[]; models: readonly ModelRow[] };
+export type BackgroundPoint = { key: number; credits: number | null; tokens: number; calls: number; unpricedCalls: number };
+export type BackgroundRow = { purpose: BackgroundPurpose; value: Value; points?: readonly BackgroundPoint[]; decisionOnly: boolean };
 export type Bucket = Period & {
   key: number; label: string; total: Value; models: readonly { model: string; value: Value }[];
 };
@@ -58,7 +61,7 @@ export type SessionsData = {
 export type OverviewDataV4 = {
   range: RangeQuery; bucketSize: "hour" | "day"; pace: Pace; total: Value; showBudgetHint?: boolean; showUnknownAccountHint?: boolean; balances?: AccountBalances;
   buckets: readonly Bucket[]; selectedTotal: Value; models: readonly ModelRow[];
-  unpriced: readonly { reason: string; calls: number }[]; sessions: SessionsData; flow: FlowData;
+  unpriced: readonly { reason: string; calls: number }[]; sessions: SessionsData; flow: FlowData; background?: readonly BackgroundRow[];
 };
 export type SessionRange = { from: number; to: number };
 export type SessionQuery = { tz: string; range?: SessionRange };
@@ -83,7 +86,7 @@ export type SessionData = {
   detailsBinned?: boolean;
   runs: readonly SessionRun[]; ownCallBins: readonly OwnCallBin[];
   compaction: readonly { ts: number; value: Value }[]; idleGaps: readonly IdleGap[];
-  activePeriods: readonly Period[]; models: readonly ModelRow[]; flow: FlowData;
+  activePeriods: readonly Period[]; models: readonly ModelRow[]; flow: FlowData; background?: readonly BackgroundRow[];
 };
 export type SessionNotFound = { apiVersion: 1; error: { code: "not-found"; message: "Session not found" } };
 export type StatusData = {

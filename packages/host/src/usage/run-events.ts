@@ -1,4 +1,5 @@
 import { isToolUsageBucket } from "./parse.js";
+import { knownAuxPurpose } from "./background-purpose.js";
 
 export type RunEvent = { dbPath: string; id: number; runId: string; sessionId: string | null; ts: number; type: string; payload: string | null };
 export type RunEventSummary = {
@@ -14,7 +15,6 @@ export type RunEventFacts = {
   unknown: { path: string; purpose: string; count: number }[];
 };
 export const runEventKey = (dbPath: string, runId: string): string => JSON.stringify([dbPath, runId]);
-const AUX_PURPOSES = new Set(["memory-review", "skill-review", "learner", "skill-curate"]);
 const TRANSCRIPT_PURPOSES = new Set(["compaction", "branch_summary", "subagent", "spider-subagent", "cache_warm", "tools"]);
 const text = (value: unknown): string | null => typeof value === "string" && value.trim() ? value : null;
 
@@ -53,7 +53,7 @@ export function summarizeRunEvents(events: Iterable<RunEvent>): RunEventFacts {
     }
     const purpose = text(payload.purpose);
     if (!purpose || TRANSCRIPT_PURPOSES.has(purpose)) continue;
-    if (AUX_PURPOSES.has(purpose)) auxiliary.push(event);
+    if (knownAuxPurpose(purpose)) auxiliary.push(event);
     else {
       const key = JSON.stringify([event.dbPath, purpose]);
       const diagnostic = unknown.get(key) ?? { path: event.dbPath, purpose, count: 0 };

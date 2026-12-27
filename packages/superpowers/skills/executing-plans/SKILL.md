@@ -53,7 +53,7 @@ Before the first edit, check `git branch --show-current` in the execution worktr
 
 ### Take the task
 
-Via `spider exec`, run `bash scripts/task-start PLAN_FILE N`. It calls the shared `task-brief` using bash, prints the **absolute** brief path and the exact full BASE SHA (`git rev-parse HEAD`). Read the brief, even if you remember its task title. With Spider, keep the corresponding workstream active and record the next action as work proceeds. A brief is one task, not the entire plan. Redirect large outputs to files in the workspace and inspect the relevant tail, not a pasted transcript.
+Via `spider exec`, run `bash scripts/task-start PLAN_FILE N`. It calls the shared `task-brief` using bash, prints the **absolute** brief path and the exact full BASE SHA (`git rev-parse HEAD`). Read the brief, even if you remember its task title. With Spider, keep the corresponding workstream active and record the next action as work proceeds. A brief contains one task and shared plan context, not the entire plan. Redirect large outputs to files in the workspace and inspect the relevant tail, not a pasted transcript.
 
 ### Follow and verify each step
 

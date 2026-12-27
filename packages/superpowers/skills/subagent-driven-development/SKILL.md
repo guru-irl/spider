@@ -64,7 +64,7 @@ Use actual IDs and the latest revision. Run-event facts are evidence only. Wait 
 
 ### 2. Handle the report
 
-- **DONE:** Verify the report, covering test evidence and commits. Run `review-package` with the task BASE via `spider exec`; it rejects empty and non-descendant ranges. Dispatch the task reviewer with its printed package path.
+- **DONE:** Verify the report, covering test evidence and commits. If the first line of an existing package names this task's full BASE..HEAD, reuse it. Otherwise run `review-package` via `spider exec` with a new OUTFILE; it rejects existing files, empty ranges and non-descendant ranges. Dispatch the task reviewer with its printed package path.
 - **DONE_WITH_CONCERNS:** Read concerns. Correctness or scope concerns must
   be resolved before the review; observational concerns can be ledgered.
 - **NEEDS_CONTEXT:** Supply context to a **fresh** worker, starting from the

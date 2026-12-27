@@ -258,7 +258,7 @@ export function fitReply(page: Page, budget = 8192): ToolReply {
     if (text.length <= cap) {
       const next = moreText ? offset + Array.from(text).length : 0;
       let whole = candidate(text, next);
-      if (!fits(whole) && selectedPage.work) {
+      if (!fits(whole) && !i && selectedPage.work) {
         const lean = { ...selectedPage, work: undefined };
         const withoutWork = candidate(text, next, lean);
         if (fits(withoutWork)) { selectedPage = lean; whole = withoutWork; }

@@ -23,7 +23,7 @@ import { canonicalOrigin, repoIdentity } from "./identity";
 import { readRoamMachineRole } from "./machine-role";
 import { associateFolder, isPrivateStorePath, linkVerifiedStore, matchesSavedInodeAtSamePath, openLinkedStore, readStoreLink, verifyAssociatedFolder, verifyStoreLink, withStoreLinkFence, type StoreLink } from "./store-links";
 import { enforcePrivateSqliteMode, reserveSqliteFile } from "./sqlite-file";
-import { canonicalScopedJson, scopedFileIdentity } from "./scoped-prefix";
+import { canonicalScopedJson, matchingSavedFileIdentity, scopedFileIdentity } from "./scoped-prefix";
 import { assertPlannedStore, assertStartupUpgradeSafe, assertStoreMayCreate, bindNewPrivateStore, readPendingUnplannedStore, readUpgrade, type PrivateUnplannedJoin } from "./upgrade-state";
 import type { Home, MachineId, Scope, StoreKey } from "./types";
 
@@ -527,12 +527,13 @@ export function ensurePrivateStoreLink(catalog: Db, key: StoreKey, machineId: Ma
         assertStoreMayCreate(catalog, key, unplanned ? { hubSaysUnplanned: true, resume: unplanned } : undefined);
         const proof = readUpgrade(checked), stat = lstatSync(file);
         if (proof.kind !== "fresh" || proof.machine !== machineId || proof.scope !== scope ||
-            (proof.instance !== previous.instance && !(unplanned && proof.instance === scopedFileIdentity(file).instance)) ||
+            (proof.instance !== previous.instance && !(unplanned && matchingSavedFileIdentity(scopedFileIdentity(file), proof.instance))) ||
             !stat.isFile() || realpathSync(file) !== file) throw new Error("Invalid pending private publication");
         // A crash immediately after linkSync can leave both names. Only
         // finish the unlink of this exact temporary inode in this directory.
         if (stat.nlink === 2 && dirname(previous.path) === directory && /^\.store-[0-9a-f-]+\.db$/.test(basename(previous.path)) &&
-            isDeepStrictEqual(scopedFileIdentity(previous.path), previous) && sameFile(fileIdentity(previous.path), fileIdentity(file))) {
+            isDeepStrictEqual(matchingSavedFileIdentity(scopedFileIdentity(previous.path), previous.instance), previous) &&
+            sameFile(fileIdentity(previous.path), fileIdentity(file))) {
           unlinkSync(previous.path);
         }
         checked.raw.transaction(() => {

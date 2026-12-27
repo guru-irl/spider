@@ -7,6 +7,7 @@ import { storeScope } from "./codec";
 import { validUnicode } from "./hlc";
 import { catalogPath, mappingRedirect, type RoamCatalogSource } from "./reads";
 import { readRoamMachineRole } from "./machine-role";
+import { possibleDeviceRenumber, scopedSavedFileIdentity } from "./scoped-prefix";
 import { ensureStoreLinkSchema } from "./schema";
 import type { MachineId, StoreKey } from "./types";
 
@@ -133,7 +134,9 @@ function requireStoreFile(catalog: RoamCatalogSource, link: StoreLink) {
   const directory = lstatSync(parent, { bigint: true, throwIfNoEntry: false });
   const stat = lstatSync(file, { bigint: true, throwIfNoEntry: false });
   if (!directory?.isDirectory() || !owned(directory) || !stat?.isFile() || !owned(stat) ||
-      realpathSync(parent) !== parent || stat.ino === 0n || !matchesSavedInodeAtSamePath(link, stat) ||
+      realpathSync(parent) !== parent || stat.ino === 0n ||
+      (!matchesSavedInodeAtSamePath(link, stat) && !(process.platform === "linux" && link.ino === String(stat.ino) &&
+        possibleDeviceRenumber(link.dev, String(stat.dev)))) ||
       (storage === "private" ? file !== join(privateRoamRoot(catalog), "stores", `${keyHash(key)}.db`)
         : isPrivateStorePath(catalog, file))) throw new StoreProofError(`Store link does not match the local file: ${key}`);
   const requireSafeMode = (path: string, mode: bigint) => {
@@ -163,6 +166,10 @@ export function openLinkedStore(catalog: RoamCatalogSource, link: StoreLink, ope
     const after = requireStoreFile(catalog, link);
     if (before.dev !== after.dev || before.ino !== after.ino)
       throw new StoreProofError(`Store link does not match the local file: ${link.key}`);
+    if (process.platform === "linux" && link.dev !== String(before.dev)) {
+      const proof = scopedSavedFileIdentity(db, link.file);
+      if (!proof || proof.birthtimeNs === null) throw new StoreProofError(`Store link does not match the local file: ${link.key}`);
+    }
     const meta = db.prepare(`SELECT store_key,machine_id,stream_id,
       EXISTS (SELECT 1 FROM roam_cursors WHERE peer_machine=? AND peer_stream=?) AS fenced
       FROM roam_meta WHERE id=1`).get(FENCE_MACHINE, FENCE_STREAM) as
@@ -191,7 +198,13 @@ export function linkVerifiedStore(catalog: Db, link: StoreLink): void {
     const prior = readStoreLink(catalog, link.key);
     if (prior) {
       if (prior.file === link.file && prior.storage === link.storage && prior.machineId === link.machineId &&
-          prior.streamId === link.streamId && matchesSavedInodeAtSamePath(prior, link)) return;
+          prior.streamId === link.streamId) {
+        if (matchesSavedInodeAtSamePath(prior, link)) return;
+        if (process.platform === "linux" && prior.ino === link.ino && possibleDeviceRenumber(prior.dev, link.dev)) {
+          openLinkedStore(catalog, prior, openDbReadOnly).close();
+          return;
+        }
+      }
       throw new Error(`Store link conflict: ${link.key} already has a different locator`);
     }
     if (catalog.prepare("SELECT 1 FROM roam_store_links WHERE file=? OR (dev=? AND ino=?)").get(link.file, link.dev, link.ino))

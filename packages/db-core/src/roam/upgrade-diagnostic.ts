@@ -1,7 +1,7 @@
 import { lstatSync } from "node:fs";
 import type { Db } from "../db";
 import { SCHEMA_VERSION } from "../schema-version";
-import { scopedFileIdentity } from "./scoped-prefix";
+import { matchingSavedFileIdentity, scopedFileIdentity } from "./scoped-prefix";
 import {
   assertStartupUpgradeSafe, LedgerUpgradeHold, readUpgrade, type UpgradeHold,
 } from "./upgrade-state";
@@ -31,7 +31,8 @@ export function upgradeDiagnostic(db: Db, root?: string, snapshotSource?: string
     store = identity(proof.key, store);
     if (snapshotSource !== undefined) {
       const stat = lstatSync(snapshotSource);
-      if (!db.raw.readonly || !stat.isFile() || stat.nlink !== 1 || scopedFileIdentity(snapshotSource).instance !== proof.instance) {
+      if (!db.raw.readonly || !stat.isFile() || stat.nlink !== 1 ||
+          !matchingSavedFileIdentity(scopedFileIdentity(snapshotSource), proof.instance)) {
         throw Error("Diagnostic source does not match the store");
       }
     }

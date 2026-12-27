@@ -6,7 +6,7 @@ import type { Db } from "../db";
 import { SCHEMA_VERSION } from "../schema-version";
 import { LedgerConversionUnfinished, nativeReadbackPending } from "../ledger-schema";
 import { isRoamUuid, storeScope } from "./codec";
-import { canonicalScopedJson, readScopedStoreIdentity, scopedFileIdentity, scopedHomeDigest } from "./scoped-prefix";
+import { canonicalScopedJson, matchingSavedFileIdentity, readScopedStoreIdentity, samePublishedFile, scopedFileIdentity, scopedHomeDigest } from "./scoped-prefix";
 import { deployCut, recheckDeploy } from "./upgrade-deploy";
 import { confirmedCut } from "./upgrade-evidence";
 import { assertHomeHistory, homeHistory } from "./upgrade-history";
@@ -66,10 +66,11 @@ function hold(db: Db, machine?: string): never {
   });
 }
 
-function fileInstance(db: Db, source = db.raw.name): string {
+function fileInstance(db: Db, source = db.raw.name, saved?: string): string {
   const link = lstatSync(source);
   if (!link.isFile() || link.nlink !== 1) throw new Error("Unsafe store file");
-  return scopedFileIdentity(source).instance;
+  const file = scopedFileIdentity(source);
+  return saved ? matchingSavedFileIdentity(file, saved)?.instance ?? file.instance : file.instance;
 }
 
 function object(value: unknown): value is Record<string, unknown> {
@@ -159,7 +160,7 @@ export function readBinding(db: Db): LocalBinding | undefined {
   const proof = readUpgrade(db);
   const meta = db.prepare("SELECT machine_id, store_key, stream_id FROM roam_meta WHERE id=1").get() as
     { machine_id: string; store_key: string | null; stream_id: string | null } | undefined;
-  if (!meta || proof.instance !== fileInstance(db) || proof.machine !== meta.machine_id || proof.stream !== meta.stream_id ||
+  if (!meta || proof.instance !== fileInstance(db, db.raw.name, proof.instance) || proof.machine !== meta.machine_id || proof.stream !== meta.stream_id ||
       (proof.kind === "upgrade" && proof.key !== meta.store_key)) throw new Error("Store proof does not match local file");
   return (proof as StoreProof & { binding?: LocalBinding }).binding;
 }
@@ -466,7 +467,7 @@ function assertHubGlobal(db: Db, hub: MachineId): void {
   const meta = db.prepare("SELECT machine_id, stream_id FROM roam_meta WHERE id=1").get() as
     { machine_id: string; stream_id: string } | undefined;
   if (!meta || proof.scope !== "global" || proof.machine !== hub || meta.machine_id !== hub ||
-      proof.instance !== fileInstance(db) || proof.stream !== meta.stream_id) throw new Error("Plan requires the hub global store");
+      proof.instance !== fileInstance(db, db.raw.name, proof.instance) || proof.stream !== meta.stream_id) throw new Error("Plan requires the hub global store");
 }
 
 /** A missing plan is not evidence that a store is fresh. */
@@ -503,7 +504,7 @@ function checkedFileProof(db: Db, scope: Scope, key?: StoreKey, source = db.raw.
   if (meta && key !== undefined && meta.store_key !== null && meta.store_key !== key) {
     throw new Error("Local file belongs to another store key");
   }
-  if (!meta || proof.scope !== scope || proof.instance !== fileInstance(db, source) || proof.machine !== meta.machine_id ||
+  if (!meta || proof.scope !== scope || proof.instance !== fileInstance(db, source, proof.instance) || proof.machine !== meta.machine_id ||
       proof.stream !== meta.stream_id ||
       (key !== undefined && proof.kind === "upgrade" && (proof.key !== key || meta.store_key !== key))) {
     throw new Error("Store proof does not match local file");
@@ -919,10 +920,10 @@ export function readPendingUnplannedStore(db: Db, key: StoreKey): PrivateUnplann
     .get() as { machine_id: string; store_key: string; stream_id: string; capture_enabled: number; importing: number; roamable: number; problem: string | null };
   if (!previous || !j || typeof pending.id !== "string" || !pending.id || j.storeKey !== key || !isRoamUuid(j.sourceMachine) ||
       !isRoamUuid(j.stream) || !/^[a-f0-9]{64}$/.test(j.instance) || !Number.isSafeInteger(j.through) || j.through < 0 ||
-      previous.dev !== current.dev || previous.ino !== current.ino || previous.birthtimeNs !== current.birthtimeNs ||
+      !samePublishedFile(previous, current) ||
       dirname(previous.path) !== dirname(current.path) || !/^\.store-[0-9a-f-]+\.db$/.test(basename(previous.path)) ||
       proof.kind !== "fresh" || proof.machine !== meta.machine_id || proof.scope !== storeScope(key) ||
-      (proof.instance !== previous.instance && proof.instance !== current.instance) || meta.store_key !== key ||
+      (proof.instance !== previous.instance && !matchingSavedFileIdentity(current, proof.instance)) || meta.store_key !== key ||
       !isRoamUuid(meta.stream_id) || meta.capture_enabled !== 1 || meta.importing !== 0 || meta.roamable !== 1 || meta.problem !== null ||
       db.prepare("SELECT last_seq FROM roam_cursors WHERE peer_machine=? AND peer_stream=?").pluck().get(j.sourceMachine, j.stream) !== j.through ||
       db.prepare("SELECT 1 FROM roam_changes LIMIT 1").get()) throw new Error("Unproved pending receiver");
@@ -995,8 +996,7 @@ export function bindNewPrivateStore(db: Db, previous: ReturnType<typeof scopedFi
   const proof = readUpgrade(db), current = scopedFileIdentity(db.raw.name);
   if (proof.kind !== "fresh" || proof.instance !== previous.instance || fileInstance(db) !== current.instance ||
       previous.path === current.path || dirname(previous.path) !== dirname(current.path) ||
-      !/^\.store-[0-9a-f-]+\.db$/.test(basename(previous.path)) || previous.dev !== current.dev ||
-      previous.ino !== current.ino || previous.birthtimeNs !== current.birthtimeNs) {
+      !/^\.store-[0-9a-f-]+\.db$/.test(basename(previous.path)) || !samePublishedFile(previous, current)) {
     throw new Error("Private store is not the created inode");
   }
   db.prepare("UPDATE main.roam_ledger_upgrade SET proof=? WHERE k=?")
@@ -1241,7 +1241,7 @@ export function assertStartupUpgradeSafe(db: Db, version: number, machine?: stri
       const proof = readUpgrade(db);
       const meta = db.prepare("SELECT machine_id, store_key, stream_id FROM roam_meta WHERE id=1").get() as
         { machine_id: string; store_key: string | null; stream_id: string | null } | undefined;
-      if (!meta || proof.instance !== fileInstance(db) || proof.machine !== meta.machine_id || proof.stream !== meta.stream_id ||
+      if (!meta || proof.instance !== fileInstance(db, db.raw.name, proof.instance) || proof.machine !== meta.machine_id || proof.stream !== meta.stream_id ||
           (scope !== undefined && proof.scope !== scope) || (proof.kind !== "native" && proof.key !== "" && proof.key !== meta.store_key)) {
         hold(db, machine);
       }

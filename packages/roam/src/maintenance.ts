@@ -5,6 +5,7 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { assertTestConfigPath } from "@spider/db-core";
 import { syncStateDirectory, withProcessLock, writePrivateJson } from "@spider/herdr/sessions/registry";
 import { readPrivateProvisionJson } from "./provision-input";
+import { processStartTime } from "../../subagents/src/process-identity";
 
 export type Pause = { version: 1; run: string };
 const runId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -110,7 +111,16 @@ export function withMaintenanceLock<T>(root: string, work: () => Promise<T>): Pr
     if (after.dev !== before.dev || after.ino !== before.ino || after.globalDev !== before.globalDev || after.globalIno !== before.globalIno)
       throw new Error("Roaming root changed during lock acquisition");
     return work();
-  }, { timeoutMs: 5000 });
+  }, { timeoutMs: 5000, async probe(pid, owner) {
+    try { process.kill(pid, 0); }
+    catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH" ? { kind: "absent" } : { kind: "unknown" }; }
+    const current = processStartTime(pid), previous = owner?.startIdentity;
+    if (!current) return { kind: "unknown" };
+    const linux = (value: string) => /^linux:\d+$/.test(value);
+    const posix = (value: string) => /^posix:(?:Sun|Mon|Tue|Wed|Thu|Fri|Sat) (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2} \d{2}:\d{2}:\d{2} \d{4}$/.test(value);
+    if (previous && current !== previous && (linux(previous) && linux(current) || posix(previous) && posix(current))) return { kind: "absent" };
+    return { kind: "live", startIdentity: current };
+  } });
 }
 
 const locked = withMaintenanceLock;

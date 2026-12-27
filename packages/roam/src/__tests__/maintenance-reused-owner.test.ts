@@ -20,17 +20,29 @@ async function ticket(identity: string) {
   return directory;
 }
 
-it.each(['posix:', 'linux:'])('reclaims a reused PID when the %s identities are comparable', async format => {
-  const directory = await ticket(`${format}old`);
-  vi.spyOn(processIdentity, 'processStartTime').mockImplementation(pid => pid === oldPid ? `${format}new` : 'posix:self');
+it.each([
+  ['posix:Sat Dec 26 01:02:03 2026', 'posix:Sat Dec 26 01:03:03 2026'],
+  ['linux:123', 'linux:456'],
+])('reclaims a reused PID when the identities are comparable: %s', async (oldIdentity, newIdentity) => {
+  const directory = await ticket(oldIdentity);
+  vi.spyOn(processIdentity, 'processStartTime').mockImplementation(pid => pid === oldPid ? newIdentity : 'posix:self');
   let entered = false;
   await withMaintenanceLock(root, async () => { entered = true; });
   expect(entered).toBe(true);
   expect(await jsonFiles(directory)).toEqual([]);
 });
 
-it.each([null, 'linux:new', 'unrecognized:new'])('keeps a ticket when its owner cannot be compared: %s', async observed => {
-  const directory = await ticket('posix:old');
+it('keeps a ticket when the same owner is still live', async () => {
+  const identity = 'linux:123';
+  const directory = await ticket(identity);
+  vi.spyOn(processIdentity, 'processStartTime').mockImplementation(pid => pid === oldPid ? identity : 'posix:self');
+  vi.spyOn(Date, 'now').mockReturnValueOnce(0).mockReturnValue(6000);
+  await expect(withMaintenanceLock(root, async () => {})).rejects.toMatchObject({ code: 'lock-occupied' });
+  expect(await jsonFiles(directory)).toHaveLength(1);
+});
+
+it.each([null, 'linux:456', 'unrecognized:new', 'posix:not-a-time'])('keeps a ticket when its owner cannot be compared: %s', async observed => {
+  const directory = await ticket('posix:Sat Dec 26 01:02:03 2026');
   vi.spyOn(processIdentity, 'processStartTime').mockImplementation(pid => pid === oldPid ? observed : 'posix:self');
   let entered = false;
   await expect(withMaintenanceLock(root, async () => { entered = true; })).rejects.toMatchObject({ code: 'lock-owner-uncertain' });

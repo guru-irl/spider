@@ -237,6 +237,28 @@ it("marks cut evidence metadata and points to a long destination by reference ID
   expect(reply(db, { op: "field", id, referenceId, field: "state" }).details.rows[0].text).toBe(state);
 });
 
+it("pages evidence before dropping the card heading or shortening links", () => {
+  const db = fixture();
+  const word = (prefix: string) => `${prefix}${"word ".repeat(60)}`.slice(0, 300);
+  const goal = word("T"), destination = `https://shop.example/1/${"p".repeat(100)}`;
+  const references = Array.from({ length: 7 }, (_, i) => ({ kind: "check", state: "passed", destination, label: word(`${i} `) }));
+  const { id } = commitChange(db, owner, { ...add, goal, doneWhen: word("D"), next: word("N"), references,
+    steps: Array.from({ length: 7 }, (_, i) => word(`${i} `)) });
+  const steps = readWork(db, owner, id).steps;
+  commitChange(db, owner, { op: "record", id, operationId: "record", expectedRevision: 1, checkpoint: word("C"),
+    dispositions: steps.slice(0, 6).map(step => ({ stepId: step.id, disposition: "completed", result: word("r") })) });
+  const first = reply(db, { op: "evidence", id, limit: 20 });
+  expect(first.details.work?.goal).toBe(goal);
+  expect(first.details.rows.length).toBeGreaterThan(0);
+  expect(first.details.rows.length).toBeLessThan(7);
+  expect(first.details.cursor).toBeDefined();
+  for (const row of first.details.rows) expect(row.info?.destination).toBe(destination);
+  const second = reply(db, { op: "evidence", id, limit: 20, cursor: first.details.cursor });
+  expect(second.details.work?.goal).toBe(goal);
+  expect(first.details.rows.length + second.details.rows.length).toBe(7);
+  for (const row of second.details.rows) expect(row.info?.destination).toBe(destination);
+});
+
 it("does not mark metadata that is exactly at the display limit as cut", () => {
   const db = fixture();
   const result = "r".repeat(96), kind = "k".repeat(48), state = "s".repeat(48), destination = "d".repeat(160);

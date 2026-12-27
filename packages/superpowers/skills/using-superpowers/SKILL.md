@@ -84,7 +84,7 @@ digraph skill_flow {
 }
 ```
 
-For a checklist that advances a promise, create one workstream per independently deliverable outcome, with required steps for its checklist items. Record the goal, `doneWhen`, and next action in the workstream. Keep a purely procedural checklist in working notes rather than inventing a commitment. A task or worker finishing does not deliver the outcome. The owning parent verifies the promised result before delivery. Use [pi-tools.md](references/pi-tools.md) for the Ledger operations and the non-Spider fallback.
+For a checklist that advances a promise, create one workstream per independently deliverable outcome, with required steps for its checklist items. Record the goal, `doneWhen`, and next action in the workstream. Keep a purely procedural checklist in working notes rather than inventing a commitment. A task or worker finishing does not deliver the outcome. The owning parent verifies the promised result before delivery. Use [pi-tools.md](references/pi-tools.md) for the Ledger operations.
 
 ## Red Flags
 

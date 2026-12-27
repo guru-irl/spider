@@ -1,40 +1,22 @@
 #!/usr/bin/env bash
-# Extract one task into its plan's workspace (or its resumable legacy workspace).
-# Usage: task-brief PLAN_FILE TASK_NUMBER [OUTFILE]
+# Extract one task into an explicit file.
+# Usage: task-brief PLAN_FILE TASK_NUMBER OUTFILE
 set -euo pipefail
-if [ $# -lt 2 ] || [ $# -gt 3 ]; then
-  echo "usage: task-brief PLAN_FILE TASK_NUMBER [OUTFILE]" >&2
+if [ $# -ne 3 ] || [ -z "$3" ]; then
+  echo "usage: task-brief PLAN_FILE TASK_NUMBER OUTFILE" >&2
   exit 2
 fi
 plan=$1
 n=$2
+out=$3
 [ -f "$plan" ] || { echo "no such plan file: $plan" >&2; exit 2; }
 case "$n" in *[!0-9]*|'') echo "invalid task number: $n" >&2; exit 2 ;; esac
-workspace_script="$(cd "$(dirname "$0")" && pwd)/sdd-workspace"
-candidate=${3:-}
-existing_defaults=()
-# Look up an existing workspace without creating or changing it.
-if [ -z "$candidate" ]; then
-  dir=$(bash "$workspace_script" --lookup-only "$plan" 2>/dev/null) || dir=
-  [ -z "$dir" ] || candidate="$dir/task-${n}-brief.md"
-  # Lookup excludes markerless scoped ledgers that normal resolution can adopt.
-  # Remember existing targets, but let normal resolution choose the owner.
-  root=$(git rev-parse --show-toplevel 2>/dev/null) || root=
-  base="$root/.superpowers/sdd"
-  if [ -n "$root" ] && [ ! -L "$root/.superpowers" ] && [ ! -L "$base" ]; then
-    for scoped in "$base"/* "$base"/.[!.]* "$base"/..?*; do
-      [ -d "$scoped" ] || continue
-      physical=$(CDPATH= cd -- "$scoped" && pwd -P) || continue
-      case "$physical" in "$base"/*) ;; *) continue ;; esac
-      target="$physical/task-${n}-brief.md"
-      [ ! -e "$target" ] || existing_defaults+=("$target")
-    done
-  fi
-fi
-if [ -d "$candidate" ]; then echo "task-brief: output path is a directory: $candidate" >&2; exit 2; fi
-if [ -L "$candidate" ]; then echo "task-brief: output path is a symlink: $candidate" >&2; exit 2; fi
+git rev-parse --verify --quiet HEAD >/dev/null || { echo "task-brief: run inside the execution worktree with a base commit" >&2; exit 2; }
+if [ -d "$out" ]; then echo "task-brief: output path is a directory: $out" >&2; exit 2; fi
+if [ -L "$out" ]; then echo "task-brief: output path is a symlink: $out" >&2; exit 2; fi
+if [ "$out" -ef "$plan" ]; then echo "task-brief: output is the plan: $out" >&2; exit 2; fi
 existing=0
-[ ! -e "$candidate" ] || existing=1
+[ ! -e "$out" ] || existing=1
 # Keep the entire extraction in memory until it succeeds. The sentinel prevents
 # command substitution from stripping the brief's trailing newlines.
 content=$(awk -v n="$n" '
@@ -140,18 +122,10 @@ content=$(awk -v n="$n" '
 content=${content%x}
 lines=$(printf '%s' "$content" | wc -l | tr -d ' ')
 [[ $lines =~ ^[0-9]+$ ]] || { echo "task-brief: could not count lines" >&2; exit 1; }
-# Validate ownership even if the caller supplies OUTFILE, but only after extraction.
-dir=$(bash "$workspace_script" "$plan")
-out=${3:-"$dir/task-${n}-brief.md"}
-[ "$out" = "$candidate" ] || existing=0
-if [ -z "${3:-}" ]; then
-  for target in ${existing_defaults[@]+"${existing_defaults[@]}"}; do
-    [ "$out" != "$target" ] || existing=1
-  done
-fi
 if [ -d "$out" ]; then echo "task-brief: output path is a directory: $out" >&2; exit 2; fi
 # Refuse a symlink that appeared during extraction, including a dangling one.
 if [ -L "$out" ]; then echo "task-brief: output path is a symlink: $out" >&2; exit 2; fi
+if [ "$out" -ef "$plan" ]; then echo "task-brief: output is the plan: $out" >&2; exit 2; fi
 if [ "$existing" -eq 1 ]; then
   [ -e "$out" ] || { echo "task-brief: output disappeared: $out" >&2; exit 1; }
   printf '%s' "$content" > "$out"

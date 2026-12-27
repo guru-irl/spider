@@ -38,6 +38,70 @@ function setup(get?: (path: string, params: URLSearchParams) => Promise<ApiEnvel
 }
 function fire(node: PlainElement | PlainDocument, type: string, props: Record<string, unknown> = {}) { const event = new Event(type, { cancelable: true }); for (const [k, v] of Object.entries(props)) Object.defineProperty(event, k, { value: v }); node.dispatchEvent(event); }
 describe("Overview v4", () => {
+  it("shows worker calls without inventing credits", async () => {
+    const d = overviewFixture(), base = d.total;
+    const value = (credits: number | null, calls: number, tokens: number, unpricedCalls = 0) => ({ ...base, credits, calls, unpricedCalls, tokens: { ...base.tokens, total: tokens } });
+    const key = d.buckets[4]!.key;
+    d.background = [
+      { purpose: "warming", value: value(90, 30, 600000), decisionOnly: false, points: [{ key, credits: 90, tokens: 600000, calls: 30, unpricedCalls: 0 }] },
+      { purpose: "status", value: value(10, 12, 42000, 1), decisionOnly: false, points: [{ key, credits: 10, tokens: 42000, calls: 12, unpricedCalls: 1 }] },
+      { purpose: "choice", value: value(null, 8, 4800, 8), decisionOnly: true, points: [{ key, credits: null, tokens: 4800, calls: 8, unpricedCalls: 8 }] },
+      { purpose: "learning", value: value(0.01, 1, 200), decisionOnly: false, points: [{ key, credits: 0.01, tokens: 200, calls: 1, unpricedCalls: 0 }] },
+      { purpose: "other", value: value(null, 1, 1, 1), decisionOnly: false, points: [{ key, credits: null, tokens: 1, calls: 1, unpricedCalls: 1 }] },
+    ];
+    const s = setup(undefined, d); await settle();
+    const row = (purpose: string) => s.nodes().find(n => n.getAttribute("data-background-purpose") === purpose)!;
+    expect(row("choice")).toBeDefined();
+    expect(row("choice").textContent).toContain("no price published");
+    expect(row("choice").textContent).toContain("4,800"); expect(row("choice").textContent).toContain("8");
+    expect(row("choice").textContent).toContain("Microsoft Decision 1"); expect(row("choice").textContent).toContain("—");
+    expect(row("choice").textContent).toContain("calls");
+    expect(descendants(row("choice")).find(n => n.hasAttribute("data-trend-unit"))!.getAttribute("data-trend-unit")).toBe("calls");
+    for (const purpose of ["warming", "status", "choice"]) {
+      expect(descendants(row(purpose)).find(n => n.hasAttribute("data-trend-unit"))!.getAttribute("preserveAspectRatio")).toBe("none");
+    }
+    expect(row("status").textContent).toContain("10%"); expect(row("status").textContent).toContain("1 unpriced call");
+    expect(row("learning").textContent).toContain("<0.1");
+    expect(row("learning").textContent).toContain("<0.1%");
+    expect(row("other").textContent).toContain("unavailable");
+    expect(s.root.textContent).toContain("Other includes calls without a recorded purpose");
+    d.range.unit = "tokens"; await s.page.refresh();
+    expect(row("choice").textContent).toContain("0.7%");
+    expect(row("choice").textContent).not.toContain("—");
+    expect(descendants(row("choice")).find(n => n.hasAttribute("data-trend-unit"))!.getAttribute("data-trend-unit")).toBe("tokens");
+    d.background = [d.background![2]!]; d.range.unit = "credits";
+    d.flow.edges = [{ ...d.flow.edges[0]!, role: "background", value: d.background[0]!.value }];
+    await s.page.refresh();
+    expect(row("choice").textContent).toContain("no price published");
+    expect(s.nodes().find(n => n.getAttribute("data-panel") === "flow")!.textContent).not.toContain("No calls in this selection.");
+    d.background = undefined; await s.page.refresh(); expect(s.nodes().some(n => n.hasAttribute("data-background-purpose"))).toBe(false); s.page.dispose();
+  });
+  it("preserves gaps and exposes background values by keyboard", async () => {
+    const d = overviewFixture(); d.bucketSize = "hour"; d.range.tz = "America/New_York";
+    const first = Date.UTC(2030, 10, 3, 5), second = first + 3600000, third = second + 3600000;
+    d.buckets = [first, second, third].map(key => ({ ...d.buckets[4]!, key, start: key, end: key + 3600000 }));
+    d.range.buckets = [first, third];
+    d.background = [{ purpose: "status", value: { ...d.total, credits: 2, calls: 2, unpricedCalls: 1 }, decisionOnly: false,
+      points: [{ key: first, credits: null, tokens: 20, calls: 1, unpricedCalls: 1 }, { key: third, credits: 2, tokens: 40, calls: 1, unpricedCalls: 0 }] }];
+    const s = setup(undefined, d); await settle();
+    const trend = () => s.nodes().find(n => n.hasAttribute("data-trend-unit"))!;
+    const marks = () => descendants(trend()).filter(n => n.hasAttribute("data-trend-key"));
+    expect(trend()).toBeDefined();
+    expect(trend().getAttribute("tabindex")).toBe("0");
+    expect(marks().map(n => n.getAttribute("data-trend-key"))).toEqual([String(first), String(third)]);
+    expect(marks()[0]!.getAttribute("data-trend-state")).toBe("unavailable");
+    expect(trend().getAttribute("aria-label")).toContain("GMT-4");
+    trend().focus(); await s.page.refresh();
+    expect(s.doc.activeElement?.getAttribute("data-trend-unit")).toBe("credits");
+    d.range.buckets = []; d.background![0]!.points = [{ key: first, credits: 1.2345, tokens: 1, calls: 1, unpricedCalls: 0 }]; await s.page.refresh();
+    expect(trend().getAttribute("aria-label")).toContain("1.2345 credits");
+    d.background![0]!.points = [{ key: first, credits: 3795.6285399999997, tokens: 1, calls: 1, unpricedCalls: 0 }]; await s.page.refresh();
+    expect(trend().getAttribute("aria-label")).toContain("3,795.63 credits");
+    expect(marks()).toHaveLength(3);
+    expect(marks()[1]!.textContent).toContain("0 calls");
+    expect(descendants(marks()[1]!).some(n => n.getAttribute("class") === "background-hit")).toBe(true);
+    expect(trend().getAttribute("aria-label")).toContain("GMT-5"); s.page.dispose();
+  });
   it("shows model names and keeps IDs in tooltips across the overview", async () => {
     const id = "gpt-6.1-sol", name = "GPT 6.1 <Sol>";
     const original = overviewFixture();

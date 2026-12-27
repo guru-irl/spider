@@ -295,7 +295,7 @@ it("uses the projected selection for All without consulting the local call or ow
   const all = contexts[3]!, sources = all.sources!;
   // Simulate a peer winner that is shadowed in the local graph and absent
   // from its dimension registry. The projected selection is already final.
-  const calls = `(SELECT 'peer' AS session_id,'peer-call' AS id,c.ts,c.run_id,c.actor,c.role,c.agent,c.run_name,c.thinking,
+  const calls = `(SELECT 'peer' AS session_id,'peer-call' AS id,c.ts,c.run_id,c.actor,c.aux_purpose,c.role,c.agent,c.run_name,c.thinking,
     'peer-model' AS model,c.aic,c.price_status,c.input,c.cache_read,c.cache_write,c.output,c.cache_write_1h,c.reasoning,
     c.is_report,1 AS selection_shadowed,c.fingerprint,0 AS copied,c.source_file,c.entry_id,c.source_kind,c.aic_cache_write,
     c.unpriced_reason FROM calls c WHERE c.id='copy')`;

@@ -92,7 +92,7 @@ function render(rows: readonly PageRow[], { incomplete, unverified, work }: Cove
       if (kind === "view" || kind === "list") {
         line("State", info.state);
         if (kind === "list") {
-          if (info.next != null) line("Next", info.next);
+          line("Next", info.next ?? "(none)");
         } else {
           if (row.moreText) lines.push("Goal continued; use op field field goal or the cursor.");
           for (const [field, label] of viewFields) {

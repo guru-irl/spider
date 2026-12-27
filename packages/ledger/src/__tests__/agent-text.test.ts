@@ -123,6 +123,8 @@ it("includes the outcome of delivered work", () => {
     verification: { kind: "check", destination: "shop.example", label: "Opening check" } });
   const text = reply(db, { op: "view", id }).content[0].text;
   expect(text).toContain("State: delivered"); expect(text).toContain("Outcome: Shop open");
+  const list = reply(db, { op: "list", state: "delivered" }).content[0].text;
+  expect(list).toContain("State: delivered"); expect(list).toContain("Next: (none)");
 });
 
 it("shows evidence and history metadata in the text", () => {

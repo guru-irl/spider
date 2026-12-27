@@ -99,7 +99,7 @@ The following JSON objects are separate `spider` tool calls, not shell commands.
 ```
 <!-- ledger-examples:end -->
 
-Use `steps` to read step IDs and `field` to read a long field. `record` appends a checkpoint. To change the promise or its required steps, use `update` with a reason. `block` records a reason, what you are waiting for, and the next safe action. `pause` records a reason and a resume condition. Use `resume`, `reopen`, or `abandon` for those explicit transitions. Delivery requires a verification reference and a disposition for every required step.
+The `view` text shows the state, next action, checkpoint, and open steps with their IDs. If text is cut, use `steps` or `field` as directed to read the rest. The `list` text includes the state and next action. The `steps`, `evidence`, and `history` text includes each row's status or other context. `record` appends a checkpoint. To change the promise or its required steps, use `update` with a reason. `block` records a reason, what you are waiting for, and the next safe action. `pause` records a reason and a resume condition. Use `resume`, `reopen`, or `abandon` for those explicit transitions. Delivery requires a verification reference and a disposition for every required step.
 
 Writes after `add` require the last observed `expectedRevision`. If a write is stale, read the item again before deciding what to do. For a retry of the same intent, reuse the same `operationId` and input. Spider uses the tool call ID when no explicit operation ID is supplied. Duplicate review may return an existing item or add the commitment with a visible warning if review was unavailable.
 

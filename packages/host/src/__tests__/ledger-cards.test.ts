@@ -206,6 +206,15 @@ it("preserves real field headings and shows an expanded history page", async () 
   expect(text("history", history, 100, true)).toContain("Build verified");
 });
 
+it("shows a field value without the work context heading", async () => {
+  const { execute } = fixture();
+  await execute(add, "create");
+  const field = await execute({ op: "field", id: "L1", field: "next" });
+  const body = text("field", field, 100, true);
+  expect(body).toContain("Inspect release");
+  expect(body).not.toContain("Ship widgets");
+});
+
 it("distinguishes empty, incomplete and error results", async () => {
   const { execute, db, writes } = fixture();
   const empty = await execute({ op: "list" });

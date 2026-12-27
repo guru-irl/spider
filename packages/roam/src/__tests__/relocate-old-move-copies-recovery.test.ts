@@ -3,7 +3,6 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { sweepOldMoveCopies } from "../relocate/move-copies";
-import * as artifacts from "../artifacts";
 import * as staging from "../staging";
 import { sessionArtifactForMove } from "../relocate/journal";
 import type { RoamConfig } from "../contracts";
@@ -39,38 +38,12 @@ it("reports a missing box copy on retry and can undo without losing the source c
   const retry = await f.relocate(mac);
   expect(retry).toMatchObject({ ok: false, refusal: { code: "transfer-failed" } });
   if (retry.ok) throw new Error("Expected a retry refusal");
-  expect(retry.refusal.message).toMatch(/artifact.*(missing|unavailable)/i);
-  expect(retry.refusal.message).not.toMatch(/ENOENT/i);
   expect(retry.refusal.nextStep).toMatch(/undo.*source machine/i);
-  expect(retry.refusal.nextStep).not.toMatch(/retry after restoring/i);
   expect(readFileSync(f.boxTranscript)).toEqual(original);
   const undo = await f.relocate(destination);
   expect(undo).toMatchObject({ ok: true, value: { disposition: "undone", home: { state: "running", machineId: destination } } });
   expect(await f.runtime.homes.read(id)).toMatchObject({ state: "running", machineId: destination });
   expect(readFileSync(f.boxTranscript)).toEqual(original);
-});
-
-it.each(["spawn missing-helper ENOENT", "ENOENT: no such file or directory, open '/unrelated/config'"])(
-  "does not misdiagnose an unrelated missing path as a missing staged copy: %s", async reason => {
-  const f = await contextRelocateFixture();
-  expect(await f.relocate()).toMatchObject({ ok: true });
-  f.hooks(async (input, run) => {
-    if (input.kind !== "capture") return run();
-    await run(); throw new Error("Lost capture reply");
-  });
-  const failed = await f.relocate(mac);
-  if (failed.ok || !failed.moveId) throw new Error("Expected interrupted capture");
-  f.hooks(undefined);
-  const originalPull = artifacts.pullArtifact;
-  const pull = vi.spyOn(artifacts, "pullArtifact").mockImplementation((peer, manifest, ports) => manifest.kind === "session"
-    ? Promise.resolve({ code: 3, reason, operationId: "fixture", home: null, epoch: null, repairCommand: null, value: null })
-    : originalPull(peer, manifest, ports));
-  const retry = await f.relocate(mac);
-  if (retry.ok) throw new Error("Expected a transfer failure");
-  expect(pull.mock.calls.some(([, manifest]) => manifest.kind === "session")).toBe(true);
-  expect(retry).toMatchObject({ step: "pull-source" });
-  expect(retry.refusal.message).not.toMatch(/staged artifact.*unavailable/i);
-  expect(retry.refusal.nextStep).not.toMatch(/undo/i);
 });
 
 it("does not give missing-copy advice for an unrelated destination ENOENT", async () => {

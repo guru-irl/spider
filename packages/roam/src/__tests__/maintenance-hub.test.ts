@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
 import * as processIdentity from "../../../subagents/src/process-identity";
 import * as registry from "@spider/herdr/sessions/registry";
+import { LedgerUpgradeHold } from "@spider/db-core/roam/upgrade-state";
 import { main } from "../cli";
 import * as productionHub from "../production-hub";
 import { beginPause, endPause } from "../maintenance";
@@ -65,6 +66,17 @@ it.each(["hub", "hub-v0"])("reports a failed %s initialization", async command =
   expect(errors.join("")).toContain("SQLITE_BUSY");
   expect(errors.join("")).toContain("lock-owner-uncertain");
   expect(errors.join("")).not.toContain(" at ");
+});
+
+it("identifies a migration hold without logging its private store", async () => {
+  fixture();
+  const errors: string[] = [];
+  const start = async () => { throw new LedgerUpgradeHold({ code: "migration-required", machine: "private-machine", store: "/private/store", root: null, needs: "Inspect the store." }); };
+  expect(await main(["roam", "hub-v0"], { out() {}, err(text) { errors.push(text); } }, { v0: { hub: start } })).toBe(1);
+  expect(errors.join("")).toContain("LedgerUpgradeHold");
+  expect(errors.join("")).toContain("migration-required");
+  expect(errors.join("")).toContain("Ledger migration required");
+  expect(errors.join("")).not.toMatch(/private-machine|private\/store/);
 });
 
 it("does not log secrets from a startup failure", async () => {

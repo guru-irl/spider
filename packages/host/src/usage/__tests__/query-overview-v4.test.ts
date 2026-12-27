@@ -308,7 +308,7 @@ it("empty data has honest null measures and present empty lists", () => {
 
 it("bounds purpose lookups to selected auxiliary calls and output groups", () => {
   f.ledger.apply(dashboardBatch([
-    ...Array.from({ length: 50 }, (_, i) => call(`parent-${i}`, S + H, 1)),
+    ...Array.from({ length: 50 }, (_, i) => call(`parent-${i}`, S, 1)),
     call("status-1", S + H, 1, { actor: "aux", auxPurpose: "ledger-report" }),
     call("status-2", S + H, 1, { actor: "aux", auxPurpose: "ledger-report" }),
     call("choice", S + H, 1, { actor: "aux", auxPurpose: "worker-routing" }),
@@ -323,6 +323,9 @@ it("bounds purpose lookups to selected auxiliary calls and output groups", () =>
     }
     return original(sql);
   });
+  expect(queryOverviewV4(ctx, q({ to: S + 1 })).background).toBeUndefined();
+  expect(lookups).toBe(0);
+  lookups = 0; statements.length = 0;
   expect(queryOverviewV4(ctx, q()).background).toHaveLength(2);
   expect(statements).toHaveLength(1);
   expect(lookups).toBeGreaterThan(0);
@@ -349,6 +352,7 @@ it("uses bounded indexed canonical reads for the range and unpriced reasons", ()
   const withoutUnpriced = measure(q({ from: S, to: S + 1 }));
   expect([first.length, matching, withoutUnpriced]).toEqual([4, 4, 3]);
   plans.splice(0, plans.length, ...first);
+  expect(plans.filter(plan => plan.sql.includes("AS purposeKey"))).toHaveLength(1);
   for (const plan of plans) {
     const steps = original(`EXPLAIN QUERY PLAN ${plan.sql}`).all(...plan.args) as { id: number; parent: number; detail: string }[];
     const rawReads = steps.filter(step => /SEARCH c USING (?:COVERING )?INDEX calls_period_read/.test(step.detail));

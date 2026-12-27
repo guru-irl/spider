@@ -33,6 +33,20 @@ it("shows model names with ID tooltips in session details and the route card", a
   page.dispose();
 });
 
+it("shows background purpose totals without a Session trend", async () => {
+  const d = sessionFixture();
+  d.background = [
+    { purpose: "status", value: { ...d.total, credits: 2, calls: 2 }, decisionOnly: false },
+    { purpose: "choice", value: { ...d.total, credits: null, calls: 8, unpricedCalls: 8, tokens: { ...d.total.tokens, total: 4800 } }, decisionOnly: true },
+  ];
+  const s = setup(d), page = mountSession(s.ctx); await page.refresh();
+  const rows = descendants(s.doc.body).filter(n => n.hasAttribute("data-background-purpose"));
+  expect(rows).toHaveLength(2); expect(rows[0]!.textContent).toContain("Status updates");
+  expect(rows[1]!.textContent).toContain("no price published"); expect(rows[1]!.textContent).toContain("4,800");
+  expect(s.doc.body.textContent).not.toContain("Daily values");
+  expect(descendants(s.doc.body).some(n => n.hasAttribute("data-trend-unit"))).toBe(false); page.dispose();
+});
+
 it("Session state examples include every mark, own-only, no-calls and fresh isolated responses", () => {
   const cases = sessionStateCases(fixtureStateCases()); expect(cases.some(c => c.name === "Session run marks")).toBe(true);
   const get = (name: string) => (cases.find(c => c.name === name)!.responses[`/api/session/${sessionFixture().id}`]!.body as { data: SessionData }).data;

@@ -5,6 +5,7 @@ import { chartPair, niceAxis } from "./charts.js";
 import { renderTable, tableRegion } from "./tables.js";
 import { modelDisplay, modelLabel, renderModelMarker, type ModelNames } from "./model-style.js";
 import { renderFlow } from "./flow.js";
+import { renderBackground } from "./background.js";
 import { formatExact, formatLocalTime, formatValue } from "./format.js";
 import { canRetry, errorCopy } from "./client.js";
 import { renderPace, disposePace } from "./pace.js";
@@ -292,7 +293,9 @@ export function mountOverview(ctx: DashboardPageContext, showBudgetHint = false)
   function flow(d: OverviewDataV4): HTMLElement {
     if (!d.flow.edges.length) return emptyPanel("flow", "Where it went", "No calls in this selection.");
     const section = element(document, "section", undefined, "overview-panel"); section.setAttribute("data-panel", "flow");
-    const pair = renderFlow(document, d.flow, query.unit, "overview-flow", modelNames); nodes(pair.children[0]!).filter(n => n.tagName.toLowerCase() === "button").forEach((n, i) => keyed(n, `flow-view-${i}`)); section.append(pair); return section;
+    const pair = renderFlow(document, d.flow, query.unit, "overview-flow", modelNames); nodes(pair.children[0]!).filter(n => n.tagName.toLowerCase() === "button").forEach((n, i) => keyed(n, `flow-view-${i}`)); section.append(pair);
+    if (d.background?.length) section.append(renderBackground(document, d.background, query.unit, { buckets: d.buckets, selected: query.buckets, tz: query.tz, size: d.bucketSize }));
+    return section;
   }
   function paint(): void {
     if (disposed || !data) return;

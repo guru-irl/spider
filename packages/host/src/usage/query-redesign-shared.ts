@@ -414,7 +414,7 @@ export function readSessionUsageCube(ctx: DashboardQueryContext, span: Period, s
     const fact = (key: "role" | "agent") => new Set(facts.map(r => r[key])).size === 1 ? facts[0]![key] : null;
     return { bucketKey: row.endpoint - DAY_MS, sessionId: scope.ownerId, runId: row.runId,
       role: flowRole(row.actor, row.role ?? fact("role"), row.agent ?? fact("agent")),
-      model: dashboardLabel("model", row.model) ?? "Unknown model", value: valueFrom(row, correction(row)), ...backgroundFact(row) }; 
+      model: dashboardLabel("model", row.model) ?? "Unknown model", value: valueFrom(row, correction(row)), ...backgroundFact(row) };
   });
   const total = sumValues(projected.map(row => row.value));
   const cube: UsageCube = { total, selectedTotal: total, buckets: [], rows: projected };

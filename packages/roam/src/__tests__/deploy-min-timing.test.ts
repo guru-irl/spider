@@ -1,9 +1,21 @@
 import { expect, it, onTestFinished, vi } from 'vitest';
 import childProcess from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
-import { createDeployTimes } from '../deploy-min';
+import { pathToFileURL } from 'node:url';
+import { performance } from 'node:perf_hooks';
+import timers from 'node:timers/promises';
+import * as argvClient from '@spider/herdr/client/argv-client';
+import * as config from '../config';
+import * as local from '../relocate/local';
+import * as service from '../relocate/service';
+import * as control from '../relocate/control-socket';
+import * as names from '../deploy-min-names';
+import * as serviceManager from '../service-manager';
+import * as siteModule from '../deploy-min-site';
+import { agents } from '../deploy-min-agents';
+import { createDeployTimes, type Step } from '../deploy-min';
 import { ownMinimal } from '../deploy-min-owner';
 
 it('reports wall seconds per step, including both quiet phases and a conservative pause', () => {
@@ -46,6 +58,120 @@ it('logs the timing line after an owner preparation failure', async () => {
   expect(error).toHaveBeenCalled();
   expect(log.mock.calls.at(-1)?.[0]).toMatch(/^Deploy timing .*pause=unconfirmed total=.* target=incomplete$/);
   expect(log.mock.calls.filter(call => String(call[0]).startsWith('Deploy timing '))).toHaveLength(1);
+});
+
+async function ownerFixture(mode: 'warnings' | 'stop-fails' | 'missing') {
+  const root = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, 'owner-'));
+  const peers = Array.from({ length: 7 }, (_, index) => ({ alias: `box${index}`, machineId: `box${index}.fixture.invalid`,
+    node: '/fixture/node', pi: '/fixture/pi', cli: '/fixture/dist/cli', core: '/fixture/core', globalRoot: join(root, `box${index}`) }));
+  const records: string[] = [], output: string[] = [], removed: string[] = [];
+  const oldExit = process.exitCode, oldUmask = process.umask();
+  let present = mode !== 'missing', now = 0;
+  const module = join(root, 'noop.mjs');
+  writeFileSync(module, 'export async function runDeploySite() {}\n');
+  vi.spyOn(config, 'loadConfig').mockReturnValue({ role: 'hub', peers } as never);
+  vi.spyOn(local, 'localHerdrConnection').mockReturnValue({ binary: '/fixture/hc', env: {} } as never);
+  vi.spyOn(names, 'keepHerdrNames').mockReturnValue(async () => {});
+  const realRunSite = siteModule.runDeploySite;
+  vi.spyOn(siteModule, 'runDeploySite').mockImplementation(async (site, step) => {
+    records.push(`hub:${step}`);
+    if (step === 'warm-sync') return realRunSite(site, step);
+    if (step === 'stop') {
+      const message = 'hub: saved pane unavailable';
+      console.warn(message);
+      writeFileSync(join(site.dir, 'stop-warnings.json'), JSON.stringify([message]));
+      writeFileSync(join(site.dir, 'stopped-children.json'), '[]');
+    }
+    if (step === 'sync') throw Error('fixture sync stops the test after stop');
+    if (step === 'restart') await agents(site.root, site.dir, site.alias, '', site.machine).restart(false);
+  });
+  vi.spyOn(service, 'requestV0Services').mockReturnValue({ sync: async () => {
+    if (!present) throw Error('missing');
+    return { code: 0, reason: 'ok', value: null, operationId: '', home: null, epoch: null, repairCommand: null };
+  } } as never);
+  vi.spyOn(control, 'assertPrivateV0Socket').mockImplementation(() => {
+    throw Object.assign(Error(present ? 'uncertain' : 'missing'), { code: present ? 'EACCES' : 'ENOENT' });
+  });
+  vi.spyOn(performance, 'now').mockImplementation(() => now);
+  vi.spyOn(timers, 'setTimeout').mockImplementation(async ms => { now += Number(ms); });
+  vi.spyOn(serviceManager, 'launchctlBinary').mockReturnValue('/fixture/launchctl');
+  const execFile = vi.spyOn(childProcess, 'execFileSync').mockImplementation((_bin, args) => {
+    if (Array.isArray(args) && args[0] === 'remove') removed.push(String(args[1]));
+    return Buffer.alloc(0) as never;
+  });
+  syncBuiltinESMExports();
+  vi.spyOn(console, 'log').mockImplementation((...args) => { output.push(args.join(' ')); });
+  vi.spyOn(console, 'warn').mockImplementation((...args) => { output.push(args.join(' ')); });
+  vi.spyOn(console, 'error').mockImplementation((...args) => { output.push(args.join(' ')); });
+  vi.spyOn(process.stdout, 'write').mockImplementation(((text: string | Uint8Array) => { output.push(String(text)); return true; }) as typeof process.stdout.write);
+  const signals = vi.spyOn(process, 'kill').mockImplementation(() => { throw Error('unexpected signal'); });
+  vi.spyOn(argvClient, 'createArgvClient').mockReturnValue({ exec: async (alias: string, argv: string[]) => {
+    if (argv[0] === '/bin/dd') {
+      const input = argv.find(arg => arg.startsWith('if='));
+      if (input?.endsWith('/stop-warnings.json')) records.push(`${alias}:read-stop-warnings`);
+      return input ? readFileSync(input.slice(3)) : Buffer.alloc(0);
+    }
+    const pos = argv.indexOf('-e');
+    if (pos < 0) return Buffer.alloc(0);
+    const site = JSON.parse(argv[pos + 3]) as siteModule.Site, step = argv[pos + 4] as Step;
+    records.push(`${alias}:${step}`);
+    if (step === 'stop') {
+      const warnings = alias === 'box0' ? ['box0: PID 43 not registered, not updated; restart it yourself'] : [];
+      writeFileSync(join(site.dir, 'stop-warnings.json'), JSON.stringify(warnings));
+      writeFileSync(join(site.dir, 'stopped-children.json'), '[]');
+      if (mode === 'stop-fails' && alias === 'box0') throw Error('fixture stop failure');
+      if (alias !== 'box0' || mode === 'missing') return Buffer.alloc(0);
+      const result = childProcess.spawnSync(process.execPath, ['--input-type=module', '-e', argv[pos + 1], pathToFileURL(module).href,
+        JSON.stringify(site), step, 'fixture'], { encoding: 'utf8' });
+      if (result.status !== 0) throw Error(result.stderr);
+      return Buffer.from(result.stdout);
+    }
+    if (step === 'restart') await agents(site.root, site.dir, alias, '', site.machine).restart(false);
+    return Buffer.alloc(0);
+  } } as never);
+  onTestFinished(() => {
+    vi.restoreAllMocks(); execFile.mockRestore(); syncBuiltinESMExports(); process.exitCode = oldExit; process.umask(oldUmask);
+    rmSync(root, { recursive: true, force: true });
+  });
+  function site(run: string): siteModule.Site {
+    const dir = join(root, 'hub', 'roam', 'deploy', run); mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'release.tgz'), 'fixture');
+    for (const peer of peers) mkdirSync(join(peer.globalRoot, 'roam', 'deploy', run), { recursive: true });
+    return { root: join(root, 'hub'), dir, machine: 'hub.fixture.invalid', alias: 'hub', agentDir: root,
+      pkg: root, trial: false, controller: '', run };
+  }
+  return { root, peers, records, output, removed, signals, site, makePresent: () => { present = true; } };
+}
+
+it.each(['warnings', 'stop-fails'] as const)('logs hub and box stop warnings once, including when a stop fails (%s)', async mode => {
+  const fixture = await ownerFixture(mode);
+  await expect(ownMinimal(fixture.site('warning-run'))).rejects.toThrow();
+  const output = fixture.output.join('\n');
+  expect(output.split('hub: saved pane unavailable').length - 1).toBe(1);
+  expect(output.split('box0: PID 43 not registered').length - 1).toBe(1);
+  expect(fixture.records.filter(record => record.endsWith(':read-stop-warnings')).sort())
+    .toEqual(Array.from({ length: 7 }, (_, index) => `box${index}:read-stop-warnings`));
+});
+
+it('ends a missing-hub deploy cleanly before stops and permits a fresh submission', async () => {
+  const fixture = await ownerFixture('missing'), first = fixture.site('missing-run');
+  await expect(ownMinimal(first)).resolves.toBeUndefined();
+  const line = `The hub isn't answering. Nobody was stopped. Check the hub (log: ${join(first.root, 'roam/logs/hub-v0.err.log')}) and submit the deploy again.`;
+  expect(fixture.output.filter(row => row.includes(line))).toHaveLength(1);
+  expect(fixture.output.join('\n')).toMatch(/Deploy timing .*target=incomplete/);
+  expect(fixture.output.join('\n')).not.toContain('Complete missing-run');
+  expect(process.exitCode).toBe(1);
+  expect(fixture.records).toEqual(['hub:warm-sync']);
+  expect(fixture.signals).not.toHaveBeenCalled();
+  expect(fixture.removed).toEqual(['com.spider.deploy.missing-run']);
+  for (const dir of [first.dir, ...fixture.peers.map(peer => join(peer.globalRoot, 'roam', 'deploy', first.run))])
+    expect(readdirSync(dir).filter(name => /^step-/.test(name))).toEqual([]);
+  expect(existsSync(join(first.dir, 'started'))).toBe(true);
+  process.exitCode = 0;
+  fixture.makePresent();
+  await expect(ownMinimal(fixture.site('next-run'))).rejects.toThrow('fixture sync stops the test after stop');
+  expect(fixture.records).toContain('hub:stop');
+  expect(fixture.removed).toContain('com.spider.deploy.next-run');
 });
 
 it('does not claim the pause or target for an incomplete deploy', () => {

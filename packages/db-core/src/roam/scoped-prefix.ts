@@ -5,6 +5,7 @@ import { isDeepStrictEqual } from "node:util";
 import type { Db } from "../db";
 import { assertStoredRecord, isRoamUuid, normalizeHomeProjection, parseRoamJson, storeScope } from "./codec";
 import { compareHlc } from "./hlc";
+import { readUpgrade } from "./upgrade-state";
 import type { ValidatedScopedExchange } from "./scoped-codec";
 import type { ScopedCursor, ScopedParent, ScopedPresentReceiver, ScopedStream } from "./scoped-types";
 import type { JsonObject, RecordChange, StoredRecord, StoreKey } from "./types";
@@ -36,15 +37,18 @@ export function possibleDeviceRenumber(previous: string, current: string, platfo
   return major !== null && deviceMajor(old, platform) === major && (old & ~major) < 256n;
 }
 
+export function* previousDeviceNumbers(dev: bigint, platform: string = process.platform): Generator<bigint> {
+  const major = deviceMajor(dev, platform);
+  if (major !== null) for (let minor = 0n; minor < 256n; minor++) yield major | minor;
+}
+
 export function matchingSavedFileIdentity(file: ReturnType<typeof scopedFileIdentity>, saved: string,
   platform: string = process.platform): ReturnType<typeof scopedFileIdentity> | undefined {
   if (file.instance === saved) return file;
   if (file.birthtimeNs === null || !/^[0-9a-f]{64}$/.test(saved) || !/^(0|[1-9][0-9]*)$/.test(file.dev)) return;
-  const major = deviceMajor(BigInt(file.dev), platform);
-  if (major === null) return;
   // a block-level copy of the whole volume can't be told apart, before or after this change
-  for (let minor = 0n; minor < 256n; minor++) {
-    const previous = String(major | minor);
+  for (const dev of previousDeviceNumbers(BigInt(file.dev), platform)) {
+    const previous = String(dev);
     const instance = createHash("sha256").update(JSON.stringify([file.path, previous, file.ino, file.birthtimeNs])).digest("hex");
     if (instance === saved) return { ...file, dev: previous, instance };
   }
@@ -61,13 +65,8 @@ export function samePublishedFile(previous: ReturnType<typeof scopedFileIdentity
 
 function savedFileIdentity(db: Db, file: ReturnType<typeof scopedFileIdentity>): ReturnType<typeof scopedFileIdentity> | undefined {
   if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='roam_ledger_upgrade'").get()) return;
-  const row = db.prepare("SELECT proof FROM main.roam_ledger_upgrade WHERE k=?").get('["store"]') as { proof: unknown } | undefined;
-  if (typeof row?.proof !== "string") return;
-  try {
-    const proof: unknown = JSON.parse(row.proof);
-    const saved = proof && typeof proof === "object" && !Array.isArray(proof) ? (proof as { instance?: unknown }).instance : undefined;
-    return typeof saved === "string" ? matchingSavedFileIdentity(file, saved) : undefined;
-  } catch { return; }
+  if (!db.prepare("SELECT 1 FROM main.roam_ledger_upgrade WHERE k=?").get('["store"]')) return;
+  return matchingSavedFileIdentity(file, readUpgrade(db).instance);
 }
 
 /** A matching proof is needed when accepting a renumbered saved locator. */

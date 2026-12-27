@@ -5,7 +5,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { fileURLToPath } from "node:url";
 import { assertTestConfigPath, backupBeforeMigration, migrate, openDb, openDbReadOnly, type Db } from "@spider/db-core";
 import { isRoamUuid, parseRoamJson, storeScope } from "@spider/db-core/roam/codec";
-import { canonicalScopedJson, readScopedStoreIdentity, scopedFileIdentity } from "@spider/db-core/roam/scoped-prefix";
+import { canonicalScopedJson, matchingSavedFileIdentity, readScopedStoreIdentity, scopedFileIdentity } from "@spider/db-core/roam/scoped-prefix";
 import { checkedHubCut, evidenceDigest, UnmatchedRepoRowError } from "@spider/db-core/roam/upgrade-evidence";
 import { inspectLegacyFile, type LegacyInventory } from "@spider/db-core/roam/upgrade-input";
 import { validateRoamLayout } from "@spider/db-core/roam/layout";
@@ -59,10 +59,10 @@ export function installConfirmedBinding(db: Db, files: readonly CheckedFile[], m
   readConfig: ReadBindingConfig = readLocalRoamIdentity): void {
   if (!db.raw.inTransaction) throw new Error("Confirmed binding requires a transaction");
   const binding = confirmedLocalBinding(files, manifestHub, readConfig);
-  const proof = readUpgrade(db), current = scopedFileIdentity(db.raw.name);
+  const proof = readUpgrade(db), current = matchingSavedFileIdentity(scopedFileIdentity(db.raw.name), proof.instance);
   const matches = files.filter(file => file.inventory.file.instance === proof.instance);
   const file = matches[0];
-  if ((proof.kind !== "native" && proof.kind !== "upgrade") || matches.length !== 1 || !file ||
+  if ((proof.kind !== "native" && proof.kind !== "upgrade") || matches.length !== 1 || !file || !current ||
       proof.instance !== current.instance || file.inventory.file.path !== current.path ||
       file.inventory.file.dev !== current.dev || file.inventory.file.ino !== current.ino ||
       file.inventory.file.birthtimeNs !== current.birthtimeNs || proof.machine !== file.machine ||

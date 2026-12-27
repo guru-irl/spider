@@ -45,14 +45,13 @@ const decimal = (value: unknown) => typeof value === "string" && /^(0|[1-9][0-9]
 const canonicalPath = (value: unknown): value is string => text(value) && isAbsolute(value) && resolve(value) === value;
 const owned = (stat: { uid: bigint }) => typeof process.getuid !== "function" || stat.uid === BigInt(process.getuid());
 
-// A macOS volume can get a different st_dev after reboot. Use this only to
-// compare a saved identity at the same verified canonical path, not two stats
-// taken during an open or identities from different paths.
-// The platform is the one that owns the file: macOS device numbers change
-// across reboots, so they never count, even when a Linux peer checks them.
+// Compare only a saved identity at the same verified canonical path, never
+// two stats taken during an open or identities from different paths. macOS
+// ignores its saved device; Linux permits the bounded same-major renumber.
 export function matchesSavedInodeAtSamePath(saved: { dev: string; ino: string }, current: { dev: string | bigint; ino: string | bigint },
   platform: string = process.platform): boolean {
-  return saved.ino === String(current.ino) && (platform === "darwin" || saved.dev === String(current.dev));
+  return saved.ino === String(current.ino) && (platform === "darwin" || saved.dev === String(current.dev) ||
+    platform === "linux" && possibleDeviceRenumber(saved.dev, String(current.dev), platform));
 }
 
 export function containsPath(root: string, path: string): boolean {
@@ -199,7 +198,7 @@ export function linkVerifiedStore(catalog: Db, link: StoreLink): void {
     if (prior) {
       if (prior.file === link.file && prior.storage === link.storage && prior.machineId === link.machineId &&
           prior.streamId === link.streamId) {
-        if (matchesSavedInodeAtSamePath(prior, link)) return;
+        if (prior.dev === link.dev && prior.ino === link.ino || process.platform === "darwin" && matchesSavedInodeAtSamePath(prior, link)) return;
         if (process.platform === "linux" && prior.ino === link.ino && possibleDeviceRenumber(prior.dev, link.dev)) {
           openLinkedStore(catalog, prior, openDbReadOnly).close();
           return;

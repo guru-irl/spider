@@ -1044,8 +1044,8 @@ function inventoryRows(db: Db, sql: string): Record<string, unknown>[] {
 export function assertInventoryTransaction(db: Db, inventory: LegacyInventory, machine: string, options: { evidenceBudget?: boolean } = {}): void {
   if (!db.raw.inTransaction) throw new Error("Confirmed recheck requires a transaction");
   const { sha256: _sha256, ...identity } = inventory.file;
-  if (Number(db.pragma("user_version")) !== inventory.version || fileInstance(db) !== identity.instance ||
-      canonicalScopedJson(scopedFileIdentity(db.raw.name)) !== canonicalScopedJson(identity) ||
+  if (Number(db.pragma("user_version")) !== inventory.version || fileInstance(db, db.raw.name, identity.instance) !== identity.instance ||
+      canonicalScopedJson(matchingSavedFileIdentity(scopedFileIdentity(db.raw.name), identity.instance)) !== canonicalScopedJson(identity) ||
       inventory.machine !== null && inventory.machine !== machine ||
       canonicalScopedJson(Object.keys(inventory.tables).sort()) !== canonicalScopedJson([...INVENTORY_TABLES].sort())) {
     throw new Error("Confirmed input changed before migration");
@@ -1159,7 +1159,7 @@ export function installCheckedProof(db: Db, checked: CheckedFile, backup: Sha): 
     { machine_id: string; store_key: string | null; stream_id: string | null } | undefined;
   const key = inventory.storeKey ?? inventory.nativeProject ?? (inventory.scope === "worktree" ? null : checked.globalRoot);
   if (!text(key) || !sha(backup) || !sha(inventory.digest) || !sha(checked.release) || !sha(checked.manifest) ||
-      fileInstance(db) !== inventory.file.instance || !meta || meta.machine_id !== checked.machine || meta.store_key !== inventory.storeKey ||
+      fileInstance(db, db.raw.name, inventory.file.instance) !== inventory.file.instance || !meta || meta.machine_id !== checked.machine || meta.store_key !== inventory.storeKey ||
       !text(meta.stream_id) || inventory.stream !== null && meta.stream_id !== inventory.stream ||
       Number(db.pragma("user_version")) !== inventory.version) throw new Error("Invalid checked store identity");
   if (!db.prepare("SELECT 1 FROM main.sqlite_schema WHERE name='roam_ledger_upgrade'").get()) beginCheckedProof(db);

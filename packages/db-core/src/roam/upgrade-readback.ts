@@ -3,7 +3,7 @@ import { isAbsolute } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { Db } from "../db";
 import { assertBatchHeader, batchRecord, isRoamUuid, parseRoamJson, storeScope } from "./codec";
-import { canonicalScopedJson, portableEnvelope, readScopedStoreIdentity, scopedHomeDigest, scopedChangeDigest, scopedFileIdentity, type ScopedLedgerRow } from "./scoped-prefix";
+import { canonicalScopedJson, matchingSavedFileIdentity, portableEnvelope, readScopedStoreIdentity, scopedHomeDigest, scopedChangeDigest, scopedFileIdentity, type ScopedLedgerRow } from "./scoped-prefix";
 import { isLedgerEntity } from "./ledger-codec";
 import { LEDGER_DESCRIPTORS, LEDGER_ENTITIES, ledgerOwnerSql, type LedgerEntity } from "./ledger-descriptors";
 import { brokenLedgerReference } from "./ledger-seed";
@@ -42,7 +42,7 @@ function portableRows(versions: (ScopedLedgerRow & { deleted: number })[], key: 
   return rows;
 }
 
-function readSeedHomeIdentity(db: Db): ScopedPresentReceiver {
+function readSeedHomeIdentity(db: Db, savedInstance: string): ScopedPresentReceiver {
   if (db.pragma("user_version") !== 14 || !db.raw.inTransaction) return readScopedStoreIdentity(db);
   if (!db.raw.name || db.raw.name === ":memory:") throw new Error("Seed home must be file backed");
   const meta = db.prepare(`SELECT machine_id AS machineId, stream_id AS stream, store_key AS storeKey,
@@ -50,8 +50,10 @@ function readSeedHomeIdentity(db: Db): ScopedPresentReceiver {
     { machineId: MachineId; stream: string; storeKey: StoreKey; roamable: number; importing: number; problem: string | null } | undefined;
   if (!meta || !isRoamUuid(meta.machineId) || !isRoamUuid(meta.stream) || storeScope(meta.storeKey) !== "worktree" ||
       meta.roamable !== 1 || meta.importing !== 0 || meta.problem !== null) throw new Error("Seed home is not ready");
+  const file = matchingSavedFileIdentity(scopedFileIdentity(db.raw.name), savedInstance);
+  if (!file) throw new Error("Seed home identity changed");
   return { kind: "present", store: { machineId: meta.machineId, stream: meta.stream, storeKey: meta.storeKey },
-    instance: scopedFileIdentity(db.raw.name).instance };
+    instance: file.instance };
 }
 
 export function describeSeed(db: Db, cut: Extract<HomeCut, { kind: "home" }>, range: SeedRange): Completion {
@@ -60,7 +62,7 @@ export function describeSeed(db: Db, cut: Extract<HomeCut, { kind: "home" }>, ra
 }
 
 function describeRange(db: Db, cut: Origin, range: SeedRange, selectedCount: number, native = false): Completion {
-  const identity = readSeedHomeIdentity(db);
+  const identity = readSeedHomeIdentity(db, cut.home.instance);
   if (identity.store.storeKey !== cut.project || cut.home.key !== cut.project || identity.store.machineId !== cut.home.machine ||
       identity.store.stream !== cut.home.stream || identity.instance !== cut.home.instance ||
       !Number.isSafeInteger(range.after) || range.after < cut.home.through || !Number.isSafeInteger(range.through) ||

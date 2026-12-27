@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync, type BigIntStats } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
+import { previousDeviceNumbers } from "@spider/db-core/roam/scoped-prefix";
 import { stageArtifact } from "../artifacts";
 import { storedManifestLimits } from "../artifact-layout";
 import type { Journal, Limits, Peer } from "../contracts";
@@ -17,7 +18,12 @@ const digest = (stat: BigIntStats, dev: bigint | "") =>
 /** macOS renumbers its volumes at restart, so a device number would make every parked transcript look changed. */
 const generation = (stat: BigIntStats) => digest(stat, process.platform === "darwin" ? "" : stat.dev);
 /** Generations saved by earlier releases still include the device number. */
-const isGeneration = (stat: BigIntStats, saved: string) => saved === generation(stat) || saved === digest(stat, stat.dev);
+function isGeneration(stat: BigIntStats, saved: string): boolean {
+  if (saved === generation(stat) || saved === digest(stat, stat.dev)) return true;
+  if (!/^[0-9a-f]{64}$/.test(saved) || stat.birthtimeNs === 0n) return false;
+  for (const dev of previousDeviceNumbers(stat.dev)) if (saved === digest(stat, dev)) return true;
+  return false;
+}
 
 function parkedStat(file: string): BigIntStats {
   const stat = lstatSync(file, { bigint: true });

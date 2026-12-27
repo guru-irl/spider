@@ -1,6 +1,6 @@
 /**
  * Opt-in per-model compaction. Boundary drafts mirror pi's unexported recovery
- * cut correction and file helpers, verified against pi 0.87, 1.2.0, 1.5.2 and 1.6.0.
+ * cut correction and file helpers, verified against pi 0.87, 1.2.0, 1.5.2, 1.6.0 and 1.10.0.
  * Marked-hook checkpoint recovery is spider-specific. Re-run fuzz on upgrades.
  */
 import { randomUUID } from "node:crypto";
@@ -523,8 +523,8 @@ export function registerCompaction(pi: ExtensionAPI, deps: CompactionDeps): (ctx
 
   if (isChild) {
     pi.on("session_before_compact", (event, ctx) => { qualify(event, () => previousCheckpoint(event, ctx)); });
-    if (!VERSION.startsWith("0.87.") && VERSION !== "1.2.0" && VERSION !== "1.5.2" && VERSION !== "1.6.0") {
-      warnSkip(`mirrored pi 0.87/1.2.0/1.5.2/1.6.0 internals; running ${VERSION}, re-run the fuzz`);
+    if (!VERSION.startsWith("0.87.") && VERSION !== "1.2.0" && VERSION !== "1.5.2" && VERSION !== "1.6.0" && VERSION !== "1.10.0") {
+      warnSkip(`mirrored pi 0.87/1.2.0/1.5.2/1.6.0/1.10.0 internals; running ${VERSION}, re-run the fuzz`);
     }
   } else {
     const releaseNative = () => { if (compacting === nativeAttempt) compacting = undefined; };

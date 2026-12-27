@@ -235,3 +235,12 @@ it("masks credentials that span lines and still logs one line", () => {
   expect(output).toContain("Start refused");
   expect(output).toContain("Bad settings");
 });
+
+it("masks dotted credential values and keeps ordinary start errors", () => {
+  const value = ["qx", "7r", "k9"].join(".");
+  const output = serviceFailure(new Error(`Start failed password=${value} at boot`, { cause: new Error(`token: ${value}`) }));
+  expect(output).not.toContain(value);
+  expect(output).toContain("Start failed");
+  const plain = "Cannot open /fixture/spider.db: SQLITE_BUSY database is locked";
+  expect(serviceFailure(new Error(plain))).toBe(`Error: ${plain}`);
+});

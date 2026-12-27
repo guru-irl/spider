@@ -126,6 +126,21 @@ export function withMaintenanceLock<T>(root: string, work: () => Promise<T>): Pr
   } });
 }
 
+/** Retry only before the protected operation has begun. */
+export async function retryMaintenanceLock<T>(lock: (work: () => Promise<T>) => Promise<T>, work: () => Promise<T>,
+  retryUntil = performance.now() + 25_000, keepWaiting: () => boolean = () => true): Promise<T> {
+  for (;;) {
+    let entered = false;
+    try { return await lock(() => { entered = true; return work(); }); }
+    catch (error) {
+      const code = (error as { code?: unknown } | null)?.code;
+      if (entered || code !== "lock-occupied" && code !== "lock-owner-uncertain" || !keepWaiting() || performance.now() >= retryUntil) throw error;
+      await new Promise<void>(resolve => setTimeout(resolve, Math.min(250, retryUntil - performance.now())));
+      if (!keepWaiting() || performance.now() >= retryUntil) throw error;
+    }
+  }
+}
+
 const locked = withMaintenanceLock;
 
 /** The caller holds withMaintenanceLock through the publication callback. */

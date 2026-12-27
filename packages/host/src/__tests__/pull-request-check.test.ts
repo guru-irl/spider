@@ -78,6 +78,12 @@ it.each(['```one line```', '- ```sh\n  npm test\n  ```'])('keeps later sections 
   expect(run('fix: retain sessions', body).status).toBe(0);
 });
 
+it('does not count text before the first heading as a section', () => {
+  const result = run('fix: retain sessions', goodBody.replace('## Motivation', 'Motivation'));
+  expect(result.status).toBe(1);
+  expect(result.stderr).toContain('Motivation');
+});
+
 it('does not count headings inside a code block as sections', () => {
   const result = run('fix: retain sessions', `\`\`\`\n${goodBody}\`\`\`\n`);
   expect(result.status).toBe(1);

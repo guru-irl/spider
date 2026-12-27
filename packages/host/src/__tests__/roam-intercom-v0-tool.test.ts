@@ -4,7 +4,8 @@ import type { LinkDispatchOperation } from "@spider/roam/relocate/intercom";
 import type { LinkResult } from "@spider/intercom/roam-link";
 import type { LinkSessionPort, LinkToolOptions } from "@spider/intercom/host-api";
 import { join } from "node:path";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, type Socket } from "node:net";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { IntercomClient } from "../../../intercom/src/broker/client.js";
 import { getAgentDirPath, getIntercomDirPath } from "../../../intercom/src/broker/paths.js";
@@ -284,6 +285,49 @@ it.each(["send", "ask"] as const)("does not submit %s traffic from an upgraded h
     expect(oldBoxFrames).toEqual([]);
   }, true, undefined, "hub");
 });
+
+it("sends through the tool when the hub answers the generation read late", async () => {
+  await withConfiguredBoxHost(async execute => {
+    const sockets = new Set<Socket>(), deliveries: LinkDispatchOperation[] = [];
+    let delay: ReturnType<typeof setTimeout> | undefined;
+    const server = createServer(socket => {
+      sockets.add(socket);
+      socket.on("error", () => {});
+      socket.once("close", () => sockets.delete(socket));
+      let input = "";
+      socket.on("data", bytes => {
+        input += bytes.toString();
+        if (!input.endsWith("\n")) return;
+        const frame = JSON.parse(input) as { kind: string; request: LinkDispatchOperation };
+        const answer = (result: unknown) => socket.end(`${JSON.stringify({ version: 1, kind: frame.kind, result })}\n`);
+        if (frame.kind === "intercom-link-generation") { delay = setTimeout(() => answer("active-link"), 1_200); return; }
+        if (frame.kind !== "intercom-link") throw new Error("Unexpected request");
+        const op = frame.request;
+        const result = { kind: "result", machineId: hubMachineId, generation: op.generation, operationId: op.operationId };
+        if (op.kind === "lookup") answer({ ...result, for: "lookup", outcome: { kind: "matches", rows: [
+          { sessionId: "remote-recipient", endpointEpoch: "box-registration", pin: { kind: "resident" } },
+        ] } });
+        else if (op.kind === "deliver") {
+          deliveries.push(op);
+          answer({ ...result, for: "deliver", outcome: { kind: "socket_delivered", id: op.message.id } });
+        } else throw new Error("Unexpected operation");
+      });
+    });
+    const socketPath = join(paths.globalRoot, "roam", "relocate.sock");
+    await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(socketPath, resolve); });
+    chmodSync(socketPath, 0o600);
+    try {
+      const result = await execute("send", "old-box.invalid/remote-recipient", "delayed message");
+      expect(result.content[0]).toMatchObject({ text: "Sent to old-box.invalid/remote-recipient (broker accepted the message)." });
+      expect(result.details).toMatchObject({ delivered: true, delivery: "socket_delivered", path: "negotiated link" });
+      expect(deliveries).toMatchObject([{ message: { id: (result.details as { messageId: string }).messageId, text: "delayed message" } }]);
+    } finally {
+      if (delay) clearTimeout(delay);
+      for (const socket of sockets) socket.destroy();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  }, true, undefined, "hub");
+}, 15_000);
 
 it("pins a qualified lookup and delivers through the box link while a bare duplicate stays local", async () => {
   const operations: LinkDispatchOperation[] = [];

@@ -623,7 +623,7 @@ it.each(['closed', 'services', 'roster', 'stale', 'broken', 'pause'] as const)('
 });
 it.each([
   ['absent', 1], ['normal', 1], ['closed', 0], ['services', 0], ['roster', 0], ['stale', 0], ['broken', 0],
-] as const)('starts or parks a hub for %s admission', async (mode, expectedStarts) => {
+] as const)('starts, parks, or refuses a hub for %s admission', async (mode, expectedStarts) => {
   const root = fixture();
   if (mode === 'stale') {
     await setAdmission(root, run, 'roster');
@@ -632,9 +632,15 @@ it.each([
     writeFileSync(join(root, 'roam', 'deploy-admission.json'), '{', { mode: 0o600 });
   } else if (mode !== 'absent') await setAdmission(root, run, mode);
   let starts = 0;
-  const service = await startMaintenanceHub(root, async () => { starts++; return { stop: async () => {} }; });
-  try { expect(starts).toBe(expectedStarts); }
-  finally { await service.stop(); }
+  const start = () => startMaintenanceHub(root, async () => { starts++; return { stop: async () => {} }; });
+  if (mode === 'stale' || mode === 'broken') {
+    await expect(start()).rejects.toThrow('Admission state unavailable');
+    expect(starts).toBe(0);
+  } else {
+    const service = await start();
+    try { expect(starts).toBe(expectedStarts); }
+    finally { await service.stop(); }
+  }
 });
 it('does not authorize a service from a leftover permit in restricted mode', async () => {
   const root = fixture();

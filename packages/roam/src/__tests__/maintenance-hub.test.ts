@@ -71,12 +71,12 @@ it.each(["hub", "hub-v0"])("reports a failed %s initialization", async command =
 it("identifies a migration hold without logging its private store", async () => {
   fixture();
   const errors: string[] = [];
-  const start = async () => { throw new LedgerUpgradeHold({ code: "migration-required", machine: "private-machine", store: "/private/store", root: null, needs: "Inspect the store." }); };
+  const start = async () => { throw new LedgerUpgradeHold({ code: "migration-required", machine: "private.invalid", store: "/private/store", root: null, needs: "Inspect the store." }); };
   expect(await main(["roam", "hub-v0"], { out() {}, err(text) { errors.push(text); } }, { v0: { hub: start } })).toBe(1);
   expect(errors.join("")).toContain("LedgerUpgradeHold");
   expect(errors.join("")).toContain("migration-required");
   expect(errors.join("")).toContain("Ledger migration required");
-  expect(errors.join("")).not.toMatch(/private-machine|private\/store/);
+  expect(errors.join("")).not.toMatch(/private\.invalid|private\/store/);
 });
 
 it("does not log secrets from a startup failure", async () => {

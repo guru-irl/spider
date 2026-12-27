@@ -122,8 +122,8 @@ export function renderLedgerResult(result: { details?: unknown; content?: unknow
         }
       } else {
         const work = reply.work ?? {};
-        const sourceGoal = operation === "view" ? reply.rows[0]?.text
-          : operation === "steps" || operation === "evidence" || operation === "history" ? work.goal : undefined;
+        const goalField = operation === "field" && args?.field === "goal";
+        const sourceGoal = operation === "view" || goalField ? reply.rows[0]?.text : work.goal;
         if (sourceGoal) add(mark(inline(work.state ?? (operation === "view" ? reply.rows[0]?.info?.state : undefined))), sourceGoal);
         if (operation === "view") {
           const info = reply.rows[0]?.info ?? {};
@@ -143,6 +143,7 @@ export function renderLedgerResult(result: { details?: unknown; content?: unknow
         } else {
           if (operation === "steps") detail("", [inline(work.state), progress(work)].filter(Boolean).join(" · "), "muted");
           for (const row of reply.rows) {
+            if (goalField) continue;
             const info = row.info ?? {};
             if (operation === "steps") {
               add(mark(info.disposition === "completed" ? "delivered" : info.disposition === "removed" ? "abandoned" : "next"), row.text);

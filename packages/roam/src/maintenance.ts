@@ -128,7 +128,7 @@ export function withMaintenanceLock<T>(root: string, work: () => Promise<T>): Pr
 
 /** Retry only before the protected operation has begun. */
 export async function retryMaintenanceLock<T>(lock: (work: () => Promise<T>) => Promise<T>, work: () => Promise<T>,
-  retryUntil = performance.now() + 25_000, keepWaiting: () => boolean = () => true): Promise<T> {
+  retryUntil: number = performance.now() + 25_000, keepWaiting: () => boolean = () => true): Promise<T> {
   for (;;) {
     let entered = false;
     try { return await lock(() => { entered = true; return work(); }); }

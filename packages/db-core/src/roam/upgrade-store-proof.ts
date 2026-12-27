@@ -8,7 +8,6 @@ export function canonicalScopedJson(value: unknown): string {
     ? Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]])) : item);
 }
 
-
 export function object(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
@@ -86,4 +85,3 @@ export function readUpgrade(db: Db): StoreProof {
   const row = db.prepare('SELECT proof FROM main.roam_ledger_upgrade WHERE k=?').get('["store"]') as { proof: unknown } | undefined;
   return decodeStoreProof(row?.proof);
 }
-

@@ -87,7 +87,7 @@ it("reopens a Linux link saved after the store proof across another renumber", (
   expect(() => verifyStoreLink(global, repoKey)).not.toThrow();
   const savedLink = { ...link, dev: linkDevice };
   expect(() => openLinkedStore(global, { ...savedLink, ino: String(BigInt(link.ino) + 1n) }, openDbReadOnly)).toThrow(StoreProofError);
-  expect(() => openLinkedStore(global, { ...savedLink, dev: String(major | 256n) }, openDbReadOnly)).toThrow(StoreProofError);
+  expect(() => openLinkedStore(global, { ...savedLink, dev: String(major ^ 256n) }, openDbReadOnly)).toThrow(StoreProofError);
   const moved = join(root, "moved.db");
   renameSync(link.file, moved);
   try {

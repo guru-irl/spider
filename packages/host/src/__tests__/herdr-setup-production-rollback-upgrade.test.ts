@@ -17,7 +17,7 @@ afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await c
 const fastFixture = () => focusedSetupFixture();
 
 test('production upgrade rollback removes newly installed artifacts and restores user originals', async () => {
-  const f = await focusedSetupFixture({ coreTransport: 'process' });
+  const f = await focusedSetupFixture({ coreTransport: 'socket' });
   const settings = join(f.h.directories.agent, 'settings.json'), original = await readFile(settings);
   await setupHerdr(f.request, f.parts);
   const panel = join(f.h.directories.app, 'mods/spider-panel/main.js');

@@ -6,7 +6,7 @@ import { dirname, join, relative } from 'node:path';
 import { setupHerdr } from '../setup/installer.js';
 import { SPACE_ICON_IDS } from '../../assets/space-icons/catalog.js';
 import { cleanup, fixture } from '../../../host/src/__tests__/herdr-setup-fixture.js';
-import { focusedSetupFixture } from '../../../host/src/__tests__/herdr-setup-focused-fixture.js';
+import { useStaticSetupApp } from '../../../host/src/__tests__/herdr-setup-focused-fixture.js';
 import { releaseFixture } from '../../../host/src/__tests__/herdr-setup-release-fixture.js';
 import { fingerprint, unresolvedImports } from './spaces-a-install-fixture.js';
 
@@ -17,7 +17,7 @@ vi.mock('node:child_process', async importOriginal => {
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); vi.restoreAllMocks(); });
 
 test('installs the pickers with resolvable imports and checks their files in doctor', async () => {
-  const f = await focusedSetupFixture(); await setupHerdr(f.request, f.parts);
+  const f = await useStaticSetupApp(await fixture('fake', false, { coreTransport: 'socket', localOnly: true })); await setupHerdr(f.request, f.parts);
   const mods = join(f.h.directories.app, 'mods'), root = join(mods, 'spider-picker');
   const main = await readFile(join(root, 'main.js'), 'utf8');
   expect(main).toContain("from './shared/navigation.js'");

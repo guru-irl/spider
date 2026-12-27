@@ -177,6 +177,24 @@ it("counts clipped work across the full list, including other pages", async () =
   await p.close();
 });
 
+it.each(["blocked", "paused", "delivered"] as const)("shows the full stored checkpoint in %s work details", async state => {
+  const { db, selection } = fixture();
+  const work = commitChange(db, owner, add(`Checkpoint ${state}`));
+  const checkpoint = `Checkpoint begins. ${"verified progress ".repeat(75)}CHECKPOINT-END.`;
+  commitChange(db, owner, { op: "record", id: work.id, expectedRevision: 1, operationId: "checkpoint", checkpoint });
+  if (state === "blocked") commitChange(db, owner, { op: "block", id: work.id, expectedRevision: 2, operationId: "block",
+    reason: "Waiting for approval", waitingFor: "Owner", next: "Ask" });
+  if (state === "paused") commitChange(db, owner, { op: "pause", id: work.id, expectedRevision: 2, operationId: "pause",
+    reason: "Waiting for capacity", resumeWhen: "Capacity returns" });
+  if (state === "delivered") commitChange(db, owner, { op: "deliver", id: work.id, expectedRevision: 2, operationId: "deliver",
+    outcome: "Released", verification: { kind: "check", destination: "fixture:check", label: "Verified" } });
+  const p = panel(() => selection, work.id);
+  expect(p.text()).toContain("Checkpoint begins.");
+  expect(p.press(...Array(20).fill("\x1b[6~"))).toContain("CHECKPOINT-END.");
+  p.press(esc);
+  await p.close();
+});
+
 it("shows every permitted step in selected detail and full view", async () => {
   const { db, selection } = fixture();
   const goal = `A goal ${"long ".repeat(45)}end`;

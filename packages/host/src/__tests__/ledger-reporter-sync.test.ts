@@ -9,7 +9,7 @@ import { seedSession } from "@spider/db-core/roam/seed";
 import { commitChange, previous, previousRow, publishReport, requestReport, unresolved } from "@spider/ledger";
 import { runReporter } from "../ledger/reporter";
 
-it("exports and imports clean bounded digest sections including missing checkpoints", async () => {
+it("exports and imports clean literal sections including missing checkpoints", async () => {
   const machine = "11111111-1111-4111-8111-111111111111";
   const source = createReplica("worktree", machine);
   const dest = createReplica("worktree", "22222222-2222-4222-8222-222222222222");
@@ -27,8 +27,8 @@ it("exports and imports clean bounded digest sections including missing checkpoi
   }
   const request = requestReport(db, owner, { eventId: "report", ready: true });
   const result = await runReporter({ db, owner, request, runId: "run", ports: { previous, previousRow, unresolved, isCurrentRun: () => true },
-    skills: { "status-report": "a", "show-me-your-work": "b", unslop: "c", bro: "d" },
-    model: { section: async () => { throw Error("unexpected model call"); }, overview: async () => { throw Error("unexpected model call"); } },
+    skills: { "status-report": "a", unslop: "c", bro: "d" },
+    model: { overview: async () => JSON.stringify({ text: "Current work" }) },
     signal: new AbortController().signal, maxTurns: 64 });
   expect(result.status).toBe("staged");
   if (result.status !== "staged") return;
@@ -50,7 +50,7 @@ it("exports and imports clean bounded digest sections including missing checkpoi
   for (const text of texts) {
     expect(typeof text).toBe("string");
     expect(text.trim()).not.toBe("");
-    expect(text.length).toBeLessThanOrEqual(200);
+    expect(text.length).toBeLessThanOrEqual(320);
     expect(text).not.toMatch(/[\p{Cc}\p{Cf}\u2028\u2029]/u);
   }
   expect(texts[0]).toMatch(/^red word /u);

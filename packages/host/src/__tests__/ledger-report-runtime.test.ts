@@ -64,12 +64,11 @@ function fixture() {
     catalog: [luna, terra],
     getAvailable: () => fake.catalog,
     find: (_provider: string, id: string) => fake.catalog.find(m => m.id === id),
-    streamSimple(model: typeof luna, context: { messages: { content: string }[] }, options: { signal: AbortSignal }) {
+    streamSimple(model: typeof luna, _context: { messages: { content: string }[] }, options: { signal: AbortSignal }) {
       calls.push(db.raw.inTransaction);
       signals.push(options.signal);
       requestedIds.push(model.id);
-      const input = JSON.parse(context.messages[0].content);
-      const answer = model === luna ? { text: `Review remains open: ${input.work?.goal}` } : overview;
+      const answer = { text: overview.text };
       return { result: async () => {
         await fake.hold?.(options.signal);
         return { role: "assistant", content: [{ type: "text", text: JSON.stringify(answer) }],
@@ -427,7 +426,7 @@ it.each([false, true])("reports a durable worker outcome once unless replicated 
   await runtime.drain();
   const source = db.prepare("SELECT source_event_id FROM ledger_events WHERE phase='result'").pluck().get();
   expect(causes()).toEqual(foreign ? [] : [source]);
-  expect(calls).toHaveLength(foreign ? 0 : 2);
+  expect(calls).toHaveLength(foreign ? 0 : 1);
   expect(notices()).toHaveLength(foreign ? 0 : 1);
 });
 

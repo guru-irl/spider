@@ -18,8 +18,8 @@ const refresh = { kind: "status-request", eventId: "refresh:1" } as const;
 const overview: DraftPart = { kind: "overview", text: "Waiting for review", unresolvedReviewCount: 0 };
 const section = (work: Receipt): DraftPart => ({ kind: "section", id: work.id, sourceRevision: work.revision,
   text: "Review remains open", referenceIds: "all" });
-const summary = (text = overview.text) => JSON.stringify({ text, unresolvedReviewCount: 0 });
-const models = (editor: ReporterModel): ReporterModels => ({ section: async () => "{}", overview: editor });
+const summary = (text = overview.text) => JSON.stringify({ text });
+const models = (editor: ReporterModel): ReporterModels => ({ overview: editor });
 
 function reportDiagnostics() {
   const file = join(paths.globalRoot, "logs", "ledger", "host.log");
@@ -60,7 +60,7 @@ function fixture(timeoutMs = 30_000, maxTurns = 12) {
   const model: { resolve(): ReporterModels | undefined } = { resolve: () => undefined };
   const flow = createReportFlow(grant, {
     historyDbPath: dbPath, noticeAuthor: () => "Quill", signal: lifetime.signal, maxTurns, timeoutMs,
-    skills: { "status-report": "Report", "show-me-your-work": "Evidence", unslop: "Edit", bro: "Plain" },
+    skills: { "status-report": "Report", unslop: "Edit", bro: "Plain" },
     resolveModel: () => model.resolve(), track: job => jobs.push(job),
   });
   const add = () => commitChange(db, grant.owner, { op: "add", operationId: "add", goal: "Ship", doneWhen: "Verified", next: "Review" });
@@ -76,7 +76,6 @@ it("groups committed causes on the store request and delivers just one local occ
     add();
     const id = db.prepare("SELECT group_id FROM ledger_pending").pluck().get();
     model.resolve = () => ({
-      section: async () => { calls.push(db.raw.inTransaction); return JSON.stringify({ text: "Review open" }); },
       overview: async () => { calls.push(db.raw.inTransaction); return summary(); },
     });
     flow.request({ kind: "started", eventId: "parent:add" });
@@ -111,7 +110,7 @@ it("starts one new report for ordinary progress once the last report is 30 minut
   expect(await f.jobs[0]).toMatchObject({ status: "published" });
   const unbind = bindReportMilestones(f.db, f.grant.owner, f.flow.request);
   onTestFinished(unbind);
-  f.model.resolve = () => ({ section: async () => JSON.stringify({ text: "Progress recorded" }), overview: async () => summary() });
+  f.model.resolve = () => ({ overview: async () => summary() });
   vi.setSystemTime(new Date("2026-01-01T12:29:59.999Z"));
   commitChange(f.db, f.grant.owner, { op: "record", id: work.id, expectedRevision: 2,
     operationId: "recent", checkpoint: "First result" });
@@ -144,10 +143,10 @@ it("publishes only the latest report when progress arrives during a draft", asyn
   const delayed = new Promise<string>(resolve => { release = resolve; });
   onTestFinished(() => release(JSON.stringify({ text: "Old result" })));
   let first = true;
-  f.model.resolve = () => ({ section: async () => {
+  f.model.resolve = () => ({ overview: async () => {
     if (first) { first = false; notify(); return delayed; }
-    return JSON.stringify({ text: "Latest result" });
-  }, overview: async () => summary() });
+    return summary();
+  } });
   vi.setSystemTime(new Date("2026-01-01T12:30:00Z"));
   commitChange(f.db, f.grant.owner, { op: "record", id: work.id, expectedRevision: 2,
     operationId: "first", checkpoint: "First result" });
@@ -223,12 +222,10 @@ it("publishes a dormant bulk closure on the first new request", async () => {
   expect(db.prepare("SELECT count(*) FROM ledger_report_causes WHERE group_id=(SELECT group_id FROM ledger_pending)").pluck().get()).toBe(131);
   expect(db.prepare("SELECT count(*) FROM ledger_publications").pluck().get()).toBe(0);
 
-  const sectionModel = vi.fn(async () => JSON.stringify({ text: "Checked the result" }));
   const overviewModel = vi.fn(async () => summary("Work is ready to check"));
-  model.resolve = () => ({ section: sectionModel, overview: overviewModel });
+  model.resolve = () => ({ overview: overviewModel });
   expect(flow.request(refresh)).toBe(true);
   expect(await jobs[1]).toMatchObject({ status: "published", publication: { version: 1, coveredRevision: 274 } });
-  expect(sectionModel).toHaveBeenCalledTimes(19);
   expect(overviewModel).toHaveBeenCalledOnce();
   expect(db.prepare("SELECT group_id FROM ledger_publications").get()).toMatchObject({ group_id: pending.group_id });
   expect(db.prepare("SELECT section_id FROM ledger_report_sections WHERE position>0 ORDER BY section_id").pluck().all()).toEqual(requiredIds);
@@ -236,16 +233,16 @@ it("publishes a dormant bulk closure on the first new request", async () => {
   expect(f.pending()).toBeUndefined();
 });
 
-it("publishes every live item in a large backlog without model calls", async () => {
+it("publishes every live item in a large backlog with one overview call", async () => {
   const f = fixture(120_000, 64);
   const works = addBacklog(f);
   const complete = vi.fn(async () => summary());
-  f.model.resolve = () => ({ section: complete, overview: complete });
+  f.model.resolve = () => ({ overview: complete });
   expect(f.flow.request(refresh)).toBe(true);
   expect(await f.jobs[0]).toMatchObject({ status: "published", publication: { version: 1, coveredRevision: 98 } });
   expect(f.db.prepare("SELECT section_id FROM ledger_report_sections WHERE position>0 ORDER BY section_id").pluck().all())
     .toEqual(works.map(work => work.id).sort());
-  expect(complete).not.toHaveBeenCalled();
+  expect(complete).toHaveBeenCalledOnce();
   expect(f.pending()).toBeUndefined();
 });
 
@@ -272,13 +269,13 @@ it("writes current work after a legacy publication full of closed sections", asy
     db.prepare("DELETE FROM ledger_pending WHERE project=? AND session_id=?").run(project, sessionId);
   })();
   const work = add();
-  const sectionModel = vi.fn(async () => JSON.stringify({ text: "Checked" }));
-  model.resolve = () => ({ section: sectionModel, overview: async () => summary() });
+  const overviewModel = vi.fn(async () => summary());
+  model.resolve = () => ({ overview: overviewModel });
   expect(flow.request(refresh)).toBe(true);
   const outcome = await jobs[0];
   expect(outcome).toMatchObject({ status: "published", publication: { version: 2, coveredRevision: work.ownerRevision } });
   if (outcome.status !== "published") return;
-  expect(sectionModel).not.toHaveBeenCalled();
+  expect(overviewModel).toHaveBeenCalledOnce();
   expect(db.prepare("SELECT section_id FROM ledger_report_sections WHERE publication_id=? ORDER BY position").pluck()
     .all(outcome.publication.publicationId)).toEqual(["overview", work.id]);
 });
@@ -292,46 +289,38 @@ it("captures one note per draft and bypasses guidance for direct drafts", async 
   const calls: { role: string; system: string; prompt: string }[] = [];
   let first = true;
   const model: ReporterModels = {
-    section: async (system, prompt) => {
-      calls.push({ role: "section", system, prompt });
-      if (first) { preference = "Put open checks before outcomes"; first = false; }
-      return JSON.stringify({ text: "Review remains open" });
-    },
     overview: async (system, prompt) => {
       calls.push({ role: "overview", system, prompt });
+      if (first) { preference = "Put open checks before outcomes"; first = false; }
       return summary("Published update");
     },
   };
   const jobs: Promise<ReportOutcome>[] = [];
   const flow = createReportFlow(f.grant, {
     historyDbPath: f.db.raw.name, noticeAuthor: () => "Quill", signal: f.lifetime.signal, maxTurns: 12, timeoutMs: 30_000,
-    skills: { "status-report": "Report", "show-me-your-work": "Evidence", unslop: "Edit", bro: "Plain" },
+    skills: { "status-report": "Report", unslop: "Edit", bro: "Plain" },
     resolveModel: () => { resolutions++; return model; }, track: job => jobs.push(job),
     writingInstructions: () => { reads++; return preference; },
   });
   flow.request({ kind: "started", eventId: "milestone" });
   expect(await jobs[0]).toMatchObject({ status: "published" });
   expect(reads).toBe(1);
-  expect(calls.map(call => call.role)).toEqual(["section", "overview"]);
-  expect(calls.map(call => JSON.parse(call.prompt).writingInstructions)).toEqual([
-    "Use short sentences about the launch", "Use short sentences about the launch",
-  ]);
+  expect(calls.map(call => call.role)).toEqual(["overview"]);
+  expect(calls.map(call => JSON.parse(call.prompt).writingInstructions)).toEqual(["Use short sentences about the launch"]);
   expect(calls.every(call => !call.system.includes("Use short sentences about the launch"))).toBe(true);
 
   flow.request({ ...refresh, eventId: "refresh:next" });
   expect(await jobs[1]).toMatchObject({ status: "published" });
   expect(reads).toBe(2);
-  expect(calls.slice(2).map(call => call.role)).toEqual(["section", "overview"]);
-  expect(calls.slice(2).map(call => JSON.parse(call.prompt).writingInstructions)).toEqual([
-    "Put open checks before outcomes", "Put open checks before outcomes",
-  ]);
+  expect(calls.slice(1).map(call => call.role)).toEqual(["overview"]);
+  expect(calls.slice(1).map(call => JSON.parse(call.prompt).writingInstructions)).toEqual(["Put open checks before outcomes"]);
 
   const directOverview: DraftPart = { kind: "overview", text: "Parent wording", unresolvedReviewCount: 0 };
   flow.request({ ...refresh, eventId: "refresh:direct" }, { revision: work.ownerRevision, parts: [section(work), directOverview] });
   expect(await jobs[2]).toMatchObject({ status: "published" });
   expect(reads).toBe(2);
   expect(resolutions).toBe(2);
-  expect(calls).toHaveLength(4);
+  expect(calls).toHaveLength(2);
   function row(version: number, position: number) {
     let text = "";
     for (;;) {
@@ -342,7 +331,7 @@ it("captures one note per draft and bypasses guidance for direct drafts", async 
   }
   for (const version of [1, 2]) {
     expect(row(version, 0).text).toBe("Published update");
-    expect(row(version, 1).text).toBe("Review remains open");
+    expect(row(version, 1).text).toBe("Work started");
   }
   expect(row(3, 0).text).toBe("Parent wording");
   expect(row(3, 1).text).toBe("Review remains open");
@@ -351,9 +340,9 @@ it("captures one note per draft and bypasses guidance for direct drafts", async 
 });
 
 it.each(["open", "closed"])("publishes complete facts after an omitted-note warning with the UI %s", async ui => {
-  async function draft(doneWhen: string, note: string) {
+  async function draft(goal: string, note: string) {
     const f = fixture();
-    const work = commitChange(f.db, f.grant.owner, { op: "add", operationId: "large", goal: "Verify", next: "Check", doneWhen });
+    const work = commitChange(f.db, f.grant.owner, { op: "add", operationId: "large", goal, next: "Check", doneWhen: "Verified" });
     commitChange(f.db, f.grant.owner, { op: "record", id: work.id, expectedRevision: work.revision,
       operationId: "started", checkpoint: "Work started" });
     const calls: { role: string; system: string; prompt: string }[] = [];
@@ -361,9 +350,8 @@ it.each(["open", "closed"])("publishes complete facts after an omitted-note warn
     const jobs: Promise<ReportOutcome>[] = [];
     const flow = createReportFlow(f.grant, {
       historyDbPath: f.db.raw.name, noticeAuthor: () => "Quill", signal: f.lifetime.signal, maxTurns: 12, timeoutMs: 30_000,
-      skills: { "status-report": "Report", "show-me-your-work": "Evidence", unslop: "Edit", bro: "Plain" },
+      skills: { "status-report": "Report", unslop: "Edit", bro: "Plain" },
       resolveModel: () => ({
-        section: async (system, prompt) => { calls.push({ role: "section", system, prompt }); return JSON.stringify({ text: "Checked" }); },
         overview: async (system, prompt) => { calls.push({ role: "overview", system, prompt }); return summary("Checked"); },
       }),
       track: job => jobs.push(job),
@@ -379,13 +367,12 @@ it.each(["open", "closed"])("publishes complete facts after an omitted-note warn
   const note = "n".repeat(512);
   const result = await draft(full, note);
   expect(result.outcome).toMatchObject({ status: "published" });
-  expect(result.calls.map(call => call.role)).toEqual(["section", "overview"]);
+  expect(result.calls.map(call => call.role)).toEqual(["overview"]);
   expect(Buffer.byteLength(result.calls[0].prompt)).toBe(7900);
-  expect(JSON.parse(result.calls[0].prompt).work.doneWhen).toBe(full);
+  expect(JSON.parse(result.calls[0].prompt).sections[0].goal).toBe(full);
   expect(JSON.parse(result.calls[0].prompt)).not.toHaveProperty("writingInstructions");
   expect(result.warn).toHaveBeenCalledOnce();
   expect(result.warn).toHaveBeenCalledWith();
-  expect(JSON.parse(result.calls[1].prompt).writingInstructions).toBe(note);
 });
 
 it("does not wake dormant work on lifecycle, reads, immaterial checks or rollback", () => {
@@ -435,7 +422,7 @@ it("requires complete coverage and current revisions from both the parent and th
   const added = add();
   const work = commitChange(db, grant.owner, { op: "record", id: added.id, expectedRevision: added.revision,
     operationId: "started", checkpoint: "Work started" });
-  model.resolve = () => models(async () => summary());
+  model.resolve = () => models(async () => "{}");
   flow.request(refresh);
   expect(await jobs[0]).toEqual({ status: "pending" });
   const parts = [section(work), overview];
@@ -540,57 +527,31 @@ it("preserves the last publication and the new work when the leased revision cha
   expect(notices()).toHaveLength(1);
 });
 
-it("drains on one invalid entry even when three siblings ignore cancellation", async () => {
-  const { flow, model, jobs, db, grant, pending, notices } = fixture();
-  for (let i = 0; i < 6; i++) {
-    const work = commitChange(db, grant.owner, { op: "add", operationId: `add-${i}`,
-      goal: `Check ${i}`, doneWhen: "Verified", next: "Review" });
-    commitChange(db, grant.owner, { op: "record", id: work.id, expectedRevision: work.revision,
-      operationId: `start-${i}`, checkpoint: "Work started" });
-  }
-  const signals: AbortSignal[] = [];
-  let finish!: (value: string) => void;
-  const held = new Promise<string>(resolve => { finish = resolve; });
-  onTestFinished(() => finish("{}"));
-  const editor = vi.fn(async () => summary());
+it("redacts an invalid overview and accepts a later refresh", async () => {
+  const { flow, model, jobs, add, pending, notices, db } = fixture();
+  add();
   const diagnostics = reportDiagnostics();
   const privateText = "private model response, never log this";
-  const invalidSection = vi.fn<ReporterModel>(async (_, __, signal) => {
-    signals.push(signal);
-    return signals.length === 2 ? privateText : held;
-  });
-  model.resolve = () => ({ section: invalidSection, overview: editor });
+  const invalid = vi.fn(async () => privateText);
+  model.resolve = () => ({ overview: invalid });
   flow.request(refresh);
   expect(await jobs[0]).toEqual({ status: "pending" });
   expect(diagnostics()).toEqual([expect.objectContaining({ area: "status", type: "SyntaxError", frames: expect.arrayContaining([
     expect.stringMatching(/^reporter\.ts:\d+:\d+$/),
   ]) })]);
   expect(JSON.stringify(diagnostics())).not.toContain(privateText);
-  for (let i = 0; i < 3; i++) {
-    expect(flow.request({ kind: "observation", eventId: `observation-${i}` })).toBe(false);
-    expect(flow.request({ kind: "status-view", eventId: `view-${i}` })).toBe(false);
-    expect(flow.request(refresh)).toBe(false);
-    await Promise.all(jobs);
-  }
-  expect(jobs).toHaveLength(1);
-  expect(invalidSection).toHaveBeenCalledTimes(4);
-  expect(diagnostics()).toHaveLength(1);
-  expect(signals).toHaveLength(4);
-  expect(signals.every(signal => signal.aborted)).toBe(true);
+  expect(invalid).toHaveBeenCalledOnce();
   expect(pending()).toMatchObject({ lease_id: null });
   expect(notices()).toEqual([]);
   expect(db.prepare("SELECT * FROM ledger_publications").all()).toEqual([]);
-  model.resolve = () => ({ section: async () => JSON.stringify({ text: "Ready" }), overview: editor });
+  model.resolve = () => models(async () => summary());
   flow.request({ ...refresh, eventId: "again" });
   expect(await jobs[1]).toMatchObject({ status: "published" });
-  finish(JSON.stringify({ text: "Late" }));
-  await held;
-  expect(editor).toHaveBeenCalledTimes(1);
   expect(notices()).toHaveLength(1);
   expect(db.prepare("SELECT headline FROM ledger_publications").pluck().all()).toEqual([overview.text]);
 });
 
-it.each([30_000, 180_000])("shares a capped deadline across both roles (host %i)", async budget => {
+it.each([30_000, 180_000])("caps the overview deadline (host %i)", async budget => {
   const { flow, model, jobs, add, pending, notices, db, grant } = fixture(budget);
   const work = add();
   commitChange(db, grant.owner, { op: "record", id: work.id, expectedRevision: work.revision,
@@ -600,13 +561,12 @@ it.each([30_000, 180_000])("shares a capped deadline across both roles (host %i)
   onTestFinished(() => { timer.mockRestore(); });
   const signals: AbortSignal[] = [];
   model.resolve = () => ({
-    section: async (_, __, signal) => { signals.push(signal); return JSON.stringify({ text: "Check" }); },
     overview: async (_, __, signal) => { signals.push(signal); deadline.abort(); return summary(); },
   });
   flow.request(refresh);
   expect(await jobs[0]).toEqual({ status: "pending" });
   expect(timer.mock.calls).toEqual([[Math.min(120_000, budget)]]);
-  expect(signals).toHaveLength(2);
+  expect(signals).toHaveLength(1);
   expect(signals.every(signal => signal.aborted)).toBe(true);
   expect(pending()).toMatchObject({ lease_id: null });
   expect(notices()).toEqual([]);

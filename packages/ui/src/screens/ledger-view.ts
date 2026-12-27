@@ -75,6 +75,7 @@ function details(detail: LedgerDetail, width: number, now: number, theme: ThemeA
     field("Latest", work.latest);
     field("Done when", detail.completion);
   }
+  if (detail.checkpoint && (!("next" in work) || detail.checkpoint !== work.latest)) field("Checkpoint", detail.checkpoint);
   if (detail.workers.length) field("Working on it", detail.workers.map(plain).join(", "));
   if (work.progress.total) {
     add("");

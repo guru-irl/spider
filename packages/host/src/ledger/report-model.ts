@@ -2,7 +2,6 @@ import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
 import { resolveThinking, type ThinkingLevel } from "@spider/db-core";
 import { complete, pick, type ModelEntry, type UsageSinkFactory } from "@spider/models";
 import statusReport from "../../../pstack/skills/status-report/SKILL.md?raw";
-import showMeYourWork from "../../../pstack/skills/show-me-your-work/SKILL.md?raw";
 import unslop from "../../../pstack/skills/unslop/SKILL.md?raw";
 import bro from "../../../pstack/skills/bro/SKILL.md?raw";
 import { backgroundModel, configuredAux, BACKGROUND_THINKING } from "../control/background-model";
@@ -12,7 +11,6 @@ import type { ReporterModel, ReporterModels, ReporterRun } from "./reporter";
 // Static package imports keep user skill paths and loaded session skills out of the reporter.
 const skills: ReporterRun["skills"] = Object.freeze({
   "status-report": statusReport,
-  "show-me-your-work": showMeYourWork,
   unslop,
   bro,
 });
@@ -26,7 +24,6 @@ export interface ReportModelProviderOptions {
   usage?: UsageSinkFactory;
 }
 
-const SECTION_THINKING = "high";
 const OVERVIEW_THINKING = "low";
 
 type Registry = Pick<ModelRegistry, "getAvailable" | "find" | "streamSimple">;
@@ -99,14 +96,8 @@ function resolveModels(options: ReportModelProviderOptions): ReporterModels {
       return text;
     };
   }
-  if (override) {
-    const configured = role(override, BACKGROUND_THINKING);
-    return { section: configured, overview: configured };
-  }
-  return {
-    section: role("github-copilot/gpt-6-luna", SECTION_THINKING),
-    overview: role("github-copilot/gpt-6.1-terra", OVERVIEW_THINKING),
-  };
+  return { overview: override ? role(override, BACKGROUND_THINKING)
+    : role("github-copilot/gpt-6.1-terra", OVERVIEW_THINKING) };
 }
 
 /** Values for createReportFlow. Resolve after the request commits and before leasing. */

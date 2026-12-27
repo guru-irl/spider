@@ -41,20 +41,16 @@ function persistentParent() {
 
 const automaticHeadline = "The package is ready to test";
 
-function automaticDraft(text = "Run the package checks") {
+function automaticDraft() {
   const runtimes = vi.spyOn(reportRuntime, "createReportRuntime");
   const observed: unknown[] = [];
   const provider = reportModel.createReportModelProvider;
   vi.spyOn(reportModel, "createReportModelProvider").mockImplementation(options => ({
     ...provider(options),
     resolveModel: () => ({
-      async section(_, prompt) {
-        observed.push(JSON.parse(prompt).writingInstructions);
-        return JSON.stringify({ text });
-      },
       async overview(_, prompt) {
         observed.push(JSON.parse(prompt).writingInstructions);
-        return JSON.stringify({ text: automaticHeadline, unresolvedReviewCount: 0 });
+        return JSON.stringify({ text: automaticHeadline });
       },
     }),
   }));
@@ -67,7 +63,7 @@ function automaticDraft(text = "Run the package checks") {
   return { observed, published };
 }
 
-it("uses the saved note in both stages of the next milestone after compaction and resume", async () => {
+it("uses the saved note in the next overview after compaction and resume", async () => {
   const { f, resume } = persistentParent();
   const draft = automaticDraft();
   await f.start();
@@ -79,7 +75,7 @@ it("uses the saved note in both stages of the next milestone after compaction an
   expect(notices(f.db)).toEqual([]);
   await f.executePrepared(add, "ship");
   await draft.published();
-  expect(draft.observed).toEqual([instructions, instructions]);
+  expect(draft.observed).toEqual([instructions]);
   const published = await f.executePrepared(view);
   expect(published.content[0].text).toContain(automaticHeadline);
   expect(JSON.stringify(published)).not.toContain(instructions);
@@ -90,12 +86,14 @@ it.each([false, true])("warns only the authorized parent about omitted instructi
   const { f, resume } = persistentParent();
   f.ctx.hasUI = false;
   const notify = vi.spyOn(f.ctx.ui, "notify");
-  // Escaping the section leaves space for the facts but not the note in the overview.
-  const draft = automaticDraft("\\".repeat(3900));
+  // Two escaped goals leave room for the facts but not the note in the overview.
+  const draft = automaticDraft();
   const longNote = instructions.padEnd(512, "x");
   await f.start();
   expect((await f.executePrepared({ ...preferences, instructions: longNote, table: true }, "save")).isError).not.toBe(true);
-  await f.executePrepared(add, "ship");
+  await f.executePrepared({ ...add, goal: "\\".repeat(1900) + "1" }, "ship-1");
+  await draft.published();
+  await f.executePrepared({ ...add, goal: "\\".repeat(1900) + "2" }, "ship-2");
   const runtime = await draft.published();
   expect(draft.observed).toEqual([longNote, undefined]);
   expect(notify).not.toHaveBeenCalled();
@@ -111,15 +109,14 @@ it.each([false, true])("warns only the authorized parent about omitted instructi
   if (resumeFirst) await resume();
   const target = { ...view, reportId: history.details.rows[0].id, sectionId: section(f.db).id };
   const first = await f.executePrepared(target);
-  expect(first.details.cursor).toBeTruthy();
   expect(Buffer.byteLength(JSON.stringify(first))).toBeLessThanOrEqual(8192);
   expect(JSON.stringify(first)).not.toContain(instructions);
   expect(JSON.stringify(first.details)).not.toMatch(warning);
   expect(warning.test(first.content[0].text)).toBe(!resumeFirst);
   const again = await f.executePrepared(target);
   expect(again.content[0].text).not.toMatch(warning);
-  expect(notices(f.db)).toMatchObject([{ message: automaticHeadline }]);
-  expect(f.db.prepare("SELECT headline FROM ledger_publications").pluck().all()).toEqual([automaticHeadline]);
+  expect(notices(f.db)).toMatchObject([{ message: automaticHeadline }, { message: automaticHeadline }]);
+  expect(f.db.prepare("SELECT headline FROM ledger_publications ORDER BY version").pluck().all()).toEqual([automaticHeadline, automaticHeadline]);
 });
 
 it("switches tables in both full readers without replacing a published parent draft", async () => {

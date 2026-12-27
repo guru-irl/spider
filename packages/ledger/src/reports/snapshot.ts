@@ -264,6 +264,29 @@ const digestStates = ["blocked", "ongoing", "next", "paused", "delivered"] as co
 type DigestState = typeof digestStates[number];
 const partLimit = 8192;
 
+/** Current work facts for the host reporter, bound to the leased manifest. */
+export function readSnapshotWorks(snapshot: Snapshot): {
+  id: string; sourceRevision: number; state: Work["state"]; goal: string; changed: boolean; folded: boolean;
+  checkpoint: string | null; outcome: string | null; doneWhen: string; reason: string | null;
+  waitingFor: string | null; next: string | null;
+}[] {
+  const { db, owner } = binding(snapshot);
+  return db.transaction(() => {
+    assertSnapshotCurrent(db, owner, snapshot);
+    const since = snapshot.previous?.coveredRevision ?? 0;
+    const rows = db.prepare(`${reportScope} SELECT w.id, s.source_revision AS sourceRevision, w.state, w.goal,
+      s.changed_at>@since AS changed, s.fold_pause AS folded, w.checkpoint, w.outcome, w.done_when AS doneWhen,
+      w.reason, w.waiting_for AS waitingFor, w.next FROM report_scope s JOIN ledger_work w ON w.id=s.work_id
+      WHERE s.inclusion='section' ORDER BY w.id`).all({ lease: snapshot.leaseId, since, now: snapshot.scopeTime }) as {
+        id: string; sourceRevision: number; state: Work["state"]; goal: string; changed: number; folded: number;
+        checkpoint: string | null; outcome: string | null; doneWhen: string; reason: string | null;
+        waitingFor: string | null; next: string | null;
+      }[];
+    if (rows.length !== snapshot.requiredWorkCount) throw Error("Missing report work");
+    return rows.map(row => ({ ...row, changed: Boolean(row.changed), folded: Boolean(row.folded) }));
+  })();
+}
+
 /** Stage unchanged, not-yet-due pauses without sending their facts to the writer. */
 export function stageFoldedPauses(snapshot: Snapshot): void {
   const { db, owner } = binding(snapshot);

@@ -75,3 +75,22 @@ it('gives up within the total bound when process listing never calls back', asyn
   await vi.advanceTimersByTimeAsync(10_101);
   expect(await bounded).toBe('caller-probe-unavailable');
 });
+
+it('reads again after a listing that hangs for five seconds', async () => {
+  vi.useFakeTimers();
+  // Real clocks return fractions of a millisecond, and Node refuses a fractional timeout.
+  const clock = performance.now.bind(performance);
+  let reads = 0, calls = 0;
+  vi.spyOn(performance, 'now').mockImplementation(() => clock() + ++reads / 1000);
+  vi.spyOn(childProcess, 'execFile').mockImplementation((...args: any[]) => {
+    const { timeout } = args[2] as { timeout: number };
+    if (!Number.isInteger(timeout) || timeout < 1) throw Object.assign(new RangeError('timeout'), { code: 'ERR_OUT_OF_RANGE' });
+    const callback = args[args.length - 1] as (error: Error | null, output: string, stderr: string) => void;
+    if (++calls > 1) void Promise.resolve().then(() => callback(null, '100 1\n300 100\n', ''));
+    return { kill() {}, unref() {}, stdout: { destroy() {} }, stderr: { destroy() {} } } as never;
+  });
+  const result = processContainsCaller(100, {}, 300).then(value => value, error => error.code);
+  await vi.advanceTimersByTimeAsync(10_001);
+  expect(await result).toBe(true);
+  expect(calls).toBe(2);
+});

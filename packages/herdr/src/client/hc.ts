@@ -71,7 +71,8 @@ export async function processContainsCaller(pid: unknown, env: Readonly<NodeJS.P
   const deadline = performance.now() + 10_000;
   let output: string | null = null;
   while (performance.now() < deadline) {
-    const timeout = Math.min(5000, deadline - performance.now());
+    // Node refuses a fractional timeout.
+    const timeout = Math.max(1, Math.ceil(Math.min(5000, deadline - performance.now())));
     let missing = false;
     output = await new Promise<string | null>(resolve => {
       let child: childProcess.ChildProcess | undefined, settled = false;

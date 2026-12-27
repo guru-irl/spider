@@ -223,3 +223,15 @@ it("masks a short bearer value in a start error and keeps the rest", () => {
   expect(output).toContain("Request refused");
   expect(output).toContain("for the store");
 });
+
+it("masks credentials that span lines and still logs one line", () => {
+  const first = ["qv", "7k", "x2"].join(""), second = ["zr", "4m", "w9"].join("");
+  const output = serviceFailure(new Error(
+    `Start refused\nmachine store.invalid\nlogin reader\npassword ${first}\n`,
+    { cause: new Error(`Bad settings\npassword: |\n  ${second}\nregion: west\n`) }));
+  expect(output).not.toContain(first);
+  expect(output).not.toContain(second);
+  expect(output).not.toContain("\n");
+  expect(output).toContain("Start refused");
+  expect(output).toContain("Bad settings");
+});

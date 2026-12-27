@@ -115,11 +115,13 @@ async function draft(run: ReporterRun, snapshot: Snapshot, guides: string, signa
   const { db, owner, model, writingInstructions } = run;
   const check = db.transaction(() => assertSnapshotCurrent(db, owner, snapshot));
   const sections: OverviewEntry[] = [];
+  let paused = false;
   for (const work of readSnapshotWorks(snapshot)) {
     signal.throwIfAborted();
     const stored = work.outcome ?? work.checkpoint;
     const checkpoint = stored === null ? "" : clean(stored) || "…";
     if (work.folded) {
+      paused = true;
       submitDraft(snapshot, { kind: "paused", id: work.id, sourceRevision: work.sourceRevision });
       continue;
     }
@@ -135,6 +137,11 @@ async function draft(run: ReporterRun, snapshot: Snapshot, guides: string, signa
       resumeWhen: work.state === "paused" ? work.resumeWhen ?? undefined : undefined,
       pauseDue: work.state === "paused" ? work.pauseDue : undefined,
       agentWillDoNext: work.state !== "paused" && work.next ? `The agent will: ${work.next}` : undefined });
+  }
+  if (paused && !sections.length) {
+    submitDraft(snapshot, { kind: "overview", text: "Only paused work remains.",
+      unresolvedReviewCount: snapshot.unresolvedReviewCount });
+    return;
   }
   let prompt = overviewPrompt(sections);
   let system = guides + overviewTask;

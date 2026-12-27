@@ -230,6 +230,22 @@ it("does not publish when the work changes during the overview call", async () =
   expect(f.db.prepare("SELECT count(*) FROM ledger_draft_parts").pluck().get()).toBe(0);
 });
 
+it("states that only paused work remains without asking the model", async () => {
+  const f = fixture();
+  const paused = f.add("Paused task"), dropped = f.add("Dropped task");
+  commitChange(f.db, owner, { op: "pause", id: paused.id, expectedRevision: 1, operationId: "pause-only",
+    reason: "Wait", resumeWhen: "Capacity" });
+  const first = await f.run();
+  if (first.status !== "staged") throw new Error("Expected a staged report");
+  publishReport(f.db, owner, first);
+  commitChange(f.db, owner, { op: "abandon", id: dropped.id, expectedRevision: 1, operationId: "drop", reason: "Not needed" });
+  let calls = 0;
+  const second = await f.run(async () => { calls++; return answer; });
+  if (second.status !== "staged") throw new Error("Expected a staged report");
+  expect(calls).toBe(0);
+  expect(JSON.stringify(f.parts(second.snapshot.leaseId))).toContain("Only paused work remains.");
+});
+
 it("folds unchanged pauses but keeps changed pauses and their evidence in the publication", async () => {
   const f = fixture();
   const old = f.add("Old pause"), current = f.add("Active work");

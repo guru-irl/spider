@@ -149,7 +149,7 @@ export function createReportFlow(grant: LedgerGrant, host: ReportHost): ReportFl
       if (decision.action === "ignore") return false;
       const group = requestReport(db, owner, { eventId: event.eventId, ready: decision.urgency === "immediate" });
       db.afterCommit(() => {
-        const silent = event.kind === "ordinary-progress" && (notice?.group === group ? notice.silent : !pending);
+        const silent = event.kind === "ordinary-progress" && !pending?.urgent && (notice?.group === group ? notice.silent : !pending);
         notice = { group, silent };
         // Fold committed causes into one job before leasing. Once leased, a
         // new cause invalidates the run. Never wait for a stalled provider.

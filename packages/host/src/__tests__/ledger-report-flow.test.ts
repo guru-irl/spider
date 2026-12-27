@@ -237,6 +237,28 @@ it("retries a failed first report when another progress note arrives", async () 
   expect(f.notices()).toHaveLength(1);
 });
 
+it("notifies when an imported blocker joins a quiet progress report", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  onTestFinished(() => { vi.useRealTimers(); });
+  vi.setSystemTime(new Date("2026-01-01T12:00:00Z"));
+  const f = fixture(), work = f.add();
+  const started = commitChange(f.db, f.grant.owner, { op: "record", id: work.id, expectedRevision: 1,
+    operationId: "start-import", checkpoint: "Started" });
+  f.flow.request(refresh, { revision: started.ownerRevision, parts: [overview, section(started)] });
+  await f.jobs[0];
+  onTestFinished(bindReportMilestones(f.db, f.grant.owner, f.flow.request));
+  vi.setSystemTime(new Date("2026-01-01T12:31:00Z"));
+  commitChange(f.db, f.grant.owner, { op: "record", id: work.id, expectedRevision: 2,
+    operationId: "quiet-progress", checkpoint: "Progress" });
+  // Importing a worker's blocker marks the waiting report urgent without telling the flow.
+  f.db.prepare("UPDATE ledger_pending SET urgent=1").run();
+  f.model.resolve = () => models(async () => summary("The worker is blocked"));
+  commitChange(f.db, f.grant.owner, { op: "record", id: work.id, expectedRevision: 3,
+    operationId: "later-progress", checkpoint: "More progress" });
+  await Promise.all(f.jobs);
+  expect(f.notices().map(notice => notice.message)).toContain("The worker is blocked");
+});
+
 it("notifies conservatively when a pending report outlives its activation", async () => {
   vi.useFakeTimers({ toFake: ["Date"] });
   onTestFinished(() => { vi.useRealTimers(); });

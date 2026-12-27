@@ -1,6 +1,6 @@
 import { withAdmission } from "./maintenance";
 import { readAdmission } from "./deploy-admission";
-import { safeCauseCode } from "./cause-codes";
+import { scrubSecrets } from "@spider/db-core";
 
 type Parked = { stop(): Promise<void>; failed: Promise<never> };
 function parked(): Parked {
@@ -8,34 +8,27 @@ function parked(): Parked {
   return { failed: new Promise<never>(() => {}), async stop() { clearInterval(timer); } };
 }
 
-// Error text can contain paths, credentials, or remote output. Only fixed messages
-// and codes are safe to put in service logs; retain the cause chain without stacks.
+// Limit untrusted fields before scrubbing, then truncate only after scrubbing.
 export function serviceFailure(error: unknown): string {
-  const names = new Set(["Error", "TypeError", "RangeError", "SyntaxError", "LedgerUpgradeHold", "HerdrError", "SqliteError", "V0HubLockRefusal"]);
-  const messages = new Set(["Maintenance state unreadable", "Maintenance generation unavailable", "Admission state unavailable",
-    "Cannot prove the previous lock owner absent", "The operation lock is busy", "Cannot acquire a lock without a process start identity"]);
-  const lockCodes = new Set(["lock-owner-uncertain", "lock-occupied", "invalid-lock-ticket", "process-identity-unavailable"]);
-  const migrationCodes = new Set(["migration-required", "child-evidence", "root-evidence"]);
-  const seen = new Set<unknown>();
-  const details: string[] = [];
+  const clean = (value: unknown) => typeof value === "string" || typeof value === "number"
+    ? scrubSecrets(String(value).slice(0, 4096).replace(/[\x00-\x1f\x7f-\x9f]/g, " ")).text.slice(0, 300) : "";
+  const seen = new Set<unknown>(), details: string[] = [];
   for (let current = error; current && typeof current === "object" && !seen.has(current) && details.length < 4;) {
     seen.add(current);
     const value = current as { name?: unknown; message?: unknown; code?: unknown; cause?: unknown; hold?: { code?: unknown } };
-    const name = typeof value.name === "string" && names.has(value.name) ? value.name : "Error";
-    const message = name === "LedgerUpgradeHold" ? "Ledger migration required" : typeof value.message === "string" && messages.has(value.message) ? value.message : "Details withheld";
-    const code = safeCauseCode(value.code) ?? (typeof value.code === "string" && lockCodes.has(value.code) ? value.code : undefined) ??
-      (name === "LedgerUpgradeHold" && typeof value.hold?.code === "string" && migrationCodes.has(value.hold.code) ? value.hold.code : undefined);
+    const name = clean(value.name) || "Error", message = clean(value.message) || "Details unavailable";
+    const code = clean(value.code ?? value.hold?.code);
     details.push(`${name}: ${message}${code ? ` [${code}]` : ""}`);
     current = value.cause;
   }
-  return details.length ? details.join("; caused by ") : "Error: Details withheld";
+  return details.length ? details.join("; caused by ") : "Error: Details unavailable";
 }
 
 /** A denied launch remains parked until the service manager stops this process. */
 export async function startServiceOrPark<T extends { stop(): Promise<void> }>(root: string, start: () => Promise<T>, log: (text: string) => void = text => { process.stderr.write(text); }): Promise<T | Parked> {
   const result = await withAdmission(root, async () => {
     const state = await readAdmission(root);
-    if (state.state !== "valid") throw new Error("Admission state unavailable");
+    if (state.state !== "valid") throw new Error("Admission state unavailable", { cause: state.cause });
     return state.mode === "normal" ? start() : null;
   });
   if (!result.admitted || result.value === null) {

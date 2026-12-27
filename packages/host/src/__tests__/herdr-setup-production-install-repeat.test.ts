@@ -42,7 +42,7 @@ test('production carries saved mod state when layout props change', async () => 
 });
 
 test('production reuses Node observations on an unchanged second setup', async () => {
-  const f = await fullFixture();
+  const f = await focusedSetupFixture({ coreTransport: 'socket' });
   const first = await setupHerdr(f.request, f.parts);
   expect(first.probes).toHaveLength(1);
   const before = (await f.h.calls()).filter(call => call.argv[0] === 'run').length;

@@ -240,6 +240,7 @@ export async function createHerdrHarness(mode: AcceptanceMode): Promise<HerdrHar
     },
     close: async () => {
       if (closed) return;
+      try {
       const observed: Record<string, unknown> = {};
       let cleanupError: unknown;
       try {
@@ -302,8 +303,10 @@ export async function createHerdrHarness(mode: AcceptanceMode): Promise<HerdrHar
           closed = true; await rm(root, { recursive: true, force: true });
         }
       }
-      for (const stop of stopSynthetic) stop();
       if (cleanupError) throw cleanupError;
+      } finally {
+        for (const stop of stopSynthetic) stop();
+      }
     },
   };
   return h;

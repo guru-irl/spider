@@ -38,4 +38,4 @@ it("moves a converted session away from and back to a renumbered hub", async () 
     expect(f.owners.get(PARENT)?.map(owner => owner.machine)).toEqual([HUB]);
     expect(sessionData(source.raw.name, PARENT)).toEqual(expected);
   } finally { renamed.clear(); }
-}, 90_000);
+});

@@ -5,7 +5,7 @@ import { expect, it, onTestFinished } from "vitest";
 import { openDb } from "../db";
 import { migrate } from "../migrate";
 import { canonicalScopedJson, readScopedStoreIdentity, scopedFileIdentity } from "../roam/scoped-prefix";
-import { linkVerifiedStore, verifyAssociatedFolder, verifyStoreLink } from "../roam/store-links";
+import { linkVerifiedStore, verifyAssociatedFolder, verifyStoreLink, type FolderAssociation } from "../roam/store-links";
 import { repoKey, storeFixture, worktreeKey } from "./fixtures/store-links";
 
 it("reopens a Linux linked store after a same-major device renumber only with its file proof", () => {
@@ -32,7 +32,7 @@ it("reopens a Linux linked store after a same-major device renumber only with it
   const folderStat = statSync(root, { bigint: true });
   const folderMajor = folderStat.dev & 0xfffff000000fff00n, folderCandidate = folderMajor | 1n;
   const folderDev = String(folderCandidate === folderStat.dev ? folderMajor | 2n : folderCandidate);
-  const folder = { path: root, dev: folderDev, ino: String(folderStat.ino), worktreeKey, repoKey };
+  const folder: FolderAssociation = { path: root, dev: folderDev, ino: String(folderStat.ino), worktreeKey, repoKey };
   expect(() => verifyAssociatedFolder(folder)).not.toThrow();
   expect(() => verifyAssociatedFolder({ ...folder, ino: String(folderStat.ino + 1n) })).toThrow();
   expect(() => verifyStoreLink(global, repoKey)).not.toThrow();

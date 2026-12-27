@@ -74,12 +74,12 @@ function savedFileIdentity(db: Db, file: ReturnType<typeof scopedFileIdentity>):
 }
 
 /** A matching proof is needed when accepting a renumbered saved locator. */
-export function scopedSavedFileIdentity(db: Db, source = db.raw.name): ReturnType<typeof scopedFileIdentity> | undefined {
+export function scopedSavedFileIdentity(db: Db, source: string = db.raw.name): ReturnType<typeof scopedFileIdentity> | undefined {
   return savedFileIdentity(db, scopedFileIdentity(source));
 }
 
 /** Retain the saved instance only when it describes this physical file. */
-export function scopedStoreFileIdentity(db: Db, source = db.raw.name): ReturnType<typeof scopedFileIdentity> {
+export function scopedStoreFileIdentity(db: Db, source: string = db.raw.name): ReturnType<typeof scopedFileIdentity> {
   const file = scopedFileIdentity(source);
   return savedFileIdentity(db, file) ?? file;
 }

@@ -362,7 +362,8 @@ it("reads publications, copied evidence, retained reports and current PR pages w
   const f = published();
   historicalStatus(f.db, sessionId, 1, "Earlier");
   historicalStatus(f.db, sessionId, 2, "Retained");
-  f.store.editPullRequests(Array.from({ length: 6 }, (_, i) => parsePullRequest(`https://github.com/example/repo/pull/${i + 1}`)!), []);
+  const prs = f.store.editPullRequests(Array.from({ length: 6 }, (_, i) => parsePullRequest(`https://github.com/example/repo/pull/${i + 1}`)!), []);
+  for (const row of prs) f.store.savePullRequestResult(row, { kind: "unavailable" }, Date.now());
   await f.start();
   const writes = () => [f.db, ...f.opened].map(db => db.prepare("SELECT total_changes()").pluck().get());
   const before = writes();

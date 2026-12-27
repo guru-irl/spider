@@ -950,11 +950,9 @@ async function dispatchWithDoctorSnapshot(
         store, canPost,
         pullRequests: {
           origin,
-          edited(added) {
+          edited() {
             const active = decisions?.active();
-            if (active?.sessionId !== sessionId) return;
-            active.notify({ kind: "pull-requests" });
-            if (added) active.refreshPullRequests(false);
+            if (active?.sessionId === sessionId) active.notify({ kind: "pull-requests" });
           },
           refresh() {
             const active = decisions?.active();

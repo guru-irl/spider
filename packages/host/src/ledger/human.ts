@@ -164,6 +164,7 @@ export function registerHumanLedger(pi: Pick<ExtensionAPI, "registerCommand">,
     async open(ctx: ExtensionContext, signal: AbortSignal, lifecycle: StatusLifecycle) {
       const initial = selected(ctx);
       if (!initial) return;
+      initial.session.refreshPullRequests();
       const table = reportTable?.() ?? false;
       const panel = new AbortController();
       let work: StatusTarget | undefined;

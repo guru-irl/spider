@@ -629,7 +629,13 @@ it("refreshes stale PRs as well as a newly added PR", async () => {
 it("keeps an unavailable PR and does not request it again on repaint or a second look", async () => {
   const app = await mountStatus();
   app.publish();
+  const now = Date.now();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(now);
   saveStalePr(app);
+  app.store.editPullRequests([parsePullRequest(nextStockPr)!], []);
+  await app.run({ action: "status", op: "pr", remove: [nextStockPr] });
+  await setImmediate();
+  expect(app.fetchPullRequest).not.toHaveBeenCalled();
   void app.commands.get("status")!();
   await setImmediate();
   app.send("p");
@@ -645,6 +651,15 @@ it("keeps an unavailable PR and does not request it again on repaint or a second
   expect((await app.run({ action: "status", op: "pr" })).content[0]!.text).toContain("#123 Cached stock change (open)");
   await setImmediate();
   expect(app.fetchPullRequest).toHaveBeenCalledTimes(1);
+  clock.mockReturnValue(now + 600_000);
+  app.ledger!.reconcile();
+  app.screen(); app.screen();
+  await setImmediate();
+  expect(app.fetchPullRequest).toHaveBeenCalledTimes(1);
+  app.send("\x1b"); app.send("\x1b");
+  void app.commands.get("status")!();
+  await setImmediate();
+  expect(app.fetchPullRequest).toHaveBeenCalledTimes(2);
 });
 
 it("never requests PRs for a refused session or subagent", async () => {

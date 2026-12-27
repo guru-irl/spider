@@ -64,6 +64,8 @@ it.each(["unknown version", "unsafe mode"])("keeps a live lock with %s and repor
   await writeServerRecord(options.lockFile, owner);
   if (kind === "unsafe mode") await chmod(options.lockFile, 0o644);
   const spawn = vi.spyOn(childProcess, "spawn");
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  vi.setTimerTickMode("nextTimerAsync");
 
   await expect(ensureUsageServer(options, { deadlineMs: 1200 })).rejects.toThrow(/^usage-server-busy$/);
   expect(JSON.parse(await readFile(options.lockFile, "utf8"))).toEqual(owner);

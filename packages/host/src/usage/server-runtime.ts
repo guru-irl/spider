@@ -284,9 +284,8 @@ async function ensureServer(options: UsageServerLaunchOptions, until: number, sa
     while (!lock) {
       try { lock = await readUsageServerLock(options.lockFile); } catch { /* Reclaim only if safe. */ }
       if (lock) break;
-      if (await reclaimStaleServerRecord(options.lockFile, pid => usageProcessIdentity(pid, until))) continue;
-      try { lstatSync(options.lockFile); }
-      catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; }
+      await reclaimStaleServerRecord(options.lockFile, pid => usageProcessIdentity(pid, until));
+      if (!lstatSync(options.lockFile, { throwIfNoEntry: false })) return undefined;
       sawContention = true;
       if (Date.now() >= until) throw new Error("usage-server-busy");
       await refreshGuard();

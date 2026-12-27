@@ -282,23 +282,6 @@ it("warns once when several full inputs cannot fit the note, without changing an
   expect(warn).toHaveBeenCalledWith();
 });
 
-it("keeps compacted overview entries and includes the note after compaction", async () => {
-  const f = fixture(63);
-  f.input.maxTurns = 64;
-  let overviewPrompt = "";
-  const note = "Lead with blockers";
-  const result = await f.run(models(async (_, prompt) => JSON.stringify({
-    text: `${JSON.parse(prompt).work.goal}: `.padEnd(120, "x"),
-  }), async (_, prompt) => { overviewPrompt = prompt; return finish; }), { writingInstructions: note });
-  expect(result.status).toBe("staged");
-  const input = JSON.parse(overviewPrompt);
-  expect(input.writingInstructions).toBe(note);
-  expect(input.unresolvedReviewCount).toBe(2);
-  expect(input.sectionsByState.next).toHaveLength(63);
-  expect(input.sectionsByState.next).toContain("Goal 0: ".padEnd(120, "x"));
-  expect(Buffer.byteLength(overviewPrompt)).toBeLessThanOrEqual(8192);
-});
-
 it("uses a factual digest when required facts cannot fit even without guidance", async () => {
   const f = fixture(0);
   const { id } = commitChange(f.db, owner, { op: "add", operationId: "large", goal: "Required work",
@@ -310,14 +293,26 @@ it("uses a factual digest when required facts cannot fit even without guidance",
   expect(f.parts()).toContainEqual({ kind: "section", id, sourceRevision: 1, text: "No checkpoint yet.", referenceIds: "all" });
 });
 
-it("rejects aggregate overview overflow without dropping or slicing entries", async () => {
+it("keeps active details first when overview prose exceeds 8192 UTF-8 bytes", async () => {
   const f = fixture(2);
-  const section = vi.fn(async () => JSON.stringify({ text: "𝄞".repeat(1024) }));
-  const editor = vi.fn(async () => finish);
-  expect(await f.run(models(section, editor))).toEqual({ status: "incomplete" });
-  expect(section).toHaveBeenCalledTimes(2);
-  expect(editor).not.toHaveBeenCalled();
-  f.released();
+  commitChange(f.db, owner, { op: "pause", id: f.ids[0], operationId: "pause", expectedRevision: 1,
+    reason: "Parking this work", resumeWhen: "After the release" });
+  commitChange(f.db, owner, { op: "record", id: f.ids[1], operationId: "start", expectedRevision: 1, checkpoint: "Signing started" });
+  commitChange(f.db, owner, { op: "block", id: f.ids[1], operationId: "block", expectedRevision: 2,
+    reason: "The signing key expired", waitingFor: "A new key", next: "Renew the signing key" });
+  const active = "𝄞".repeat(1024), paused = "界".repeat(1366);
+  const prompts: string[] = [];
+  const result = await f.run(models(async (_, prompt) => JSON.stringify({
+    text: JSON.parse(prompt).work.state === "blocked" ? active : paused,
+  }), async (_, prompt) => { prompts.push(prompt); return finish; }), { writingInstructions: "Name the blocker" });
+  expect(result.status).toBe("staged");
+  expect(prompts).toHaveLength(1);
+  expect(Buffer.byteLength(prompts[0])).toBeLessThanOrEqual(8192);
+  expect(JSON.parse(prompts[0])).toEqual({ sections: [
+    { state: "blocked", goal: "Goal 1", text: active, blocker: "The signing key expired", next: "Renew the signing key" },
+    { state: "paused", goal: "Goal 0" },
+  ], unresolvedReviewCount: 2, shortenedSections: 1, omittedSections: 0, writingInstructions: "Name the blocker" });
+  expect(f.parts()).toContainEqual({ kind: "section", id: f.ids[0], sourceRevision: 2, text: paused, referenceIds: "all" });
 });
 
 it("keeps complete split current evidence and only the matching fragmented previous entry", async () => {
@@ -727,8 +722,10 @@ it("publishes a single oversized item as a digest and drafts the others", async 
   expect(overviewPrompts).toHaveLength(1);
   expect([...sectionPrompts, ...overviewPrompts].every(prompt => Buffer.byteLength(prompt) <= 8192)).toBe(true);
   const entries = JSON.parse(overviewPrompts[0]).sections;
-  expect(entries).toContainEqual(["next", "Normal section"]);
-  const digest = entries.find(([state]: string[]) => state === "ongoing")[1];
+  expect(entries).toContainEqual({ state: "next", goal: "Normal work", text: "Normal section", next: "Check" });
+  const current = entries.find(({ state }: { state: string }) => state === "ongoing");
+  expect(current.goal).toBe("Complex work");
+  const digest = current.text;
   expect(checkpoint.startsWith(digest.replace(/…$/, ""))).toBe(true);
   expect(digest.length).toBeLessThanOrEqual(200);
   expect(publishReport(db, owner, result).version).toBe(1);
@@ -1016,7 +1013,7 @@ it("refuses publication if a folded pause becomes due while writing", async () =
   expect(() => publishReport(db, owner, second)).toThrow(/pause-count/);
 });
 
-it("sends and publishes all 63 complete 120-byte entries", async () => {
+it("keeps all 63 goals in the overview and publishes the full sections", async () => {
   const { db, input, run } = publicationFixture();
   const ids = db.transaction(() => Array.from({ length: 63 }, (_, i) => {
     const { id } = commitChange(db, owner, { op: "add", operationId: `capacity-${i}`, goal: `Capacity ${i}`,
@@ -1043,10 +1040,12 @@ it("sends and publishes all 63 complete 120-byte entries", async () => {
   expect(result.status).toBe("staged");
   if (result.status !== "staged") return;
   expect([...sections, overviews[0].prompt].every(p => Buffer.byteLength(p) <= 8192)).toBe(true);
-  expect(overviews[0].system).toContain("sectionsByState");
-  const grouped: Record<string, string[]> = {};
-  for (const work of expected) (grouped[work.state] ??= []).push(text(work.goal));
-  expect(JSON.parse(overviews[0].prompt)).toEqual({ sectionsByState: grouped, unresolvedReviewCount: 0 });
+  const overview = JSON.parse(overviews[0].prompt);
+  expect(overview.omittedSections).toBe(0);
+  expect(overview.shortenedSections).toBeGreaterThan(0);
+  expect(overview.sections.map(({ goal }: { goal: string }) => goal).sort()).toEqual(expected.map(w => w.goal).sort());
+  expect(overview.sections[0]).toMatchObject({ state: "blocked", blocker: "Review needed", next: "Wait" });
+  expect(overview.sections[0].text).toBe(text(overview.sections[0].goal));
   expect(publishReport(db, owner, result).version).toBe(1);
   const published = Array.from({ length: 63 }, (_, i) => publishedRow(db, 1, i + 1));
   expect(new Map(published.map(row => [row.id, { state: row.state, text: row.text }]))).toEqual(
@@ -1054,15 +1053,24 @@ it("sends and publishes all 63 complete 120-byte entries", async () => {
   expect(previousRow(db, owner, 1, 64, 0)).toBeNull();
 });
 
-it("leaves an unshrinkable 63-entry overview pending", async () => {
-  const f = fixture(63);
-  f.input.maxTurns = 64;
-  const section = vi.fn(async () => JSON.stringify({ text: "x".repeat(160) }));
-  const editor = vi.fn(async () => finish);
-  expect(await f.run(models(section, editor))).toEqual({ status: "incomplete" });
-  expect(section).toHaveBeenCalledTimes(63);
-  expect(editor).not.toHaveBeenCalled();
-  f.released();
+it("counts omitted goals when even the overview's goal list will not fit", async () => {
+  const f = fixture(0);
+  const goals = ["Later ", "Now ", "Next "].map(label => label + "界".repeat(1000));
+  const ids = goals.map((goal, i) => commitChange(f.db, owner, { op: "add", operationId: `goal-${i}`,
+    goal, doneWhen: "Verified", next: "Check" }).id);
+  commitChange(f.db, owner, { op: "pause", id: ids[0], operationId: "pause", expectedRevision: 1,
+    reason: "Waiting", resumeWhen: "Later" });
+  commitChange(f.db, owner, { op: "record", id: ids[1], operationId: "started", expectedRevision: 1,
+    checkpoint: "The test is running" });
+  const prompts: string[] = [];
+  const result = await f.run(models(undefined, async (_, prompt) => { prompts.push(prompt); return finish; }));
+  expect(result.status).toBe("staged");
+  expect(prompts).toHaveLength(1);
+  expect(Buffer.byteLength(prompts[0])).toBeLessThanOrEqual(8192);
+  expect(JSON.parse(prompts[0])).toMatchObject({ omittedSections: 1, shortenedSections: 0, sections: [
+    { state: "ongoing", goal: goals[1], text: "Testing" }, { state: "next", goal: goals[2], text: "Testing" },
+  ] });
+  expect(f.parts()).toHaveLength(4);
 });
 
 it("uses the current checkpoint when history reduction cannot make an item fit", async () => {
@@ -1139,7 +1147,11 @@ it.each([30, 40])("publishes all %i bound entries in snapshot order despite out-
   expect(prompts).toHaveLength(proseExpected.length);
   expect(summaries).toHaveLength(1);
   expect([...prompts, ...summaries].every(p => Buffer.byteLength(p) <= 8192)).toBe(true);
-  expect(JSON.parse(summaries[0])).toEqual({ sections: proseExpected.map(w => [w.state, prose(w.goal)]), unresolvedReviewCount });
+  const overviewInput = JSON.parse(summaries[0]);
+  expect(overviewInput.unresolvedReviewCount).toBe(unresolvedReviewCount);
+  expect(new Map(overviewInput.sections.map(({ goal, state }: { goal: string; state: string }) => [goal, state]))).toEqual(
+    new Map(proseExpected.map(w => [w.goal, w.state])));
+  for (const { goal, text } of overviewInput.sections) if (text !== undefined) expect(text).toBe(prose(goal));
   for (const [i, prompt] of prompts.entries()) {
     expect(prompt).not.toContain("private transcript");
     const { work, changed, events, steps, references, previous: prior } = JSON.parse(prompt);

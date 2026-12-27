@@ -4,16 +4,19 @@ import { dirname, join } from "node:path";
 import { migrate, openDb } from "@spider/db-core";
 import { scratchDbPath } from "@spider/db-core/testutil";
 import type { SnapshotFileRequest } from "../diagnostic-snapshot-files";
+import { openDiagnosticSnapshot } from "../diagnostic-snapshot";
 import { runLocalDoctor } from "../local-diagnostics";
 
 const hooks = vi.hoisted(() => ({
   copies: new Map<string, number>(),
+  requests: [] as string[],
   afterCopy: null as null | ((file: string) => void),
 }));
 vi.mock("../diagnostic-snapshot-process", async importOriginal => {
   const actual = await importOriginal<typeof import("../diagnostic-snapshot-process")>();
   return { snapshotFileRequest(request: SnapshotFileRequest) {
     const result = actual.snapshotFileRequest(request as Extract<SnapshotFileRequest, { kind: "copy" }>);
+    hooks.requests.push(request.kind);
     if (request.kind === "copy") {
       hooks.copies.set(request.file, (hooks.copies.get(request.file) ?? 0) + 1);
       hooks.afterCopy?.(request.file);
@@ -25,7 +28,7 @@ vi.mock("../diagnostic-snapshot-process", async importOriginal => {
 function fixture() {
   const root = mkdtempSync(join(dirname(scratchDbPath("doctor-inventory-reuse")), "doctor-inventory-reuse-"));
   onTestFinished(() => {
-    hooks.copies.clear(); hooks.afterCopy = null;
+    hooks.copies.clear(); hooks.requests.length = 0; hooks.afterCopy = null;
     vi.restoreAllMocks(); vi.unstubAllEnvs();
     rmSync(root, { recursive: true, force: true });
   });
@@ -88,4 +91,15 @@ it("rechecks an active store whose committed identity changes after inspection",
     expect(report.diagnostics).toContainEqual(expect.objectContaining({ reason: expect.stringContaining("store-machine-mismatch") }));
     expect(hooks.copies.get(files[0])).toBe(2);
   } finally { writer.close(); }
+});
+
+it("starts one reader process for a copy, not a second one for the private copy's own index", async () => {
+  const { files } = fixture();
+  const writer = openDb(files[0]);
+  onTestFinished(() => { if (writer.raw.open) writer.close(); });
+  writer.exec("CREATE TABLE late_row(value TEXT); INSERT INTO late_row VALUES ('kept')");
+  hooks.requests.length = 0;
+  const snapshot = openDiagnosticSnapshot(files[0])!;
+  try { expect(snapshot.prepare("SELECT value FROM late_row").get()).toEqual({ value: "kept" }); } finally { snapshot.close(); }
+  expect(hooks.requests).toEqual(["copy"]);
 });

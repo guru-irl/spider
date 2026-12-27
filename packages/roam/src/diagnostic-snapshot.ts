@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { assertTestDbPath, openDbReadOnly, type Db } from "@spider/db-core";
-import { Changed, Unpublished, fileStamp, ownedFileStat, stamp, timestampWindowMs, walIndex, type SnapshotSource } from "./diagnostic-snapshot-files";
+import { Changed, Unpublished, fileStamp, ownedFileStat, performSnapshotFileRequest, stamp, timestampWindowMs, walIndex, type SnapshotSource } from "./diagnostic-snapshot-files";
 import { snapshotFileRequest } from "./diagnostic-snapshot-process";
 
 const snapshots = new Set<string>();
@@ -119,7 +119,8 @@ export function openDiagnosticSnapshot(file: string, observedSource?: (source: S
       try {
         const pages = db.pragma("page_count"); // Force private WAL recovery.
         if (limit) {
-          const recovered = walIndex(Buffer.from(snapshotFileRequest({ kind: "index", file: `${copy}-shm` }), "hex"));
+          // Nobody else opens the private copy, so losing its locks here is harmless.
+          const recovered = walIndex(Buffer.from(performSnapshotFileRequest({ kind: "index", file: `${copy}-shm` }), "hex"));
           if (recovered.frames !== limit.frames || limit.frames !== 0 &&
               (pages !== limit.pages || recovered.first !== limit.first || recovered.second !== limit.second)) throw new Changed();
         }

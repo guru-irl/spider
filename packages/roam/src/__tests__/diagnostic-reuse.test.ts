@@ -50,6 +50,23 @@ it("reuses verified discovery facts without retaining a private copy", () => {
   expect(readdirSync(f.tmp)).toEqual([]);
 });
 
+it("does not keep facts for a store that changed after its copy was taken", () => {
+  const f = fixture(), file = join(f.root, "live.db"), writer = openDb(file);
+  try {
+    writer.exec("CREATE TABLE fixture(value TEXT); INSERT INTO fixture VALUES ('first')");
+    const values = f.reader.memo(db => db.prepare("SELECT value FROM fixture ORDER BY value").pluck().all());
+    const sources = [file, `${file}-wal`, `${file}-shm`];
+    f.ageStamps(...sources);
+    const copy = f.reader.open(file)!;
+    try {
+      writer.exec("INSERT INTO fixture VALUES ('second')");
+      f.ageStamps(...sources);
+      values.remember(file, copy);
+    } finally { copy.close(); }
+    expect(values(file)).toEqual(["first", "second"]);
+  } finally { writer.close(); }
+});
+
 it("does not reuse a snapshot when only the WAL changes", () => {
   const f = fixture(), file = join(f.root, "frozen.db"), writer = openDb(join(f.root, "writer.db"));
   const suffixes = ["", "-wal", "-shm"], sources = suffixes.map(suffix => file + suffix);

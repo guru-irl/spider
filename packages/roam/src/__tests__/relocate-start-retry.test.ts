@@ -6,11 +6,12 @@ import type { CoreIdentity } from "@spider/herdr/contracts";
 import * as hc from "@spider/herdr/client/hc";
 import * as processLocks from "@spider/herdr/sessions/registry";
 import { createLocalIO, createLocalRuntime } from "../relocate/local";
+import { createHomeSupervisor } from "../relocate/supervisor";
 import { MoveRefusal } from "../relocate/logical-path";
 import { LedgerRefusal } from "../relocate/ledger-gate";
 import * as sessionFile from "../session-file";
 import * as deployAdmission from "../deploy-admission";
-import type { LegacySessionPlacement } from "../relocate/types";
+import type { LegacySessionPlacement, SessionId, SupervisorEntry } from "../relocate/types";
 import { join } from "node:path";
 import { deferred } from "./relocate-fakes";
 
@@ -72,7 +73,9 @@ it("reports a persistent pre-spawn failure once when readiness expires", async (
   expect(result).toMatchObject({ ok: false, refusal: { code: "start-pending", message: expect.stringMatching(/ran out of readiness time.*Core lookup unavailable/) } });
   expect(attempts).toBeGreaterThan(1);
   expect(f.launches).toEqual([destination]);
-  expect(log.mock.calls.filter(([line]) => String(line).includes("Core lookup unavailable"))).toHaveLength(1);
+  const lines = log.mock.calls.map(([line]) => String(line)).filter(line => line.includes("Core lookup unavailable"));
+  expect(lines).toHaveLength(1);
+  expect(lines[0]).toContain(id);
 });
 
 it("keeps the last reason if readiness expires inside a later spawn guard", async () => {
@@ -315,6 +318,165 @@ it("does not retry after state-lock release fails following a launch", async () 
   expect(result).toMatchObject({ ok: true, value: { home: { machineId: destination, state: "running" } } });
   expect(f.launches).toEqual([destination]);
   expect(log.mock.calls.filter(([line]) => String(line).includes("State lock release failed"))).toHaveLength(1);
+});
+
+async function runningArrival() {
+  const f = await contextRelocateFixture({ nativeEffects: true, realNativeLaunch: true, startupRows: true });
+  const moved = await f.relocate();
+  if (!moved.ok || moved.value.home.state !== "running" || !("placement" in moved.value)) throw new Error("Expected a running arrival");
+  expect(f.exitOwner(destination)).toBe(true);
+  vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+  return { f, home: moved.value.home, placement: moved.value.placement };
+}
+
+it("does not hold up another session's stop when a supervisor start fails", async () => {
+  const { f, home, placement } = await runningArrival();
+  const other = "other-session" as SessionId;
+  const entries: SupervisorEntry[] = [
+    { sessionId: id, home, placement },
+    { sessionId: other, home: { sessionId: other, machineId: destination, epoch: 1, state: "stopped", destination: null, moveId: null, updatedAt: 1 }, placement: null },
+  ];
+  let attempts = 0, stoppedAt: number | undefined;
+  f.onCoreLookup(() => { attempts++; throw new Error("Core unavailable"); });
+  advanceRetries(f);
+  const real = f.target.adapters.supervisor, startedAt = f.now();
+  const loop = createHomeSupervisor({ ...real, catalog: undefined, paused: () => false, pauseGeneration: () => 0,
+    entries: async () => entries, owner: async () => ({ kind: "free" }), finalizeArrival: undefined,
+    activate: async () => ({ ok: true, value: undefined }), report() {}, clearRefusal() {},
+    async stopStopped(stopped) {
+      stoppedAt = f.now() - startedAt;
+      return { sessionId: stopped.sessionId, machineId: destination, home: stopped, bootId: "fixture", observedAt: 1, evidence: { kind: "confirmed", owner: null } };
+    },
+  }, () => {});
+  try { await f.onBox(() => loop.tick()); }
+  finally { await loop.stop(); }
+  expect(stoppedAt).toBe(0);
+  expect(attempts).toBe(1);
+  expect(f.launches).toEqual([destination]);
+});
+
+it("lets the supervisor stop without retrying its failing session", async () => {
+  const { f, home, placement } = await runningArrival();
+  const real = f.target.adapters.supervisor;
+  const loop = createHomeSupervisor({ ...real, catalog: undefined, paused: () => false, pauseGeneration: () => 0,
+    entries: async () => [{ sessionId: id, home, placement }], owner: async () => ({ kind: "free" }),
+    finalizeArrival: undefined, activate: async () => ({ ok: true, value: undefined }), report() {}, clearRefusal() {},
+  }, () => {});
+  const startedAt = f.now();
+  let attempts = 0, stopped: Promise<void> | undefined;
+  f.onCoreLookup(() => { if (++attempts === 1) stopped = loop.stop(); throw new Error("Core unavailable"); });
+  advanceRetries(f);
+  try {
+    await f.onBox(() => loop.tick());
+    expect(stopped).toBeDefined();
+    await stopped;
+    expect(f.now() - startedAt).toBe(0);
+    expect(attempts).toBe(1);
+  } finally { await loop.stop(); }
+});
+
+it("retries a proven pre-spawn failure on the supervisor's next sweep", async () => {
+  const { f, home, placement } = await runningArrival();
+  const real = f.target.adapters.supervisor;
+  const loop = createHomeSupervisor({ ...real, catalog: undefined, paused: () => false, pauseGeneration: () => 0,
+    entries: async () => [{ sessionId: id, home, placement }], owner: async () => ({ kind: "free" }),
+    finalizeArrival: undefined, activate: async () => ({ ok: true, value: undefined }), report() {}, clearRefusal() {},
+  }, () => {});
+  let attempts = 0;
+  f.onCoreLookup(() => { attempts++; throw new Error("Core unavailable"); });
+  advanceRetries(f, 2);
+  try { await f.onBox(async () => { await loop.tick(); await loop.tick(); }); }
+  finally { await loop.stop(); }
+  expect(attempts).toBe(2);
+  expect(f.launches).toEqual([destination]);
+});
+
+it("leaves a busy context read to the supervisor's next sweep", async () => {
+  const { f, home, placement } = await runningArrival();
+  const prepare = Database.prototype.prepare;
+  let failures = 0;
+  vi.spyOn(Database.prototype, "prepare").mockImplementation(function (this: Database.Database, sql) {
+    if (this.name.startsWith(join(f.box.root, "roam", "stores") + "/") && sql.startsWith("SELECT origin_machine FROM sessions")) {
+      failures++;
+      throw new Database.SqliteError("Busy receiving store", "SQLITE_BUSY");
+    }
+    return prepare.call(this, sql);
+  });
+  const waits = advanceRetries(f, 3);
+  const result = await f.onBox(() => f.target.adapters.supervisor.start(home, placement));
+  expect(result).toMatchObject({ ok: false });
+  expect(failures).toBe(1);
+  expect(waits()).toBe(0);
+  expect(f.launches).toEqual([destination]);
+});
+
+it.each([
+  ["safe", "Transcript read interrupted", "Transcript read interrupted"],
+  ["private", "Failed reading /private/synthetic-file", "[private error message omitted]"],
+])("stops after two failed transcript checks and reports the %s reason safely", async (_kind, failure, expected) => {
+  const { f, home, placement } = await runningArrival();
+  let scans = 0;
+  const inspect = sessionFile.inspectSession;
+  vi.spyOn(sessionFile, "inspectSession").mockImplementation(async (...args) => {
+    if (args[0] === f.boxTranscript) { scans++; throw new Error(failure); }
+    return inspect(...args);
+  });
+  advanceRetries(f, 4);
+  const result = await f.onBox(() => f.target.adapters.ports.start(home, placement));
+  expect(scans).toBe(2);
+  expect(result).toMatchObject({ ok: false, refusal: { code: "start-pending", message: expected } });
+  expect(JSON.stringify(result)).not.toContain("synthetic-file");
+  expect(f.launches).toEqual([destination]);
+});
+
+it("retries one short transcript failure and starts exactly once", async () => {
+  const { f, home, placement } = await runningArrival();
+  let scans = 0;
+  const inspect = sessionFile.inspectSession;
+  vi.spyOn(sessionFile, "inspectSession").mockImplementation(async (...args) => {
+    if (args[0] === f.boxTranscript && ++scans === 1) throw new Error("Transcript read interrupted");
+    return inspect(...args);
+  });
+  advanceRetries(f);
+  const result = await f.onBox(() => f.target.adapters.ports.start(home, placement));
+  expect(result).toMatchObject({ ok: true });
+  expect(scans).toBe(2);
+  expect(f.launches).toEqual([destination, destination]);
+});
+
+it("holds the maintenance lock until the native spawn returns", async () => {
+  const { f, home, placement } = await runningArrival();
+  const entered = deferred(), release = deferred(), invoke = vi.mocked(hc.invokeCli).getMockImplementation()!;
+  vi.mocked(hc.invokeCli).mockImplementation(async (...args) => {
+    if (args[1][0] === "run") { entered.resolve(); await release.promise; }
+    return invoke(...args);
+  });
+  await f.onBox(async () => {
+    const starting = f.target.adapters.ports.start(home, placement);
+    try {
+      await entered.promise;
+      await expect(processLocks.withProcessLock(join(f.box.root, "roam"), "roam-maintenance", async () => "entered", { timeoutMs: 0 }))
+        .rejects.toMatchObject({ code: "lock-occupied" });
+    } finally { release.resolve(); await starting; }
+    expect(await processLocks.withProcessLock(join(f.box.root, "roam"), "roam-maintenance", async () => "entered")).toBe("entered");
+  });
+  expect(f.launches).toEqual([destination, destination]);
+});
+
+it("does not spawn when readiness expires at the final home check", async () => {
+  const { f, home, placement } = await runningArrival();
+  let guarding = false, expired = false;
+  f.beforeSpawn(() => { guarding = true; });
+  const read = f.target.options.homes.read;
+  vi.spyOn(f.target.options.homes, "read").mockImplementation(async (...args) => {
+    const current = await read(...args);
+    if (guarding && !expired) { expired = true; f.advance(f.config.limits.readyMs); }
+    return current;
+  });
+  const result = await f.onBox(() => f.target.adapters.ports.start(home, placement));
+  expect(expired).toBe(true);
+  expect(result).toMatchObject({ ok: false, refusal: { code: "start-pending", message: expect.stringContaining("ran out of readiness time") } });
+  expect(f.launches).toEqual([destination]);
 });
 
 it("logs but does not retry an uncertain legacy launch", async () => {

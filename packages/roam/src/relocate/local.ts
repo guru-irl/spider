@@ -800,7 +800,7 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
   // Retry only before an effect can have been issued. A missing row or a
   // different home is a refusal, not a reason to wait for periodic sync.
   async function withContextReadiness<T>(home: SettledHome, attempt: (time: ReadinessDeadline, resume: (left: number) => ReadinessDeadline) => Promise<V0Result<T>>,
-    retry?: { unexpected(error: unknown): boolean; timeout(): V0Result<never> }): Promise<V0Result<T>> {
+    retry?: false | { unexpected(error: unknown): boolean; timeout(): V0Result<never> }): Promise<V0Result<T>> {
     let time = readinessDeadline(options.clock, options.limits.readyMs);
     const resume = (left: number) => { time.close(); return time = readinessDeadline(options.clock, left); };
     try {
@@ -816,11 +816,11 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
           if (error instanceof SessionNoteError && !error.retryable)
             return refusal("install-failed", `The committed arrival note could not be verified (${error.code}).`,
               "Restore the exact destination transcript before retrying Start or relocation.");
-          if (retry ? !retry.unexpected(error) : !(error instanceof BusyArrivalRead) && !(error instanceof SessionNoteError)) throw error;
+          if (retry === false || (retry ? !retry.unexpected(error) : !(error instanceof BusyArrivalRead) && !(error instanceof SessionNoteError))) throw error;
         }
         await waitForReadyRetry(options.clock, time);
       }
-      return retry?.timeout() ?? launchTimedOut();
+      return retry ? retry.timeout() : launchTimedOut();
     } finally { time.close(); }
   }
   const stopped = createLocalStop(options, io, withSessionState);
@@ -1073,7 +1073,7 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
     return ready;
   }
   async function start(home: RunningHome, placement: SessionPlacement, mode?: { waitForSessionRow: true }): Promise<V0Result<{terminal:string}>> {
-    let admissionRefused = false, mayBeIssued = false;
+    let admissionRefused = false, mayBeIssued = false, transcriptFailed = false;
     let diagnostic: Diagnostic | undefined;
     const timeout = () => diagnostic ? refusal("start-pending", `${launchTimedOut().refusal.message} ${diagnostic.message}${diagnostic.code === null ? "" : ` (${diagnostic.code})`}`) : launchTimedOut();
     const generation = readPauseGeneration(options.root);
@@ -1113,7 +1113,12 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
           time?.close();
           const scanStarted = options.clock.now();
           try {
-            await verifyLocalTranscript(placement, options);
+            try { await verifyLocalTranscript(placement, options); }
+            catch (error) {
+              if (transcriptFailed) { diagnostic = errorDiagnostic(error); throw new MoveRefusal("start-pending", diagnostic.message); }
+              transcriptFailed = true;
+              throw error;
+            }
             if (options.clock.now() - scanStarted >= transcriptWorkMs(options.limits)) throw new MoveRefusal("start-pending", "The transcript check ran out of time.");
           } finally { if (left !== undefined) resumedTime = resume ? resume(left) : readinessDeadline(options.clock, left); }
           if ((await inspectOwner(home.sessionId,placement,"start")).owner.kind !== "free")
@@ -1179,7 +1184,7 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
           }
         }
         return launch(time, resume);
-      }, retry);
+      }, mode ? retry : false);
       if (!mode) return await launch();
       const startedAt = options.clock.now();
       if (!await runnable(home, placement)) return refusal("start-pending", "The local running home does not authorize launch.");
@@ -1206,9 +1211,10 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
     } catch (error) {
       diagnostic = errorDiagnostic(error);
       return admissionRefused ? refusal("start-pending", "Maintenance prevents a new session start.")
+        : !mode && placement.version === 1 && !mayBeIssued ? refusal("start-pending", `The session could not be started: ${diagnostic.message}`)
         : refusal("start-pending",START_REPLY_PENDING);
     } finally {
-      if (diagnostic) try { process.stderr.write(`Roaming start: ${JSON.stringify(diagnostic)}\n`); } catch { /* Diagnostics do not change launch outcomes. */ }
+      if (diagnostic) try { process.stderr.write(`Roaming start ${JSON.stringify(home.sessionId)}: ${JSON.stringify(diagnostic)}\n`); } catch { /* Diagnostics do not change launch outcomes. */ }
     }
   }
   async function locate(machineId: string,id: SessionId): Promise<V0Result<SessionPlacement>> {

@@ -132,14 +132,22 @@ describe("packaged planning guidance keeps the parent's outcome visible", () => 
 
   it.each([2, 3])("preserves plan recovery and separates task completion from delivery in %s", (index) => {
     const md = guide(guides[index]);
-    expect(md).toMatch(/progress\.md/);
+    expect(md).toContain("pi-tools.md#plan-execution");
+    expect(md).not.toMatch(/SDD ledger|task-done|sdd-cleanup|ledger paths?|--adopt-legacy|progress file/i);
+    expect(md.match(/progress\.md/g) ?? []).toHaveLength(1);
+    expect(md).toMatch(/new session.*commits.*rerun/i);
+    expect(md).toMatch(/Ruling:.*cost if wrong/i);
     expect(md).toMatch(/git log/);
-    expect(md).toMatch(/workstream/i);
-    expect(md).toMatch(/steps/i);
-    expect(md).toMatch(/stable work ID.*progress\.md/i);
     expect(md).toMatch(/on resume[^.]*read[^.]*(?:workstream|Ledger)[^.]*revision/i);
     expect(md).toMatch(/(?:task|step) completion[^.]*deliver/i);
-    expect(md).toMatch(/pi-tools\.md/);
+  });
+
+  it("keeps the fix round and its base recoverable", () => {
+    expect(guide(guides[3])).toMatch(/FIX_BASE.*round|round.*FIX_BASE/i);
+  });
+
+  it("has a child hand evidence to the parent without recording progress", () => {
+    expect(guide(guides[2])).toMatch(/child.*parent.*no Ledger writes/i);
   });
 
   it("teaches the current first-run entry point", () => {
@@ -236,6 +244,9 @@ describe("all shipped skill files are Pi-portable", () => {
             const tokens = [...line.matchAll(new RegExp(rule.pattern.source, "g"))];
             const governed = [...line.matchAll(prohibitedTempCall)].map((match) =>
               (match.index ?? 0) + match[0].search(rule.pattern));
+            // The plan example supplies its own project-local directory, not the system temp path.
+            const local = line.indexOf('`D=$(mktemp -d "$PWD/.spider/scratch/plan.XXXXXXXX")`');
+            if (local !== -1) governed.push(local + '`D=$('.length);
             if (tokens.every((token) => governed.includes(token.index ?? -1))) continue;
           }
           if (rule !== tempCalls && rule.name === "volatile-system-temp" && exemptionMarker.test(line)) {
@@ -390,6 +401,7 @@ describe("all shipped skill files are Pi-portable", () => {
         fs.unlinkSync(file);
       }
       fs.writeFileSync(path.join(root, "safe.md"), [
+        'Create the private directory with `D=$(mktemp -d "$PWD/.spider/scratch/plan.XXXXXXXX")`.',
         "spider message cannot resume a completed child.",
         "Never use spider message to resume a completed child.",
         "Never use /tmp. <!-- guard-allow: prohibition -->",

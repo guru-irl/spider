@@ -14,8 +14,11 @@ git rev-parse --verify --quiet "${base}^{commit}" >/dev/null || { echo "bad BASE
 git rev-parse --verify --quiet "${head}^{commit}" >/dev/null || { echo "bad HEAD: $head" >&2; exit 2; }
 git merge-base --is-ancestor "$base" "$head" || { echo "HEAD is not a descendant of BASE: ${base}..${head}" >&2; exit 3; }
 [ "$(git rev-list --count "${base}..${head}")" -gt 0 ] || { echo "empty commit range: ${base}..${head}" >&2; exit 3; }
-dir=$(bash "$(cd "$(dirname "$0")" && pwd)/sdd-workspace" "$plan")
-out=${4:-"$dir/review-$(git rev-parse --short "$base")..$(git rev-parse --short "$head").diff"}
+out=${4:-}
+if [ -z "$out" ]; then
+  dir=$(bash "$(cd "$(dirname "$0")" && pwd)/sdd-workspace" "$plan")
+  out="$dir/review-$(git rev-parse --short "$base")..$(git rev-parse --short "$head").diff"
+fi
 {
   echo "# Review package: ${base}..${head}"
   echo

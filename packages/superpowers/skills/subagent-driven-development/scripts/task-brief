@@ -136,9 +136,12 @@ content=$(awk -v n="$n" '
 content=${content%x}
 lines=$(printf '%s' "$content" | wc -l | tr -d ' ')
 [[ $lines =~ ^[0-9]+$ ]] || { echo "task-brief: could not count lines" >&2; exit 1; }
-# Validate ownership even if the caller supplies OUTFILE, but only after extraction.
-dir=$(bash "$workspace_script" "$plan")
-out=${3:-"$dir/task-${n}-brief.md"}
+# Resolve a workspace only for legacy default destinations.
+out=${3:-}
+if [ -z "$out" ]; then
+  dir=$(bash "$workspace_script" "$plan")
+  out="$dir/task-${n}-brief.md"
+fi
 [ "$out" = "$candidate" ] || existing=0
 if [ -z "${3:-}" ]; then
   for target in ${existing_defaults[@]+"${existing_defaults[@]}"}; do

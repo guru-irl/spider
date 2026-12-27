@@ -62,6 +62,10 @@ For failed tests record the exit code, log and next fix without dispositions. Fo
 
 `record` starts Next work or advances Ongoing work. Resume Blocked or Paused work only after clearing the blocker with `resume {id,expectedRevision,reason,next}`. Refresh `view` after binds, settlements and conflicts. Check the steps before retrying; never resolve a step twice. For plan work, deliver from Ongoing only after all steps are resolved and the closing checks satisfy `doneWhen`. Otherwise keep `next` current.
 
+### Evidence files
+
+From the execution worktree, check that `.spider/scratch` is inside it, ignored and not redirected. Create it if missing, then make a fresh private directory with `D=$(mktemp -d "$PWD/.spider/scratch/plan.XXXXXXXX")`. Pass absolute paths to the helpers and invoke them with `bash` from that worktree. Use `$D/task-N-brief.md`, `$D/task-N-report.md` for a worker, `$D/review-BASE..HEAD.diff` with actual SHAs, and a unique `$D/task-N-ATTEMPT.log` per test attempt. Keep artifacts as evidence, not as a record of which task is next. Attach log references as needed. If evidence is missing, recover it from git and fresh tests, not an old report.
+
 ## Read vs edit
 
 Use `read` (not `spider exec_file`) when you are about to `edit` a file — the

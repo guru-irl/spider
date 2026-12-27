@@ -39,7 +39,7 @@ spider run:
     1. Implement exactly what the task specifies
     2. Write tests with TDD: run and observe RED before implementing, then GREEN
     3. Verify implementation works
-    4. Commit your work
+    4. If commits are permitted, name the plan and Task N in each commit
     5. Self-review (see below)
     6. Report back
 
@@ -54,7 +54,11 @@ spider run:
     While iterating, run the focused test for what you're changing; run the
     full suite once before committing when project instructions permit it.
     Do not dispatch nested implementers or reviewers. The controller owns
-    task review; self-review is your own inspection, not another subagent.
+    task review and Ledger writes. Self-review is your own inspection.
+    For each covering test or fix, set log to a fresh absolute task log path
+    supplied by the parent. Through spider exec, use the actual test command:
+    rc=0; command args >"$log" 2>&1 || rc=$?; tail -n 5 "$log"; exit "$rc"
+    Report the exact command, exit code, summary (even if silent), and log path.
 
     ## Code Organization
 
@@ -123,7 +127,7 @@ spider run:
 
     Write your full report to [REPORT_FILE]:
     - What you implemented (or what you attempted, if blocked)
-    - What you tested and test results
+    - Full commit range, covering test evidence, decisions and unfinished work
     - **TDD Evidence** (if TDD was required for this task):
       - RED: command run, relevant failing output before implementation, and why the failure was expected
       - GREEN: command run and relevant passing output after implementation

@@ -13,7 +13,7 @@ spider run:
     (including appended fix results), and [DIFF_FILE]. The prior findings
     to check, verbatim: [FINDINGS]. FIX_BASE was [FIX_BASE_SHA]; HEAD is
     [HEAD_SHA]. The diff file comes from
-    bash scripts/review-package PLAN_FILE FIX_BASE HEAD, run by absolute path
+    bash /absolute/skills/subagent-driven-development/scripts/review-package PLAN_FILE FIX_BASE HEAD OUTFILE, run by absolute path
     from the execution worktree.
 
     Your review is read-only: do not edit source, index, HEAD or branch state.
@@ -40,7 +40,7 @@ spider run:
       findings remain open (list them).
 ```
 
-**Inputs:** `[BRIEF_FILE]` is the same plan-scoped task brief the implementer
+**Inputs:** `[BRIEF_FILE]` is the same task brief the implementer
 used; `[REPORT_FILE]` includes the fix's covering test command and output;
 `[FINDINGS]` lists previous Critical/Important findings and spec gaps;
 `[DIFF_FILE]` is the scoped review package. Every path in a real run brief

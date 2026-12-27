@@ -64,7 +64,7 @@ For failed tests record the exit code, log and next fix without dispositions. Fo
 
 ### Evidence files
 
-From the execution worktree, check that `.spider/scratch` is inside it, ignored and not redirected. Create it if missing, then make a fresh private directory with `D=$(mktemp -d "$PWD/.spider/scratch/plan.XXXXXXXX")`. Pass absolute paths to the helpers and invoke them with `bash` from that worktree. Use `$D/task-N-brief.md`, `$D/task-N-report.md` for a worker, `$D/review-BASE..HEAD.diff` with actual SHAs, and a unique `$D/task-N-ATTEMPT.log` per test attempt. Keep artifacts as evidence, not as a record of which task is next. Attach log references as needed. If evidence is missing, recover it from git and fresh tests, not an old report.
+From the execution worktree, use `git check-ignore .spider/scratch/` and verify that neither `.spider` nor `.spider/scratch` is a symlink. Create `.spider/scratch` if missing. Make a fresh private directory with `D=$(mktemp -d "$PWD/.spider/scratch/plan.XXXXXXXX")`, then print its absolute path and use that value in later calls. Pass absolute paths to the helpers and invoke them with `bash` from that worktree. Use `$D/task-N-brief.md`, `$D/task-N-report.md` for a worker, `$D/review-BASE..HEAD.diff` with actual SHAs, and a unique `$D/task-N-ATTEMPT.log` per test attempt. Keep artifacts as evidence, not as a record of which task is next. Attach log references as needed. If evidence is missing, recover it from git and fresh tests, not an old report.
 
 ## Read vs edit
 

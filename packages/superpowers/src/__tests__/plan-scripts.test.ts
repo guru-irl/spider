@@ -34,235 +34,101 @@ function commit(root: string, message: string) {
 function script(root: string, dir: string, name: string, ...args: string[]) {
   return run(root, "bash", path.join(dir, name), ...args);
 }
-function workspace(root: string, plan: string) {
-  const result = script(root, sdd, "sdd-workspace", plan);
-  expect(result.status, result.stderr).toBe(0);
-  return result.stdout.trim();
-}
 afterEach(() => { for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true }); });
 
-describe("plan-scoped SDD workspace and artifacts", () => {
-  it("requires a real plan and isolates two plans with an ignored workspace", () => {
+describe("plan artifacts", () => {
+  it("requires an explicit nonempty destination for each helper", () => {
     const root = fixture();
-    expect(script(root, sdd, "sdd-workspace").status).toBe(2);
-    expect(script(root, sdd, "sdd-workspace", "missing.md").status).toBe(2);
-    const a = workspace(root, "plan-a.md");
-    const b = workspace(root, "plan-b.md");
-    expect(a).toBe(path.join(root, ".superpowers/sdd/plan-a"));
-    expect(b).toBe(path.join(root, ".superpowers/sdd/plan-b"));
-    expect(fs.readFileSync(path.join(a, "plan-path"), "utf8")).toBe("plan-a.md\n");
-    expect(fs.readFileSync(path.join(root, ".superpowers/sdd/.gitignore"), "utf8")).toBe("*\n");
-    expect(run(root, "git", "status", "--porcelain").stdout).not.toContain(".superpowers");
-    expect(workspace(root, path.join(root, "plan-a.md"))).toBe(a);
-  });
-
-  it("preserves project ignore rules on creation and recovery", () => {
-    const root = fixture();
-    const ignore = path.join(root, ".superpowers/sdd/.gitignore");
-    fs.mkdirSync(path.dirname(ignore), { recursive: true });
-    fs.writeFileSync(ignore, "*.log\n");
-    const dir = workspace(root, "plan-a.md");
-    expect(workspace(root, "plan-a.md")).toBe(dir);
-    expect(fs.readFileSync(ignore, "utf8")).toBe("*.log\n");
-  });
-
-  it("disambiguates identical basenames, protects foreign ownership and keeps both briefs", () => {
-    const root = fixture();
-    for (const side of ["alpha", "beta"]) {
-      const dir = path.join(root, "docs", side);
-      fs.mkdirSync(dir, { recursive: true });
-      fs.writeFileSync(path.join(dir, "plan.md"), `## Task 1: First\n\n${side}-only requirement.\n`);
+    const base = run(root, "git", "rev-parse", "HEAD").stdout.trim();
+    const head = commit(root, "change");
+    for (const output of [[], [""]]) {
+      expect(script(root, sdd, "task-brief", "plan-a.md", "1", ...output).status).toBe(2);
+      expect(script(root, sdd, "review-package", "plan-a.md", base, head, ...output).status).toBe(2);
     }
-    const a = workspace(root, "docs/alpha/plan.md");
-    const b = workspace(root, "docs/beta/plan.md");
-    expect(a).not.toBe(b);
-    expect(workspace(root, "docs/alpha/../alpha/plan.md")).toBe(a);
-    for (const [side, dir] of [["alpha", a], ["beta", b]]) {
-      expect(script(root, sdd, "task-brief", `docs/${side}/plan.md`, "1").status).toBe(0);
-      expect(fs.readFileSync(path.join(dir, "task-1-brief.md"), "utf8")).toContain(`${side}-only requirement`);
-    }
-    fs.mkdirSync(path.join(root, ".superpowers/sdd/plan-a"));
-    fs.writeFileSync(path.join(root, ".superpowers/sdd/plan-a/plan-path"), "someone-else.md\n");
-    fs.writeFileSync(path.join(root, ".superpowers/sdd/plan-a/progress.md"), "foreign progress\n");
-    expect(workspace(root, "plan-a.md")).not.toBe(path.join(root, ".superpowers/sdd/plan-a"));
-    expect(fs.readFileSync(path.join(root, ".superpowers/sdd/plan-a/progress.md"), "utf8")).toBe("foreign progress\n");
+    expect(fs.existsSync(path.join(root, ".superpowers"))).toBe(false);
   });
 
-  it("resumes a flat legacy ledger without an identity line and never deletes it", () => {
-    const root = fixture();
-    const old = path.join(root, ".superpowers/sdd");
-    fs.mkdirSync(old, { recursive: true });
-    fs.writeFileSync(path.join(old, "progress.md"), "Plan: plan-a.md\nTask 1: complete (commits abc..def, review clean)\n");
-    const result = workspace(root, "plan-a.md");
-    expect(result).toBe(old);
-    expect(fs.readFileSync(path.join(old, "progress.md"), "utf8")).toContain("Task 1: complete");
-    expect(workspace(root, "plan-a.md")).toBe(old);
-    expect(script(root, sdd, "task-brief", "plan-a.md", "2").status).toBe(0);
-    expect(fs.readFileSync(path.join(old, "task-2-brief.md"), "utf8")).toContain("Second requirement");
-    expect(fs.existsSync(path.join(old, "progress.md"))).toBe(true);
-    const other = script(root, sdd, "sdd-workspace", "plan-b.md");
-    expect(other.status).not.toBe(0);
-    expect(other.stderr).toContain("legacy ledger belongs to another plan");
-    expect(fs.existsSync(path.join(old, "progress.md"))).toBe(true);
-  });
-
-  it("refuses a flat legacy ledger naming another plan or lacking evidence without explicit opt-in", () => {
-    const root = fixture();
-    const old = path.join(root, ".superpowers/sdd");
-    fs.mkdirSync(old, { recursive: true });
-    const ledger = path.join(old, "progress.md");
-    fs.writeFileSync(ledger, "# old ledger\nTask 0: complete\nPlan: plan-b.md\nTask 1: complete\n");
-    const foreign = script(root, sdd, "sdd-workspace", "plan-a.md");
-    expect(foreign.status).toBe(2);
-    expect(foreign.stderr).toContain("legacy ledger names another plan");
-    expect(fs.existsSync(path.join(old, "plan-path"))).toBe(false);
-    const optInForeign = script(root, sdd, "sdd-workspace", "--adopt-legacy", "plan-a.md");
-    expect(optInForeign.status).toBe(2);
-    expect(optInForeign.stderr).toContain("legacy ledger names another plan");
-    expect(fs.existsSync(path.join(old, "plan-path"))).toBe(false);
-    fs.writeFileSync(ledger, "Task 1: complete\n");
-    const unknown = script(root, sdd, "sdd-workspace", "plan-a.md");
-    expect(unknown.status).toBe(2);
-    expect(unknown.stderr).toMatch(/adopt-legacy/);
-    expect(fs.existsSync(path.join(old, "plan-path"))).toBe(false);
-    const adopted = script(root, sdd, "sdd-workspace", "--adopt-legacy", "plan-a.md");
-    expect(adopted.status, adopted.stderr).toBe(0);
-    expect(adopted.stdout.trim()).toBe(old);
-    const second = script(root, sdd, "sdd-workspace", "plan-b.md");
-    expect(second.status).toBe(2);
-    expect(second.stderr).toContain("legacy ledger belongs to another plan");
-    expect(fs.readFileSync(path.join(old, "plan-path"), "utf8")).toBe("plan-a.md\n");
-  });
-
-  it("refuses flat legacy identity headers and formatted foreign plan references", () => {
-    const root = fixture();
-    const old = path.join(root, ".superpowers/sdd");
-    fs.mkdirSync(old, { recursive: true });
-    const ledger = path.join(old, "progress.md");
-    for (const header of ["# SDD ledger — plan: plan-b.md", "**Plan:** plan-b.md", "- `Plan:` plan-b.md", "## Plan: plan-b.md", "plan: plan-b.md", "> Plan: plan-b.md", "Plan file: plan-b.md"]) {
-      fs.writeFileSync(ledger, `${header}\nTask 1: complete\n`);
-      const result = script(root, sdd, "sdd-workspace", "--adopt-legacy", "plan-a.md");
-      expect(result.status, header).toBe(2);
-      expect(result.stderr, header).toContain("legacy ledger names another plan");
-      expect(fs.existsSync(path.join(old, "plan-path")), header).toBe(false);
-    }
-  });
-
-  it("adopts a flat ledger with a matching formatted plan reference without opt-in", () => {
-    const root = fixture();
-    const old = path.join(root, ".superpowers/sdd");
-    fs.mkdirSync(old, { recursive: true });
-    for (const header of ["**Plan:** plan-a.md", "## Plan: plan-a.md", "plan: plan-a.md", "> Plan: plan-a.md", "Plan file: plan-a.md"]) {
-      fs.rmSync(path.join(old, "plan-path"), { force: true });
-      fs.writeFileSync(path.join(old, "progress.md"), `${header}\nTask 1: complete\n`);
-      const result = script(root, sdd, "sdd-workspace", "plan-a.md");
-      expect(result.status, header + result.stderr).toBe(0);
-      expect(result.stdout.trim()).toBe(old);
-      expect(fs.readFileSync(path.join(old, "plan-path"), "utf8")).toBe("plan-a.md\n");
-    }
-  });
-
-  it("refuses a flat ledger referencing a missing plan directory even with opt-in", () => {
-    const root = fixture();
-    const old = path.join(root, ".superpowers/sdd");
-    fs.mkdirSync(old, { recursive: true });
-    fs.writeFileSync(path.join(old, "progress.md"), "Plan: gone/plan-a.md\nTask 1: complete\n");
-    const result = script(root, sdd, "sdd-workspace", "--adopt-legacy", "plan-a.md");
+  it("refuses to extract a brief from an unborn worktree", () => {
+    const root = fixture(false);
+    const out = path.join(root, "brief.md");
+    const result = script(root, sdd, "task-brief", "plan-a.md", "1", out);
     expect(result.status).toBe(2);
-    expect(result.stderr).toContain("legacy ledger names another plan");
-    expect(fs.existsSync(path.join(old, "plan-path"))).toBe(false);
+    expect(result.stderr).toContain("base commit");
+    expect(fs.existsSync(out)).toBe(false);
   });
 
-  it("prefers an owned scoped ledger over a foreign flat legacy ledger", () => {
-    const root = fixture();
-    const dir = workspace(root, "plan-a.md");
-    fs.writeFileSync(path.join(dir, "progress.md"), "# SDD ledger — plan: ./plan-a.md  \r\nTask 1: complete\n");
-    const old = path.join(root, ".superpowers/sdd");
-    fs.writeFileSync(path.join(old, "progress.md"), "Plan: plan-b.md\nTask 1: complete\n");
-    expect(workspace(root, "plan-a.md")).toBe(dir);
-    expect(fs.existsSync(path.join(old, "plan-path"))).toBe(false);
-  });
-
-  it("does not let an empty unowned scoped directory hide a foreign flat ledger", () => {
-    const root = fixture();
-    const base = path.join(root, ".superpowers/sdd");
-    fs.mkdirSync(path.join(base, "plan-a"), { recursive: true });
-    fs.writeFileSync(path.join(base, "progress.md"), "Plan: plan-b.md\nTask 1: complete\n");
-    const result = script(root, sdd, "sdd-workspace", "plan-a.md");
-    expect(result.status).toBe(2);
-    expect(result.stderr).toMatch(/legacy ledger names another plan/);
-    expect(fs.existsSync(path.join(base, "plan-a/plan-path"))).toBe(false);
-  });
-
-  it("refuses a symlinked base on the first call without writing outside", () => {
-    for (const level of [".superpowers", ".superpowers/sdd"]) {
-      const root = fixture();
-      const outside = path.join(root, "outside");
-      fs.mkdirSync(outside);
-      if (level === ".superpowers/sdd") fs.mkdirSync(path.join(root, ".superpowers"));
-      fs.symlinkSync(outside, path.join(root, level));
-      const result = script(root, sdd, "sdd-workspace", "plan-a.md");
-      expect(result.status, level).toBe(2);
-      expect(fs.readdirSync(outside), level).toEqual([]);
-    }
-  });
-
-  it("does not claim a scoped ledger with an unresolved identity", () => {
-    const root = fixture();
-    const dir = path.join(root, ".superpowers/sdd/plan-a");
-    fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(path.join(dir, "progress.md"), "# SDD ledger — plan: gone/plan-a.md\n");
-    const result = script(root, sdd, "sdd-workspace", "plan-a.md");
-    expect(result.status, result.stderr).toBe(0);
-    expect(result.stdout.trim()).not.toBe(dir);
-    expect(fs.existsSync(path.join(dir, "plan-path"))).toBe(false);
-    fs.writeFileSync(path.join(dir, "plan-path"), "plan-a.md\n");
-    const second = script(root, sdd, "sdd-workspace", "plan-a.md");
-    expect(second.status).toBe(2);
-    expect(second.stderr).toContain("workspace ledger identifies a different plan");
-  });
-
-  it("rejects a scoped symlink escape even when the external workspace claims this plan", () => {
-    const root = fixture();
-    const base = path.join(root, ".superpowers/sdd");
-    const outside = path.join(root, "outside");
-    fs.mkdirSync(base, { recursive: true });
-    fs.mkdirSync(outside);
-    fs.writeFileSync(path.join(outside, "plan-path"), "plan-a.md\n");
-    fs.writeFileSync(path.join(outside, "progress.md"), "# SDD ledger — plan: plan-a.md\n");
-    fs.symlinkSync(outside, path.join(base, "plan-a"));
-    const result = script(root, sdd, "sdd-workspace", "plan-a.md");
-    expect(result.status).toBe(2);
-    expect(result.stderr).toContain("workspace escapes .superpowers/sdd");
-    expect(fs.readFileSync(path.join(outside, "plan-path"), "utf8")).toBe("plan-a.md\n");
-    expect(fs.readFileSync(path.join(outside, "progress.md"), "utf8")).toBe("# SDD ledger — plan: plan-a.md\n");
-  });
-
-  it("refuses a scoped ledger whose first line identifies a different plan", () => {
-    const root = fixture();
-    const dir = workspace(root, "plan-a.md");
-    fs.writeFileSync(path.join(dir, "progress.md"), "# SDD ledger — plan: plan-b.md\nTask 1: complete\n");
-    const result = script(root, sdd, "sdd-workspace", "plan-a.md");
-    expect(result.status).not.toBe(0);
-    expect(result.stderr).toContain("workspace ledger identifies a different plan");
-    expect(fs.readFileSync(path.join(dir, "progress.md"), "utf8")).toContain("plan-b.md");
-  });
-
-  it("rejects empty and non-descendant review ranges; writes a real diff to the plan workspace", () => {
+  it("writes the committed diff and rejects invalid ranges without writing", () => {
     const root = fixture();
     const base = run(root, "git", "rev-parse", "HEAD").stdout.trim();
     fs.writeFileSync(path.join(root, "plan-a.md"), "## Task 1: Updated\n");
     const head = commit(root, "change");
-    const okay = script(root, sdd, "review-package", "plan-a.md", base, head);
+    const dest = path.join(root, "valid.diff");
+    const okay = script(root, sdd, "review-package", "plan-a.md", base, head, dest);
     expect(okay.status, okay.stderr).toBe(0);
-    const dest = path.join(workspace(root, "plan-a.md"), `review-${base.slice(0, 7)}..${head.slice(0, 7)}.diff`);
     expect(fs.readFileSync(dest, "utf8")).toContain("+## Task 1: Updated");
-    const empty = script(root, sdd, "review-package", "plan-a.md", head, head);
-    expect(empty.status).toBe(3);
-    expect(empty.stderr).toContain("empty commit range");
-    const reverse = script(root, sdd, "review-package", "plan-a.md", head, base);
-    expect(reverse.status).toBe(3);
-    expect(reverse.stderr).toContain("not a descendant");
+    const rejected = path.join(root, "rejected.diff");
+    for (const [from, to, exit, error] of [
+      [head, head, 3, "empty commit range"],
+      [head, base, 3, "not a descendant"],
+      ["missing", head, 2, "bad BASE"],
+    ] as const) {
+      const result = script(root, sdd, "review-package", "plan-a.md", from, to, rejected);
+      expect(result.status).toBe(exit);
+      expect(result.stderr).toContain(error);
+      expect(fs.existsSync(rejected)).toBe(false);
+    }
+    expect(fs.existsSync(path.join(root, ".superpowers"))).toBe(false);
+  });
+
+  it("rejects a missing plan without writing either artifact", () => {
+    const root = fixture();
+    const out = path.join(root, "artifact");
+    const base = run(root, "git", "rev-parse", "HEAD").stdout.trim();
+    for (const result of [script(root, sdd, "task-brief", "missing.md", "1", out),
+      script(root, sdd, "review-package", "missing.md", base, base, out)]) {
+      expect(result.status).toBe(2);
+      expect(result.stderr).toContain("no such plan file");
+      expect(fs.existsSync(out)).toBe(false);
+    }
+  });
+
+  it("does not replace a prior diff or follow a dangling output symlink", () => {
+    const root = fixture();
+    const base = run(root, "git", "rev-parse", "HEAD").stdout.trim();
+    const head = commit(root, "change");
+    const previous = path.join(root, "previous.diff");
+    const target = path.join(root, "missing.diff");
+    const link = path.join(root, "linked.diff");
+    fs.writeFileSync(previous, "previous output\n");
+    fs.symlinkSync(target, link);
+    for (const out of [previous, link]) {
+      expect(script(root, sdd, "review-package", "plan-a.md", base, head, out).status).toBe(2);
+    }
+    expect(fs.readFileSync(previous, "utf8")).toBe("previous output\n");
+    expect(fs.lstatSync(link).isSymbolicLink()).toBe(true);
+    expect(fs.existsSync(target)).toBe(false);
+  });
+
+  it("leaves pre-existing flat and scoped artifacts and ignore rules unchanged", () => {
+    const root = fixture();
+    const base = run(root, "git", "rev-parse", "HEAD").stdout.trim();
+    const head = commit(root, "change");
+    const legacy = path.join(root, ".superpowers/sdd");
+    fs.mkdirSync(path.join(legacy, "plan-a"), { recursive: true });
+    const original = {
+      "progress.md": "Plan: plan-b.md\nTask 1: complete\n",
+      "plan-a/progress.md": "# Old scoped plan\r\nTask 1: complete\r\n",
+      "plan-a/plan-path": "plan-a.md\n",
+      ".gitignore": "*.log\n",
+    };
+    for (const [file, content] of Object.entries(original)) fs.writeFileSync(path.join(legacy, file), content);
+    expect(script(root, sdd, "task-brief", "plan-a.md", "2", path.join(root, "brief.md")).status).toBe(0);
+    expect(script(root, sdd, "review-package", "plan-a.md", base, head, path.join(root, "commits.diff")).status).toBe(0);
+    for (const [file, content] of Object.entries(original)) {
+      expect(fs.readFileSync(path.join(legacy, file))).toEqual(Buffer.from(content));
+    }
+    expect(fs.readdirSync(legacy).sort()).toEqual([".gitignore", "plan-a", "progress.md"]);
+    expect(fs.readdirSync(path.join(legacy, "plan-a")).sort()).toEqual(["plan-path", "progress.md"]);
   });
 
   it("includes constraints but not sibling tasks or plan closing instructions", () => {
@@ -343,70 +209,14 @@ describe("plan-scoped SDD workspace and artifacts", () => {
       expected: "### Task 1: Work\nStart.\n### \nContinue.\n",
       warnOnCut: true,
     },
-  ])("extracts the whole $name brief for both workflows", ({ plan, task, expected, warnOnCut }) => {
+  ])("extracts the whole $name brief", ({ plan, task, expected, warnOnCut }) => {
     const root = fixture();
     fs.writeFileSync(path.join(root, "plan-a.md"), plan);
     const out = path.join(root, "brief.md");
-    const direct = script(root, sdd, "task-brief", "plan-a.md", task, out);
-    const started = script(root, inline, "task-start", "plan-a.md", task);
-    expect(direct.status, direct.stderr).toBe(0);
-    expect(started.status, started.stderr).toBe(0);
-    const inlineBrief = path.join(root, ".superpowers/sdd/plan-a", `task-${task}-brief.md`);
-    expect([fs.readFileSync(out, "utf8"), fs.readFileSync(inlineBrief, "utf8")]).toEqual([expected, expected]);
-    if (warnOnCut) {
-      expect(direct.stderr).toContain("ends before");
-      expect(started.stderr).toContain("ends before");
-    } else {
-      expect(direct.stderr).not.toContain("ends before");
-      expect(started.stderr).not.toContain("ends before");
-    }
-  });
-
-  it.each([
-    { slot: "plan-a", ledger: "Task 1: complete\n", shadow: false },
-    { slot: "plan-a", ledger: "# SDD ledger — plan: plan-a.md\n", shadow: false },
-    { slot: "plan-a-docs-2", ledger: "# SDD ledger — plan: docs/plan-a.md\n", shadow: false },
-    { slot: "plan-a", ledger: "Task 1: complete\n", shadow: true },
-  ])("refreshes an existing default brief in a markerless workspace ($slot, later marker: $shadow)", ({ slot, ledger, shadow }) => {
-    const root = fixture(false);
-    const plan = slot.endsWith("-2") ? "docs/plan-a.md" : "plan-a.md";
-    if (plan.startsWith("docs/")) {
-      fs.mkdirSync(path.join(root, "docs"));
-      fs.copyFileSync(path.join(root, "plan-a.md"), path.join(root, plan));
-      for (const foreign of ["plan-a", "plan-a-docs"]) {
-        const dir = path.join(root, ".superpowers/sdd", foreign);
-        fs.mkdirSync(dir, { recursive: true });
-        fs.writeFileSync(path.join(dir, "plan-path"), "foreign.md\n");
-      }
-    }
-    if (shadow) {
-      const later = path.join(root, ".superpowers/sdd", `plan-a-${path.basename(root)}`);
-      fs.mkdirSync(later, { recursive: true });
-      fs.writeFileSync(path.join(later, "plan-path"), "plan-a.md\n");
-    }
-    const dir = path.join(root, ".superpowers/sdd", slot);
-    fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(path.join(dir, "progress.md"), ledger);
-    const out = path.join(dir, "task-1-brief.md");
-    fs.writeFileSync(out, "previous\n");
-    const result = script(root, sdd, "task-brief", plan, "1");
+    const result = script(root, sdd, "task-brief", "plan-a.md", task, out);
     expect(result.status, result.stderr).toBe(0);
-    expect(fs.readFileSync(out, "utf8")).toBe(firstBrief);
-    expect(fs.readFileSync(path.join(dir, "plan-path"), "utf8")).toBe(`${plan}\n`);
-  });
-
-  it("refuses a brief created during extraction in a markerless workspace", () => {
-    const root = fixture(false);
-    const dir = path.join(root, ".superpowers/sdd/plan-a");
-    const out = path.join(dir, "task-1-brief.md");
-    const bin = path.join(root, "bin");
-    fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(path.join(dir, "progress.md"), "Task 1: complete\n");
-    fs.mkdirSync(bin);
-    fs.writeFileSync(path.join(bin, "awk"), '#!/bin/sh\nprintf rival > "$BRIEF_OUT"\nexec /usr/bin/awk "$@"\n', { mode: 0o755 });
-    const result = run(root, "env", `PATH=${bin}${path.delimiter}${process.env.PATH}`, `BRIEF_OUT=${out}`, "bash", path.join(sdd, "task-brief"), "plan-a.md", "1");
-    expect(result.status).not.toBe(0);
-    expect(fs.readFileSync(out, "utf8")).toBe("rival");
+    expect(fs.readFileSync(out, "utf8")).toBe(expected);
+    expect(result.stderr.includes("ends before")).toBe(warnOnCut);
   });
 
   it.each([false, true])("refuses an output directory (symlink: %s) without writing", (symlink) => {
@@ -427,7 +237,7 @@ describe("plan-scoped SDD workspace and artifacts", () => {
   });
 
   it.each([false, true])("refuses a symlinked brief (dangling: %s)", (dangling) => {
-    const root = fixture(false);
+    const root = fixture();
     const target = path.join(root, "target.md");
     const out = path.join(root, "brief.md");
     if (!dangling) fs.writeFileSync(target, "do not change");
@@ -441,22 +251,16 @@ describe("plan-scoped SDD workspace and artifacts", () => {
     else expect(fs.readFileSync(target, "utf8")).toBe("do not change");
   });
 
-  it.each([
-    { kind: "file", explicit: true },
-    { kind: "symlink", explicit: true },
-    { kind: "file", explicit: false },
-    { kind: "symlink", explicit: false },
-  ])("refuses a $kind appearing while extracting a new brief (explicit: $explicit)", ({ kind, explicit }) => {
-    const root = fixture(false);
+  it.each(["file", "symlink"])("refuses a %s appearing while extracting a new brief", (kind) => {
+    const root = fixture();
     const bin = path.join(root, "bin");
-    const out = explicit ? path.join(root, "brief.md") : path.join(workspace(root, "plan-a.md"), "task-1-brief.md");
+    const out = path.join(root, "brief.md");
     const victim = path.join(root, "target.md");
     fs.mkdirSync(bin);
     fs.writeFileSync(victim, "do not change");
     const create = kind === "file" ? 'printf rival > "$BRIEF_OUT"' : 'ln -s "$BRIEF_VICTIM" "$BRIEF_OUT"';
     fs.writeFileSync(path.join(bin, "awk"), `#!/bin/sh\n${create}\nexec /usr/bin/awk "$@"\n`, { mode: 0o755 });
-    const args = explicit ? [out] : [];
-    const result = run(root, "env", `PATH=${bin}${path.delimiter}${process.env.PATH}`, `BRIEF_OUT=${out}`, `BRIEF_VICTIM=${victim}`, "bash", path.join(sdd, "task-brief"), "plan-a.md", "1", ...args);
+    const result = run(root, "env", `PATH=${bin}${path.delimiter}${process.env.PATH}`, `BRIEF_OUT=${out}`, `BRIEF_VICTIM=${victim}`, "bash", path.join(sdd, "task-brief"), "plan-a.md", "1", out);
     expect(result.status).not.toBe(0);
     expect(result.stdout).toBe("");
     expect(fs.readFileSync(victim, "utf8")).toBe("do not change");
@@ -464,26 +268,8 @@ describe("plan-scoped SDD workspace and artifacts", () => {
     else expect(fs.lstatSync(out).isSymbolicLink()).toBe(true);
   });
 
-  it("refuses a new default brief created with its workspace during extraction", () => {
-    const root = fixture(false);
-    const bin = path.join(root, "bin");
-    const dir = path.join(root, ".superpowers/sdd/plan-a");
-    const out = path.join(dir, "task-1-brief.md");
-    fs.mkdirSync(bin);
-    fs.writeFileSync(path.join(bin, "awk"), `#!/bin/sh
-mkdir -p "$BRIEF_DIR"
-printf 'plan-a.md\\n' > "$BRIEF_DIR/plan-path"
-printf rival > "$BRIEF_OUT"
-exec /usr/bin/awk "$@"
-`, { mode: 0o755 });
-    const result = run(root, "env", `PATH=${bin}${path.delimiter}${process.env.PATH}`, `BRIEF_DIR=${dir}`, `BRIEF_OUT=${out}`, "bash", path.join(sdd, "task-brief"), "plan-a.md", "1");
-    expect(result.status).not.toBe(0);
-    expect(result.stdout).toBe("");
-    expect(fs.readFileSync(out, "utf8")).toBe("rival");
-  });
-
   it.each([false, true])("creates no extra output file during extraction (existing: %s)", (existing) => {
-    const root = fixture(false);
+    const root = fixture();
     const dir = path.join(root, "output");
     const bin = path.join(root, "bin");
     const capture = path.join(root, "observed-files");
@@ -503,7 +289,7 @@ exec /usr/bin/awk "$@"
   });
 
   it("preserves every trailing newline and reports the matching line count", () => {
-    const root = fixture(false);
+    const root = fixture();
     const out = path.join(root, "brief.md");
     fs.writeFileSync(path.join(root, "plan-a.md"), "## Task 1: First\nLine.\n\n\n");
     const result = script(root, sdd, "task-brief", "plan-a.md", "1", out);
@@ -534,7 +320,7 @@ exec /usr/bin/awk "$@"
   });
 
   it("preserves an existing 0640 brief's group", () => {
-    const root = fixture(false);
+    const root = fixture();
     const out = path.join(root, "brief.md");
     fs.writeFileSync(out, "previous");
     const alternate = process.getgroups?.().find((gid) => gid !== fs.statSync(out).gid);
@@ -551,7 +337,7 @@ exec /usr/bin/awk "$@"
   });
 
   it("preserves an existing brief's ACL when ACL tools are available", () => {
-    const root = fixture(false);
+    const root = fixture();
     const out = path.join(root, "brief.md");
     fs.writeFileSync(out, "previous");
     fs.chmodSync(out, 0o600);
@@ -580,14 +366,11 @@ exec /usr/bin/awk "$@"
 
   it("reports the line count for a write-only existing brief", () => {
     const root = fixture();
-    const dir = path.join(root, ".superpowers/sdd/plan-a");
-    fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(path.join(dir, "plan-path"), "plan-a.md\n");
-    const out = path.join(dir, "task-1-brief.md");
+    const out = path.join(root, "brief.md");
     fs.writeFileSync(out, "previous");
     fs.chmodSync(out, 0o200);
     const before = fs.statSync(out);
-    const result = script(root, sdd, "task-brief", "plan-a.md", "1");
+    const result = script(root, sdd, "task-brief", "plan-a.md", "1", out);
     expect(fs.statSync(out).ino).toBe(before.ino);
     expect(fs.statSync(out).mode & 0o7777).toBe(0o200);
     if (result.status !== 0) {
@@ -599,23 +382,19 @@ exec /usr/bin/awk "$@"
       return;
     }
     expect(result.stdout).toBe(`wrote ${out}: ${firstBrief.split("\n").length - 1} lines\n`);
-    const started = script(root, inline, "task-start", "plan-a.md", "1");
-    expect(started.status, started.stderr).toBe(0);
-    expect(started.stdout).toContain(`brief: ${out}\n`);
   });
 
   it("reports the line count when a new brief is write-only", () => {
-    const root = fixture(false);
-    const dir = workspace(root, "plan-a.md");
-    const out = path.join(dir, "task-1-brief.md");
-    const result = run(root, "bash", "-c", 'umask 0477; exec bash "$@"', "brief-test", path.join(sdd, "task-brief"), "plan-a.md", "1");
+    const root = fixture();
+    const out = path.join(root, "brief.md");
+    const result = run(root, "bash", "-c", 'umask 0477; exec bash "$@"', "brief-test", path.join(sdd, "task-brief"), "plan-a.md", "1", out);
     expect(result.status, result.stderr).toBe(0);
     expect(result.stdout).toBe(`wrote ${out}: ${firstBrief.split("\n").length - 1} lines\n`);
     expect(fs.statSync(out).mode & 0o7777).toBe(0o200);
   });
 
   it("creates a new brief like a normal file in the same directory", () => {
-    const root = fixture(false);
+    const root = fixture();
     const dir = path.join(root, "output");
     fs.mkdirSync(dir);
     if (process.platform === "darwin") {
@@ -650,7 +429,6 @@ exec /usr/bin/awk "$@"
     ["0377", 0o400],
   ])("creates a brief with the default mode for umask %s", (mask, mode) => {
     const root = fixture();
-    if (mask === "0377") workspace(root, "plan-a.md");
     const out = path.join(root, "brief.md");
     const result = run(root, "bash", "-c", 'umask "$1"; shift; exec bash "$@"', "brief-test", mask, path.join(sdd, "task-brief"), "plan-a.md", "1", out);
     expect(result.status, result.stderr).toBe(0);
@@ -673,7 +451,7 @@ exec /usr/bin/awk "$@"
     { name: "a broken fence hides another task", plan: "## Task 1: Start\n~~~text\n## Task 2: Finish\n", task: "1", status: 4 },
     { name: "the requested task is missing", plan: "## Task 1: Start\nWork.\n", task: "2", status: 3 },
   ])("keeps the previous brief when $name", ({ plan, task, status }) => {
-    const root = fixture(false);
+    const root = fixture();
     const dir = path.join(root, "output");
     fs.mkdirSync(dir);
     const out = path.join(dir, "brief.md");
@@ -689,10 +467,9 @@ exec /usr/bin/awk "$@"
     expect(fs.readdirSync(dir)).toEqual(["brief.md"]);
   });
 
-  it.each([false, true])("does not create a workspace when extraction fails (explicit output: %s)", (explicit) => {
-    const root = fixture(false);
-    const args = explicit ? [path.join(root, "brief.md")] : [];
-    const result = script(root, sdd, "task-brief", "plan-a.md", "99", ...args);
+  it("does not create an artifact or workspace when a task is missing", () => {
+    const root = fixture();
+    const result = script(root, sdd, "task-brief", "plan-a.md", "99", path.join(root, "brief.md"));
     expect(result.status).toBe(3);
     expect(fs.existsSync(path.join(root, ".superpowers"))).toBe(false);
     expect(fs.existsSync(path.join(root, "brief.md"))).toBe(false);
@@ -709,38 +486,22 @@ exec /usr/bin/awk "$@"
     expect(brief.slice(brief.lastIndexOf("\n---\n") + 5)).not.toContain("Fake");
   });
 
-  it("uses a counter suffix, an absolute marker for external plans, and linked-worktree isolation", () => {
+  it("writes independent briefs for same-name plans, including a plan outside a linked worktree", () => {
     const root = fixture();
-    for (const name of ["alpha", "beta", "gamma"]) {
-      fs.mkdirSync(path.join(root, name));
-      fs.writeFileSync(path.join(root, name, "same.md"), "## Task 1: Work\n");
-    }
-    const first = workspace(root, "alpha/same.md");
-    for (const name of ["beta", "gamma"]) {
-      fs.mkdirSync(path.join(root, `.superpowers/sdd/same-${name}`), { recursive: true });
-      fs.writeFileSync(path.join(root, `.superpowers/sdd/same-${name}/plan-path`), "foreign.md\n");
-    }
-    const second = workspace(root, "beta/same.md");
-    const third = workspace(root, "gamma/same.md");
-    expect(new Set([first, second, third]).size).toBe(3);
-    expect(second).toMatch(/same-beta-2$/);
     const linked = path.join(root, "linked");
     expect(run(root, "git", "worktree", "add", "-qb", "linked", linked).status).toBe(0);
-    fs.copyFileSync(path.join(root, "plan-a.md"), path.join(linked, "plan-a.md"));
-    const linkedResult = script(linked, sdd, "sdd-workspace", "plan-a.md");
-    expect(linkedResult.status, linkedResult.stderr).toBe(0);
-    expect(linkedResult.stdout.trim()).toBe(path.join(linked, ".superpowers/sdd/plan-a"));
-    expect(workspace(root, "plan-a.md")).toBe(path.join(root, ".superpowers/sdd/plan-a"));
-    expect(run(root, "git", "add", "-A").status).toBe(0);
-    expect(run(root, "git", "diff", "--cached", "--name-only").stdout).not.toContain(".superpowers");
-  });
-
-  it("records an absolute marker for a plan outside the active git root", () => {
-    const root = fixture();
-    const other = fixture();
-    const plan = path.join(other, "plan-a.md");
-    const dir = workspace(root, plan);
-    expect(fs.readFileSync(path.join(dir, "plan-path"), "utf8")).toBe(`${plan}\n`);
+    for (const [where, requirement] of [[root, "external requirement"], [linked, "local requirement"]]) {
+      fs.writeFileSync(path.join(where, "plan.md"), `## Task 1: Work\n${requirement}\n`);
+    }
+    for (const [where, requirement] of [[root, "external requirement"], [linked, "local requirement"]]) {
+      const outputDir = path.join(linked, where === root ? "external" : "local");
+      fs.mkdirSync(outputDir);
+      const out = path.join(outputDir, "brief.md");
+      const result = script(linked, sdd, "task-brief", path.join(where, "plan.md"), "1", out);
+      expect(result.status, result.stderr).toBe(0);
+      expect(fs.readFileSync(out, "utf8")).toBe(`## Task 1: Work\n${requirement}\n`);
+    }
+    for (const where of [root, linked]) expect(fs.existsSync(path.join(where, ".superpowers"))).toBe(false);
   });
 
   it("runs both explicit helpers through Bash with executable bits stripped", () => {
@@ -767,30 +528,7 @@ exec /usr/bin/awk "$@"
 
 });
 
-it("does not ship the retired completion and cleanup helpers", () => {
-  expect(fs.existsSync(path.join(inline, "task-done"))).toBe(false);
-  expect(fs.existsSync(path.join(sdd, "sdd-cleanup"))).toBe(false);
-});
-
-describe("inline task scripts", () => {
-  it("requires a base commit before writing a task brief", () => {
-    const root = fixture();
-    expect(run(root, "git", "checkout", "--orphan", "new-plan").status).toBe(0);
-    const result = script(root, inline, "task-start", "plan-a.md", "1");
-    expect(result.status).toBe(2);
-    expect(result.stderr).toContain("base commit");
-    expect(fs.existsSync(path.join(root, ".superpowers/sdd"))).toBe(false);
-  });
-
-  it("task-start extracts the correct brief and records the exact BASE", () => {
-    const root = fixture();
-    expect(script(root, inline, "task-start", "plan-a.md").status).toBe(2);
-    const base = run(root, "git", "rev-parse", "HEAD").stdout.trim();
-    const result = script(root, inline, "task-start", "plan-a.md", "1");
-    expect(result.status, result.stderr).toBe(0);
-    expect(result.stdout).toContain(`brief: ${path.join(workspace(root, "plan-a.md"), "task-1-brief.md")}`);
-    expect(result.stdout).toContain(`base: ${base}`);
-    expect(fs.readFileSync(path.join(workspace(root, "plan-a.md"), "task-1-brief.md"), "utf8")).toContain("A-only requirement");
-  });
-
+it("does not ship the four retired helpers", () => {
+  for (const name of ["task-start", "task-done"]) expect(fs.existsSync(path.join(inline, name))).toBe(false);
+  for (const name of ["sdd-workspace", "sdd-cleanup"]) expect(fs.existsSync(path.join(sdd, name))).toBe(false);
 });

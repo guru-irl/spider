@@ -22,7 +22,7 @@ Choose Inline when the user selected it, or when per-task subagents are not avai
 
 ## Setup and recovery
 
-Read the saved plan and relevant spec, including Global Constraints and Review Focus. Follow the [Ledger plan execution protocol](../using-superpowers/references/pi-tools.md#plan-execution). Use the agreed branch (`git branch --show-current`); approval to implement is not permission to commit on main. Check shared producer and consumer interfaces and each task's test/code consistency. Record what you checked and any missing spec in the Ledger. Escalate conflicts that change the outcome; any ruling without a spec is provisional.
+Read the saved plan and relevant spec, including Global Constraints and Review Focus. Follow the [Ledger plan execution protocol](../using-superpowers/references/pi-tools.md#plan-execution). Use the agreed branch (`git branch --show-current`); approval to implement is not permission to commit on main. Check shared producer and consumer interfaces and each task's test/code consistency. The parent records what was checked and any missing spec in the Ledger. Escalate conflicts that change the outcome; any ruling without a spec is provisional.
 
 On resume, read the existing workstream for its revision, steps, relevant history and next action. Compare recorded ranges and partial work with `git status`, `git log`, `git diff` and `git merge-base --is-ancestor`. Skip verified tasks, rerun missing proof before completing pending tasks, and escalate contradictions rather than silently reopening steps. Regenerate missing briefs and diffs as needed.
 
@@ -63,7 +63,7 @@ Verify `git merge-base --is-ancestor "$BASE" HEAD` and inspect `BASE..HEAD`. Run
 rc=0; command args >"$log" 2>&1 || rc=$?; tail -n 5 "$log"; exit "$rc"
 ```
 
-Substitute the actual command and inspect its output. Record the full commit range, exact command, exit code, summary and log reference. Only a verified success gets a completed disposition. Record a failure and its next fix without completing the step.
+Substitute the actual command and inspect its output. The parent records the full commit range, exact command, exit code, summary and log reference. Only a verified success gets a completed disposition. A failure gets its next fix without completing the step.
 
 Task completion does not mean delivery. Keep the workstream active through review, merge, rollout, and any remaining checks required by `doneWhen`. The parent alone verifies the promised outcome and records delivery with a verification reference and dispositions for every required step.
 
@@ -86,6 +86,8 @@ Task completion does not mean delivery. Keep the workstream active through revie
 
 ## Final Review and Rulings
 
+This is the parent's gate. A child returns its evidence to the parent instead of dispatching a reviewer or delivering the work.
+
 Read the plan again for closing sections outside the task briefs. Run the checks they name and compare each result with its expected outcome before preparing the final diff. Do not repeat plan authoring or handoff instructions.
 
 After all tasks, generate
@@ -104,7 +106,7 @@ headless reviewer already running.
 Never skip the fresh final review or replace it with your own read of the
 branch diff. Read its findings and its "Declined to judge" list. Re-grade
 by impact on a reasonable user, not by whether the spec named that input.
-Ledger and report Minor findings as deferred. Fix Critical and Important
+Record each deferred Minor in its own Ledger checkpoint with location and reason. Record each `Ruling: <decision> - <reason> - <cost if wrong>` in its own checkpoint. Fix Critical and Important
 findings in **one** inline wave, each with a test you actually saw RED then
 GREEN and a green full suite afterwards. Record each test name and outcome
 in the ledger. Any remaining load-bearing finding or outcome-changing

@@ -178,7 +178,7 @@ describe("using-superpowers is pi-only (v6.1.0)", () => {
 });
 
 describe("no residual non-pi dispatch syntax or broken tool-ref links", () => {
-  const files = walk(skillsDir).filter((f) => /\.(md|sh|cjs)$|sdd-workspace$/.test(f));
+  const files = walk(skillsDir).filter((f) => /\.(md|sh|cjs)$|\/(task-brief|review-package)$/.test(f));
   it("has no `Subagent (general-purpose):` dispatch header anywhere", () => {
     const hits = files.filter((f) => readFileSync(f, "utf8").includes("Subagent (general-purpose):"));
     expect(hits).toEqual([]);
@@ -312,7 +312,7 @@ describe("all shipped skill files are Pi-portable", () => {
         "Never use /tmp; const path = '/tmp/work'; <!-- guard-allow: prohibition -->",
         "Never use Task tool. <!-- guard-allow: prohibition -->",
         "spider message wakes a running child",
-        "Ordinary task, agent, and skill. .superpowers/sdd/progress.md",
+        "Ordinary task, agent, and skill. plan.md",
         "spider message can wake a\ncompleted child",
         "Never use /tmp without the marker.",
       ].join("\n\n"));

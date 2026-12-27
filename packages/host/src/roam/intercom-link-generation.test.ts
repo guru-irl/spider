@@ -115,4 +115,5 @@ it("cancels a generation read without submitting a message", async () => {
   abort.abort();
   expect(await plan).toEqual({ kind: "refused", code: "unreachable" });
   expect(received).toEqual([]);
-});
+  // Well below the read limit, so an ignored cancel fails here instead of running out with the same answer.
+}, 5_000);

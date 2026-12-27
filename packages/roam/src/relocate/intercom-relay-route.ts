@@ -1,12 +1,12 @@
 import { requestLinkBroker } from "@spider/intercom/broker/roam-link-client";
 import { decodeHubToBoxLinkOperation, identifier, type LinkResult } from "@spider/intercom/roam-link";
 import type { LinkDispatchOperation } from "./intercom";
-import { requestV0Read } from "./control-socket";
+import { MAX_READ_FRAME, requestV0Read } from "./control-socket";
 import { V0_INTERCOM_BYTES, V0_INTERCOM_MS } from "@spider/intercom/roam-v0";
 
 export async function currentHubLinkGeneration(root: string, machineId: string, signal?: AbortSignal): Promise<string | null> {
   const generation = await requestV0Read(root, "intercom-link-generation", { machineId }, signal,
-    { timeoutMs: V0_INTERCOM_MS, replyBytes: 128 * 1024 });
+    { timeoutMs: V0_INTERCOM_MS, replyBytes: MAX_READ_FRAME });
   return identifier(generation) ? generation : null;
 }
 

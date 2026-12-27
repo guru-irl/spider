@@ -45,13 +45,16 @@ const decimal = (value: unknown) => typeof value === "string" && /^(0|[1-9][0-9]
 const canonicalPath = (value: unknown): value is string => text(value) && isAbsolute(value) && resolve(value) === value;
 const owned = (stat: { uid: bigint }) => typeof process.getuid !== "function" || stat.uid === BigInt(process.getuid());
 
-// Compare only a saved identity at the same verified canonical path, never
-// two stats taken during an open or identities from different paths. macOS
-// ignores its saved device; Linux permits the bounded same-major renumber.
+// Compare a saved locator only at the same verified canonical path, not two
+// fresh observations or identities from different paths.
 export function matchesSavedInodeAtSamePath(saved: { dev: string; ino: string }, current: { dev: string | bigint; ino: string | bigint },
   platform: string = process.platform): boolean {
-  return saved.ino === String(current.ino) && (platform === "darwin" || saved.dev === String(current.dev) ||
-    platform === "linux" && possibleDeviceRenumber(saved.dev, String(current.dev), platform));
+  return saved.ino === String(current.ino) && (platform === "darwin" || saved.dev === String(current.dev));
+}
+
+function matchesSavedFolder(saved: { dev: string; ino: string }, current: { dev: string | bigint; ino: string | bigint }): boolean {
+  return matchesSavedInodeAtSamePath(saved, current) || process.platform === "linux" && saved.ino === String(current.ino) &&
+    possibleDeviceRenumber(saved.dev, String(current.dev));
 }
 
 export function containsPath(root: string, path: string): boolean {
@@ -229,7 +232,7 @@ function decodeFolder({ gitCommonDir, ...row }: FolderRow): FolderAssociation {
 export function verifyAssociatedFolder(folder: FolderAssociation): void {
   const stat = lstatSync(folder.path, { bigint: true, throwIfNoEntry: false });
   if (!stat?.isDirectory() || !owned(stat) || stat.ino === 0n || realpathSync(folder.path) !== folder.path ||
-      !matchesSavedInodeAtSamePath(folder, stat))
+      !matchesSavedFolder(folder, stat))
     throw new StoreProofError(`Folder association no longer matches ${folder.path}`);
 }
 
@@ -244,7 +247,7 @@ export function associateFolder(catalog: Db, association: FolderAssociation): vo
     const row = catalog.prepare(`${FOLDER} WHERE path=?`).get(path) as FolderRow | undefined;
     if (row && (row.worktreeKey !== worktreeKey || row.repoKey !== repoKey)) throw new Error(`Folder association conflicts at ${path}`);
     // A folder recreated and proved by the caller may have a new identity.
-    const common = folder.gitCommonDir ?? (row && matchesSavedInodeAtSamePath(row, folder) ? row.gitCommonDir : null);
+    const common = folder.gitCommonDir ?? (row && matchesSavedFolder(row, folder) ? row.gitCommonDir : null);
     if (common !== null && (realpathSync(common) !== common || !lstatSync(common).isDirectory() ||
         catalog.prepare("SELECT 1 FROM roam_folder_associations WHERE git_common_dir=? AND repo_key<>?").get(common, repoKey)))
       throw new Error(`Folder association has a conflicting Git common directory: ${common}`);

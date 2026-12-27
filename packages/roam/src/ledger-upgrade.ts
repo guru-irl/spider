@@ -3,6 +3,7 @@ import { closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, mkdtem
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import { assertTestConfigPath, backupBeforeMigration, migrate, openDb, openDbReadOnly, type Db } from "@spider/db-core";
 import { isRoamUuid, parseRoamJson, storeScope } from "@spider/db-core/roam/codec";
 import { canonicalScopedJson, matchingSavedFileIdentity, readScopedStoreIdentity, scopedFileIdentity } from "@spider/db-core/roam/scoped-prefix";
@@ -77,11 +78,16 @@ export function installConfirmedBinding(db: Db, files: readonly CheckedFile[], m
 }
 
 function assertAlreadyWal(file: { inventory: LegacyInventory }): void {
+  const physical = scopedFileIdentity(file.inventory.file.path);
+  const { sha256: _, ...expected } = file.inventory.file;
+  if (!isDeepStrictEqual(matchingSavedFileIdentity(physical, expected.instance), expected)) {
+    throw new Error("Confirmed input identity changed");
+  }
   const fd = openSync(file.inventory.file.path, constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
     const stat = fstatSync(fd, { bigint: true }), header = Buffer.alloc(20);
-    if (!stat.isFile() || stat.nlink !== 1n || String(stat.dev) !== file.inventory.file.dev ||
-        String(stat.ino) !== file.inventory.file.ino) throw new Error("Confirmed input identity changed");
+    if (!stat.isFile() || stat.nlink !== 1n || String(stat.dev) !== physical.dev || String(stat.ino) !== physical.ino ||
+        (stat.birthtimeNs === 0n ? null : String(stat.birthtimeNs)) !== physical.birthtimeNs) throw new Error("Confirmed input identity changed");
     if (readSync(fd, header, 0, header.length, 0) !== header.length || header[18] !== 2 || header[19] !== 2) {
       throw new Error("Confirmed input is not already in WAL mode");
     }
@@ -93,6 +99,14 @@ function inspectOfflineLegacy(path: string, scope: Scope, options: Parameters<ty
   return inspectLegacyFile(path, scope, { ...options, format, evidenceBudget: true });
 }
 
+function sameConfirmedInventory(current: LegacyInventory, saved: LegacyInventory): boolean {
+  const identity = matchingSavedFileIdentity(current.file, saved.file.instance);
+  if (!identity) return false;
+  const { digest: _, ...body } = current;
+  const original = { ...body, file: { ...identity, sha256: current.file.sha256 } };
+  return canonicalScopedJson({ ...original, digest: evidenceDigest(original) }) === canonicalScopedJson(saved);
+}
+
 /** Reinspect the complete local set before creating a backup or opening for writes. */
 export function preflightConfirmedLocal(files: readonly CheckedFile[], manifestHub: MachineId | undefined, format: 1 | 2 = 1): { generation: Sha; hub: MachineId } {
   const binding = confirmedLocalBinding(files, manifestHub);
@@ -100,7 +114,7 @@ export function preflightConfirmedLocal(files: readonly CheckedFile[], manifestH
     try {
       const current = inspectOfflineLegacy(file.inventory.file.path, file.inventory.scope,
         { nativeProject: file.inventory.nativeProject ?? undefined }, format);
-      if (current.kind !== "present" || canonicalScopedJson(current.inventory) !== canonicalScopedJson(file.inventory)) {
+      if (current.kind !== "present" || !sameConfirmedInventory(current.inventory, file.inventory)) {
         throw new Error("Inventory differs");
       }
     } catch (cause) {
@@ -138,7 +152,7 @@ export function prepareConfirmedBackups(files: readonly CheckedFile[], manifestH
   const prepared: PreparedBackup[] = [];
   for (const file of files) {
     const { sha256: _sha256, ...identity } = file.inventory.file;
-    if (canonicalScopedJson(scopedFileIdentity(file.inventory.file.path)) !== canonicalScopedJson(identity)) {
+    if (!isDeepStrictEqual(matchingSavedFileIdentity(scopedFileIdentity(file.inventory.file.path), identity.instance), identity)) {
       throw new Error("Confirmed input changed before backup");
     }
     // A cold read-only WAL connection leaves sidecars behind on this SQLite
@@ -150,7 +164,7 @@ export function prepareConfirmedBackups(files: readonly CheckedFile[], manifestH
     finally { source.close(); }
     const current = inspectOfflineLegacy(file.inventory.file.path, file.inventory.scope,
       { nativeProject: file.inventory.nativeProject ?? undefined }, format);
-    if (current.kind !== "present" || canonicalScopedJson(current.inventory) !== canonicalScopedJson(file.inventory)) {
+    if (current.kind !== "present" || !sameConfirmedInventory(current.inventory, file.inventory)) {
       throw new Error("Confirmed input changed during backup");
     }
     prepared.push(verifyPreparedBackup(file, path, undefined, format));
@@ -439,7 +453,7 @@ function upgradeLocalFiles(files: readonly CheckedFile[], manifestHub: MachineId
       const inventory = copy.source.inventory!;
       const observed = inspectOfflineLegacy(inventory.file.path, inventory.scope,
         { nativeProject: inventory.nativeProject ?? undefined }, format);
-      if (observed.kind !== "present" || canonicalScopedJson(observed.inventory) !== canonicalScopedJson(inventory)) {
+      if (observed.kind !== "present" || !sameConfirmedInventory(observed.inventory, inventory)) {
         throw new Error("Retired source changed before fencing");
       }
       assertAlreadyWal({ inventory });
@@ -859,7 +873,8 @@ export function verifyLocalUpgrade(globalDb: Db, manifest: Manifest): FileImpact
     const path = file.inventory.file.path;
     let db: Db | undefined;
     try {
-      if (scopedFileIdentity(path).instance !== file.inventory.file.instance) throw new Error("Changed file");
+      const { sha256: _, ...identity } = file.inventory.file;
+      if (!isDeepStrictEqual(matchingSavedFileIdentity(scopedFileIdentity(path), identity.instance), identity)) throw new Error("Changed file");
       db = file === catalog ? globalDb : openDbReadOnly(path);
       if (!db) throw new Error("Missing file");
       verifyBackup(file, committedUpgrade(db, file, plan.hub), undefined, manifest.evidence!.bundle.parts[0].content.version);

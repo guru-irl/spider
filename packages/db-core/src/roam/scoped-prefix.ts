@@ -37,18 +37,15 @@ export function possibleDeviceRenumber(previous: string, current: string, platfo
   return major !== null && deviceMajor(old, platform) === major && (old & ~major) < 256n;
 }
 
-export function* previousDeviceNumbers(dev: bigint, platform: string = process.platform): Generator<bigint> {
-  const major = deviceMajor(dev, platform);
-  if (major !== null) for (let minor = 0n; minor < 256n; minor++) yield major | minor;
-}
-
 export function matchingSavedFileIdentity(file: ReturnType<typeof scopedFileIdentity>, saved: string,
   platform: string = process.platform): ReturnType<typeof scopedFileIdentity> | undefined {
   if (file.instance === saved) return file;
   if (file.birthtimeNs === null || !/^[0-9a-f]{64}$/.test(saved) || !/^(0|[1-9][0-9]*)$/.test(file.dev)) return;
+  const major = deviceMajor(BigInt(file.dev), platform);
+  if (major === null) return;
   // a block-level copy of the whole volume can't be told apart, before or after this change
-  for (const dev of previousDeviceNumbers(BigInt(file.dev), platform)) {
-    const previous = String(dev);
+  for (let minor = 0n; minor < 256n; minor++) {
+    const previous = String(major | minor);
     const instance = createHash("sha256").update(JSON.stringify([file.path, previous, file.ino, file.birthtimeNs])).digest("hex");
     if (instance === saved) return { ...file, dev: previous, instance };
   }

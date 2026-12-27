@@ -1,5 +1,5 @@
 import { expect, it, onTestFinished } from "vitest";
-import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -15,17 +15,19 @@ function root(): string {
 }
 
 // Resolve on the relevant output or exit, so a crashed server is a failed assertion, not a hang.
-function outputOrExit(child: ChildProcessWithoutNullStreams, stream: "stdout" | "stderr", text: string): Promise<boolean> {
+function outputOrExit(child: ChildProcess, stream: "stdout" | "stderr", text: string): Promise<boolean> {
+  const output = child[stream];
+  if (!output) throw new Error(`Missing child ${stream}`);
   return new Promise((resolve) => {
     let buffer = "";
     const data = (chunk: Buffer) => { buffer += chunk.toString(); if (buffer.includes(text)) finish(true); };
     const exit = () => finish(false);
     function finish(found: boolean) {
-      child[stream].off("data", data);
+      output.off("data", data);
       child.off("exit", exit);
       resolve(found);
     }
-    child[stream].on("data", data);
+    output.on("data", data);
     child.once("exit", exit);
   });
 }
@@ -35,11 +37,12 @@ async function start(dir: string, preload?: string) {
   const child = spawn(process.execPath, args, {
     cwd: dir,
     env: { ...process.env, BRAINSTORM_DIR: dir, BRAINSTORM_PORT: "0", BRAINSTORM_HOST: "127.0.0.1", BRAINSTORM_URL_HOST: "127.0.0.1", BRAINSTORM_PORT_FILE: "", BRAINSTORM_TOKEN_FILE: "", BRAINSTORM_TOKEN: "", BRAINSTORM_OWNER_PID: "", BRAINSTORM_OPEN: "", NODE_OPTIONS: "", SUPERPOWERS_DISABLE_TELEMETRY: "1" },
-    stdio: ["pipe", "pipe", "pipe"],
+    stdio: ["pipe", "pipe", "pipe", "ipc"],
   });
   const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
   onTestFinished(async () => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM"); await exited; });
   let output = "";
+  if (!child.stdout) throw new Error("Missing child stdout");
   child.stdout.on("data", (chunk: Buffer) => { output += chunk.toString(); });
   expect(await outputOrExit(child, "stdout", '"type":"server-started"')).toBe(true);
   const info = JSON.parse(output.split("\n").find((line) => line.includes('"type":"server-started"'))!);
@@ -77,7 +80,7 @@ it("writes connection information before announcing readiness", async () => {
 it("returns a plain 500 for an asset read failure and keeps serving", async () => {
   const dir = root();
   const preload = path.join(dir, "read-error.cjs");
-  fs.writeFileSync(preload, `const fs = require('fs'); const read = fs.readFileSync;\nfs.readFileSync = function(file, ...args) { if (String(file).endsWith('/broken.css')) throw new Error('fixture read failure'); return read.call(this, file, ...args); };\n`);
+  fs.writeFileSync(preload, `const fs = require('fs'); const path = require('path'); const read = fs.readFileSync;\nfs.readFileSync = function(file, ...args) { if (path.basename(String(file)) === 'broken.css') throw new Error('fixture read failure'); return read.call(this, file, ...args); };\n`);
   const { url, cookie } = await start(dir, preload);
   fs.writeFileSync(path.join(dir, "content/broken.css"), "body {}\n");
   const response = await fetch(new URL("/files/broken.css", url), { headers: { cookie } }).catch(() => null);
@@ -115,12 +118,12 @@ it("continues serving after a choice cannot be saved", async () => {
 it("continues serving when clearing old events fails on a new screen", async () => {
   const dir = root();
   const preload = path.join(dir, "watch.cjs");
-  fs.writeFileSync(preload, `const fs = require('fs'); const { EventEmitter } = require('events');\nfs.watch = (_dir, callback) => { const watcher = new EventEmitter(); watcher.close = () => {}; process.on('SIGUSR1', () => callback('rename', 'new.html')); return watcher; };\n`);
+  fs.writeFileSync(preload, `const fs = require('fs'); const { EventEmitter } = require('events');\nfs.watch = (_dir, callback) => { const watcher = new EventEmitter(); watcher.close = () => {}; process.on('message', message => { if (message === 'screen-added') callback('rename', 'new.html'); }); return watcher; };\n`);
   const { child, url, cookie } = await start(dir, preload);
   fs.mkdirSync(path.join(dir, "state/events"));
   fs.writeFileSync(path.join(dir, "content/new.html"), "<h1>New screen</h1>");
   const seen = outputOrExit(child, "stdout", '"type":"screen-added"');
-  child.kill("SIGUSR1");
+  child.send("screen-added");
   expect(await seen).toBe(true);
   const response = await fetch(url, { headers: { cookie } });
   expect(response.status).toBe(200);

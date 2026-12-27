@@ -31,14 +31,12 @@ function addCacheWarmingUsage(this: Mode, entry: Entry) {
   this.chatContainer.addChild(component);
 }
 
-export function noticeMode(getter: "cacheWarming" | "cacheWarmingExtra" | "showCacheMissNoticesExtra" = "cacheWarming"): typeof InteractiveMode {
+// `pi` runs a minified bundle, so the same method also exists without the space after `if`.
+export function noticeMode(getter = "getNotices().cacheWarming", minified = false): typeof InteractiveMode {
   class NoticeMode extends InteractiveMode {}
-  // The unrecognized getter differs only by a suffix, to exercise the strict source guard.
-  const alternate = getter === "cacheWarmingExtra" ? "getNotices().cacheWarmingExtra" : "getShowCacheMissNoticesExtra()";
-  const native = getter === "cacheWarming" ? addCacheWarmingUsage : new Function(
-    "Spacer", "ThemedText", "theme", "formatCacheWarmingUsage",
-    `return (${String(addCacheWarmingUsage).replace("getNotices().cacheWarming", alternate)})`,
-  )(Spacer, ThemedText, theme, formatCacheWarmingUsage);
+  const source = String(addCacheWarmingUsage).replace("getNotices().cacheWarming", getter);
+  const native = new Function("Spacer", "ThemedText", "theme", "formatCacheWarmingUsage",
+    `return (${minified ? source.replaceAll("if (", "if(") : source})`)(Spacer, ThemedText, theme, formatCacheWarmingUsage);
   Object.defineProperty(NoticeMode.prototype, "addCacheWarmingUsage", { value: native, writable: true, configurable: true });
   return NoticeMode;
 }

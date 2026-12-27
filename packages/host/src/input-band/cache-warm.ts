@@ -14,7 +14,7 @@ type Mode = { chatContainer: Container; settingsManager: { getShowCacheMissNotic
 type Slot = {
   nativeWarm: Mode["addCacheWarmingUsage"]; nativeMessage: Mode["addMessageToChat"];
   wrappedWarm: Mode["addCacheWarmingUsage"]; wrappedMessage: Mode["addMessageToChat"];
-  warmAttached: boolean; messageAttached: boolean; modernNotices: boolean;
+  warmAttached: boolean; messageAttached: boolean;
   current?: { warm: Mode["addCacheWarmingUsage"]; message: Mode["addMessageToChat"] };
 };
 type Group = { spacer: Component; component: Component; count: number; aic: number | undefined; notes: string[] };
@@ -32,13 +32,13 @@ export function installCacheWarmNotice(host: InputBandHost, theme: () => Theme):
     const nativeWarm = mode.addCacheWarmingUsage;
     const nativeMessage = mode.addMessageToChat;
     const source = Function.prototype.toString.call(nativeWarm);
-    const modernNotices = source.includes("if (!this.settingsManager.getNotices().cacheWarming)");
-    if (!(modernNotices || source.includes("if (!this.settingsManager.getShowCacheMissNotices())")) ||
+    // Pi 1.6.1 renamed the setting. The bundle is minified, so the match can't include `if (`.
+    if (!["getNotices().cacheWarming)", "getShowCacheMissNotices())"].some(getter => source.includes(`!this.settingsManager.${getter}`)) ||
       !["this.cacheWarmingNotice", "this.chatContainer.children.at(-1)",
       "formatCacheWarmingUsage", "new Spacer(1)", "this.chatContainer.addChild"].every(part => source.includes(part)) ||
       !Function.prototype.toString.call(nativeMessage).includes("UserMessageComponent")) return () => {};
     const next: Slot = {
-      nativeWarm, nativeMessage, warmAttached: false, messageAttached: false, modernNotices,
+      nativeWarm, nativeMessage, warmAttached: false, messageAttached: false,
       wrappedWarm: function (this: Mode, entry) {
         return (next.current?.warm ?? next.nativeWarm).call(this, entry);
       },
@@ -70,7 +70,7 @@ export function installCacheWarmNotice(host: InputBandHost, theme: () => Theme):
     const before = container?.children.length;
     nativeWarm.call(this, entry);
     if (!active || !container || !Array.isArray(container.children) || before === undefined ||
-        !(installed.modernNotices ? this.settingsManager.getNotices!().cacheWarming : this.settingsManager.getShowCacheMissNotices!()) ||
+        !(this.settingsManager.getNotices?.().cacheWarming ?? this.settingsManager.getShowCacheMissNotices?.()) ||
         entry.type !== "usage" || entry.kind !== "cache_warm") return;
 
     const native = this.cacheWarmingNotice;

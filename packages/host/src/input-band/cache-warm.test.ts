@@ -33,9 +33,9 @@ function activate(Interactive = InteractiveMode) {
   handlers.get("session_start")?.({ reason: "startup" }, ctx);
   stop = () => handlers.get("session_shutdown")?.({ reason: "reload" }, ctx);
 }
-function transcript(show = true) {
+function transcript(show = true, Interactive = InteractiveMode) {
   const chat = new Container();
-  const mode = Object.assign(Object.create(InteractiveMode.prototype) as Mode, {
+  const mode = Object.assign(Object.create(Interactive.prototype) as Mode, {
     runtimeHost: { session: { settingsManager: { getShowCacheMissNotices: () => show },
       sessionManager: { getEntries: () => [] }, modelRuntime: {},
       extensionRunner: { getMessageRenderer: () => () => new Text("Subagent finished", 0, 0) } } },
@@ -163,7 +163,17 @@ it("does not count warms while warming is off, even when cache misses are on", (
   expect(notices(chat)).toEqual(["Cache warmed ×2 · ~3.5 AIC"]);
 });
 
-it.each(["cacheWarmingExtra", "showCacheMissNoticesExtra"] as const)("falls back to Pi for unknown getter %s", getter => {
+it.each(["getNotices().cacheWarming", "getShowCacheMissNotices()"])("groups warms in Pi's minified bundle with %s", getter => {
+  const Interactive = noticeMode(getter, true);
+  activate(Interactive);
+  const { chat, mode } = getter.startsWith("getNotices") ? modernTranscript(Interactive, {
+    getNotices: () => ({ cacheWarming: true, cacheMisses: false, compactionCosts: false, reasoningDrops: false }), getShowCacheMissNotices: () => false,
+  }) : transcript(true, Interactive);
+  mode.addCacheWarmingUsage(warm("one")); mode.addCacheWarmingUsage(warm("two"));
+  expect(notices(chat)).toEqual(["Cache warmed ×2 · ~3.5 AIC"]);
+});
+
+it.each(["getNotices().cacheWarmingExtra", "getShowCacheMissNoticesExtra()"])("falls back to Pi for unknown getter %s", getter => {
   const Interactive = noticeMode(getter);
   const native = Reflect.get(Interactive.prototype, "addCacheWarmingUsage");
   activate(Interactive);

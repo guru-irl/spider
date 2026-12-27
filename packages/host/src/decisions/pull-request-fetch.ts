@@ -114,13 +114,11 @@ type RefreshPorts = { now(): number; admitted(): boolean; changed(): void };
 export class PullRequestRefresh {
   private readonly controller = new AbortController();
   private flight?: Promise<void>;
-  private includeStale = false;
   private readonly cooldown = new Map<PullRequestRef["provider"], number>();
 
   constructor(private readonly store: DecisionStore, private readonly fetcher: PullRequestFetcher, private readonly ports: RefreshPorts) {}
 
-  refresh(includeStale = true): Promise<void> {
-    this.includeStale ||= includeStale;
+  refresh(): Promise<void> {
     // Start only after the current render or tool call has read its cached rows.
     return this.flight ??= Promise.resolve().then(() => this.fetchDue());
   }
@@ -137,7 +135,7 @@ export class PullRequestRefresh {
         for (const { ref, lastAttempt, rateLimited } of rows) {
           if (rateLimited && lastAttempt !== null) this.defer(ref.provider, lastAttempt);
         }
-        const row = rows.find(({ ref, lastAttempt }) => (lastAttempt === null || (this.includeStale && lastAttempt + REFRESH_MS <= now)) &&
+        const row = rows.find(({ ref, lastAttempt }) => (lastAttempt === null || lastAttempt + REFRESH_MS <= now) &&
           (this.cooldown.get(ref.provider) ?? -Infinity) <= now);
         if (!row) return;
         let result: PullRequestResult;
@@ -151,7 +149,6 @@ export class PullRequestRefresh {
     } catch { /* Metadata is best-effort. A later show can try again. */ }
     finally {
       this.flight = undefined;
-      this.includeStale = false;
     }
   }
 

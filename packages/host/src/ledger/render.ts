@@ -80,7 +80,7 @@ export function renderLedgerResult(result: { details?: unknown; content?: unknow
         const match = /^(L[1-9]\d*, revision \d+)(?:\. ([\s\S]*))?$/u.exec(clean(row.text));
         const sourceGoal = typeof info.goal === "string" && info.goal.trim() ? info.goal : args?.goal;
         const fallback = positive(info.displayNumber) ? `L${info.displayNumber}` : match?.[1]?.replace(/, revision \d+$/u, "") || inline(row.text);
-        add(mark(inline(info.state), operation === "add" || !inline(info.state)), sourceGoal || fallback);
+        add(mark(inline(info.state), !inline(info.state)), sourceGoal || fallback);
         const warning = match?.[2] ? warningText(match[2]) : "";
         if (warning) add(cardMarker(theme.fg("warning", icon(theme.iconStyle, "warning"))), warning, "warning");
         if (operation === "update") {
@@ -129,9 +129,10 @@ export function renderLedgerResult(result: { details?: unknown; content?: unknow
           const info = reply.rows[0]?.info ?? {};
           detail("", [inline(work.state ?? info.state), progress(work)].filter(Boolean).join(" · "), "muted");
           detail("Next", info.next);
+          if (expanded) detail("Done when", info.doneWhen);
+          if ((work.state ?? info.state) === "delivered") detail("Outcome", info.outcome);
+          else if (expanded) detail("Now", info.checkpoint);
           if (expanded) {
-            detail("Done when", info.doneWhen);
-            detail("Now", info.checkpoint);
             detail("Reason", info.reason);
             detail("Waiting for", info.waitingFor);
             if (typeof info.warning === "string") detail("Warning", warningText(info.warning), "warning");

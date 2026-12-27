@@ -87,7 +87,7 @@ function projection(request: ReadRequest): Projection | undefined {
     case "view": {
       const state = request.op !== "list" || request.state === "all" ? "" : request.state === undefined
         ? " AND w.state IN ('next','ongoing','blocked')" : " AND w.state=@state";
-      const details = request.op === "view" ? `, w.done_when AS doneWhen, w.checkpoint AS checkpoint,
+      const details = request.op === "view" ? `, w.done_when AS doneWhen, w.checkpoint AS checkpoint, w.outcome AS outcome,
         w.reason AS reason, w.waiting_for AS waitingFor, w.warning AS warning` : "";
       return { descending: true, sql: `SELECT w.id, w.updated_at AS sortKey, ${chunk("w.id", "w.goal")},
         w.display_number AS displayNumber, w.state, w.revision, ${request.op === "list" ? "CASE WHEN length(w.next)>96 THEN substr(w.next,1,96)||'…' ELSE w.next END" : "w.next"} AS next${details}

@@ -7,6 +7,7 @@ import { claimMachineIdentity } from "@spider/db-core/roam/machine";
 import { retireParticipantSessions } from "../participant-supervisor";
 import { startV0Hub, startV0Supervisor } from "../relocate/runtime";
 import { openLocalCore, openLocalRuntime } from "../runtime";
+import { openJournal } from "../journal";
 
 const HUB = "10000000-0000-4000-8000-000000000001", BOX = "10000000-0000-4000-8000-000000000002";
 const roots: string[] = [];
@@ -66,6 +67,19 @@ it("opens an unchanged store while another connection holds its write lock", () 
     }).immediate();
   } finally { writer.close(); }
 }, 45_000);
+
+it("box startup keeps an old completed request for replay", () => {
+  const f = fixture("box"), file = join(f.root, "roam", "journal.db");
+  writeFileSync(join(f.root, "roam", "config.json"), JSON.stringify({ enabled: true, peers: [], role: "box", machineId: BOX, hubMachineId: HUB, coreUnit: "fixture.service" }), { mode: 0o600 });
+  const journal = openJournal(file), operation = { id: "old-request", machineId: BOX, expectedEpoch: null, kind: "provision", args: {} };
+  journal.begin(operation); journal.record(operation.id, "done", { result: "complete" });
+  const db = openDb(file);
+  try { db.prepare("UPDATE roam_operations SET completed_at=1 WHERE operation_id=?").run(operation.id); }
+  finally { db.close(); }
+  const runtime = openLocalRuntime(f.root);
+  try { expect(runtime.journal.begin(operation)).toEqual({ kind: "done", result: { result: "complete" } }); }
+  finally { runtime.close(); }
+});
 
 it("the hub does not publish when its database identity disagrees", async () => {
   const f = fixture("hub", BOX);

@@ -101,6 +101,15 @@ function fixture() {
   };
 }
 
+it("hub startup keeps an old completed request for replay", async () => {
+  const h = fixture();
+  const operation = { id: "old-request", machineId: HUB, expectedEpoch: null, kind: "provision", args: {} };
+  h.f.journal.begin(operation); h.f.journal.record(operation.id, "done", { result: "complete" });
+  h.setNow(Date.now() + h.f.config.limits.retentionMs + 1);
+  await h.start();
+  expect(h.f.journal.begin(operation)).toEqual({ kind: "done", result: { result: "complete" } });
+});
+
 it("refuses a staging root that belongs to a different global database", async () => {
   const h = fixture();
   const wrongRoot = join(h.runtimeRoot, "other", "staging");

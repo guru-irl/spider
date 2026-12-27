@@ -290,21 +290,28 @@ function lockTransferDatabase(directory: string, name: string): ReturnType<typeo
   }
 }
 function releaseTransferDatabase(db: ReturnType<typeof openDb>): void { try { db.exec("ROLLBACK"); } finally { db.close(); } }
+const sweepLeases = new WeakMap<() => void, string>();
 export function acquireSweepLease(root: string, maximum: number): (() => void) | null {
   if (!Number.isSafeInteger(maximum) || maximum < 1) throw new Error("Invalid sweep lease");
   const directory = transferLockRoot(root); privateDirectory(root); privateDirectory(directory);
   // Lock the reserved slot by name even if no move has created its file yet.
-  const names = new Set(["slot-move", ...Array.from({ length: maximum }, (_, index) => `slot-${index}`)]);
-  for (const file of readdirSync(directory)) if (/^(?:slot-[0-9]+|bulk-[a-f0-9]{2})\.db$/.test(file)) names.add(file.slice(0, -3));
   const held: ReturnType<typeof openDb>[] = [];
   const release = () => { for (const db of held.splice(0).reverse()) releaseTransferDatabase(db); };
   try {
+    // Freeze admission before listing stripes: an import may create a new stripe.
+    const gate = lockTransferDatabase(directory, "slot-sweep");
+    if (!gate) return null;
+    held.push(gate);
+    const names = new Set(["slot-move", ...Array.from({ length: maximum }, (_, index) => `slot-${index}`)]);
+    for (const file of readdirSync(directory)) if (/^(?:slot-[0-9]+|bulk-[a-f0-9]{2})\.db$/.test(file)) names.add(file.slice(0, -3));
     for (const name of [...names].sort()) {
       const db = lockTransferDatabase(directory, name);
       if (!db) { release(); return null; }
       held.push(db);
     }
-    return release;
+    const acquired = () => { sweepLeases.delete(acquired); release(); };
+    sweepLeases.set(acquired, resolve(root));
+    return acquired;
   } catch (error) { release(); throw error; }
 }
 /** Serialize attempts on the same bulk artifact without claiming its peer. */
@@ -313,8 +320,12 @@ export function acquireBulkArtifactLease(root: string, id: string): (() => void)
   privateDirectory(root); privateDirectory(directory);
   // Fixed stripes bound the number of lock files; a busy stripe is retryable.
   const stripe = hash(Buffer.from(artifactId(id))).slice(0, 2);
-  const db = lockTransferDatabase(directory, `bulk-${stripe}`);
-  return db && (() => releaseTransferDatabase(db));
+  const gate = lockTransferDatabase(directory, "slot-sweep");
+  if (!gate) return null;
+  try {
+    const db = lockTransferDatabase(directory, `bulk-${stripe}`);
+    return db && (() => releaseTransferDatabase(db));
+  } finally { releaseTransferDatabase(gate); }
 }
 
 const movePriorityLeases = new Map<string, number>();
@@ -329,26 +340,30 @@ export function acquireTransferLease(root: string, peer: string, maximum: number
   privateDirectory(root); privateDirectory(directory);
   const lock = (name: string) => lockTransferDatabase(directory, name);
   const release = releaseTransferDatabase;
-  const peerLock = lock(`peer-${peer}`);
-  if (!peerLock) return null;
-  let slot: ReturnType<typeof openDb> | null = null;
+  const gate = lock("slot-sweep");
+  if (!gate) return null;
   try {
-    if (movePriority) slot = lock("slot-move");
-    for (let index = 0; index < maximum && !slot; index++) slot = lock(`slot-${index}`);
-  } catch (error) { peerLock.close(); throw error; }
-  if (!slot) { release(peerLock); return null; }
-  const held = slot;
-  const releaseBoth = () => { try { release(held); } finally { release(peerLock); } };
-  if (!movePriority) return releaseBoth;
-  const key = resolve(root);
-  movePriorityLeases.set(key, (movePriorityLeases.get(key) ?? 0) + 1);
-  return () => {
-    try { releaseBoth(); }
-    finally {
-      const count = movePriorityLeases.get(key)!;
-      if (count === 1) movePriorityLeases.delete(key); else movePriorityLeases.set(key, count - 1);
-    }
-  };
+    const peerLock = lock(`peer-${peer}`);
+    if (!peerLock) return null;
+    let slot: ReturnType<typeof openDb> | null = null;
+    try {
+      if (movePriority) slot = lock("slot-move");
+      for (let index = 0; index < maximum && !slot; index++) slot = lock(`slot-${index}`);
+    } catch (error) { peerLock.close(); throw error; }
+    if (!slot) { release(peerLock); return null; }
+    const held = slot;
+    const releaseBoth = () => { try { release(held); } finally { release(peerLock); } };
+    if (!movePriority) return releaseBoth;
+    const key = resolve(root);
+    movePriorityLeases.set(key, (movePriorityLeases.get(key) ?? 0) + 1);
+    return () => {
+      try { releaseBoth(); }
+      finally {
+        const count = movePriorityLeases.get(key)!;
+        if (count === 1) movePriorityLeases.delete(key); else movePriorityLeases.set(key, count - 1);
+      }
+    };
+  } finally { release(gate); }
 }
 
 export class MissingStagedArtifactError extends Error {}
@@ -583,7 +598,7 @@ export interface StagingStore {
   promoteValidationCopy(manifest: ArtifactManifest, attemptId: string, file: string): string;
   release(id: string, operationId: string): void;
   discard(id: string, inactive: () => boolean): void;
-  sweep(now: number, hasJournalReference?: (artifactId: string) => boolean): string[];
+  sweep(now: number, hasJournalReference?: (artifactId: string) => boolean, globalSweepLease?: () => void): string[];
   removeAfterReceipt(manifest: ArtifactManifest, receipt: ArtifactReceipt, verifyReceipt: (receipt: ArtifactReceipt) => boolean): void;
   close(): void;
 }
@@ -1074,8 +1089,9 @@ export function openStaging(root: string, peer: string, limits: Limits): Staging
         db.prepare("DELETE FROM staging_artifacts WHERE id=?").run(id);
       }).immediate();
     },
-    sweep(now, hasJournalReference) {
+    sweep(now, hasJournalReference, globalSweepLease) {
       secure();
+      if (globalSweepLease && sweepLeases.get(globalSweepLease) !== resolve(root)) throw new Error("Invalid staging sweep lease");
       if (!Number.isSafeInteger(now) || now < 0) throw new Error("Invalid staging cleanup time");
       const held: Array<() => void> = [];
       try {
@@ -1092,7 +1108,7 @@ export function openStaging(root: string, peer: string, limits: Limits): Staging
           });
           const removed: string[] = [];
           for (const row of orphans) {
-            if (row.kind === "bulk-batch") {
+            if (row.kind === "bulk-batch" && !globalSweepLease) {
               const release = acquireBulkArtifactLease(root, row.id);
               if (!release) continue;
               held.push(release);

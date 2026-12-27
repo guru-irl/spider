@@ -117,18 +117,18 @@ it("keeps good metadata through a failed refresh and retries after ten minutes",
   expect(f.displayed()).toMatchObject([{ title: "Updated title", draft: true }]);
 });
 
-it("fetches new entries on add without spending quota on other stale entries until the report is shown", async () => {
+it("refreshes stale and new entries together without fetching fresh entries again", async () => {
   const calls: number[] = [];
   const f = fixture(async ref => { calls.push(ref.number); return { kind: "open", title: `PR ${ref.number}` }; });
   const service = f.freshService();
   f.store.editPullRequests([gh], []);
-  await service.refresh(false);
+  await service.refresh();
   f.advance(refreshWindow);
   f.store.editPullRequests([nextGh], []);
-  await service.refresh(false);
-  expect(calls).toEqual([42, 43]);
   await service.refresh();
-  expect(calls).toEqual([42, 43, 42]);
+  expect(calls).toEqual([42, 42, 43]);
+  await service.refresh();
+  expect(calls).toEqual([42, 42, 43]);
 });
 
 it.each(["CLOSED", "MERGED"])("drops a %s GitHub pull request", async state => {

@@ -42,7 +42,7 @@ export class DecisionSession {
     });
   }
 
-  refreshPullRequests(includeStale = true): void { void this.pullRequests.refresh(includeStale); }
+  refreshPullRequests(): void { void this.pullRequests.refresh(); }
 
   get store(): DecisionStore { return this.ownedStore.store; }
   admitted(): boolean {

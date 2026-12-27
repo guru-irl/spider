@@ -16,7 +16,7 @@ export type DecisionAccess = {
   store: DecisionStore;
   canPost: boolean;
   onChange(change: DecisionChange): void;
-  pullRequests?: { origin?: string; edited(added: boolean): void; refresh(): void };
+  pullRequests?: { origin?: string; edited(): void; refresh(): void };
 };
 type ClosedDecisionSummary =
   | Pick<AnsweredDecision, "id" | "title" | "state" | "answer" | "note">
@@ -91,7 +91,8 @@ function editStatusPullRequests(args: SpiderArgs, { store, pullRequests }: Decis
   const add = refs("add", args.add), remove = refs("remove", args.remove);
   const editing = add.length > 0 || remove.length > 0;
   const rows = editing ? store.editPullRequests(add, remove) : store.listPullRequests();
-  if (editing) pullRequests?.edited(add.length > 0);
+  if (editing) pullRequests?.edited();
+  if (!editing || add.length > 0) pullRequests?.refresh();
   return { details: null, text: withTitleNote(rows.map(({ ref, title, state, lastAttempt }) => `${pullRequestLabel(ref)} ${title ? modelTitle(title) : `title ${lastAttempt === null ? "pending" : "unavailable"}`} (${state ?? "unknown"})`).join("\n") || "No pull requests.", rows.map(row => row.title)) };
 }
 

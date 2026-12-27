@@ -11,7 +11,7 @@ if (user.type !== 'Bot' && !title.startsWith('Revert "')) {
   }
   // Headings inside a code block are content.
   const sections = (body ?? '').replace(/^[ \t]*(?:(?:[-*+]|\d+\.)[ \t]+)?(`{3,}|~{3,})[^`\n]*\n[^]*?^[ \t]*\1/gm, code => code.replace(/^##/gm, '#')).split(/^##[ \t]+/m).slice(1).map(part =>
-    part.replace(/(`+[^]*?`+|~{3,}[^]*?~{3,})|<!--[^]*?(?:-->|$)/g, (_match, code) => code ?? '').split(/\r?\n/));
+    part.replace(/((`+|~{3,})[^]*?\2)|<!--[^]*?(?:-->|$)/g, (_match, code) => code ?? '').split(/\r?\n/));
   for (const name of ['Motivation', 'Changes', 'How was this tested']) {
     const filled = sections.some(([heading, ...text]) => heading.trim() === name && /[\p{L}\p{N}]/u.test(text.join('\n')));
     if (!filled && !title.startsWith('revert')) errors.push(`Description: write something under "## ${name}".`);

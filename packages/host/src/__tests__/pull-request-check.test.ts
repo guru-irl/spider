@@ -99,6 +99,7 @@ it.each([
   ['a numbered item', '1. ```md\nExample\n```'],
   ['a one-line block', '```npm test```'],
   ['a stray inline comment mark', '`<!--` shows the opening mark'],
+  ['a comment mark after a backtick in inline code', '`` ` <!-- opening mark ``'],
   ['a stray comment mark in a block', '```\n<!--\nmarkup example\n```'],
   ['a stray comment mark in a tilde block', '~~~\n<!--\nmarkup example\n~~~'],
 ])('accepts %s in a filled section', (_name, text) => {

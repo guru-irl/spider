@@ -3,7 +3,7 @@ import { readLayer } from "../../control.js";
 import { readUsageConfig } from "../config.js";
 import { DASHBOARD_NOW } from "./fixtures/dashboard-ledger.js";
 import { createFixtureDashboard, cleanupFixtureDashboards } from "./fixtures/dashboard-assets.js";
-import { USAGE_LAUNCH_DEADLINE_MS } from "../server-lifecycle.js";
+import { USAGE_REPLACEMENT_GRACE_MS } from "../server-lifecycle.js";
 import { afterAll, afterEach, expect, it, onTestFinished, vi } from "vitest";
 afterEach(cleanupFixtureDashboards);
 import { readFile, writeFile, rm, utimes, symlink, stat, readdir, mkdir, mkdtemp } from "node:fs/promises";
@@ -133,26 +133,52 @@ it("concurrent crash writers preserve all new rows while crossing the cap", asyn
   expect((await stat(join(f.privateDir, "crash.log"))).size).toBeLessThanOrEqual(8192);
 });
 
-it("replacement SIGKILLs an identity-matched server ignoring SIGTERM on the first launch with real deadlines", async () => {
+it.each(["matching", "mismatched"])("replacement checks the %s identity before SIGKILL and gives the new server a fresh startup window", async identity => {
   const { h, f } = await setup({ SPIDER_FIXTURE_IGNORE_TERM: "1" });
-  const first = await launched(f, { launchDeadlineMs: USAGE_LAUNCH_DEADLINE_MS }), bundleUrl = await fixtures.buildBundle(h.NEW_BUILD);
-  // This fits a fresh five-second startup window, but neither the old ~375 ms
-  // remainder nor the two-second replacement identity-check margin.
+  const first = await launched(f), bundleUrl = await fixtures.buildBundle(h.NEW_BUILD);
   for (const key of ["HOME", "SPIDER_GLOBAL_ROOT", "PI_CODING_AGENT_DIR", "SPIDER_FIXTURE_OBSERVED"]) vi.stubEnv(key, f.env[key]);
-  vi.stubEnv("SPIDER_FIXTURE_DELAY", "2500");
-  const original = cp.execFile as any, custom = original[promisify.custom];
-  const exec = vi.spyOn(cp, "execFile");
-  Object.defineProperty(exec, promisify.custom, { value: async (file: string, args: string[], options: object) => {
-    if (args[1] === String(first.pid)) await new Promise(resolve => setTimeout(resolve, 150));
-    return custom(file, args, options);
-  } });
+
+  // Spend the original deadline and the grace period, then freeze through the
+  // final identity checks. Spend 2.5 s more when the replacement starts.
+  const realNow = Date.now.bind(Date), offset = -USAGE_REPLACEMENT_GRACE_MS - 500; let frozen: number | undefined;
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => frozen ?? realNow() + offset);
+  let termSent = false, killSent = false, firstLock: lock.UsageServerLock | undefined;
+  const read = lock.readUsageServerLock;
+  vi.spyOn(lock, "readUsageServerLock").mockImplementation(async file => {
+    const record = await read(file);
+    if (record?.pid === first.pid) firstLock ??= record;
+    return record;
+  });
+  const kill = process.kill.bind(process);
+  vi.spyOn(process, "kill").mockImplementation((pid, signal) => {
+    if (pid === first.pid && signal === "SIGTERM") {
+      termSent = true;
+      if (identity === "mismatched") firstLock!.processIdentity = "ps-utc:different-birth";
+    }
+    if (pid === -first.pid && signal === "SIGKILL") killSent = true;
+    return kill(pid, signal);
+  });
+  const write = lock.writeServerRecord;
+  vi.spyOn(lock, "writeServerRecord").mockImplementation(async (...args) => {
+    await write(...args);
+    if (termSent && args[0] === `${f.options.lockFile}.guard`) frozen ??= realNow();
+  });
+  const spawn = cp.spawn;
+  vi.spyOn(cp, "spawn").mockImplementation((file, args, options) => {
+    const child = spawn(file, args!, options as any) as any;
+    if (args?.includes("--spider-usage-server")) frozen! += 2500;
+    return child;
+  });
   const pending = runtime.ensureUsageServer({ ...f.options, bundleUrl, serverBuild: h.NEW_BUILD });
   await expect(pending).resolves.toMatchObject({ reused: false, serverBuild: h.NEW_BUILD });
   const next = await pending; f.pids.add(next.pid);
+  clock.mockRestore();
+  expect(termSent).toBe(true); expect(killSent).toBe(identity === "matching");
   expect(next.pid).not.toBe(first.pid); expect(next.reused).toBe(false);
   const url = new URL(next.bootstrapUrl);
   expect((await h.reply(next.port, url.pathname + url.search)).status).toBe(303);
-  await h.waitFor(async () => { try { process.kill(first.pid, 0); return false; } catch { return true; } }, 3000);
+  if (identity === "matching") await h.waitFor(async () => { try { process.kill(first.pid, 0); return false; } catch { return true; } }, 3000);
+  else expect(() => process.kill(first.pid, 0)).not.toThrow();
 });
 
 it("stale secret temporaries are swept only after grace under the guard", async () => {

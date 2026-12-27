@@ -43,8 +43,9 @@ const NUMBER_LIMITS = [
   "directMs", "launchMs", "readyMs", "transferMs", "peerConcurrency", "retentionMs",
 ] as const;
 
-function readLimits(value: unknown): Limits {
-  const result: Limits = { ...DEFAULT_LIMITS, retryDelaysMs: [...DEFAULT_LIMITS.retryDelaysMs] };
+function readLimits(value: unknown, role: "hub" | "box"): Limits {
+  const result: Limits = { ...DEFAULT_LIMITS, peerConcurrency: role === "hub" ? 4 : DEFAULT_LIMITS.peerConcurrency,
+    retryDelaysMs: [...DEFAULT_LIMITS.retryDelaysMs] };
   if (value === undefined) return result;
   const input = object(value, "limits");
   keys(input, [...NUMBER_LIMITS, "retryDelaysMs"], "limit");
@@ -209,7 +210,7 @@ export function parseConfig(input: unknown): RoamConfig {
     discoveryRoots: rootInput.map(absolutePath),
     coreUnit: nonempty(value.coreUnit, "core unit"),
     syncMs: value.syncMs === undefined ? 120_000 : positiveInteger(value.syncMs, "sync period"),
-    limits: readLimits(value.limits),
+    limits: readLimits(value.limits, value.role),
     intercom: readIntercom(value.intercom, value.role, machineId, hubMachineId),
     ...(typeof value.shareRepoConversations === "boolean" && { shareRepoConversations: value.shareRepoConversations }),
   };

@@ -133,7 +133,7 @@ it("continues serving when clearing old events fails on a new screen", async () 
 
 it("preserves a durable session whose project is nested under a scratch directory", () => {
   const dir = root();
-  const project = path.join(dir, ".spider/scratch/superpowers/brainstorm/project");
+  const project = path.join(dir, ".spider/scratch/superpowers/brainstorm/11-22");
   fs.mkdirSync(project, { recursive: true });
   const started = spawnSync("bash", [path.join(scripts, "start-server.sh"), "--project-dir", project, "--port", "0"], { cwd: dir, encoding: "utf8" });
   expect(started.status, started.stderr).toBe(0);

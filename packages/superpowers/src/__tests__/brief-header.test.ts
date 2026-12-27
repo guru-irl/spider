@@ -20,12 +20,38 @@ function extract(plan: string, task: string): string {
 }
 
 it("keeps the shared header when the plan title begins with a phase", () => {
-  const brief = extract("# Phase 3 Implementation Plan\n\n**Goal:** Keep the service online.\n\n## Global Constraints\nNo data loss.\n\n## Review Focus\nTest recovery.\n\n---\n\n### Task 1: Work\nMake the change.\n\n### Task 2: Next\nOther work.\n", "1");
+  const brief = extract("# Phase 3 Implementation Plan\n\n> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.\n\n**Goal:** Keep the service online.\n\n## Global Constraints\nNo data loss.\n\n## Review Focus\nTest recovery.\n\n---\n\n### Task 1: Work\nMake the change.\n\n### Task 2: Next\nOther work.\n", "1");
   expect(brief).toContain("# Phase 3 Implementation Plan");
   expect(brief).toContain("**Goal:** Keep the service online.");
   expect(brief).toContain("No data loss.");
   expect(brief).toContain("Test recovery.");
   expect(brief).toContain("Make the change.");
+  expect(brief).not.toContain("Other work.");
+  expect(brief).not.toContain("For agentic workers:");
+  expect(brief).not.toContain("REQUIRED SUB-SKILL:");
+});
+
+it("keeps global constraints after a phase introduction", () => {
+  const brief = extract("# Service plan\n\n## Phase 1: Setup\nOnly setup notes.\n\n## Global Constraints\nKeep data.\n\n### Details\nNo downtime.\n\n## Other phase notes\nNot shared.\n\n### Task 1: Prepare\nPrepare files.\n", "1");
+  expect(brief).toContain("Keep data.");
+  expect(brief).toContain("No downtime.");
+  expect(brief).toContain("Prepare files.");
+  expect(brief).not.toContain("Only setup notes.");
+  expect(brief).not.toContain("Not shared.");
+});
+
+it.each(["1", "2"])("keeps global constraints for task %s in sibling phases", (task) => {
+  const brief = extract("# Phase 1: First\nPrivate first-phase notes.\n\n## Global Constraints\nKeep data.\n\n## Task 1: One\nFirst work.\n\n# Phase 2: Second\nPrivate second-phase notes.\n\n## Task 2: Two\nSecond work.\n", task);
+  expect(brief).toContain("Keep data.");
+  expect(brief).toContain(task === "1" ? "First work." : "Second work.");
+  expect(brief).not.toContain("Private first-phase notes.");
+});
+
+it("prints the shared header once for repeated task numbers", () => {
+  const brief = extract("# Service plan\n\n## Global Constraints\nKeep data.\n\n### Task 1: First\nFirst work.\n\n### Task 2: Other\nOther work.\n\n### Task 1: Again\nMore work.\n", "1");
+  expect(brief.match(/\*\*From the plan header\.\*\*/g)).toHaveLength(1);
+  expect(brief).toContain("First work.");
+  expect(brief).toContain("More work.");
   expect(brief).not.toContain("Other work.");
 });
 

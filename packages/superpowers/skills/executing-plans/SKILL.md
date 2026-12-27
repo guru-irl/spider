@@ -24,13 +24,13 @@ Choose Inline when the user selected it, or when per-task subagents are not avai
 
 Follow the [Ledger plan execution protocol](../using-superpowers/references/pi-tools.md#plan-execution).
 
-A child executing inline reports commits, tests, log paths, decisions and unfinished work to its parent; no Ledger writes, nested review dispatch or separate progress record. The parent reviews and records the result.
+A child executing inline gets the absolute evidence directory from its parent and reports commits, tests, log paths, decisions and unfinished work back; no Ledger writes, nested review dispatch or separate progress record. The parent reviews and records the result.
 
 ## Per-Task Loop
 
 ### Take the task
 
-Capture `BASE=$(git rev-parse --verify HEAD)` before extraction and record it in the Ledger if you own the workstream. `$D` is the evidence directory from the shared protocol. Via `spider exec`, run `bash /absolute/skills/subagent-driven-development/scripts/task-brief PLAN_FILE N "$D/task-N-brief.md"` from the execution worktree, substituting the installed script path, saved plan path and task number. Read the successful brief; stop on extraction failure instead of reusing an old brief. Global Constraints in its shared plan header bind the task; the rest is context.
+Capture `BASE=$(git rev-parse --verify HEAD)` before extraction and record it in the Ledger if you own the workstream. `$D` is the evidence directory from the shared protocol or supplied by the parent. Via `spider exec`, run `bash /absolute/skills/subagent-driven-development/scripts/task-brief PLAN_FILE N "$D/task-N-brief.md"` from the execution worktree, substituting the installed script path, saved plan path and task number. Read the successful brief; stop on extraction failure instead of reusing an old brief. Global Constraints in its shared plan header bind the task; the rest is context.
 
 ### Follow and verify each step
 

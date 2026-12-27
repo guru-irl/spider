@@ -1,6 +1,6 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { scratchDbPath } from '@spider/db-core/testutil';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { paths } from '@spider/db-core';
 import { claimIdLock } from '@spider/herdr/sessions/id-lock';
@@ -14,7 +14,7 @@ let root = '';
 const originalRoot = paths.globalRoot;
 const gates: AdmissionGate[] = [];
 beforeEach(() => {
-  root = mkdtempSync(join(tmpdir(), 'admission-retry-'));
+  root = mkdtempSync(join(dirname(scratchDbPath('admission-retry')), 'admission-retry-'));
   paths.globalRoot = root;
   vi.stubEnv('PI_SUBAGENT_CHILD', '0');
   vi.spyOn(processIdentity, 'processStartTime').mockReturnValue('posix:fixture');

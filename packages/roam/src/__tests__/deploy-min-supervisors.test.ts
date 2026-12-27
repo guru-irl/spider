@@ -2,17 +2,17 @@ import { expect, it, onTestFinished, vi } from 'vitest';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import childProcess from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { scratchDbPath } from '@spider/db-core/testutil';
 import { performance } from 'node:perf_hooks';
 import timers from 'node:timers/promises';
 import * as agentModule from '../deploy-min-agents';
 import * as usage from '../deploy-min-usage';
 import { runDeploySite, type Site } from '../deploy-min-site';
 import * as serviceManager from '../service-manager';
-import { tmpdir } from 'node:os';
 
 it.each(['activating', 'reloading', 'active', 'inactive'])('quiets a supervisor in %s state', async state => {
-  const root = mkdtempSync(join(tmpdir(), 'quiet-supervisor-'));
+  const root = mkdtempSync(join(dirname(scratchDbPath('quiet-supervisor')), 'quiet-supervisor-'));
   const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
   Object.defineProperty(process, 'platform', { ...platform, value: 'linux' });
   vi.spyOn(serviceManager, 'systemctlBinary').mockReturnValue('/fixture/systemctl');

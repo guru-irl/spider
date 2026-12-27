@@ -1,6 +1,6 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { scratchDbPath } from '@spider/db-core/testutil';
 import { afterEach, expect, it, vi } from 'vitest';
 import * as processIdentity from '../../../subagents/src/process-identity';
 import { setAdmission } from '../deploy-admission';
@@ -10,7 +10,7 @@ let root = '';
 afterEach(() => { vi.restoreAllMocks(); if (root) rmSync(root, { recursive: true, force: true }); root = ''; });
 
 it('keeps a deploy-denied service parked until stopped, even after release', async () => {
-  root = mkdtempSync(join(tmpdir(), 'deploy-park-'));
+  root = mkdtempSync(join(dirname(scratchDbPath('deploy-park')), 'deploy-park-'));
   mkdirSync(join(root, 'roam'), { mode: 0o700 });
   writeFileSync(join(root, 'roam', 'config.json'), '{}', { mode: 0o600 });
   vi.spyOn(processIdentity, 'processStartTime').mockReturnValue('posix:fixture');

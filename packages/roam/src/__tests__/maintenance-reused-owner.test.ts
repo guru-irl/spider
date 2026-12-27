@@ -1,6 +1,6 @@
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { scratchDbPath } from '@spider/db-core/testutil';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { hash, jsonFiles, writePrivateJson } from '@spider/herdr/sessions/registry';
 import * as processIdentity from '../../../subagents/src/process-identity';
@@ -9,7 +9,7 @@ import { withMaintenanceLock } from '../maintenance';
 let root = '';
 const oldPid = 21000000;
 beforeEach(() => {
-  root = mkdtempSync(join(tmpdir(), 'maintenance-reuse-'));
+  root = mkdtempSync(join(dirname(scratchDbPath('maintenance-reuse')), 'maintenance-reuse-'));
   mkdirSync(join(root, 'roam'), { mode: 0o700 });
   vi.spyOn(process, 'kill').mockImplementation(() => true);
 });

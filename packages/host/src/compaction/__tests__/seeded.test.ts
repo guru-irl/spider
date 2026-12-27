@@ -1,7 +1,39 @@
 import { test, expect } from 'vitest';
-import { setup, pi, user, assistant, summaryCalls } from './harness.js';
+import { setup, setupIsolated, pi, user, assistant, summaryCalls } from './harness.js';
 // Test-only deep import: pi does not root-export prepareCompaction.
 const { prepareCompaction } = await import(new URL('../../../../../node_modules/@earendil-works/pi-coding-agent/dist/core/compaction/compaction.js', import.meta.url).href);
+
+// Break: excluded shell output or a retain-none checkpoint changes the child cut or its file history.
+test.each([false, true])('matches pi with excluded shell output and self-kept checkpoint: %s', async selfKept => {
+  const f = setupIsolated(true);
+  const sm = pi.SessionManager.inMemory(f.ctx.cwd);
+  sm.appendMessage(user('BEFORE ' + 'b'.repeat(1200)));
+  if (selfKept) {
+    const id = sm.appendCompaction('## Goal\nPRIOR', null, 8000, { readFiles: ['prior.ts'], modifiedFiles: ['prior-edit.ts'] });
+    expect(sm.getBranch().at(-1)).toMatchObject({ type: 'compaction', id, firstKeptEntryId: id });
+  }
+  sm.appendMessage(user('EARLY ' + 'h'.repeat(1200)));
+  sm.appendMessage({ ...assistant(''), content: [{ type: 'toolCall', id: 'read', name: 'read', arguments: { path: 'seen.ts' } }], stopReason: 'toolUse' });
+  sm.appendMessage({ role: 'toolResult', toolCallId: 'read', toolName: 'read', content: [{ type: 'text', text: 'ok' }], isError: false, timestamp: 3 });
+  const middle = sm.appendMessage(user('MIDDLE ' + 'm'.repeat(100)));
+  const bash = { role: 'bashExecution' as const, command: 'secret', output: 'x'.repeat(5000), exitCode: 0,
+    cancelled: false, truncated: false, timestamp: 4, excludeFromContext: true };
+  const excluded = sm.appendMessage(bash);
+  sm.appendMessage(user('end'));
+  f.ctx.sessionManager = sm;
+  const prep = prepareCompaction(sm.getBranch(), { enabled: false, reserveTokens: 1000, keepRecentTokens: 20 });
+  expect(prep).toBeDefined();
+  expect(prep.firstKeptEntryId).toBe(pi.estimateTokens(bash) === 0 ? middle : excluded);
+  const draft = (await f.handlers.get('turn_end')({ outcome: 'completed', entries: [], toolResults: [{}] }, f.ctx))?.entries.at(-1);
+  expect(draft?.firstKeptEntryId).toBe(prep.firstKeptEntryId);
+  expect(summaryCalls.at(-1).currentMessages).toEqual([...prep.messagesToSummarize, ...prep.turnPrefixMessages]);
+  expect(summaryCalls.at(-1).previousSummary).toBe(prep.previousSummary);
+  const modified = new Set([...prep.fileOps.edited, ...prep.fileOps.written]);
+  expect(draft.details.readFiles).toEqual([...prep.fileOps.read].filter((file: string) => !modified.has(file)).sort());
+  expect(draft.details.modifiedFiles).toEqual([...modified].sort());
+  expect(draft.details.readFiles).toEqual(selfKept ? ['prior.ts', 'seen.ts'] : ['seen.ts']);
+  expect(draft.details.modifiedFiles).toEqual(selfKept ? ['prior-edit.ts'] : []);
+});
 
 // Break: child cut or history extraction diverges from pi, or parent recency becomes sorted/forward.
 const seeds = [7, 11, 23];

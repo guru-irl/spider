@@ -5,7 +5,7 @@ import { fitReply, type ToolReply } from "./pages";
 import { readPage, type Reader, type ReadRequest } from "./query";
 import { replayReviewedAdd } from "./reviewed-add";
 import { isRetryableLedgerError } from "./retry";
-import { commitChange, resolveWorkId } from "./store";
+import { commitChange, receiptCard, resolveWorkId } from "./store";
 import type { Add, Owner, Receipt } from "./types";
 
 export interface LedgerWrites {
@@ -35,7 +35,7 @@ function read(db: Db, reader: Reader, request: ReadRequest, onError?: (error: un
   const session = reader.kind === "parent" ? reader.owner.sessionId : reader.sessionId;
   if (request.sessionId !== undefined && request.sessionId !== session) return fitReply({ error: denied });
   if ("since" in request && request.since && request.until && request.since >= request.until) {
-    return fitReply({ error: "Use a start time before the end time." });
+    return fitReply({ error: `Ledger ${request.op} needs since before until.` });
   }
   const page = readPage(db, reader, request, onError);
   if ("error" in page || page.rows.length || page.incomplete || request.op === "list" || request.op === "search") {
@@ -60,12 +60,21 @@ function warningPreview(warning: string): string {
 
 function receipt(result: Receipt): ToolReply {
   const { revision, ownerRevision } = result;
+  const info: Record<string, string | number | boolean | null> = { revision, ownerRevision, displayNumber: result.displayNumber };
+  for (const [key, value] of Object.entries(receiptCard(result) ?? {})) {
+    if (typeof value === "string" || typeof value === "number") info[key] = value;
+  }
   const row: ToolReply["details"]["rows"][number] = {
-    id: result.id, text: `L${result.displayNumber}, revision ${revision}${result.warning ? `. ${warningPreview(result.warning)}` : ""}`,
-    info: { revision, ownerRevision, displayNumber: result.displayNumber },
+    id: result.id, text: `L${result.displayNumber}, revision ${revision}${result.warning ? `. ${warningPreview(result.warning)}` : ""}`, info,
   };
   const reply: ToolReply = { content: [{ type: "text", text: `${row.id}: ${row.text}` }], details: { rows: [row] } };
-  if (Buffer.byteLength(JSON.stringify(reply)) > 8192) return fitReply({ error: "Receipt too large. Refresh the Ledger." });
+  while (Buffer.byteLength(JSON.stringify(reply)) > 8192) {
+    const largest = Object.entries(info).filter(([key, value]) => key !== "state" && typeof value === "string" && value.length > 1)
+      .sort((a, b) => String(b[1]).length - String(a[1]).length)[0];
+    if (!largest) return fitReply({ error: "Receipt too large. Refresh the Ledger." });
+    const scalars = Array.from(largest[1] as string);
+    info[largest[0]] = `${scalars.slice(0, Math.floor(scalars.length / 2)).join("")}…`;
+  }
   return reply;
 }
 

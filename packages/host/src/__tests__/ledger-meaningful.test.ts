@@ -44,7 +44,7 @@ function shown(args: Record<string, unknown>, reply: ToolReply, width = 130, exp
 }
 
 it("describes each stored change and the selected work at every card width", async () => {
-  const { execute } = fixture();
+  const { execute, db } = fixture();
   const cases: { args: Record<string, unknown>; reply: ToolReply; words: string[] }[] = [];
   async function take(args: Record<string, unknown>, words: string[], id: string) {
     const reply = await execute(args, id);
@@ -56,15 +56,19 @@ it("describes each stored change and the selected work at every card width", asy
   expect(added.details.rows[0].info).toMatchObject({ displayNumber: 1, revision: 1 });
   const steps = await execute({ op: "steps", id: "L1" });
   const [first, second] = steps.details.rows.map(row => row.id);
-  await take({ op: "update", id: "L1", expectedRevision: 1, reason: "Scope changed", addSteps: ["Check the logs"], next: "Deploy to staging" }, [create.goal, "Check the logs", "Deploy to staging"], "update");
-  await take({ op: "record", id: "L1", expectedRevision: 2, checkpoint: "Deployment is ready", next: "Run checkout tests", dispositions: [{ stepId: first, disposition: "completed", result: "Deployed" }] }, [create.goal, "Deployment is ready", "Run checkout tests", "1 of 3"], "record");
+  const updateArgs = { op: "update", id: "L1", expectedRevision: 1, reason: "Scope changed", addSteps: ["Check the logs", "Check the alerts"], next: "Deploy to staging" };
+  const updated = await take(updateArgs, [create.goal, "Check the logs", "Check the alerts", "Deploy to staging"], "update");
+  expect(shown(updateArgs, updated, 78, false)).toContain("Check the logs");
+  expect(shown(updateArgs, updated, 78, false)).toContain("Deploy to staging");
+  await take({ op: "record", id: "L1", expectedRevision: 2, checkpoint: "Deployment is ready", next: "Run checkout tests", dispositions: [{ stepId: first, disposition: "completed", result: "Deployed" }] }, [create.goal, "Deployment is ready", "Run checkout tests", "1 of 4"], "record");
   await take({ op: "block", id: "L1", expectedRevision: 3, reason: "Need credentials", waitingFor: "Staging account access", next: "Run checkout tests" }, [create.goal, "Staging account access"], "block");
   await take({ op: "resume", id: "L1", expectedRevision: 4, reason: "Access granted", next: "Run checkout tests" }, [create.goal, "Access granted", "Run checkout tests"], "resume");
   await take({ op: "pause", id: "L1", expectedRevision: 5, reason: "Maintenance", resumeWhen: "The staging window opens" }, [create.goal, "The staging window opens"], "pause");
   await take({ op: "resume", id: "L1", expectedRevision: 6, reason: "Window open", next: "Verify checkout" }, [create.goal, "Window open", "Verify checkout"], "resume2");
   const allSteps = await execute({ op: "steps", id: "L1" });
   const third = allSteps.details.rows[2].id;
-  await take({ op: "deliver", id: "L1", expectedRevision: 7, outcome: "Checkout passed in staging", verification: { kind: "check", destination: "https://example.org/report", label: "Checkout test report" }, dispositions: [{ stepId: second, disposition: "completed", result: "Passed" }, { stepId: third, disposition: "completed", result: "Checked" }] }, [create.goal, "Checkout passed in staging", "Checkout test report", "3 steps done"], "deliver");
+  const fourth = allSteps.details.rows[3].id;
+  await take({ op: "deliver", id: "L1", expectedRevision: 7, outcome: "Checkout passed in staging", verification: { kind: "check", destination: "https://example.org/report", label: "Checkout test report" }, dispositions: [{ stepId: second, disposition: "completed", result: "Passed" }, { stepId: third, disposition: "completed", result: "Checked" }, { stepId: fourth, disposition: "completed", result: "Checked" }] }, [create.goal, "Checkout passed in staging", "Checkout test report", "4 steps done"], "deliver");
   await take({ op: "reopen", id: "L1", expectedRevision: 8, reason: "Checkout changed", next: "Retest the checkout" }, [create.goal, "Checkout changed", "Retest the checkout"], "reopen");
   await take({ op: "abandon", id: "L1", expectedRevision: 9, reason: "Replaced by a new service" }, [create.goal, "Replaced by a new service"], "abandon");
   for (const { args, reply, words } of cases) {
@@ -77,6 +81,10 @@ it("describes each stored change and the selected work at every card width", asy
     }
   }
   expect(shown(create, added)).toMatch(/add\s*·\s*L1/);
+  for (const row of db.prepare("SELECT receipt_json FROM ledger_operations").all() as { receipt_json: string }[]) {
+    const saved = JSON.parse(row.receipt_json);
+    expect(Object.keys(saved).sort()).toEqual(["displayNumber", "id", "ownerRevision", "revision"]);
+  }
 });
 
 it("shows the work and named steps on reads without exposing another session", async () => {
@@ -89,7 +97,12 @@ it("shows the work and named steps on reads without exposing another session", a
     const reply = await execute(args);
     const output = shown(args, reply);
     expect(output, op).toContain(create.goal);
-    if (op === "list") expect(output).toContain(create.next);
+    if (op === "list") {
+      expect(output).toContain(create.next);
+      const compact = shown(args, reply, 78, false);
+      expect(compact).toContain(create.goal);
+      expect(compact).toContain(create.next);
+    }
     if (op === "view" || op === "steps") {
       expect(output).toContain("Deploy shop API");
       expect(output).toContain("Verify checkout");
@@ -100,7 +113,7 @@ it("shows the work and named steps on reads without exposing another session", a
   expect(JSON.stringify(await foreign.execute({ op: "view", id: "L1" }))).not.toContain(create.goal);
 });
 
-it("describes the surviving work on duplicate adds and preserves the original receipt on retry", async () => {
+it("describes the surviving work on duplicate adds and shows current work on retry", async () => {
   const { execute } = fixture();
   await execute(create, "original");
   const proposal = { ...create, next: "Discard the staging checks" };
@@ -110,22 +123,77 @@ it("describes the surviving work on duplicate adds and preserves the original re
   expect(displayed).not.toContain("Discard the staging checks");
   expect(displayed).toMatch(/not applied/i);
   await execute({ op: "record", id: "L1", expectedRevision: 1, checkpoint: "Deployed", next: "New action" }, "record");
-  expect(await execute(proposal, "duplicate")).toEqual(duplicate);
+  const replay = await execute(proposal, "duplicate");
+  expect(replay.details.rows[0].id).toBe(duplicate.details.rows[0].id);
+  expect(replay.details.rows[0].info?.revision).toBe(duplicate.details.rows[0].info?.revision);
+  expect(replay.details.rows[0].info?.currentRevision).toBe(2);
+  expect(shown(proposal, replay)).toContain("New action");
+  expect(shown(proposal, replay)).toMatch(/not applied/i);
 });
 
 it("names the missing or invalid field without echoing input values", async () => {
   const { execute } = fixture();
   for (const [args, expected] of [
+    [null, "Ledger operation needs op."],
+    [{ op: "list", since: "2026-03-01T00:00:00Z", until: "2026-02-01T00:00:00Z" }, "since"],
+    [{ op: "list", cursor: "PRIVATE" }, "cursor"],
     [{ op: "update", id: "L1", expectedRevision: 1 }, "Ledger update needs reason."],
     [{ op: "record", id: "L1", expectedRevision: 1, checkpoint: "PRIVATE", addSteps: ["PRIVATE"] }, "Ledger record doesn't take addSteps; use update."],
     [{ op: "add", goal: "PRIVATE", doneWhen: "Done", next: [] }, "next"],
+    [{ op: "update", id: "L1", expectedRevision: 1, reason: "PRIVATE", eventId: "PRIVATE" }, "eventId"],
+    [{ action: "ledger" }, "op"],
   ] as const) {
     const reply = await execute(args, "invalid");
     expect(reply.isError).toBe(true);
     expect(reply.content[0].text).toContain(expected);
     expect(JSON.stringify(reply)).not.toContain("PRIVATE");
-    for (const width of [40, 78, 130]) for (const expanded of [false, true]) render(args, reply, width, expanded);
+    for (const width of [40, 78, 130]) for (const expanded of [false, true]) render(args ?? {}, reply, width, expanded);
   }
+});
+
+it("does not show raw work IDs in generated warning text", async () => {
+  const { execute, db } = fixture();
+  const created = await execute(create, "warning");
+  const id = created.details.rows[0].id;
+  db.prepare("UPDATE ledger_work SET warning=? WHERE id=?").run(`Refinement not applied to ${id}. Additional facts were preserved.`, id);
+  const args = { op: "view", id: "L1" };
+  const reply = await execute(args);
+  expect(shown(args, reply)).not.toContain(id);
+  expect(shown(args, reply)).toContain("Additional facts were preserved");
+});
+
+it("preserves goal lines when a card is expanded", async () => {
+  const { execute } = fixture();
+  const args = { ...create, goal: "Ship the catalog\nCheck the checkout" };
+  const reply = await execute(args, "multiline");
+  const rows = render(args, reply, 78, true);
+  expect(rows.some(row => row.includes("Ship the catalog") && !row.includes("Check the checkout"))).toBe(true);
+  expect(rows.some(row => row.includes("Check the checkout"))).toBe(true);
+});
+
+it("reveals the full next action on expansion when it fits in the reply", async () => {
+  const { execute } = fixture();
+  const next = `Inspect ${"checkout output ".repeat(12)}and confirm success`;
+  await execute({ ...create, next }, "long-next");
+  const args = { op: "view", id: "L1" };
+  const reply = await execute(args);
+  expect(shown(args, reply, 130, true).replace(/\s+/gu, " ")).toContain(next);
+  expect(Buffer.byteLength(JSON.stringify(reply))).toBeLessThanOrEqual(8192);
+});
+
+it("keeps large read pages bounded and signals that steps and text need continuation", async () => {
+  const { execute } = fixture();
+  const goal = "🛒".repeat(900);
+  const steps = Array.from({ length: 4 }, (_, n) => `Check ${n} ${"界".repeat(1200)}`);
+  const created = await execute({ ...create, goal, next: "界".repeat(1200), steps }, "large");
+  expect(created.isError).not.toBe(true);
+  expect(Buffer.byteLength(JSON.stringify(created))).toBeLessThanOrEqual(8192);
+  const args = { op: "view", id: "L1" };
+  const view = await execute(args);
+  expect(view.isError).not.toBe(true);
+  expect(Buffer.byteLength(JSON.stringify(view))).toBeLessThanOrEqual(8192);
+  expect(view.details.cursor).toBeTruthy();
+  expect(shown(args, view, 130, true)).toMatch(/more.*(?:steps|cursor)/i);
 });
 
 it("keeps receipts bounded and supports historical receipts", async () => {
@@ -134,7 +202,7 @@ it("keeps receipts bounded and supports historical receipts", async () => {
   const reply = await execute({ ...create, goal: big, next: big, steps: [big] }, "long");
   expect(reply.isError).not.toBe(true);
   expect(Buffer.byteLength(JSON.stringify(reply))).toBeLessThanOrEqual(8192);
-  const old = { content: [{ type: "text" as const, text: "work-old: L8, revision 1" }], details: { rows: [{ id: "work-old", text: "L8, revision 1", info: { displayNumber: 8, revision: 1, ownerRevision: 1 } }] } };
+  const old: ToolReply = { content: [{ type: "text", text: "work-old: L8, revision 1" }], details: { rows: [{ id: "work-old", text: "L8, revision 1", info: { displayNumber: 8, revision: 1, ownerRevision: 1 } }] } };
   expect(shown({ op: "add", goal: "Older goal" }, old)).toContain("Older goal");
   expect(shown({ op: "record" }, old)).toContain("L8");
 });

@@ -72,7 +72,9 @@ it("uses a stable tool call identity, replays before review or revision checks a
   const record = { op: "record", id: "L1", expectedRevision: 1, checkpoint: "built", operationId: "record" };
   const receipt = await execute(record);
   expect(receipt.details.rows[0]).toMatchObject({ id, info: { displayNumber: 1, revision: 2 } });
-  expect(await execute(add, "create")).toEqual(created);
+  const replayedAdd = await execute(add, "create");
+  expect(replayedAdd.content).toEqual(created.content);
+  expect(replayedAdd.details.rows[0]).toMatchObject({ id, info: { revision: 1, state: "ongoing" } });
   expect(await execute({ ...record, id }, "retry")).toEqual(receipt);
   expect((await execute({ ...add, goal: "Other" }, "create")).isError).toBe(true);
   expect(reviewed).toEqual([add.goal]);
@@ -114,13 +116,14 @@ it("replays a duplicate add with its original warning after the survivor changes
     assertCanWrite() { switchedOwner.sessionId = "other"; } } });
   expect((await switched.execute(proposal, "duplicate")).isError).toBe(true);
   const replay = await execute(proposal, "duplicate");
-  expect(replay).toEqual(duplicate);
+  expect(replay.content).toEqual(duplicate.content);
+  expect(replay.details.rows[0]).toMatchObject({ id: survivor.id, info: { revision: 1, state: "ongoing" } });
   expect(readWork(db, owner, survivor.id)).toEqual(after);
   expect((await execute({ ...proposal, next: "Modified action" }, "duplicate")).isError).toBe(true);
   expect(db.prepare("SELECT total_changes()").pluck().get()).toBe(changes);
   expect(modelCalls).toBe(0);
   db.exec("UPDATE roam_meta SET importing=1");
-  expect(await execute(proposal, "duplicate")).toEqual(duplicate);
+  expect(await execute(proposal, "duplicate")).toEqual(replay);
   expect(modelCalls).toBe(0);
 });
 

@@ -4,6 +4,13 @@ import { assertLedgerConversionComplete, type Db } from "@spider/db-core";
 import { applyTransition, initialWork, required } from "./transitions";
 import type { Add, AddReview, Change, Owner, Receipt, Reference, Step, Work } from "./types";
 
+type ReceiptCard = { goal: string; state: Work["state"]; currentRevision: number; done: number; total: number;
+  next?: string; now?: string; waitingFor?: string; resumeWhen?: string; outcome?: string;
+  reason?: string; verification?: string; changes?: string };
+// Reply-only data never becomes a field on the portable receipt.
+const cards = new WeakMap<Receipt, ReceiptCard>();
+export function receiptCard(result: Receipt): ReceiptCard | undefined { return cards.get(result); }
+
 /** The host chooses the caller; storage checks that it is a top-level owner. */
 export function assertOwner(db: Db, owner: Owner): void {
   assertLedgerConversionComplete(db);
@@ -68,7 +75,8 @@ function lookup(db: Db, owner: Owner, operationId: string, hash: string): Receip
 export function replayChange(db: Db, owner: Owner, command: Change): Receipt | undefined {
   return db.transaction(() => {
     assertOwner(db, owner);
-    return lookup(db, owner, required(command.operationId, "operation ID"), digest(command));
+    const replay = lookup(db, owner, required(command.operationId, "operation ID"), digest(command));
+    return replay ? withCard(replay, loadWork(db, owner, replay.id), command, undefined, true) : undefined;
   })();
 }
 
@@ -192,6 +200,36 @@ function receipt(work: Work, showWarning: boolean): Receipt {
   return { id, displayNumber, revision, ownerRevision, ...(showWarning && warning ? { warning } : {}) };
 }
 
+function withCard(result: Receipt, work: Work, command: Change, previous?: Work, replayOrDuplicate = false): Receipt {
+  const card: ReceiptCard = { goal: work.goal, state: work.state, currentRevision: work.revision,
+    done: work.steps.filter(step => step.disposition === "completed").length, total: work.steps.length };
+  if (work.next) card.next = work.next;
+  if (command.op === "record" || command.op === "resume" || command.op === "reopen") card.now = work.checkpoint ?? undefined;
+  if (command.op === "block") card.waitingFor = work.waitingFor ?? undefined;
+  if (command.op === "pause") card.resumeWhen = work.resumeWhen ?? undefined;
+  if (command.op === "abandon") card.reason = work.reason ?? undefined;
+  if (command.op === "deliver") {
+    card.outcome = work.outcome ?? undefined;
+    if (!replayOrDuplicate) card.verification = command.verification.label;
+  }
+  if (!replayOrDuplicate && command.op === "update" && previous) {
+    const changes: string[] = [];
+    if (work.goal !== previous.goal) changes.push("Goal changed");
+    if (work.doneWhen !== previous.doneWhen) changes.push("Done condition changed");
+    for (const step of work.steps.slice(previous.steps.length)) changes.push(`Added step: ${step.requiredResult}`);
+    if (work.next !== previous.next && work.next) changes.push(`New next step: ${work.next}`);
+    for (let i = 0; i < previous.steps.length; i++) {
+      if (previous.steps[i].disposition !== work.steps[i].disposition) {
+        changes.push(`${work.steps[i].disposition === "completed" ? "Completed" : "Removed"} step: ${work.steps[i].requiredResult}`);
+      }
+    }
+    if (command.references?.length || command.dependency) changes.push("Evidence updated");
+    if (changes.length) card.changes = changes.join("\n");
+  }
+  cards.set(result, card);
+  return result;
+}
+
 function commit(db: Db, owner: Owner, command: Change, review?: AddReview): Receipt {
   return db.transaction(() => {
     assertOwner(db, owner);
@@ -199,9 +237,8 @@ function commit(db: Db, owner: Owner, command: Change, review?: AddReview): Rece
     const hash = digest(command);
     const replay = lookup(db, owner, operation, hash);
     if (replay) {
-      if (command.op === "add") return replay;
       const { warning: _warning, ...transitionReceipt } = replay;
-      return transitionReceipt;
+      return withCard(command.op === "add" ? replay : transitionReceipt, loadWork(db, owner, replay.id), command, undefined, true);
     }
 
     let previous: Work | undefined;
@@ -249,7 +286,7 @@ function commit(db: Db, owner: Owner, command: Change, review?: AddReview): Rece
     db.prepare(`INSERT INTO ledger_operations(project, session_id, operation_id, digest, receipt_json, review_json)
       VALUES (?,?,?,?,?,?)`).run(owner.project, owner.sessionId, operation, hash, JSON.stringify(result),
         verdict ? JSON.stringify(verdict) : null);
-    return result;
+    return withCard(result, loadWork(db, owner, result.id), command, previous, duplicate);
   }, "immediate")();
 }
 

@@ -89,7 +89,8 @@ function reviewedReceipt(db: Db, owner: Owner, operationId: string, receipt: Rec
     .get(owner.project, owner.sessionId, operationId);
   if (!duplicate) return receipt;
   const notice = "Duplicate: existing work returned. Proposed changes were not applied.";
-  return { ...receipt, warning: receipt.warning ? `${notice} ${receipt.warning}` : notice };
+  receipt.warning = receipt.warning ? `${notice} ${receipt.warning}` : notice;
+  return receipt;
 }
 
 /** Replay without reviewing again, after checking the current host and store. */

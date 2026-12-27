@@ -16,6 +16,7 @@ import { addRoamSchemaV15 } from "../roam/schema";
 import { encodeScopedFrame, validateScopedFrame } from "../roam/scoped-codec";
 import type { ScopedIntent } from "../roam/scoped-types";
 import type { RecordChange } from "../roam/types";
+import { commitChange } from "../../../ledger/src/store";
 
 const project = "worktree:example:main";
 const session = 'owner/"α';
@@ -123,6 +124,26 @@ function reject(row: unknown): void {
   expect(() => batchRecord(row, project)).toThrow();
   expect(() => validateScopedFrame(frame(scoped(1), row), intent, HARD_BATCH_BYTES)).toThrow();
 }
+
+it("accepts a newly stored Ledger receipt without adding fields to the roaming format", () => {
+  const db = openDb(join(directory(), "receipt.db"));
+  let stored: string;
+  try {
+    db.exec(WORKTREE_SCHEMA_V15);
+    addRoamSchemaV15(db, "worktree", machine);
+    installLedgerSchema(db);
+    db.prepare("UPDATE roam_meta SET store_key=?").run(project);
+    db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES (?,1,?)").run(session, machine);
+    commitChange(db, { project, sessionId: session }, { op: "add", operationId: "create", goal: "Ship the catalog",
+      doneWhen: "Done", next: "Run checks", steps: ["Verify checkout"] });
+    stored = db.prepare("SELECT receipt_json FROM ledger_operations WHERE operation_id='create'").pluck().get() as string;
+  } finally { db.close(); }
+  expect(Object.keys(JSON.parse(stored)).sort()).toEqual(["displayNumber", "id", "ownerRevision", "revision"]);
+  const original = captured().find(row => row.entity === "ledger_operations" && row.op === "put")!;
+  const row = { ...original, seq: 1, body: { ...original.body!, receipt_json: stored } };
+  expect(batchRecord(row, project)).toEqual(row);
+  expect(validateScopedFrame(frame(scoped(1), row), intent, HARD_BATCH_BYTES).records).toEqual([row]);
+});
 
 it("requires the current schema in both headers and rows", () => {
   expect(batchRecord(owner, project)).toEqual(owner);

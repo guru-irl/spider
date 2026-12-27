@@ -191,14 +191,29 @@ for (const style of ["text", "nerd"] as const) {
       const title = rows.find(row => row.includes("ledger"))!;
       expect(titleColumns(title, "ledger", style === "nerd" ? "\u{F082E}" : "◆", "dim")).toEqual(grid);
       expect(stripTerminalSequences(title)).toContain("ledger  list · active");
-      expect([column(rows.find(row => row.includes("L1 · ongoing")), "L1"), column(rows.find(row => row.includes("Next:")), "Next:")]).toEqual([5, 5]);
-      expect(rows.join("\n")).toContain("Check the manifest");
+      expect([column(rows.find(row => row.includes("L1")), "●"), column(rows.find(row => row.includes("L1")), "L1")]).toEqual([2, 5]);
+      expect(rows.join("\n")).toContain("Check the…");
       expect(rows.join("\n")).toContain("Read the logs");
 
       const receipt = { rows: [{ id: "work-one", text: "L1, revision 1", info: { displayNumber: 1, revision: 1, ownerRevision: 1 } }] } satisfies ToolReply["details"];
       const receiptRows = spiderCard({ action: "ledger", op: "add", goal: "Check the manifest", doneWhen: "Manifest verified", next: "Read the logs" }, receipt, style, 50);
-      const receiptRow = receiptRows.find(row => row.includes("L1, revision 1"));
-      expect([column(receiptRow, success), column(receiptRow, "L1, revision 1")]).toEqual([2, 5]);
+      const receiptRow = receiptRows.find(row => row.includes("Check the manifest"));
+      expect([column(receiptRow, success), column(receiptRow, "Check the manifest")]).toEqual([2, 5]);
+    });
+
+    it("adds the Ledger number to a live title after the result arrives", () => {
+      const args = { action: "ledger", op: "add", goal: "Ship the catalog", doneWhen: "Done", next: "Run checks" };
+      const card = new ToolExecutionComponent("spider", "id", args, { outputPad: 1 }, {
+        renderCall: (params, _theme, ctx) => flushLeft(renderSpiderCall(params, theme, { ...ctx, iconStyle: style })),
+        renderResult: (result, options, _theme, ctx) => flushLeft(renderSpiderResult(result, options, theme, { ...ctx, iconStyle: style })),
+      }, tui, "/project");
+      expect(card.render(78).map(stripTerminalSequences).join("\n")).not.toContain("L1");
+      card.updateResult({ content: [{ type: "text", text: "work-one: L1, revision 1" }], details: { rows: [{ id: "work-one", text: "L1, revision 1", info: { displayNumber: 1, revision: 1, goal: "Ship the catalog", next: "Run checks", state: "next", done: 0, total: 2 } }] }, isError: false }, false);
+      const rendered = card.render(78).map(stripTerminalSequences).join("\n");
+      expect(rendered).toContain("add · L1");
+      expect(rendered).toContain("Ship the catalog");
+      expect(rendered).not.toContain("revision 1");
+      expect(rendered).not.toContain("work-one");
     });
 
     it("aligns doctor and generic errors with the title text", () => {

@@ -76,7 +76,7 @@ describe("host icon rendering", () => {
     const message = { details: { args: { action: "ledger", op: "list", state: "active" }, result: { details } } };
     const rows = renderCommandOutput(message, {}, accentFixtureTheme(), iconStyle).render(80).map(stripTerminalSequences);
     expect(rows[1]).toMatch(/^▌ \/  ledger  list · active/u);
-    expect(rows.join("\n")).toContain("L1 · ongoing · Check the manifest");
+    expect(rows.join("\n")).toContain("●  L1 Check the manifest");
     expect(rows.join("\n")).toContain("Next: Read the logs");
   });
 

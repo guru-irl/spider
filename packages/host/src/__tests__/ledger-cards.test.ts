@@ -61,12 +61,13 @@ function text(op: string, reply: ToolReply, width = 100, expanded = false) {
   return lines(op, reply, width, expanded).join("\n");
 }
 
-it("shows the receipt revision", async () => {
+it("shows the work and next action instead of the receipt revision", async () => {
   const { execute } = fixture();
   const receipt = await execute(add, "create");
   const body = text("add", receipt);
-  expect(body).toContain("L1");
-  expect(body).toMatch(/revision 1/i);
+  expect(body).toContain("Ship widgets");
+  expect(body).toContain("Inspect release");
+  expect(body).not.toMatch(/revision 1/i);
   expect(body).not.toContain(receipt.details.rows[0].id);
 });
 
@@ -83,7 +84,7 @@ it("shows an exact duplicate notice from the prepared-add adapter without implyi
   expect(duplicate.details.rows[0].text).toContain("Duplicate: existing work returned. Proposed changes were not applied.");
   const body = text("add", duplicate, 80);
   expect(body).toContain("Duplicate: existing work returned. Proposed changes were not applied.");
-  const narrow = lines("add", duplicate, 20).map(line => line.replace("▲", "").trim()).join(" ").replace(/\s+/gu, " ");
+  const narrow = lines("add", duplicate, 20, true).map(line => line.replace("▲", "").trim()).join(" ").replace(/\s+/gu, " ");
   expect(narrow).toContain("Duplicate: existing work returned. Proposed changes were not applied.");
   expect((await execute({ op: "field", id: "L1", field: "next" })).details.rows[0].text).toBe("Inspect release");
 });
@@ -98,7 +99,7 @@ it("shows actual work, state and next action, and page continuation", async () =
   const row = page.details.rows[0];
   expect(body).toContain(`L${row.info?.displayNumber}`);
   expect(body).toContain(row.text);
-  expect(body).toContain("next");
+  expect(body).toContain("○");
   expect(body).toContain(String(row.info?.next));
   expect(body).toMatch(/more|continu/i);
   expect(body).not.toContain(page.details.cursor);
@@ -174,36 +175,36 @@ it("shows step disposition and evidence kind before expansion", async () => {
   await execute({ ...add, steps: ["Verify build"] }, "create");
   const initial = await execute({ op: "steps", id: "L1" });
   const step = initial.details.rows[0].id;
-  expect(text("steps", initial)).toContain("pending");
-  expect(text("steps", initial, 100, true)).toContain(step);
+  expect(text("steps", initial)).toContain("○");
+  expect(text("steps", initial, 100, true)).toContain("Verify build");
+  expect(text("steps", initial, 100, true)).not.toContain(step);
   const ref = { kind: "check", label: "Build log", destination: "https://example.org/build" };
   await execute({ op: "record", id: "L1", expectedRevision: 1, checkpoint: "Checked",
     dispositions: [{ stepId: step, disposition: "completed", result: "Build passed" }], references: [ref] }, "record");
-  expect(text("steps", await execute({ op: "steps", id: "L1" }))).toContain("completed");
+  expect(text("steps", await execute({ op: "steps", id: "L1" }))).toContain("✓");
   const evidence = await execute({ op: "evidence", id: "L1" });
   expect(text("evidence", evidence)).toContain("check");
   expect(text("evidence", evidence, 100, true)).toContain("https://example.org/build");
-  expect(text("evidence", evidence, 100, true)).toContain(evidence.details.rows[0].id);
+  expect(text("evidence", evidence, 100, true)).not.toContain(evidence.details.rows[0].id);
   const history = await execute({ op: "history", id: "L1" });
   expect(text("history", history)).toContain("record");
-  expect(text("history", history, 100, true)).toContain(history.details.rows[0].id);
+  expect(text("history", history, 100, true)).not.toContain(history.details.rows[0].id);
 });
 
-it("signals a hidden goal continuation", async () => {
+it("shows a multiline goal in the compact and expanded list", async () => {
   const { execute } = fixture();
   await execute({ ...add, goal: "Release plan\nShip widgets" }, "create");
   const page = await execute({ op: "list" });
-  expect(text("list", page)).toMatch(/…|more/i);
+  expect(text("list", page)).toContain("Release plan Ship widgets");
   expect(text("list", page, 80, true)).toContain("Ship widgets");
 });
 
-it("marks the SQL-limited next action as a preview", async () => {
+it("shows a full next action on expansion when it fits in the reply", async () => {
   const { execute } = fixture();
   const next = `Inspect ${"a".repeat(130)} finish`;
   await execute({ ...add, next }, "create");
   const view = await execute({ op: "view", id: "L1" });
-  expect(text("view", view, 160, true)).toMatch(/preview/i);
-  expect(text("view", view, 160, true)).toMatch(/field.*next/i);
+  expect(text("view", view, 200, true)).toContain(next);
   expect((await execute({ op: "field", id: "L1", field: "next" })).details.rows[0].text).toBe(next);
 });
 
@@ -214,7 +215,10 @@ it("renders only the real page, not rows past its cursor, and leaves clicks to P
   expect(page.details.rows).toHaveLength(5);
   expect(page.details.cursor).toBeTruthy();
   const card = component("list", page);
-  const output = card.render(100).map(stripTerminalSequences).join("\n");
+  const compact = card.render(100).map(stripTerminalSequences).join("\n");
+  expect(compact).toMatch(/more/i);
+  expect(card.render(100).length).toBeLessThanOrEqual(4);
+  const output = text("list", page, 100, true);
   for (const row of page.details.rows) expect(output).toContain(row.text);
   expect(output.match(/Deliver item \d/g)).toHaveLength(5);
   expect(output).toMatch(/more|continu/i);

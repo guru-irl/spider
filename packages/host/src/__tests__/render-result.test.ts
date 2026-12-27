@@ -176,8 +176,8 @@ describe("renderSpiderResult dispatcher", () => {
       opts, theme, mkCtx({ action: "ledger", op: "list" }));
     assertComponent(c);
     expect(c.render(80)).toEqual([
-      "    L1 · ongoing · Write tests", "    Next: Run the suite",
-      "    L2 · next · Implement", "    Next: Read the spec", "    More available · use cursor",
+      " ●  L1 Write tests · Next: Run the suite",
+      " ○  L2 Implement · Next: Read the spec", "    More available · use cursor",
     ]);
   });
 
@@ -185,7 +185,7 @@ describe("renderSpiderResult dispatcher", () => {
     const details = { rows: [{ id: "work-c", text: "L3, revision 1", info: { displayNumber: 3, revision: 1, ownerRevision: 4 } }] };
     const c = renderSpiderResult(mkResult(details, "work-c: L3, revision 1"), opts, theme, mkCtx({ action: "ledger", op: "add" }));
     assertComponent(c);
-    expect(c.render(80)).toEqual([" ✓  L3, revision 1"]);
+    expect(c.render(80)).toEqual([" ✓  L3"]);
   });
 
   it("ledger list distinguishes an empty page from incomplete coverage", () => {

@@ -9,12 +9,12 @@ type Entry = { type: "usage"; kind: "cache_warm"; provider: string; model: strin
   usage: UsageTokens & { cost: { total: number } }; note?: string };
 type Notice = { component: Component; total: { cost: number }; note?: string };
 const PATCH = Symbol.for("spider.cache-warm.notice");
-type Mode = { chatContainer: Container; settingsManager: { getShowCacheMissNotices(): boolean };
+type Mode = { chatContainer: Container; settingsManager: { getShowCacheMissNotices?(): boolean; getNotices?(): { cacheWarming: boolean } };
   cacheWarmingNotice?: Notice; addCacheWarmingUsage(entry: Entry): void; addMessageToChat(message: { role: string }, options?: unknown): void; [PATCH]?: Slot };
 type Slot = {
   nativeWarm: Mode["addCacheWarmingUsage"]; nativeMessage: Mode["addMessageToChat"];
   wrappedWarm: Mode["addCacheWarmingUsage"]; wrappedMessage: Mode["addMessageToChat"];
-  warmAttached: boolean; messageAttached: boolean;
+  warmAttached: boolean; messageAttached: boolean; modernNotices: boolean;
   current?: { warm: Mode["addCacheWarmingUsage"]; message: Mode["addMessageToChat"] };
 };
 type Group = { spacer: Component; component: Component; count: number; aic: number | undefined; notes: string[] };
@@ -32,11 +32,13 @@ export function installCacheWarmNotice(host: InputBandHost, theme: () => Theme):
     const nativeWarm = mode.addCacheWarmingUsage;
     const nativeMessage = mode.addMessageToChat;
     const source = Function.prototype.toString.call(nativeWarm);
-    if (!["this.settingsManager.getShowCacheMissNotices", "this.cacheWarmingNotice", "this.chatContainer.children.at(-1)",
+    const modernNotices = source.includes("if (!this.settingsManager.getNotices().cacheWarming)");
+    if (!(modernNotices || source.includes("if (!this.settingsManager.getShowCacheMissNotices())")) ||
+      !["this.cacheWarmingNotice", "this.chatContainer.children.at(-1)",
       "formatCacheWarmingUsage", "new Spacer(1)", "this.chatContainer.addChild"].every(part => source.includes(part)) ||
       !Function.prototype.toString.call(nativeMessage).includes("UserMessageComponent")) return () => {};
     const next: Slot = {
-      nativeWarm, nativeMessage, warmAttached: false, messageAttached: false,
+      nativeWarm, nativeMessage, warmAttached: false, messageAttached: false, modernNotices,
       wrappedWarm: function (this: Mode, entry) {
         return (next.current?.warm ?? next.nativeWarm).call(this, entry);
       },
@@ -68,7 +70,8 @@ export function installCacheWarmNotice(host: InputBandHost, theme: () => Theme):
     const before = container?.children.length;
     nativeWarm.call(this, entry);
     if (!active || !container || !Array.isArray(container.children) || before === undefined ||
-        !this.settingsManager.getShowCacheMissNotices() || entry.type !== "usage" || entry.kind !== "cache_warm") return;
+        !(installed.modernNotices ? this.settingsManager.getNotices!().cacheWarming : this.settingsManager.getShowCacheMissNotices!()) ||
+        entry.type !== "usage" || entry.kind !== "cache_warm") return;
 
     const native = this.cacheWarmingNotice;
     const label = native?.component;

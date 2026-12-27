@@ -17,6 +17,7 @@ export interface PageRow extends Summary {
 export interface PageWork {
   displayNumber: number;
   goal: string;
+  goalPreview?: boolean;
   state: string;
   done: number;
   total: number;
@@ -107,6 +108,7 @@ export function fitReply(page: Page, budget = 8192): ToolReply {
       work.moreSteps = true;
     }
     while (work.goal && Buffer.byteLength(JSON.stringify(work)) > budget) {
+      work.goalPreview = true;
       const scalars = Array.from(work.goal);
       if (scalars.length <= 1) { work.goal = ""; break; }
       work.goal = `${scalars.slice(0, Math.floor(scalars.length / 2)).join("")}…`;

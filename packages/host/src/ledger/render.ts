@@ -102,6 +102,7 @@ export function renderLedgerResult(result: { details?: unknown; content?: unknow
         if (operation === "abandon") detail("Reason", info.reason);
         if (operation === "deliver") { detail("Outcome", info.outcome); detail("Evidence", info.verification); }
         if (operation !== "update") detail("Next", info.next);
+        if (expanded && typeof info.preview === "string") detail("Preview", "Use view, field or history for full details", "muted");
         detail("", progress(info), "muted");
       } else if (operation === "list") {
         for (const row of reply.rows) {
@@ -120,6 +121,7 @@ export function renderLedgerResult(result: { details?: unknown; content?: unknow
             const action = cutWords(next, Math.max(0, room - visibleWidth(title)));
             add(prefix, `${number}${title}  ·  Next: ${action}`);
           }
+          if (expanded && typeof info.preview === "string") detail("Preview", `Use field for full ${info.preview}`, "muted");
         }
       } else {
         const work = reply.work ?? {};
@@ -127,6 +129,7 @@ export function renderLedgerResult(result: { details?: unknown; content?: unknow
         const sourceGoal = typeof work.goal === "string" && work.goal ? work.goal : fallback;
         const goal = expanded && typeof sourceGoal === "string" ? clean(sourceGoal) : inline(sourceGoal);
         if (goal) add(mark(inline(work.state)), goal);
+        if (expanded && work.goalPreview === true) detail("Preview", "Use field for full goal", "muted");
         if (operation === "view") {
           const info = reply.rows[0]?.info ?? {};
           detail("State", work.state ?? info.state, "muted");

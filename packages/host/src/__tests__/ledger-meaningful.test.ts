@@ -196,6 +196,23 @@ it("keeps large read pages bounded and signals that steps and text need continua
   expect(shown(args, view, 130, true)).toMatch(/more.*(?:steps|cursor)/i);
 });
 
+it("labels reply previews and points to the full work", async () => {
+  const { execute } = fixture();
+  const args = { ...create, goal: "🛒".repeat(950), next: "界".repeat(1900) };
+  const created = await execute(args, "preview");
+  expect(Buffer.byteLength(JSON.stringify(created))).toBeLessThanOrEqual(8192);
+  expect(created.details.rows[0].info?.preview).toBeTruthy();
+  expect(shown(args, created, 130, true)).toMatch(/preview.*(?:view|field|history)/i);
+  const viewArgs = { op: "view", id: "L1" };
+  const view = await execute(viewArgs);
+  expect(view.details.work?.goalPreview).toBe(true);
+  expect(shown(viewArgs, view, 130, true)).toMatch(/preview.*field/i);
+  const listArgs = { op: "list" };
+  const list = await execute(listArgs);
+  expect(list.details.rows[0].info?.preview).toContain("next");
+  expect(shown(listArgs, list, 130, true)).toMatch(/preview.*field/i);
+});
+
 it("keeps receipts bounded and supports historical receipts", async () => {
   const { execute } = fixture();
   const big = "word 漢 ".repeat(220);

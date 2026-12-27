@@ -68,12 +68,15 @@ function receipt(result: Receipt): ToolReply {
     id: result.id, text: `L${result.displayNumber}, revision ${revision}${result.warning ? `. ${warningPreview(result.warning)}` : ""}`, info,
   };
   const reply: ToolReply = { content: [{ type: "text", text: `${row.id}: ${row.text}` }], details: { rows: [row] } };
+  const shortened = new Set<string>();
   while (Buffer.byteLength(JSON.stringify(reply)) > 8192) {
-    const largest = Object.entries(info).filter(([key, value]) => key !== "state" && typeof value === "string" && value.length > 1)
+    const largest = Object.entries(info).filter(([key, value]) => key !== "state" && key !== "preview" && typeof value === "string" && value.length > 1)
       .sort((a, b) => String(b[1]).length - String(a[1]).length)[0];
     if (!largest) return fitReply({ error: "Receipt too large. Refresh the Ledger." });
     const scalars = Array.from(largest[1] as string);
     info[largest[0]] = `${scalars.slice(0, Math.floor(scalars.length / 2)).join("")}…`;
+    shortened.add(largest[0]);
+    info.preview = [...shortened].join(", ");
   }
   return reply;
 }

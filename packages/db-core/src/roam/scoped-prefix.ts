@@ -63,7 +63,14 @@ export function samePublishedFile(previous: ReturnType<typeof scopedFileIdentity
 function savedFileIdentity(db: Db, file: ReturnType<typeof scopedFileIdentity>): ReturnType<typeof scopedFileIdentity> | undefined {
   if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='roam_ledger_upgrade'").get()) return;
   if (!db.prepare("SELECT 1 FROM main.roam_ledger_upgrade WHERE k=?").get('["store"]')) return;
-  return matchingSavedFileIdentity(file, readUpgrade(db).instance);
+  const proof = readUpgrade(db), saved = matchingSavedFileIdentity(file, proof.instance);
+  if (!saved) return;
+  const meta = db.prepare("SELECT machine_id,stream_id,store_key FROM roam_meta WHERE id=1").get() as
+    { machine_id: string; stream_id: string | null; store_key: string | null } | undefined;
+  if (!meta || proof.machine !== meta.machine_id || proof.stream !== meta.stream_id ||
+      proof.kind === "upgrade" && proof.key !== meta.store_key ||
+      meta.store_key !== null && proof.scope !== storeScope(meta.store_key)) throw new Error("Store proof does not match local metadata");
+  return saved;
 }
 
 /** A matching proof is needed when accepting a renumbered saved locator. */

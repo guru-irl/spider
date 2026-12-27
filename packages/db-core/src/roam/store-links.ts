@@ -170,7 +170,9 @@ export function openLinkedStore(catalog: RoamCatalogSource, link: StoreLink, ope
       throw new StoreProofError(`Store link does not match the local file: ${link.key}`);
     if (process.platform === "linux" && link.dev !== String(before.dev)) {
       const proof = scopedSavedFileIdentity(db, link.file);
-      if (!proof || proof.birthtimeNs === null) throw new StoreProofError(`Store link does not match the local file: ${link.key}`);
+      if (!proof || proof.birthtimeNs === null || proof.dev !== link.dev) {
+        throw new StoreProofError(`Store link does not match the local file: ${link.key}`);
+      }
     }
     const meta = db.prepare(`SELECT store_key,machine_id,stream_id,
       EXISTS (SELECT 1 FROM roam_cursors WHERE peer_machine=? AND peer_stream=?) AS fenced

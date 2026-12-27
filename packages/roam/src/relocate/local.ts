@@ -50,6 +50,10 @@ import { insideDirectory, isPiTitle, localProcessTree, localGroupBlockers, lockl
 import { contextWriterBlockers, localWriterBlockers } from "./local-writers";
 import { piLaunchArgv, toolPath } from "./launch-environment";
 
+class LaunchNotIssued extends Error {
+  constructor(cause: unknown) { super("Native launch was not issued", { cause }); this.name = "LaunchNotIssued"; }
+}
+
 type LocalLaunch = { sessionId: string; machineId: string; epoch: number; cwd: string; file: string };
 type LocalTerminal = { terminal: string; state: "live" | "finished"; pid: number | null; owned?: true; labelled?: true; plainShell?: true; kind?: string; labels?: unknown; launch?: LocalLaunch };
 export type LocalDurableTerminal = { pid: number; core: CoreIdentity; identity: string; createdAt: number };
@@ -278,23 +282,29 @@ export function createLocalIO(options: RelocateAdapterOptions, shellInspection: 
       return { pid, core, identity, createdAt };
     },
     async launch({home,placement}, beforeSpawn, readinessRemaining, admitSpawn) {
-      if (!pi) throw new Error("Pi executable unavailable");
-      const controlStarted = performance.now();
-      const core = await observeCoreIdentity(binary,env,{timeoutMs:options.limits.controlMs});
-      const launchEnv: NodeJS.ProcessEnv = {...env,HC_SESSION:core.sessionNamespace,HC_SOCKET:core.socket};
-      const launch = { sessionId: home.sessionId, machineId: home.machineId, homeEpoch: home.epoch };
-      // Keep time for the lease, transcript and home checks at the spawn boundary.
-      const remaining = Math.max(0, Math.floor(Math.min(options.limits.controlMs - (performance.now() - controlStarted),
-        readinessRemaining ? readinessRemaining() - 500 : Infinity)));
-      const carried = await carryPlacement(hc.placementLabels && ((sessionId, {signal}) => hc.placementLabels!(sessionId,signal)), home.sessionId, remaining, hc.placementFallback?.(home.sessionId));
-      if (!Object.keys(carried).length && home.moveId !== null) {
-        const id = digestIdentity(home.sessionId).slice(0, 32);
-        carried["herdr.space"] = `sp${id}`;
-        carried["herdr.tab"] = `tb${id}`;
+      let spawn: () => Promise<{terminal:string}>;
+      try {
+        if (!pi) throw new Error("Pi executable unavailable");
+        const controlStarted = performance.now();
+        const core = await observeCoreIdentity(binary,env,{timeoutMs:options.limits.controlMs});
+        const launchEnv: NodeJS.ProcessEnv = {...env,HC_SESSION:core.sessionNamespace,HC_SOCKET:core.socket};
+        const launch = { sessionId: home.sessionId, machineId: home.machineId, homeEpoch: home.epoch };
+        // Keep time for the lease, transcript and home checks at the spawn boundary.
+        const remaining = Math.max(0, Math.floor(Math.min(options.limits.controlMs - (performance.now() - controlStarted),
+          readinessRemaining ? readinessRemaining() - 500 : Infinity)));
+        const carried = await carryPlacement(hc.placementLabels && ((sessionId, {signal}) => hc.placementLabels!(sessionId,signal)), home.sessionId, remaining, hc.placementFallback?.(home.sessionId));
+        if (!Object.keys(carried).length && home.moveId !== null) {
+          const id = digestIdentity(home.sessionId).slice(0, 32);
+          carried["herdr.space"] = `sp${id}`;
+          carried["herdr.tab"] = `tb${id}`;
+        }
+        const request: PiSpawnRequest = {sessionId:home.sessionId as unknown as HerdrSessionId,sessionFile:placement.file,cwd:placement.cwd,environment:{agentDirectory:launchEnv.PI_CODING_AGENT_DIR!,extensionArguments:[]},argv:piLaunchArgv(pi,placement.file,launchEnv,launch),env:launchEnv,terminal:{background:true,noNotify:true,outliveParent:true,parent:null,labels:{...carried,"spider.kind":"session","spider.session":home.sessionId,"spider.machine":home.machineId,"spider.roam.epoch":String(home.epoch)}}};
+        await beforeSpawn?.();
+        spawn = () => hc.run(request,{started(){},exited(){}});
+      } catch (error) {
+        if (error instanceof MoveRefusal || error instanceof LedgerRefusal) throw error;
+        throw new LaunchNotIssued(error);
       }
-      const request: PiSpawnRequest = {sessionId:home.sessionId as unknown as HerdrSessionId,sessionFile:placement.file,cwd:placement.cwd,environment:{agentDirectory:launchEnv.PI_CODING_AGENT_DIR!,extensionArguments:[]},argv:piLaunchArgv(pi,placement.file,launchEnv,launch),env:launchEnv,terminal:{background:true,noNotify:true,outliveParent:true,parent:null,labels:{...carried,"spider.kind":"session","spider.session":home.sessionId,"spider.machine":home.machineId,"spider.roam.epoch":String(home.epoch)}}};
-      await beforeSpawn?.();
-      const spawn = () => hc.run(request,{started(){},exited(){}});
       return admitSpawn ? admitSpawn(spawn) : spawn();
     },
     async cleanup(sessionId, replacement, terminalPid) {
@@ -789,26 +799,28 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
 
   // Retry only before an effect can have been issued. A missing row or a
   // different home is a refusal, not a reason to wait for periodic sync.
-  async function withContextReadiness<T>(home: SettledHome, attempt: (time: ReadinessDeadline) => Promise<V0Result<T>>): Promise<V0Result<T>> {
-    const time = readinessDeadline(options.clock, options.limits.readyMs);
+  async function withContextReadiness<T>(home: SettledHome, attempt: (time: ReadinessDeadline, resume: (left: number) => ReadinessDeadline) => Promise<V0Result<T>>,
+    retry?: { unexpected(error: unknown): boolean; timeout(): V0Result<never> }): Promise<V0Result<T>> {
+    let time = readinessDeadline(options.clock, options.limits.readyMs);
+    const resume = (left: number) => { time.close(); return time = readinessDeadline(options.clock, left); };
     try {
       while (!timeExpired(time)) {
         try {
           const observed = await options.homes.read(home.sessionId).catch(error => arrivalRead(() => { throw error; }));
           if (home.machineId !== options.config.machineId || !sameManagedHome(observed, home)) return changedLaunchHome();
           if (timeExpired(time)) break;
-          return await attempt(time);
+          return await attempt(time, resume);
         } catch (error) {
           if (error instanceof LedgerRefusal) return { ok: false, refusal: error.refusal };
           if (error instanceof MoveRefusal) return refusal(error.code as V0RefusalCode, error.message);
           if (error instanceof SessionNoteError && !error.retryable)
             return refusal("install-failed", `The committed arrival note could not be verified (${error.code}).`,
               "Restore the exact destination transcript before retrying Start or relocation.");
-          if (!(error instanceof BusyArrivalRead) && !(error instanceof SessionNoteError)) throw error;
+          if (retry ? !retry.unexpected(error) : !(error instanceof BusyArrivalRead) && !(error instanceof SessionNoteError)) throw error;
         }
         await waitForReadyRetry(options.clock, time);
       }
-      return launchTimedOut();
+      return retry?.timeout() ?? launchTimedOut();
     } finally { time.close(); }
   }
   const stopped = createLocalStop(options, io, withSessionState);
@@ -1061,17 +1073,19 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
     return ready;
   }
   async function start(home: RunningHome, placement: SessionPlacement, mode?: { waitForSessionRow: true }): Promise<V0Result<{terminal:string}>> {
-    let admissionRefused = false;
+    let admissionRefused = false, mayBeIssued = false;
+    let diagnostic: Diagnostic | undefined;
+    const timeout = () => diagnostic ? refusal("start-pending", `${launchTimedOut().refusal.message} ${diagnostic.message}${diagnostic.code === null ? "" : ` (${diagnostic.code})`}`) : launchTimedOut();
     const generation = readPauseGeneration(options.root);
     if (generation === null || readPause(options.root) !== null) return refusal("start-pending", "Maintenance prevents a new session start.");
-    async function launch(time?: ReadinessDeadline): Promise<V0Result<{ terminal: string }>> {
+    async function launch(time?: ReadinessDeadline, resume?: (left: number) => ReadinessDeadline): Promise<V0Result<{ terminal: string }>> {
       // Retry the read without a state lock. The spawn guard checks it again.
       if (placement.version === 1) proveContextLaunch(home, placement);
       let resumedTime: ReadinessDeadline | undefined;
       try { return await withSessionState(home.sessionId,async()=>{
         if (!await runnable(home,placement)) return placement.version === 1 ? changedLaunchHome()
           : refusal("start-pending","The local running home does not authorize launch.");
-        if (timeExpired(time)) return launchTimedOut();
+        if (timeExpired(time)) return timeout();
         const {owner:current,blockers} = await inspectOwner(home.sessionId,placement,"start");
         if (blockers) return busy(blockers, "relocate", placement.version === 1 ? "session" : "checkout");
         if (current.kind === "live") return current.terminal ? {ok:true,value:{terminal:current.terminal}} : refusal("start-pending","The running pi terminal cannot be located.");
@@ -1083,7 +1097,8 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
           const checked = checkLaunchReady(home,placement);
           if (!checked.ok) return checked;
         }
-        if (timeExpired(time)) return launchTimedOut();
+        if (timeExpired(time)) return timeout();
+        mayBeIssued = true;
         const launched = await io.launch({home,placement}, async () => {
           // Core identity resolution can yield. Recheck under the state lock at
           // the native spawn boundary, without claiming pi's leases for it.
@@ -1093,19 +1108,20 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
             if (holder.kind === "unknown" || holder.kind === "live" && holder.startIdentity === lease.startIdentity)
               throw new Error("The exact session file is still leased.");
           }
-          if (timeExpired(time)) throw new MoveRefusal("start-pending", "The exact session launch ran out of readiness time.");
+          if (timeExpired(time)) throw new MoveRefusal("start-pending", timeout().refusal.message);
           const left = time?.remaining();
           time?.close();
           const scanStarted = options.clock.now();
-          await verifyLocalTranscript(placement, options);
-          if (options.clock.now() - scanStarted >= transcriptWorkMs(options.limits)) throw new MoveRefusal("start-pending", "The transcript check ran out of time.");
-          if (left !== undefined) resumedTime = readinessDeadline(options.clock, left);
+          try {
+            await verifyLocalTranscript(placement, options);
+            if (options.clock.now() - scanStarted >= transcriptWorkMs(options.limits)) throw new MoveRefusal("start-pending", "The transcript check ran out of time.");
+          } finally { if (left !== undefined) resumedTime = resume ? resume(left) : readinessDeadline(options.clock, left); }
           if ((await inspectOwner(home.sessionId,placement,"start")).owner.kind !== "free")
             throw new Error("The session owner changed before the native spawn.");
           if (!sameManagedHome(await options.homes.read(home.sessionId), home))
             throw new MoveRefusal("home-conflict", "The local home changed before the native spawn.");
           const startup = placement.version === 1 ? proveContextLaunch(home, placement, placement.cwd, undefined, "spawn") : undefined;
-          if (timeExpired(resumedTime ?? time)) throw new MoveRefusal("start-pending", "The exact session launch ran out of readiness time.");
+          if (timeExpired(resumedTime ?? time)) throw new MoveRefusal("start-pending", timeout().refusal.message);
           if (startup) recordStartupSpawn(options.journal, startup.plan, startup.installed);
         }, time && (() => (resumedTime ?? time).remaining()), async spawn => {
           const admitted = await withAdmission(options.root, async () => {
@@ -1119,12 +1135,30 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
           });
           if (!admitted.admitted) throw new Error("Maintenance is paused");
           return admitted.value;
+        }).catch(error => {
+          if (error instanceof LaunchNotIssued) { mayBeIssued = false; throw error.cause; }
+          throw error;
         });
         return {ok:true,value:launched};
-      }, time?.signal, time?.remaining()); } finally { resumedTime?.close(); }
+      }, time?.signal, time?.remaining());
+      } catch (error) {
+        if (error instanceof MoveRefusal || error instanceof LedgerRefusal) throw error;
+        if (!mayBeIssued) throw error;
+        diagnostic = errorDiagnostic(error);
+        return admissionRefused ? refusal("start-pending", "Maintenance prevents a new session start.")
+          : refusal("start-pending", START_REPLY_PENDING);
+      } finally { if (!resume) resumedTime?.close(); }
     }
+    const retry = {
+      unexpected(error: unknown) {
+        if (mayBeIssued) return false;
+        diagnostic = errorDiagnostic(error);
+        return true;
+      },
+      timeout,
+    };
     try {
-      if (placement.version === 1) return await withContextReadiness(home, async time => {
+      if (placement.version === 1) return await withContextReadiness(home, async (time, resume) => {
         if (mode) {
           let file: string | undefined;
           try { proveContextLaunch(home, placement, placement.cwd, path => { file = path; }); }
@@ -1144,8 +1178,8 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
             if (!checked?.ok) return checked ?? pending;
           }
         }
-        return launch(time);
-      });
+        return launch(time, resume);
+      }, retry);
       if (!mode) return await launch();
       const startedAt = options.clock.now();
       if (!await runnable(home, placement)) return refusal("start-pending", "The local running home does not authorize launch.");
@@ -1169,8 +1203,13 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
         if (!checked?.ok) return checked ?? first;
         return await launch(time);
       } finally { time.close(); }
-    } catch { return admissionRefused ? refusal("start-pending", "Maintenance prevents a new session start.")
-      : refusal("start-pending",START_REPLY_PENDING); }
+    } catch (error) {
+      diagnostic = errorDiagnostic(error);
+      return admissionRefused ? refusal("start-pending", "Maintenance prevents a new session start.")
+        : refusal("start-pending",START_REPLY_PENDING);
+    } finally {
+      if (diagnostic) try { process.stderr.write(`Roaming start: ${JSON.stringify(diagnostic)}\n`); } catch { /* Diagnostics do not change launch outcomes. */ }
+    }
   }
   async function locate(machineId: string,id: SessionId): Promise<V0Result<SessionPlacement>> {
     if (options.cutover?.sessionBlockers[id]) return refusal("legacy-record-unconverted", "The saved local session records must be settled or converted first.");

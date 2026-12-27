@@ -9,6 +9,8 @@ const skills = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..
 const sdd = process.env.SDD_SCRIPTS_ROOT ?? path.join(skills, "subagent-driven-development/scripts");
 const inline = process.env.INLINE_SCRIPTS_ROOT ?? path.join(skills, "executing-plans/scripts");
 const roots: string[] = [];
+const headerLabel = "> **From the plan header.** Global Constraints bind this task.\n> Other header content is context; only the task below is assigned.\n\n";
+const firstBrief = `${headerLabel}# Plan A\n\n---\n\n## Task 1: First\n\nA-only requirement.\n\n`;
 const aclToolsAvailable = process.platform === "darwin" || (process.platform === "linux" &&
   spawnSync("setfacl", ["--version"]).status === 0 && spawnSync("getfacl", ["--version"]).status === 0);
 
@@ -350,14 +352,14 @@ describe("plan-scoped SDD workspace and artifacts", () => {
       name: "nested task and notes",
       plan: "# Plan\n## Global Constraints\n- Node 22 only\n## Task 1: Parser\nDo the parser.\n### Task 1.1: Tokenizer\nWrite the tokenizer.\n## Notes\nKeep the API stable.\n## Task 2: Printer\nPrint.\n",
       task: "1",
-      expected: "## Global Constraints\n- Node 22 only\n\n---\n\n## Task 1: Parser\nDo the parser.\n### Task 1.1: Tokenizer\nWrite the tokenizer.\n## Notes\nKeep the API stable.\n",
+      expected: `${headerLabel}# Plan\n## Global Constraints\n- Node 22 only\n\n---\n\n## Task 1: Parser\nDo the parser.\n### Task 1.1: Tokenizer\nWrite the tokenizer.\n## Notes\nKeep the API stable.\n`,
       warnOnCut: false,
     },
     {
       name: "same-depth steps",
       plan: "# Plan\n### Task 1: Parser\n### Step 1: Write the failing test\nAdd parser.test.ts.\n### Step 2: Implement\nWrite parser.ts.\n### Task 2: Printer\nPrint.\n",
       task: "1",
-      expected: "### Task 1: Parser\n### Step 1: Write the failing test\nAdd parser.test.ts.\n### Step 2: Implement\nWrite parser.ts.\n",
+      expected: `${headerLabel}# Plan\n\n---\n\n### Task 1: Parser\n### Step 1: Write the failing test\nAdd parser.test.ts.\n### Step 2: Implement\nWrite parser.ts.\n`,
       warnOnCut: false,
     },
     {
@@ -371,21 +373,21 @@ describe("plan-scoped SDD workspace and artifacts", () => {
       name: "last task before higher-rank closing checks",
       plan: "# Plan\n### Task 1: Parser\nParse.\n### Task 2: Printer\nPrint.\n#### Task 2.1: Format\nFormat.\n##### Task 2a: Output\nWrite output.\n#### Step 1: Verify\nCheck output.\n## Final verification\nRun everything.\n",
       task: "2",
-      expected: "### Task 2: Printer\nPrint.\n#### Task 2.1: Format\nFormat.\n##### Task 2a: Output\nWrite output.\n#### Step 1: Verify\nCheck output.\n",
+      expected: `${headerLabel}# Plan\n\n---\n\n### Task 2: Printer\nPrint.\n#### Task 2.1: Format\nFormat.\n##### Task 2a: Output\nWrite output.\n#### Step 1: Verify\nCheck output.\n`,
       warnOnCut: true,
     },
     {
       name: "last task with same-depth closing checks",
       plan: "# Plan\n### Task 1: Parser\nParse.\n### Task 2: Printer\nPrint.\n### Final verification\nRun everything.\n",
       task: "2",
-      expected: "### Task 2: Printer\nPrint.\n",
+      expected: `${headerLabel}# Plan\n\n---\n\n### Task 2: Printer\nPrint.\n`,
       warnOnCut: true,
     },
     {
       name: "non-last task followed by a higher-rank section",
       plan: "# Plan\n### Task 1: Parser\nParse.\n## Other section\nNot task one.\n### Task 2: Printer\nPrint.\n",
       task: "1",
-      expected: "### Task 1: Parser\nParse.\n## Other section\nNot task one.\n",
+      expected: `${headerLabel}# Plan\n\n---\n\n### Task 1: Parser\nParse.\n## Other section\nNot task one.\n`,
       warnOnCut: false,
     },
     {
@@ -457,7 +459,7 @@ describe("plan-scoped SDD workspace and artifacts", () => {
     fs.writeFileSync(out, "previous\n");
     const result = script(root, sdd, "task-brief", plan, "1");
     expect(result.status, result.stderr).toBe(0);
-    expect(fs.readFileSync(out, "utf8")).toBe("## Task 1: First\n\nA-only requirement.\n\n");
+    expect(fs.readFileSync(out, "utf8")).toBe(firstBrief);
     expect(fs.readFileSync(path.join(dir, "plan-path"), "utf8")).toBe(`${plan}\n`);
   });
 
@@ -565,7 +567,7 @@ exec /usr/bin/awk "$@"
     expect(result.status, result.stderr).toBe(0);
     expect(fs.readFileSync(capture, "utf8")).toBe(existing ? "brief.md\n" : "");
     expect(fs.readdirSync(dir)).toEqual(["brief.md"]);
-    expect(fs.readFileSync(out, "utf8")).toBe("## Task 1: First\n\nA-only requirement.\n\n");
+    expect(fs.readFileSync(out, "utf8")).toBe(firstBrief);
   });
 
   it("preserves every trailing newline and reports the matching line count", () => {
@@ -664,7 +666,7 @@ exec /usr/bin/awk "$@"
       expect(fs.readFileSync(out, "utf8")).toBe("previous");
       return;
     }
-    expect(result.stdout).toBe(`wrote ${out}: 4 lines\n`);
+    expect(result.stdout).toBe(`wrote ${out}: ${firstBrief.split("\n").length - 1} lines\n`);
     const started = script(root, inline, "task-start", "plan-a.md", "1");
     expect(started.status, started.stderr).toBe(0);
     expect(started.stdout).toContain(`brief: ${out}\n`);
@@ -676,7 +678,7 @@ exec /usr/bin/awk "$@"
     const out = path.join(dir, "task-1-brief.md");
     const result = run(root, "bash", "-c", 'umask 0477; exec bash "$@"', "brief-test", path.join(sdd, "task-brief"), "plan-a.md", "1");
     expect(result.status, result.stderr).toBe(0);
-    expect(result.stdout).toBe(`wrote ${out}: 4 lines\n`);
+    expect(result.stdout).toBe(`wrote ${out}: ${firstBrief.split("\n").length - 1} lines\n`);
     expect(fs.statSync(out).mode & 0o7777).toBe(0o200);
   });
 
@@ -770,8 +772,9 @@ exec /usr/bin/awk "$@"
     const out = path.join(root, "brief.md");
     const result = script(root, sdd, "task-brief", "plan-a.md", "1", out);
     expect(result.status, result.stderr).toBe(0);
-    expect(fs.readFileSync(out, "utf8")).toContain("Actual work.");
-    expect(fs.readFileSync(out, "utf8")).not.toContain("Fake");
+    const brief = fs.readFileSync(out, "utf8");
+    expect(brief).toContain("Actual work.");
+    expect(brief.slice(brief.lastIndexOf("\n---\n") + 5)).not.toContain("Fake");
   });
 
   it("uses a counter suffix, an absolute marker for external plans, and linked-worktree isolation", () => {

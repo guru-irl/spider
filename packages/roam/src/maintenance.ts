@@ -5,6 +5,7 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { assertTestConfigPath } from "@spider/db-core";
 import { syncStateDirectory, withProcessLock, writePrivateJson } from "@spider/herdr/sessions/registry";
 import { readPrivateProvisionJson } from "./provision-input";
+import { processStartTime } from "../../subagents/src/process-identity";
 
 export type Pause = { version: 1; run: string };
 const runId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -104,13 +105,40 @@ function readablePause(root: string): Pause | null {
 }
 
 export function withMaintenanceLock<T>(root: string, work: () => Promise<T>): Promise<T> {
-  const before = directoryInfo(root);
+  const before = directoryInfo(root), verified = new Set<string>();
   return withProcessLock(before.path, key, async () => {
     const after = directoryInfo(root);
     if (after.dev !== before.dev || after.ino !== before.ino || after.globalDev !== before.globalDev || after.globalIno !== before.globalIno)
       throw new Error("Roaming root changed during lock acquisition");
     return work();
-  }, { timeoutMs: 5000 });
+  }, { timeoutMs: 5000, async probe(pid, owner) {
+    try { process.kill(pid, 0); }
+    catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH" ? { kind: "absent" } : { kind: "unknown" }; }
+    const previous = owner?.startIdentity, key = `${pid}:${previous}`;
+    if (previous && verified.has(key)) return { kind: "live", startIdentity: previous };
+    const current = processStartTime(pid);
+    if (!current) return { kind: "unknown" };
+    if (current === previous) verified.add(key);
+    const linux = (value: string) => /^linux:\d+$/.test(value);
+    const posix = (value: string) => /^posix:(?:Sun|Mon|Tue|Wed|Thu|Fri|Sat) (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2} \d{2}:\d{2}:\d{2} \d{4}$/.test(value);
+    if (previous && current !== previous && (linux(previous) && linux(current) || posix(previous) && posix(current))) return { kind: "absent" };
+    return { kind: "live", startIdentity: current };
+  } });
+}
+
+/** Retry only before the protected operation has begun. */
+export async function retryMaintenanceLock<T>(lock: (work: () => Promise<T>) => Promise<T>, work: () => Promise<T>,
+  retryUntil: number = performance.now() + 25_000, keepWaiting: () => boolean = () => true): Promise<T> {
+  for (;;) {
+    let entered = false;
+    try { return await lock(() => { entered = true; return work(); }); }
+    catch (error) {
+      const code = (error as { code?: unknown } | null)?.code;
+      if (entered || code !== "lock-occupied" && code !== "lock-owner-uncertain" || !keepWaiting() || performance.now() >= retryUntil) throw error;
+      await new Promise<void>(resolve => setTimeout(resolve, Math.min(250, retryUntil - performance.now())));
+      if (!keepWaiting() || performance.now() >= retryUntil) throw error;
+    }
+  }
 }
 
 const locked = withMaintenanceLock;

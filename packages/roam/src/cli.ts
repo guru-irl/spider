@@ -11,7 +11,7 @@ import { skippedProjectDbNotice, v0SessionCatalog } from "./relocate/session-cat
 import { hasNativeSessionTranscript, liveNativeSessions, oversizedTranscript } from "./relocate/ordinary-source";
 import { requestV0Services, runV0Service, type V0PlacementControlServices } from "./relocate/service";
 import { startV0Hub, runV0Agent, V0HubLockRefusal, recoverMacHomeWithoutHub } from "./relocate/runtime";
-import { startMaintenanceHub } from "./maintenance-hub";
+import { serviceFailure, startMaintenanceHub } from "./maintenance-hub";
 import type { V0Result } from "./relocate/types";
 import { corePinDiagnostics, corePinDiagnosticText } from "./core-pin-diagnostics";
 import { inspectSupervisorCorePin } from "./enrollment";
@@ -297,8 +297,8 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { l
   }
   if (argv[0] === "roam" && argv[1] === "hub-v0") {
     if(argv.length!==2){io.err("Use spider roam hub-v0.\n");return 2;}
-    try{await runV0Service(()=>startMaintenanceHub(root, () => (options?.v0?.hub ?? startV0Hub)(root)));return 0;}
-    catch(error){io.err(error instanceof V0HubLockRefusal ? `${error.message}\n` : "The v0 hub could not start. Check the local roaming configuration.\n");return 1;}
+    try{await runV0Service(()=>startMaintenanceHub(root, () => (options?.v0?.hub ?? startV0Hub)(root), io.err));return 0;}
+    catch(error){io.err(`${error instanceof V0HubLockRefusal ? "Stop the existing roaming hub before starting the v0 hub. If none is running, run spider roam doctor." : "The v0 hub could not start. Check the local roaming configuration."} ${serviceFailure(error)}\n`);return 1;}
   }
   if (argv[0] === "roam" && ["relocate", "set-home"].includes(argv[1])) {
     const control = parseV0Control(argv), json = argv.at(-1) === "--json";
@@ -623,9 +623,9 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { l
     try {
       await runV0Service(() => startMaintenanceHub(root, () => startProductionHub(root, {
         moveFactory: options?.moveFactory, placementFactory: options?.placementFactory,
-      })));
+      }), io.err));
       return 0;
-    } catch { io.err("Cannot start the roaming hub. Run spider roam doctor.\n"); return 1; }
+    } catch (error) { io.err(`Cannot start the roaming hub. Run spider roam doctor. ${serviceFailure(error)}\n`); return 1; }
   }
   if (argv[0] === "roam" && argv[1] === "agent" && argv.length === 3) {
     let operation: unknown;

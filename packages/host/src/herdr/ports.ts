@@ -27,7 +27,7 @@ import { preflightSpaces, setupSpaces, readCutoverRecovery, reconcileSpaceJourna
 import { inspectPanePlacement } from '@spider/herdr/panes/store';
 import { createRoamPresentationPorts, type RoamPresentationPorts } from './roam-presentations.js';
 import { offerResume, resumeOfferShell, resumeWatchShell, buildResumeBlock, shellQuote } from '@spider/herdr/sessions/resume';
-import { prepareMaintenance } from '@spider/roam/maintenance';
+import { prepareMaintenance, retryMaintenanceLock } from '@spider/roam/maintenance';
 import { admitDeploy, deployEnrolled, deployGeneration as readPauseGeneration, deployPause as readPause, withDeployAdmission as withMaintenanceLock, withDeploySpawn } from '@spider/roam/deploy-admission';
 import { discoverSessions, selectedProcessInventory } from '@spider/herdr/spaces/discovery';
 import { launchSession } from '@spider/herdr/sessions/launcher';
@@ -1389,7 +1389,7 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
       try {
         const globalRoot = request.config.globalRoot;
         if (deployEnrolled(globalRoot)) await prepareMaintenance(globalRoot);
-        return await withMaintenanceLock(globalRoot, async () => {
+        return await retryMaintenanceLock(operation => withMaintenanceLock(globalRoot, operation), async () => {
           const generation = readPauseGeneration(globalRoot);
           if (generation === null || readPause(globalRoot) !== null) return watch;
           const ports = { registry: createTerminalRegistry(root), refusalRoot: root, processInventory: (resumePorts.processInventory ?? createProcessInventory)(root), coreStartedAt: () => coreStartedAt(request.config.core.binary, env) };

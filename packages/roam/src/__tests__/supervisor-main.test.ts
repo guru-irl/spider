@@ -18,6 +18,22 @@ it("does not expose the retired supervisor startup", () => {
   expect(Object.hasOwn(supervisor, "startProductionSupervisor")).toBe(false);
 });
 
+it("reports a failed supervisor startup without exposing arbitrary error text", async () => {
+  const base = resolve(".spider/scratch/roam-supervisor-doctor");
+  await mkdir(base, { recursive: true, mode: 0o700 });
+  const root = await mkdtemp(join(base, "case-")); roots.push(root);
+  await mkdir(join(root, "roam"), { mode: 0o700 });
+  await writeFile(join(root, "roam", "config.json"), "{}", { mode: 0o600 });
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", root);
+  let err = "";
+  const cause = Object.assign(new Error("The operation lock is busy"), { code: "lock-occupied" });
+  const start = async () => { throw new Error("token=supersecret", { cause }); };
+  expect(await main(["--v0"], { out() {}, err: text => { err += text; } }, { startV0: start })).toBe(1);
+  expect(err).toContain("lock-occupied");
+  expect(err).toContain("The operation lock is busy");
+  expect(err).not.toContain("supersecret");
+});
+
 it("rejects the old no-flag supervisor without starting it", async () => {
   const base = resolve(".spider/scratch/roam-supervisor-doctor");
   await mkdir(base, { recursive: true, mode: 0o700 });

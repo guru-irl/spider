@@ -87,10 +87,10 @@ it.each(['registered', 'child', 'subagent'] as const)('does not report a %s Pi a
   expect(inventory.join(' ')).not.toMatch(/PID 43/);
 });
 
-it('keeps the other Pi warning when a subagent supervisor becomes unreadable', async () => {
+it('names a Pi whose parent exits during the check, and keeps the others', async () => {
   const { rows } = await scenario('unreadable-subagent');
-  expect(rows).toEqual([expect.stringMatching(/site-a.*PID 42.*\/work\/a.*not registered/i)]);
-  expect(rows.join(' ')).not.toMatch(/PID 43|inventory unavailable/i);
+  expect(rows).toEqual([expect.stringMatching(/site-a.*PID 42.*\/work\/a.*not registered/i),
+    expect.stringMatching(/site-a.*PID 43.*\/work\/b.*not registered/i)]);
 });
 
 it('reports a reused PID when its birth differs from the old presence', async () => {

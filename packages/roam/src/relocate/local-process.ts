@@ -138,7 +138,7 @@ export async function localPiInventory(): Promise<readonly { pid: number; birth:
     const birth = processStartIdentity(row.pid);
     if (!birth) continue;
     try { if (await subagentSession(row, inventory.find(parent => parent.pid === row.parent))) continue; }
-    catch { continue; } // An unreadable supervisor must not hide the other Pis.
+    catch { /* Its parent may have just exited. Not proven a subagent, so name it. */ }
     let cwd = darwin?.get(row.pid);
     if (!darwin) try { cwd = await readlink(`/proc/${row.pid}/cwd`); } catch { /* Folder unavailable. */ }
     if (processStartIdentity(row.pid) === birth) result.push({ pid: row.pid, birth, ...(cwd && isAbsolute(cwd) ? { cwd } : {}) });

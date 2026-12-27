@@ -51,7 +51,7 @@ import { resolveVerifiedArtifact, stagingRoot } from "./transfer";
 import { observeLinkManagerStartup, startManagedIntercomLinks, type ManagedIntercomLinks } from "./relay-service";
 import { createHomeSupervisor } from "./supervisor";
 import { serveV0Control, summarizeSync, type V0HubControlServices, type V0PlacementControlServices, type V0PresentationControl, type V0ProgressControl, type V0SessionControlServices, type V0SyncOutcome } from "./service";
-import type { ContextRelocatePlan, RelocateAdapterOptions, HomeStore, RelocateHome, RelocateId, RelocateRequest, RelayPlan, RunningHome, SessionId, SetHomeRequest, V0Result } from "./types";
+import type { ContextRelocatePlan, RelocateAdapterOptions, HomeStore, RelocateHome, RelocateRequest, RelayPlan, RunningHome, SessionId, SetHomeRequest, V0Result } from "./types";
 
 export interface V0RuntimeOverrides {
   openCore?: (root: string) => LocalCore;
@@ -387,10 +387,8 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
       },
       async relocate(request) {
         type Leg = { kind: "first"; expected: RelocateHome | null } | { kind: "second"; expected: RelocateHome; relay: RelayPlan };
+        const used: { plan: ContextRelocatePlan; ids: string[]; done?: boolean }[] = [];
         const runLeg = async (legRequest: RelocateRequest, leg?: Leg) => {
-          // A resumed move keeps its files; no prior journal state grants deletion.
-          let allocated: RelocateId | undefined;
-          const used: { plan: ContextRelocatePlan; ids: string[] }[] = [];
           const outcome = await operations.relocate(legRequest, async (mark, progress) => {
             if (sessionBlocked(request.sessionId) || core.cutover?.globalBlockers.length)
               return { ...cutoverRefusal, step: "check", home: null, moveId: null };
@@ -444,10 +442,9 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
               return { ok: true, value: plan };
             };
             return relocate(legRequest, { ...relocatePorts, check, homes: moveHomes, initializeMoveHome: moveHomes.initialize,
-              newMoveId() { return allocated = relocatePorts.newMoveId(); },
               async pullSource(plan) {
                 const result = await relocatePorts.pullSource(plan);
-                if (result.ok && plan.version === 1 && plan.moveId === allocated && "sourceCuts" in result.value) used.push({ plan,
+                if (result.ok && plan.version === 1 && "sourceCuts" in result.value) used.push({ plan,
                   ids: [result.value.transcriptArtifact.id, ...(plan.preparedBase ? [preparedDeltaId(plan.moveId)] : []),
                     ...(plan.destinationPlacement.machineId === config.hubMachineId ? [plan.moveId] : [])] });
                 return result;
@@ -455,11 +452,13 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
               stoppedPlacements, stoppedStatus: home => cachedStatus(home, home.sessionId) },
               { clock: localClock, timeoutMs: config.limits.readyMs }, progress);
           }, () => homes.read(request.sessionId));
-          const artifacts = used.filter(item => outcome.ok && item.plan.moveId === outcome.value.moveId);
-          if (artifacts.length && outcome.ok && outcome.value.disposition === "relocated" && outcome.value.home.state === "running") {
-            // The result is saved: a repeat answers from it and needs none of these files.
-            try { releaseMoveFiles(artifacts[0].plan, [...new Set(artifacts.flatMap(item => item.ids))], options); }
-            catch (error) { console.error("Roaming move artifact cleanup failed", errorDiagnostic(error)); }
+          if (outcome.ok && outcome.value.disposition === "relocated") {
+            for (const item of used) if (item.plan.moveId === outcome.value.moveId) item.done = true;
+            // Every result is saved: a repeat answers from it and needs none of these files.
+            if (outcome.value.home.state === "running") for (const item of used) if (item.done) {
+              try { releaseMoveFiles(item.plan, item.ids, options); }
+              catch (error) { console.error("Roaming move artifact cleanup failed", errorDiagnostic(error)); }
+            }
           }
           // Reconciliation can take both locks, so it runs after the leg releases them.
           const home = outcome.ok ? outcome.value.home : outcome.home;

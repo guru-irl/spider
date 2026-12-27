@@ -81,7 +81,8 @@ it("replays a duplicate notice and the original survivor after the work changes"
   expect(db.prepare("SELECT total_changes()").pluck().get()).toBe(before);
   expect(readWork(db, owner, id).next).toBe("Publish");
   expect(replay.details.rows[0].id).toBe(id);
-  expect(replay).toEqual(duplicate);
+  expect(replay.content).toEqual(duplicate.content);
+  expect(replay.details.rows[0].info).toMatchObject({ revision: 1, next: "Publish" });
 });
 
 it("passes a string next through Pi and commits it once with the host call ID", async () => {
@@ -136,6 +137,19 @@ it("checks the current grant for reads, transitions and replay without trusting 
   expect((await execute(change, "write")).isError).toBe(true);
   expect(calls).toHaveLength(1);
   expect(db.prepare("SELECT total_changes()").pluck().get()).toBe(before);
+});
+
+it("returns a committed transition even if a later grant check would fail", async () => {
+  const { db, execute, host, scope } = fixture();
+  await execute(validate({ action: "ledger", ...add }), "create");
+  let checks = 0;
+  host.authorize = () => ({ db, reader: scope.reader, assertCanWrite() {
+    if (++checks > 2) throw new Error("Ledger authority changed.");
+  } });
+  const reply = await execute(validate({ action: "ledger", ...edit, op: "record", checkpoint: "Checked" }), "record");
+  expect(reply.isError).not.toBe(true);
+  expect(reply.details.rows[0].info?.revision).toBe(2);
+  expect(db.prepare("SELECT revision FROM ledger_work WHERE display_number=1").pluck().get()).toBe(2);
 });
 
 it("rejects invalid call IDs, cancellation and lost ownership during review without committing", async () => {

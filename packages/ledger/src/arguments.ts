@@ -1,6 +1,6 @@
 import type { ReadRequest } from "./query";
 import { MAX_ENTRY_LENGTH } from "./review-context";
-import type { Add, Change, Disposition, Reference } from "./types";
+import type { Change, Disposition, Reference } from "./types";
 
 type Read = Exclude<ReadRequest, { op: "search" }>;
 export type LedgerRequest = Read | Change;
@@ -11,6 +11,9 @@ export type LedgerArgs = { action?: "ledger" } & (WithCallId<Change> |
   Exclude<Read, List> | (Omit<List, "state"> & { state?: List["state"] | "active" }));
 
 export class LedgerInputError extends Error {}
+class FieldInputError extends LedgerInputError {
+  constructor(readonly field: string, readonly issue: "missing" | "invalid" | "unexpected") { super(); }
+}
 function invalid(): never { throw new LedgerInputError("Check the Ledger operation, required fields and selectors."); }
 
 function object(value: unknown): Record<string, unknown> {
@@ -25,10 +28,18 @@ type Parsed<T extends Rules> = { [K in keyof T]: ReturnType<T[K]> };
 // independent of transport defaults and child selectors cannot appear by accident.
 function fields<R extends Rules, O extends Rules>(input: Record<string, unknown>, required: R, optional: O): Parsed<R> & Partial<Parsed<O>> {
   const result: Record<string, unknown> = {};
-  for (const key of Object.keys(required)) result[key] = required[key](input[key]);
+  const parse = (key: string, parser: (value: unknown) => unknown) => {
+    try { return parser(input[key]); }
+    catch (error) {
+      if (error instanceof FieldInputError) throw new FieldInputError(`${key}.${error.field}`, error.issue);
+      if (error instanceof LedgerInputError) throw new FieldInputError(key, input[key] === undefined ? "missing" : "invalid");
+      throw error;
+    }
+  };
+  for (const key of Object.keys(required)) result[key] = parse(key, required[key]);
   for (const key of Object.keys(input)) {
-    if (Object.hasOwn(optional, key)) result[key] = optional[key](input[key]);
-    else if (!Object.hasOwn(required, key)) invalid();
+    if (Object.hasOwn(optional, key)) result[key] = parse(key, optional[key]);
+    else if (!Object.hasOwn(required, key)) throw new FieldInputError(key, "unexpected");
   }
   return result as Parsed<R> & Partial<Parsed<O>>;
 }
@@ -68,14 +79,6 @@ function array<T>(parse: (value: unknown) => T) {
 function reference(value: unknown): Reference {
   return fields(object(value), { kind: text, destination: text, label: text }, { state: text });
 }
-function verification(value: unknown): Reference {
-  try { return reference(value); }
-  catch (error) {
-    if (error instanceof LedgerInputError) throw new LedgerInputError(
-      "Delivery requires verification with kind, destination and label. If work is Next, record a checkpoint first.");
-    throw error;
-  }
-}
 function disposition(value: unknown): Disposition {
   const { disposition, ...rest } = object(value);
   if (disposition === "completed") return { disposition, ...fields(rest, { stepId: text, result: text }, {}) };
@@ -91,58 +94,84 @@ const scope = { ...page, sessionId: text };
 const windowFields = { since: timestamp, until: timestamp };
 const edit = { id: text, expectedRevision: positive };
 const dispositions = array(disposition);
-
-function parseAdd(input: Record<string, unknown>, operationId: string): Add {
-  return { op: "add", operationId,
-    ...fields(input, { goal: text, doneWhen: text, next: text }, { ...facts, steps: array(text) }) };
-}
+const selector = { eventId: text, stepId: text, referenceId: text };
+const readRules = {
+  list: { required: {}, optional: { ...scope, ...windowFields, id: text,
+    state: oneOf("active", "all", "next", "ongoing", "blocked", "paused", "delivered", "abandoned") } },
+  view: { required: { id: text }, optional: scope },
+  steps: { required: { id: text }, optional: scope },
+  history: { required: { id: text }, optional: { ...scope, ...windowFields } },
+  evidence: { required: { id: text }, optional: { ...scope, eventId: selector.eventId } },
+} as const;
+const writeRules = {
+  add: { required: { goal: text, doneWhen: text, next: text }, optional: { ...facts, steps: array(text) } },
+  update: { required: { ...edit, reason: text }, optional: { ...facts, goal: text, doneWhen: text, next: text, addSteps: array(text), dispositions } },
+  record: { required: { ...edit, checkpoint: text }, optional: { ...facts, next: text, milestone: flag, dispositions } },
+  block: { required: { ...edit, reason: text, waitingFor: text, next: text }, optional: facts },
+  pause: { required: { ...edit, reason: text, resumeWhen: text }, optional: facts },
+  resume: { required: { ...edit, reason: text, next: text }, optional: facts },
+  reopen: { required: { ...edit, reason: text, next: text }, optional: facts },
+  deliver: { required: { ...edit, outcome: text, verification: reference }, optional: { ...facts, dispositions } },
+  abandon: { required: { ...edit, reason: text }, optional: { ...facts, replacement: reference } },
+} as const;
 
 function field(input: Record<string, unknown>): Read {
   const base = { id: text };
-  if ("eventId" in input) return { op: "field", ...fields(input, { ...base, eventId: text,
+  if ("eventId" in input) return { op: "field", ...fields(input, { ...base, eventId: selector.eventId,
     field: oneOf("decision", "reason", "evidence", "result", "stepFacts") }, scope) };
-  if ("stepId" in input) return { op: "field", ...fields(input, { ...base, stepId: text,
+  if ("stepId" in input) return { op: "field", ...fields(input, { ...base, stepId: selector.stepId,
     field: oneOf("requiredResult", "result", "reason") }, scope) };
-  if ("referenceId" in input) return { op: "field", ...fields(input, { ...base, referenceId: text,
+  if ("referenceId" in input) return { op: "field", ...fields(input, { ...base, referenceId: selector.referenceId,
     field: oneOf("label", "destination", "kind", "state", "dependencyOwner", "requiredOutcome") }, scope) };
   return { op: "field", ...fields(input, { ...base,
     field: oneOf("goal", "doneWhen", "next", "checkpoint", "reason", "waitingFor", "resumeWhen", "outcome", "warning") }, scope) };
 }
 
-export function parseLedger(input: unknown, toolCallId?: string): LedgerRequest {
+function parse(input: unknown, toolCallId?: string): LedgerRequest {
+  if (!input || typeof input !== "object" || Array.isArray(input)) throw new FieldInputError("op", "missing");
   const { action, op, ...args } = object(input);
-  if (action !== undefined && action !== "ledger") invalid();
-  if (op === "update" && "checkpoint" in args) {
-    throw new LedgerInputError("Use Ledger record to save a checkpoint, not update.");
+  if (action !== undefined && action !== "ledger") throw new FieldInputError("action", "invalid");
+  if (typeof op !== "string" || !(Object.hasOwn(readRules, op) || Object.hasOwn(writeRules, op) || op === "field")) {
+    throw new FieldInputError("op", op === undefined ? "missing" : "invalid");
   }
   switch (op) {
     case "list": {
-      const { state, ...filters } = fields(args, {}, { ...scope, ...windowFields, id: text,
-        state: oneOf("active", "all", "next", "ongoing", "blocked", "paused", "delivered", "abandoned") });
+      const { state, ...filters } = fields(args, readRules.list.required, readRules.list.optional);
       return state === undefined || state === "active" ? { op, ...filters } : { op, state, ...filters };
     }
-    case "view": case "steps": return { op, ...fields(args, { id: text }, scope) };
-    case "history": return { op, ...fields(args, { id: text }, { ...scope, ...windowFields }) };
-    case "evidence": return { op, ...fields(args, { id: text }, { ...scope, eventId: text }) };
     case "field": return field(args);
   }
+  if (Object.hasOwn(readRules, op)) {
+    const { required, optional } = readRules[op as keyof typeof readRules];
+    return { op, ...fields(args, required, optional) } as LedgerRequest;
+  }
   const { operationId: explicit, ...body } = args;
-  const operationId = explicit === undefined ? `tool:${text(toolCallId)}` : text(explicit);
-  switch (op) {
-    case "add": return parseAdd(body, operationId);
-    case "update": return { op, operationId, ...fields(body, { ...edit, reason: text },
-      { ...facts, goal: text, doneWhen: text, next: text, addSteps: array(text), dispositions }) };
-    case "record": return { op, operationId, ...fields(body, { ...edit, checkpoint: text },
-      { ...facts, next: text, milestone: flag, dispositions }) };
-    case "block": return { op, operationId, ...fields(body, { ...edit, reason: text, waitingFor: text, next: text }, facts) };
-    case "pause": return { op, operationId, ...fields(body, { ...edit, reason: text, resumeWhen: text }, facts) };
-    case "resume":
-      if (body.next === undefined) throw new LedgerInputError(
-        "Resume requires reason and next for blocked or paused work. For Next work, record a checkpoint instead.");
-      return { op, operationId, ...fields(body, { ...edit, reason: text, next: text }, facts) };
-    case "reopen": return { op, operationId, ...fields(body, { ...edit, reason: text, next: text }, facts) };
-    case "deliver": return { op, operationId, ...fields(body, { ...edit, outcome: text, verification }, { ...facts, dispositions }) };
-    case "abandon": return { op, operationId, ...fields(body, { ...edit, reason: text }, { ...facts, replacement: reference }) };
-    default: return invalid();
+  let operationId: string;
+  try { operationId = explicit === undefined ? `tool:${text(toolCallId)}` : text(explicit); }
+  catch (error) {
+    if (error instanceof LedgerInputError) throw new FieldInputError("operationId", explicit === undefined && toolCallId === undefined ? "missing" : "invalid");
+    throw error;
+  }
+  const { required, optional } = writeRules[op as keyof typeof writeRules];
+  return { op, operationId, ...fields(body, required, optional) } as LedgerRequest;
+}
+
+export function parseLedger(input: unknown, toolCallId?: string): LedgerRequest {
+  try { return parse(input, toolCallId); }
+  catch (error) {
+    if (!(error instanceof FieldInputError)) throw error;
+    const value = input && typeof input === "object" && !Array.isArray(input) ? input as Record<string, unknown> : {};
+    const op = typeof value.op === "string" && (Object.hasOwn(writeRules, value.op) ||
+      Object.hasOwn(readRules, value.op) || value.op === "field") ? value.op : "operation";
+    if (error.issue === "unexpected") {
+      const takers = Object.entries({ ...writeRules, ...readRules }).filter(([, rules]) =>
+        Object.hasOwn(rules.required, error.field) || Object.hasOwn(rules.optional, error.field)).map(([name]) => name);
+      if (Object.hasOwn(selector, error.field) || error.field === "field") takers.push("field");
+      if (!takers.length) throw new LedgerInputError(`Ledger ${op} has an unsupported field.`);
+      const alternatives = takers.filter(name => name !== op && name !== "add");
+      throw new LedgerInputError(`Ledger ${op} doesn't take ${error.field}${alternatives.length === 1 ? `; use ${alternatives[0]}` : ""}.`);
+    }
+    const message = error.issue === "missing" ? `needs ${error.field}` : `has an invalid ${error.field}`;
+    throw new LedgerInputError(`Ledger ${op} ${message}.`);
   }
 }

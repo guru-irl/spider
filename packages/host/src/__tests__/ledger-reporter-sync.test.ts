@@ -55,5 +55,5 @@ it("exports and imports clean bounded digest sections including missing checkpoi
   }
   expect(texts[0]).toMatch(/^red word /u);
   expect(texts[1]).toBe("…");
-  expect(texts[2]).toBe("No checkpoint yet.");
+  expect(texts[2]).toBe("Done when: Verified");
 }, 15_000);

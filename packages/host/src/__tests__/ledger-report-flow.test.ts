@@ -88,7 +88,7 @@ it("groups committed causes on the store request and delivers just one local occ
   })();
   await Promise.all(jobs);
   expect(jobs).toHaveLength(1);
-  expect(calls).toEqual([false, false]);
+  expect(calls).toEqual([false]);
   const row = db.prepare(`SELECT publication_id,group_id,version,acknowledged_at FROM ledger_publications
     JOIN ledger_notice_intents USING(publication_id)`).get() as { publication_id: string };
   expect(row).toMatchObject({ group_id: group, version: 1, acknowledged_at: expect.stringMatching(/Z$/) });
@@ -101,7 +101,7 @@ it("groups committed causes on the store request and delivers just one local occ
 
 it("starts one new report for ordinary progress once the last report is 30 minutes old", async () => {
   vi.useFakeTimers({ toFake: ["Date"] });
-  onTestFinished(() => vi.useRealTimers());
+  onTestFinished(() => { vi.useRealTimers(); });
   vi.setSystemTime(new Date("2026-01-01T12:00:00Z"));
   const f = fixture();
   const work = f.add();
@@ -129,7 +129,7 @@ it("starts one new report for ordinary progress once the last report is 30 minut
 
 it("publishes only the latest report when progress arrives during a draft", async () => {
   vi.useFakeTimers({ toFake: ["Date"] });
-  onTestFinished(() => vi.useRealTimers());
+  onTestFinished(() => { vi.useRealTimers(); });
   vi.setSystemTime(new Date("2026-01-01T12:00:00Z"));
   const f = fixture();
   const work = f.add();
@@ -228,7 +228,7 @@ it("publishes a dormant bulk closure on the first new request", async () => {
   model.resolve = () => ({ section: sectionModel, overview: overviewModel });
   expect(flow.request(refresh)).toBe(true);
   expect(await jobs[1]).toMatchObject({ status: "published", publication: { version: 1, coveredRevision: 274 } });
-  expect(sectionModel).toHaveBeenCalledTimes(22);
+  expect(sectionModel).toHaveBeenCalledTimes(19);
   expect(overviewModel).toHaveBeenCalledOnce();
   expect(db.prepare("SELECT group_id FROM ledger_publications").get()).toMatchObject({ group_id: pending.group_id });
   expect(db.prepare("SELECT section_id FROM ledger_report_sections WHERE position>0 ORDER BY section_id").pluck().all()).toEqual(requiredIds);
@@ -278,14 +278,16 @@ it("writes current work after a legacy publication full of closed sections", asy
   const outcome = await jobs[0];
   expect(outcome).toMatchObject({ status: "published", publication: { version: 2, coveredRevision: work.ownerRevision } });
   if (outcome.status !== "published") return;
-  expect(sectionModel).toHaveBeenCalledOnce();
+  expect(sectionModel).not.toHaveBeenCalled();
   expect(db.prepare("SELECT section_id FROM ledger_report_sections WHERE publication_id=? ORDER BY position").pluck()
     .all(outcome.publication.publicationId)).toEqual(["overview", work.id]);
 });
 
 it("captures one note per draft and bypasses guidance for direct drafts", async () => {
   const f = fixture();
-  const work = f.add();
+  const added = f.add();
+  const work = commitChange(f.db, f.grant.owner, { op: "record", id: added.id, expectedRevision: added.revision,
+    operationId: "started", checkpoint: "Work started" });
   let preference = "Use short sentences about the launch", reads = 0, resolutions = 0;
   const calls: { role: string; system: string; prompt: string }[] = [];
   let first = true;
@@ -351,7 +353,9 @@ it("captures one note per draft and bypasses guidance for direct drafts", async 
 it.each(["open", "closed"])("publishes complete facts after an omitted-note warning with the UI %s", async ui => {
   async function draft(doneWhen: string, note: string) {
     const f = fixture();
-    commitChange(f.db, f.grant.owner, { op: "add", operationId: "large", goal: "Verify", next: "Check", doneWhen });
+    const work = commitChange(f.db, f.grant.owner, { op: "add", operationId: "large", goal: "Verify", next: "Check", doneWhen });
+    commitChange(f.db, f.grant.owner, { op: "record", id: work.id, expectedRevision: work.revision,
+      operationId: "started", checkpoint: "Work started" });
     const calls: { role: string; system: string; prompt: string }[] = [];
     const warn = vi.fn(() => { if (ui === "closed") throw Error("UI closed"); });
     const jobs: Promise<ReportOutcome>[] = [];
@@ -427,8 +431,10 @@ it("logs an unavailable model once and accepts a later explicit refresh", async 
 });
 
 it("requires complete coverage and current revisions from both the parent and the reporter", async () => {
-  const { flow, model, jobs, add, pending, notices } = fixture();
-  const work = add();
+  const { flow, model, jobs, add, pending, notices, db, grant } = fixture();
+  const added = add();
+  const work = commitChange(db, grant.owner, { op: "record", id: added.id, expectedRevision: added.revision,
+    operationId: "started", checkpoint: "Work started" });
   model.resolve = () => models(async () => summary());
   flow.request(refresh);
   expect(await jobs[0]).toEqual({ status: "pending" });
@@ -536,8 +542,12 @@ it("preserves the last publication and the new work when the leased revision cha
 
 it("drains on one invalid entry even when three siblings ignore cancellation", async () => {
   const { flow, model, jobs, db, grant, pending, notices } = fixture();
-  for (let i = 0; i < 6; i++) commitChange(db, grant.owner, { op: "add", operationId: `add-${i}`,
-    goal: `Check ${i}`, doneWhen: "Verified", next: "Review" });
+  for (let i = 0; i < 6; i++) {
+    const work = commitChange(db, grant.owner, { op: "add", operationId: `add-${i}`,
+      goal: `Check ${i}`, doneWhen: "Verified", next: "Review" });
+    commitChange(db, grant.owner, { op: "record", id: work.id, expectedRevision: work.revision,
+      operationId: `start-${i}`, checkpoint: "Work started" });
+  }
   const signals: AbortSignal[] = [];
   let finish!: (value: string) => void;
   const held = new Promise<string>(resolve => { finish = resolve; });
@@ -581,8 +591,10 @@ it("drains on one invalid entry even when three siblings ignore cancellation", a
 });
 
 it.each([30_000, 180_000])("shares a capped deadline across both roles (host %i)", async budget => {
-  const { flow, model, jobs, add, pending, notices } = fixture(budget);
-  add();
+  const { flow, model, jobs, add, pending, notices, db, grant } = fixture(budget);
+  const work = add();
+  commitChange(db, grant.owner, { op: "record", id: work.id, expectedRevision: work.revision,
+    operationId: "started", checkpoint: "Work started" });
   const deadline = new AbortController();
   const timer = vi.spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
   onTestFinished(() => { timer.mockRestore(); });

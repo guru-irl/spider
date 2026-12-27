@@ -813,6 +813,17 @@ it("keeps the report accessible if the separate current PR page fails", async ()
   await p.close();
 });
 
+it("shows report text without literal Markdown emphasis", async () => {
+  const { selection, publish } = fixture();
+  publish(1, 1, "Proof", "Ship", { overview: "**Release is ready.** Work continues.",
+    work: { 1: { text: "**Checks passed.** Deploy follows." } } });
+  const p = panel(() => selection);
+  expect(p.text()).toContain("Release is ready.");
+  expect(p.text()).toContain("Checks passed.");
+  expect(p.text()).not.toContain("**");
+  await p.close();
+});
+
 it("places the table between the saved overview and details without changing evidence selection", async () => {
   const { db, selection, publish, id } = fixture();
   publish(1, 6, "Proof", "Ship 界面\u001b[31m\u202e");

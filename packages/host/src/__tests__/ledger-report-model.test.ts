@@ -236,7 +236,9 @@ it("sends only the four packaged guidance texts and the bounded snapshot to the 
   db.exec("INSERT INTO sessions(id, started_at, origin_machine) VALUES ('parent', 1, 'local')");
   installLedgerSchema(db);
   installLedgerSnapshotSchema(db);
-  commitChange(db, owner, { op: "add", goal: "Check", operationId: "private-op", doneWhen: "Verified", next: "Test" });
+  const work = commitChange(db, owner, { op: "add", goal: "Check", operationId: "private-op", doneWhen: "Verified", next: "Test" });
+  commitChange(db, owner, { op: "record", id: work.id, expectedRevision: work.revision,
+    operationId: "start-work", checkpoint: "Checking" });
   const request = requestReport(db, owner, { eventId: "start", ready: true });
   const { r, calls } = registry();
   const provider = createReportModelProvider({ registry: () => r, config: () => ({}) });
@@ -266,10 +268,10 @@ it("sends only the four packaged guidance texts and the bounded snapshot to the 
   expect(section).toMatch(/about 240 characters/i);
   expect(section).toMatch(/do not count planned steps/i);
   const overview = calls[1].context.systemPrompt!.split("Edit only the overview.")[1];
-  expect(overview).toMatch(/first sentence.*must stand alone/i);
+  expect(overview).toMatch(/first sentence stands alone/i);
   expect(overview).toMatch(/about 280 characters/i);
   expect(JSON.parse((calls[1].context.messages[0] as { content: string }).content)).toEqual({
-    sections: [{ state: "next", goal: "Check", text: "Checking", next: "Test" }], unresolvedReviewCount: 0,
+    sections: [{ state: "ongoing", goal: "Check", changed: true, text: "Checking", agentWillDoNext: "Test" }], unresolvedReviewCount: 0,
   });
 });
 

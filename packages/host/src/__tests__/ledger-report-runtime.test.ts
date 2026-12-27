@@ -317,7 +317,7 @@ it.each([false, true])("exports only committed versions and retries a failed exp
     expect(runtime.status({ action: "status", op: "refresh" }, { ...ctx, toolCallId }).details.requested).toBe(false);
     await runtime.drain();
   }
-  expect(calls).toHaveLength(2);
+  expect(calls).toHaveLength(1);
   expect(warn).toHaveBeenCalledOnce();
   expect(db.prepare("SELECT count(*) FROM ledger_publications").pluck().get()).toBe(1);
   expect(notices()).toHaveLength(1);
@@ -326,7 +326,7 @@ it.each([false, true])("exports only committed versions and retries a failed exp
   expect(ids).toHaveLength(1);
   const text = readFileSync(join(directory, ids[0], "report.txt"), "utf8");
   expect(text).toContain(overview.text);
-  expect(text).toContain("Review remains open: Ship");
+  expect(text).toContain("Done when: Verified");
   expect(text).toContain("Next: Review");
   if (remote) {
     expect(space).not.toHaveBeenCalled();
@@ -349,8 +349,8 @@ it("requests inside an add, then publishes and acknowledges once after commit", 
   expect(calls).toEqual([]);
   const work = add();
   await runtime.drain();
-  expect(calls).toEqual([false, false]);
-  expect(requestedIds).toEqual(["gpt-6-luna", "gpt-6.1-terra"]);
+  expect(calls).toEqual([false]);
+  expect(requestedIds).toEqual(["gpt-6.1-terra"]);
   expect(causes()).toEqual(["parent:add"]);
   expect(db.prepare("SELECT acknowledged_at FROM ledger_notice_intents").pluck().all()).toEqual([expect.any(String)]);
   expect(notices()).toMatchObject([{ message: overview.text }]);
@@ -359,7 +359,7 @@ it("requests inside an add, then publishes and acknowledges once after commit", 
   expect(runtime.status({ action: "status", op: "view" }, ctx).text).toContain(overview.text);
   await runtime.drain();
   expect(causes()).toEqual(["parent:add"]);
-  expect(calls).toHaveLength(2);
+  expect(calls).toHaveLength(1);
 });
 
 it("leaves unavailable work dormant across activation and recovers only committed receipts", async () => {
@@ -387,7 +387,7 @@ it("leaves unavailable work dormant across activation and recovers only committe
   await activate()!.drain();
   expect(notices()).toHaveLength(1);
   expect(causes()).toEqual(["parent:add", "status:refresh"]);
-  expect(calls).toHaveLength(2);
+  expect(calls).toHaveLength(1);
 });
 
 it("distinguishes material progress and state changes from repeated observations", async () => {

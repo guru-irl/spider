@@ -7,8 +7,9 @@ interface Group {
   sourceRevision: number;
   state: string;
   goal: string;
+  changed: boolean;
   blocker?: string;
-  next?: string;
+  agentWillDoNext?: string;
   input: {
     work: Facts;
     changed: boolean;
@@ -23,6 +24,7 @@ interface Group {
 type SectionInput = Omit<Group, "input"> & (
   | { prompt: string; olderProgressOmitted: boolean }
   | { checkpoint: string | null }
+  | { completion: string }
 );
 
 // A projection may span several pages. Only the last work fragment is complete.
@@ -135,10 +137,13 @@ export function collectInputs(snapshot: Snapshot, check: () => void): SectionInp
           typeof state !== "string" || value.state !== state || typeof changed !== "boolean" ||
           typeof value.goal !== "string" || typeof value.doneWhen !== "string") throw Error("Invalid report work");
       delete value.kind;
-      groups.set(id, { id, sourceRevision, state, goal: value.goal,
+      const next = typeof value.next === "string" ? value.next : undefined;
+      const agentWillDoNext = state !== "paused" ? next : undefined;
+      delete value.next;
+      if (next) value.agentWillDoNext = next;
+      groups.set(id, { id, sourceRevision, state, goal: value.goal, changed,
         blocker: state === "blocked" && typeof value.reason === "string" ? value.reason : undefined,
-        next: state !== "paused" && typeof value.next === "string" ? value.next : undefined,
-        input: { work: value, changed, events: [], steps: [], references: [] } });
+        agentWillDoNext, input: { work: value, changed, events: [], steps: [], references: [] } });
       continue;
     }
     // The event's own revision can be historical. Bind by the current source revision in row metadata.
@@ -159,6 +164,11 @@ export function collectInputs(snapshot: Snapshot, check: () => void): SectionInp
   if (groups.size !== snapshot.proseWorkCount) throw Error("Missing report work");
   return Array.from(groups.values(), group => {
     const { input, ...binding } = group;
+    if (group.state === "next" && !input.work.checkpoint && !input.work.outcome && !input.work.lastWorker && !input.work.recentWorker &&
+        !input.steps.some(step => step.disposition === "completed") &&
+        !input.events.some(event => event.phase === "result" || event.phase === "blocker")) {
+      return { ...binding, completion: input.work.doneWhen as string };
+    }
     let prompt = JSON.stringify(input);
     if (Buffer.byteLength(prompt) > 8192 && input.previous) {
       delete input.previous;

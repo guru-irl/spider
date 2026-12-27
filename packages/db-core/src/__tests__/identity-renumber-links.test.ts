@@ -53,7 +53,7 @@ it("reopens a Linux linked store after a same-major device renumber only with it
       .run(canonicalScopedJson(value), '["store"]');
     update(proof);
     expect(() => verifyStoreLink(global, repoKey)).toThrow();
-    update({ ...proof, instance: hash(physical.birthtimeNs), machine: "22222222-2222-4222-8222-222222222222" });
+    update({ ...proof, instance: hash(physical.birthtimeNs), machine: "peer.example.invalid" });
     expect(() => verifyStoreLink(global, repoKey)).toThrow();
     update({ ...proof, instance: hash(physical.birthtimeNs), stream: "22222222-2222-4222-8222-222222222222" });
     expect(() => verifyStoreLink(global, repoKey)).toThrow();

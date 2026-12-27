@@ -12,11 +12,13 @@ Request a code reviewer via `spider run` to catch issues before they cascade. Th
 ## When to Request Review
 
 **Mandatory:**
+
 - For a saved plan, follow its execution method and project review cadence. Do not add a second task review. Both methods finish with one whole-branch review.
 - After completing major feature
 - Before merge to main
 
 **Optional but valuable:**
+
 - When stuck (fresh perspective)
 - Before refactoring (baseline check)
 - After fixing complex bug
@@ -36,12 +38,14 @@ HEAD_SHA=$(git rev-parse HEAD)
 Use a pipeline only when the reviewer's task can be written up front; when the worker's run ends, spider spawns a fresh reviewer with the worker's final output as `{previous}`. Findings require a newly dispatched fix stage; `spider message` cannot resume a finished child or redirect a running one.
 
 **Placeholders:**
+
 - `[DESCRIPTION]` - Brief summary of what you built
 - `[PLAN_OR_REQUIREMENTS]` - What it should do
 - `[BASE_SHA]` - Starting commit
 - `[HEAD_SHA]` - Ending commit
 
 **3. Act on feedback:**
+
 - Fix Critical issues immediately
 - Fix Important issues before proceeding
 - Note Minor issues for later
@@ -57,12 +61,14 @@ Use a pipeline only when the reviewer's task can be written up front; when the w
 ## Red Flags
 
 **Never:**
+
 - Skip review because "it's simple"
 - Ignore Critical issues
 - Proceed with unfixed Important issues
 - Argue with valid technical feedback
 
 **If reviewer wrong:**
+
 - Push back with technical reasoning
 - Show code/tests that prove it works
 - Request clarification

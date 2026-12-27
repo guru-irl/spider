@@ -17,6 +17,8 @@ Review upstream changes and port the ones Spider needs. Never merge an upstream 
 | subagents | https://github.com/guru-irl/pi-subagents | main | whole repository |
 | pstack | https://github.com/cursor/plugins | main | `pstack/` |
 
+For superpowers, also check `dev` from the reviewed `dev` commit in `packages/superpowers/UPSTREAM.md`, regardless of the saved global row.
+
 Use the last reviewed upstream commit as the baseline, not the current branch head. The comparison points for superpowers and pstack are also recorded in their `UPSTREAM.md` files. If you previously used `spider control upstream-watch`, its saved sources, custom refs, and baselines remain in the global database. Read them without changing them:
 
 ```sh

@@ -1,7 +1,12 @@
+import { chmodSync } from "node:fs";
+import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { openDb } from "../db";
+import { migrate } from "../migrate";
+import { inspectNativeStart } from "../roam/upgrade-evidence";
 import { inspectLegacyFile } from "../roam/upgrade-input";
-import { assertInventoryTransaction } from "../roam/upgrade-state";
+import { assertInventoryTransaction, installCheckedProof, readUpgrade, saveBinding } from "../roam/upgrade-state";
+import type { Sha } from "../roam/upgrade-contracts";
 import { HUB, nativeInput } from "./fixtures/upgrade-plan";
 
 const renamed = vi.hoisted(() => new Set<string>());
@@ -33,4 +38,24 @@ it("rechecks the same confirmed legacy input after a device renumber", () => {
     db.prepare("UPDATE todos SET text='changed' WHERE id=1").run();
     expect(check).toThrow();
   } finally { renamed.clear(); db.close(); }
+});
+
+it("converts the confirmed legacy input after a device renumber", () => {
+  const fixture = nativeInput(true), source = fixture.sources[0], path = fixture.workFiles[0];
+  vi.stubEnv("PI_CODING_AGENT_DIR", fixture.root);
+  chmodSync(join(source.globalRoot, "roam"), 0o700);
+  const db = openDb(path, { fileMustExist: true });
+  try {
+    const checked = inspectNativeStart(db, "worktree", source.globalRoot);
+    renamed.add(path);
+    expect(() => migrate(db, "worktree", { machineId: HUB, globalRoot: source.globalRoot }, {
+      upgrade: checked,
+      installUpgrade(target) {
+        installCheckedProof(target, checked, "a".repeat(64) as Sha);
+        saveBinding(target, { generation: checked.generation, hub: HUB });
+      },
+    })).not.toThrow();
+    expect(readUpgrade(db).instance).toBe(checked.inventory.file.instance);
+    expect(db.prepare("SELECT goal FROM ledger_work").pluck().all()).toEqual(["local work"]);
+  } finally { renamed.clear(); vi.unstubAllEnvs(); db.close(); }
 });

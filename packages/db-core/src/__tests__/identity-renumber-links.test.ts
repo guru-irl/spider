@@ -4,9 +4,9 @@ import { join } from "node:path";
 import { expect, it, onTestFinished } from "vitest";
 import { openDb } from "../db";
 import { migrate } from "../migrate";
-import { canonicalScopedJson, scopedFileIdentity } from "../roam/scoped-prefix";
-import { linkVerifiedStore, verifyStoreLink } from "../roam/store-links";
-import { repoKey, storeFixture } from "./fixtures/store-links";
+import { canonicalScopedJson, readScopedStoreIdentity, scopedFileIdentity } from "../roam/scoped-prefix";
+import { linkVerifiedStore, verifyAssociatedFolder, verifyStoreLink } from "../roam/store-links";
+import { repoKey, storeFixture, worktreeKey } from "./fixtures/store-links";
 
 it("reopens a Linux linked store after a same-major device renumber only with its file proof", () => {
   const scratch = join(process.cwd(), ".spider", "scratch"); mkdirSync(scratch, { recursive: true });
@@ -29,6 +29,12 @@ it("reopens a Linux linked store after a same-major device renumber only with it
   finally { target.close(); }
   global.prepare("UPDATE roam_store_links SET dev=? WHERE store_key=?").run(oldDev, repoKey);
   Object.defineProperty(process, "platform", { ...descriptor, value: "linux" });
+  const folderStat = statSync(root, { bigint: true });
+  const folderMajor = folderStat.dev & 0xfffff000000fff00n, folderCandidate = folderMajor | 1n;
+  const folderDev = String(folderCandidate === folderStat.dev ? folderMajor | 2n : folderCandidate);
+  const folder = { path: root, dev: folderDev, ino: String(folderStat.ino), worktreeKey, repoKey };
+  expect(() => verifyAssociatedFolder(folder)).not.toThrow();
+  expect(() => verifyAssociatedFolder({ ...folder, ino: String(folderStat.ino + 1n) })).toThrow();
   expect(() => verifyStoreLink(global, repoKey)).not.toThrow();
   expect(() => linkVerifiedStore(global, link)).not.toThrow();
   const damaged = openDb(link.file, { fileMustExist: true });
@@ -36,7 +42,9 @@ it("reopens a Linux linked store after a same-major device renumber only with it
   finally { damaged.close(); }
   expect(() => verifyStoreLink(global, repoKey)).toThrow();
   const malformed = openDb(link.file, { fileMustExist: true });
-  try { malformed.prepare('UPDATE roam_ledger_upgrade SET proof=? WHERE k=?').run(canonicalScopedJson({ ...proof, kind: "invalid", instance: hash(physical.birthtimeNs) }), '["store"]'); }
-  finally { malformed.close(); }
+  try {
+    malformed.prepare('UPDATE roam_ledger_upgrade SET proof=? WHERE k=?').run(canonicalScopedJson({ ...proof, kind: "invalid", instance: hash(physical.birthtimeNs) }), '["store"]');
+    expect(() => readScopedStoreIdentity(malformed)).toThrow();
+  } finally { malformed.close(); }
   expect(() => verifyStoreLink(global, repoKey)).toThrow();
 });

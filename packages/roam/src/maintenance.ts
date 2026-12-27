@@ -105,7 +105,7 @@ function readablePause(root: string): Pause | null {
 }
 
 export function withMaintenanceLock<T>(root: string, work: () => Promise<T>): Promise<T> {
-  const before = directoryInfo(root);
+  const before = directoryInfo(root), verified = new Set<string>();
   return withProcessLock(before.path, key, async () => {
     const after = directoryInfo(root);
     if (after.dev !== before.dev || after.ino !== before.ino || after.globalDev !== before.globalDev || after.globalIno !== before.globalIno)
@@ -114,8 +114,11 @@ export function withMaintenanceLock<T>(root: string, work: () => Promise<T>): Pr
   }, { timeoutMs: 5000, async probe(pid, owner) {
     try { process.kill(pid, 0); }
     catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH" ? { kind: "absent" } : { kind: "unknown" }; }
-    const current = processStartTime(pid), previous = owner?.startIdentity;
+    const previous = owner?.startIdentity, key = `${pid}:${previous}`;
+    if (previous && verified.has(key)) return { kind: "live", startIdentity: previous };
+    const current = processStartTime(pid);
     if (!current) return { kind: "unknown" };
+    if (current === previous) verified.add(key);
     const linux = (value: string) => /^linux:\d+$/.test(value);
     const posix = (value: string) => /^posix:(?:Sun|Mon|Tue|Wed|Thu|Fri|Sat) (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2} \d{2}:\d{2}:\d{2} \d{4}$/.test(value);
     if (previous && current !== previous && (linux(previous) && linux(current) || posix(previous) && posix(current))) return { kind: "absent" };

@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { performance } from 'node:perf_hooks';
-import { basename, dirname, join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createHcClient, getTerminalRecord, invokeCli, observeCoreIdentity } from '@spider/herdr/client/hc';
 import type { TerminalAddress } from '@spider/herdr';
@@ -27,7 +27,7 @@ import { launchctlBinary, systemctlBinary } from './service-manager';
 
 const supervisor = 'spider-roam-supervisor-v0.service';
 export const routerTimerUnits = ['steamer-autostart.timer', 'steamer-watchdog.timer'] as const;
-type CapturedShell = { pid: number; birth: string; program: string; terminalIdentity: string; coreId: string };
+type CapturedShell = { pid: number; birth: string; program: string; coreId: string };
 export type Agent = { address: string; file: string; record: TerminalDefinition; session?: string; name?: 'steamer'; shell?: CapturedShell };
 type CapturedAgent = Agent & { registeredBefore?: boolean | null };
 export type RestartItem = { session: string; agent: CapturedAgent; launcher: 'supervisor' | 'deploy' | 'timer' };
@@ -45,12 +45,6 @@ export type RestartPorts = {
 };
 export type RestartFailure = { session: string; reason: string; causeCode?: IdLockCause };
 
-function loginShellProgram(argv: unknown): string | null {
-  const program = shellProgram(argv);
-  if (!program || !Array.isArray(argv)) return null;
-  return basename(argv[0]).startsWith('-') || argv.includes('-l') || argv.includes('--login') ? program : null;
-}
-
 type ShellCleanupPorts = {
   coreId: string;
   record(address: string): Promise<unknown>;
@@ -60,20 +54,16 @@ type ShellCleanupPorts = {
   kill(address: string): Promise<void>;
 };
 
-/** Leave the old pane alone unless every identity and idle check still holds. */
+/** Leave the old pane alone unless it is still the same idle shell and the replacement still holds. */
 export async function closeCapturedShell(agent: Agent, ports: ShellCleanupPorts): Promise<void> {
   const shell = agent.shell;
   if (!shell || shell.coreId !== ports.coreId) throw Error('old shell identity unavailable');
-  const check = async () => {
-    const row = await ports.record(agent.address) as { address?: unknown; state?: unknown; identity?: unknown; pid?: unknown; argv?: unknown; foreground?: { pid?: unknown } | null };
-    if (!row || row.address !== agent.address || row.state !== 'live' || row.identity !== shell.terminalIdentity ||
-        row.pid !== shell.pid || loginShellProgram(row.argv) !== shell.program || row.foreground?.pid !== shell.pid ||
-        await ports.birth(shell.pid, shell.program) !== shell.birth) throw Error('old shell changed or is not in the foreground');
-  };
-  await check();
-  if (await ports.children(shell.pid)) throw Error('old shell has children');
   if (!await ports.confirmed()) throw Error('replacement Pi is no longer confirmed');
-  await check();
+  const row = await ports.record(agent.address) as { address?: unknown; state?: unknown; pid?: unknown; argv?: unknown; foreground?: { pid?: unknown } | null };
+  // The supervisor may have closed it already.
+  if (row?.state === 'finished') return;
+  if (row?.address !== agent.address || row.state !== 'live' || row.pid !== shell.pid || shellProgram(row.argv) !== shell.program ||
+      row.foreground?.pid !== shell.pid || await ports.birth(shell.pid, shell.program) !== shell.birth) throw Error('old shell changed or is not in the foreground');
   if (await ports.children(shell.pid)) throw Error('old shell has children');
   await ports.kill(agent.address);
 }
@@ -735,13 +725,13 @@ export function agents(root: string, dir: string, alias: string, controller: str
       if (raw.pid !== p.pid) {
         // Prove the recorded terminal really contained this Pi before keeping it as a cleanup candidate.
         try {
-          const program = loginShellProgram(raw.argv), terminalIdentity = raw.identity;
-          if (program && Number.isSafeInteger(raw.pid) && raw.pid > 1 && typeof terminalIdentity === 'string' && terminalIdentity) {
+          const program = shellProgram(raw.argv);
+          if (program && Number.isSafeInteger(raw.pid) && raw.pid > 1) {
             const birth = await localShellInspection.shell(raw.pid, program);
             const tree = birth && await localShellInspection.tree(raw.pid);
             if (birth && tree && tree.descendants.some(child => child.pid === p.pid && child.startIdentity === p.startIdentity) &&
                 await localShellInspection.shell(raw.pid, program) === birth)
-              shell = { pid: raw.pid, birth, program, terminalIdentity, coreId: core.coreId };
+              shell = { pid: raw.pid, birth, program, coreId: core.coreId };
           }
         } catch { /* Missing process evidence only prevents cleanup. */ }
         if (!shell) { const warning = `${header.id}: old shell could not be verified; it will be left open`; warnings.push(warning); console.warn(warning); }
@@ -886,10 +876,9 @@ export function agents(root: string, dir: string, alias: string, controller: str
               record: address => getTerminalRecord(binary, env, core.coreId, address),
               birth: (pid, program) => localShellInspection.shell(pid, program),
               async children(pid) {
-                const output = execFileSync('/bin/ps', ['-A', '-o', 'ppid='], { encoding: 'utf8', timeout: 3000, maxBuffer: 4 * 1024 * 1024 });
-                const parents = output.trim().split(/\s+/);
-                if (!parents.length || parents.some(value => !/^\d+$/.test(value))) throw Error('cannot inspect shell children');
-                return parents.some(value => Number(value) === pid);
+                const tree = await localShellInspection.tree(pid);
+                if (!tree) throw Error('cannot inspect shell children');
+                return tree.descendants.length > 0;
               },
               async confirmed() {
                 const current = await inspectRestartOwner(join(root, 'herdr'), item.session, item.agent.file, probeLocalProcess, boot);

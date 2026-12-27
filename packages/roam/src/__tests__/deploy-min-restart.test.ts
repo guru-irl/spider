@@ -83,14 +83,14 @@ function restartFixture() {
   return { ports, launches, restored, messages };
 }
 
-it.each(['idle', 'login-prefix', 'child', 'late-child', 'pid', 'foreground', 'no-foreground', 'argv', 'interactive', 'identity', 'birth', 'lost-replacement', 'kill-error', 'failed', 'already-running'] as const)(
+it.each(['idle', 'login-prefix', 'plain-bash', 'closed', 'child', 'pid', 'foreground', 'no-foreground', 'argv', 'script', 'birth', 'lost-replacement', 'kill-error', 'failed', 'already-running'] as const)(
   'cleans up a captured shell only after a confirmed replay (%s)', async scenario => {
     const row = item('saved', 'deploy');
-    const shell = { pid: 70, birth: 'shell-birth', program: 'zsh', terminalIdentity: 'terminal-birth', coreId: 'core' };
+    const shell = { pid: 70, birth: 'shell-birth', program: scenario === 'plain-bash' ? 'bash' : 'zsh', coreId: 'core' };
+    const closes = ['idle', 'login-prefix', 'plain-bash'].includes(scenario);
     Object.assign(row.agent, { shell });
     const { ports, launches, messages } = restartFixture();
     const killed: string[] = [], events: string[] = [];
-    let childChecks = 0;
     ports.observe = async () => scenario === 'already-running' || launches.length
       ? { kind: 'live', pid: 71, birth: 'new', address: 'new-1' } : { kind: 'free' };
     ports.terminal = async () => scenario === 'failed' ? { state: 'finished' } : { state: 'live', pid: 71 };
@@ -98,17 +98,17 @@ it.each(['idle', 'login-prefix', 'child', 'late-child', 'pid', 'foreground', 'no
       events.push('cleanup');
       await closeCapturedShell(row.agent, {
         coreId: 'core',
-        async record() { return { address: 'old', state: 'live', identity: scenario === 'identity' ? 'other' : 'terminal-birth',
-          pid: scenario === 'pid' ? 72 : 70, argv: scenario === 'argv' ? ['vim'] : scenario === 'interactive' ? ['/bin/zsh', '-i'] : scenario === 'login-prefix' ? ['-zsh'] : ['/bin/zsh', '-l'],
+        async record() { return { address: 'old', state: scenario === 'closed' ? 'finished' : 'live',
+          pid: scenario === 'pid' ? 72 : 70, argv: scenario === 'argv' ? ['vim'] : scenario === 'script' ? ['/bin/zsh', 'job.sh'] : scenario === 'login-prefix' ? ['-zsh'] : scenario === 'plain-bash' ? ['/bin/bash'] : ['/bin/zsh', '-l'],
           ...(scenario === 'no-foreground' ? {} : { foreground: { pid: scenario === 'foreground' ? 73 : 70 } }) }; },
         birth: () => scenario === 'birth' ? 'other' : 'shell-birth',
-        async children() { return scenario === 'child' || scenario === 'late-child' && ++childChecks > 1; },
+        async children() { return scenario === 'child'; },
         async confirmed() { return scenario !== 'lost-replacement'; },
         async kill(address: string) { if (scenario === 'kill-error') throw Error('fixture failure'); killed.push(address); },
       });
     } });
     const failures = await restartSaved([row], ports);
-    expect(killed).toEqual(scenario === 'idle' || scenario === 'login-prefix' ? ['old'] : []);
+    expect(killed).toEqual(closes ? ['old'] : []);
     if (scenario === 'failed') expect(failures).toMatchObject([{ session: 'saved' }]);
     else expect(failures).toEqual([]);
     if (scenario === 'failed' || scenario === 'already-running') {
@@ -117,13 +117,14 @@ it.each(['idle', 'login-prefix', 'child', 'late-child', 'pid', 'foreground', 'no
     } else {
       expect(events).toEqual(['cleanup']);
       expect(ports.now()).toBeGreaterThanOrEqual(35_000);
-      if (scenario !== 'idle' && scenario !== 'login-prefix') expect(messages.join(' ')).toMatch(/shell|terminal/i);
+      if (closes || scenario === 'closed') expect(messages.join(' ')).not.toMatch(/left open/i);
+      else expect(messages.join(' ')).toMatch(/shell.*left open/i);
     }
   });
 
 it.each([true, false])('cleans up a supervisor shell only when the old Pi was signalled (signalled=%s)', async signalled => {
   const row = item('saved', 'supervisor');
-  Object.assign(row.agent, { shell: { pid: 70, birth: 'shell-birth', program: 'zsh', terminalIdentity: 'terminal-birth', coreId: 'core' } });
+  Object.assign(row.agent, { shell: { pid: 70, birth: 'shell-birth', program: 'zsh', coreId: 'core' } });
   const { ports, messages } = restartFixture(), cleaned: string[] = [];
   ports.observe = async () => ({ kind: 'live', pid: 71, birth: 'new', address: 'new' });
   Object.assign(ports, { cleanup: async () => { cleaned.push(row.session); } });
@@ -541,7 +542,7 @@ it.each(['custom', 'defaults', 'unset', 'agent-only', 'root-only', 'unrelated'] 
   vi.spyOn(handoff, 'processStartIdentity').mockImplementation(() => stopped ? null : 'birth');
   vi.spyOn(local, 'probeLocalProcess').mockResolvedValue({ kind: 'live', pi: true, startIdentity: 'birth' });
   vi.spyOn(hc, 'observeCoreIdentity').mockResolvedValue({ coreId: 'fixture', socket: 'fixture', sessionNamespace: 'fixture' } as Awaited<ReturnType<typeof hc.observeCoreIdentity>>);
-  vi.spyOn(hc, 'getTerminalRecord').mockResolvedValue({ pid: pid + 1, identity: 'terminal-birth', state: 'live', keep: false,
+  vi.spyOn(hc, 'getTerminalRecord').mockResolvedValue({ pid: pid + 1, state: 'live', keep: false,
     argv: ['/bin/zsh', '-l'], cwd: '/work', labels: { 'herdr.space': 'space-a', 'herdr.tab': 'tab-a' }, restart_env: {} });
   vi.spyOn(localShellInspection, 'shell').mockResolvedValue('shell-birth');
   vi.spyOn(localShellInspection, 'tree').mockResolvedValue({ descendants: [{ pid: install === 'unrelated' ? pid + 2 : pid, startIdentity: 'birth', command: 'pi' }], groups: [] });
@@ -562,7 +563,7 @@ it.each(['custom', 'defaults', 'unset', 'agent-only', 'root-only', 'unrelated'] 
   if (install === 'unrelated') {
     expect(saved[0].shell).toBeUndefined();
     expect(readFileSync(join(dir, 'stop-warnings.json'), 'utf8')).toContain('left open');
-  } else expect(saved[0].shell).toEqual({ pid: pid + 1, birth: 'shell-birth', program: 'zsh', terminalIdentity: 'terminal-birth', coreId: 'fixture' });
+  } else expect(saved[0].shell).toEqual({ pid: pid + 1, birth: 'shell-birth', program: 'zsh', coreId: 'fixture' });
   expect(saved[0].record.restart_env).toEqual({});
   expect(JSON.stringify(saved[0].record)).not.toContain('must-not-copy');
 });
@@ -585,10 +586,10 @@ it.each(['darwin', 'linux'])('closes the captured idle shell through Herdr after
     ? { kind: 'live', pi: true, startIdentity: 'old-birth' } : pid === newPid && started
       ? { kind: 'live', pi: true, startIdentity: 'new-birth' } : { kind: 'absent' });
   vi.spyOn(localShellInspection, 'shell').mockResolvedValue('shell-birth');
-  vi.spyOn(localShellInspection, 'tree').mockResolvedValue({ descendants: [{ pid: oldPid, startIdentity: 'old-birth', command: 'pi' }], groups: [] });
+  vi.spyOn(localShellInspection, 'tree').mockImplementation(async () => ({ descendants: stopped ? [] : [{ pid: oldPid, startIdentity: 'old-birth', command: 'pi' }], groups: [] }));
   vi.spyOn(hc, 'observeCoreIdentity').mockResolvedValue({ coreId: 'fixture', socket: 'fixture', sessionNamespace: 'fixture' } as Awaited<ReturnType<typeof hc.observeCoreIdentity>>);
-  const old = { address: 'old', pid: shellPid, identity: 'terminal-birth', state: 'live', keep: false,
-    argv: ['/bin/zsh', '-l'], cwd: '/work', labels: { 'herdr.space': 'space-a', 'herdr.tab': 'tab-a' }, restart_env: {}, foreground: { pid: shellPid } };
+  const old = { address: 'old', pid: shellPid, state: 'live', keep: false,
+    argv: os === 'linux' ? ['/bin/bash'] : ['/bin/zsh', '-l'], cwd: '/work', labels: { 'herdr.space': 'space-a', 'herdr.tab': 'tab-a' }, restart_env: {}, foreground: { pid: shellPid } };
   vi.spyOn(hc, 'getTerminalRecord').mockImplementation(async (_binary, _env, _core, address) => address === 'old' ? old
     : { address: 'new', pid: newPid, state: 'live', argv: ['pi'], labels: old.labels });
   const kill = vi.fn(async (_address: string) => {});
@@ -610,9 +611,6 @@ it.each(['darwin', 'linux'])('closes the captured idle shell through Herdr after
   vi.spyOn(process, 'kill').mockImplementation((pid, signal) => {
     expect(pid).toBe(oldPid); expect(signal).toBe('SIGTERM'); stopped = true; return true;
   });
-  const exec = childProcess.execFileSync;
-  vi.spyOn(childProcess, 'execFileSync').mockImplementation(((command, args, options) => command === '/bin/ps' && Array.isArray(args) && args[0] === '-A'
-    ? '1\n2\n' : Reflect.apply(exec, childProcess, [command, args, options])) as typeof exec);
   vi.spyOn(performance, 'now').mockImplementation(() => time);
   vi.spyOn(timers, 'setTimeout').mockImplementation(async ms => { time += Number(ms); });
   syncBuiltinESMExports();

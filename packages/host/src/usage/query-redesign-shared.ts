@@ -1,5 +1,6 @@
 import type { CalibrationResult, DashboardQueryContext, Period } from "./dashboard-contract.js";
-import type { Bucket, FlowData, FlowRole, ModelRow, ModelStyle, RangeQuery, SessionRow, Value } from "./dashboard-v4-contract.js";
+import type { BackgroundRow, Bucket, FlowData, FlowRole, ModelRow, ModelStyle, RangeQuery, SessionRow, Value } from "./dashboard-v4-contract.js";
+import { knownAuxPurpose, type BackgroundPurpose } from "./background-purpose.js";
 import { runRoleGroup, fourRoleGroup } from "./run-role.js";
 import { shortSessionName } from "./session-name.js";
 import { dashboardLabel, supportedDetailId } from "./dashboard-identities.js";
@@ -10,7 +11,7 @@ import { timeBuckets, normalizeTimeZone } from "./time-buckets.js";
 
 export const UNATTRIBUTED_SESSION_ID = "unattributed-runs";
 export type UsageCube = { total: Value; selectedTotal: Value; buckets: readonly Bucket[];
-  rows: readonly { bucketKey: number; sessionId: string | null; runId: string | null; role: FlowRole; model: string; value: Value }[] };
+  rows: readonly { bucketKey: number; sessionId: string | null; runId: string | null; role: FlowRole; model: string; value: Value; purpose?: BackgroundPurpose; decision?: boolean }[] };
 type Session = { id: string; owner: string | null; name: string; project: string | null; lastActive: number | null };
 type Run = { id: string; session: string | null; parent: string | null; role: string | null; agent: string | null };
 type Ownership = { sessions: Map<string, Session>; runs: Map<string, Run[]>; visibleRuns: Map<string, Run[]>; humans: Set<string>; childRuns: Map<string, Set<string>>; loaded: Set<string> };
@@ -322,7 +323,7 @@ export function chargeFactors(ctx: DashboardQueryContext, rows: readonly Charge[
   };
 }
 export { factors as readCorrectionFactors };
-type Aggregate = Charge & { bucketKey:number; sessionId:string|null; runId:string|null; actor:string; role:string|null; agent:string|null; model:string|null; lastActive:number;
+type Aggregate = Charge & { bucketKey:number; sessionId:string|null; runId:string|null; actor:string; role:string|null; agent:string|null; model:string|null; purposeKey?:string|null; lastActive:number;
   calls:number; unpricedCalls:number; input:number; cacheRead:number; cacheWrite:number; output:number; cacheWrite1h:number|null; reasoning:number|null };
 function valueFrom(row:Aggregate, factor:number):Value {
   const prompt=row.input+row.cacheRead+row.cacheWrite;
@@ -338,7 +339,7 @@ function flowRole(actor:string, role:string|null, agent:string|null):FlowRole {
 type CubeContext = { ctx:DashboardQueryContext; selected:Set<number>; activity:Map<string|null,Map<number,number>>; ownership:Ownership; unit:RangeQuery["unit"] };
 const cubeContexts = new WeakMap<UsageCube,CubeContext>();
 // Optional scope is retained as the differential reference for indexed Session queries.
-export function readUsageCube(ctx:DashboardQueryContext, query:RangeQuery, scope?:{sessionId:string}):UsageCube {
+export function readUsageCube(ctx:DashboardQueryContext, query:RangeQuery, scope?:{sessionId:string}, includeBackground = false):UsageCube {
   if(!safeTimestamp(query.from) || !safeTimestamp(query.to) || query.to<query.from || (!scope && query.to-query.from>93*DAY_MS)) invalidQuery();
   const tz=normalizeTimeZone(query.tz), size=query.to-query.from<=2*DAY_MS ? "hour":"day";
   const sources = sourcesFor(ctx), split = splitCharges(ctx);
@@ -358,15 +359,17 @@ export function readUsageCube(ctx:DashboardQueryContext, query:RangeQuery, scope
     const prefix = sources.projected ? "" : `RECURSIVE ${selectionCtes},`;
     const from = sources.projected ? `${sources.calls} c` : "calls c INDEXED BY calls_period_read";
     const selected = sources.projected ? "1" : `${selectedPredicate("c", storedSelection(ctx.db))} AND ${sources.callPredicate("c")}`;
+    const purpose = sources.projected ? "CASE WHEN c.actor='aux' THEN c.aux_purpose END" :
+      "CASE WHEN c.actor='aux' THEN (SELECT x.aux_purpose FROM calls x WHERE x.rowid=c.rowid) END";
     const grouped=ctx.db.prepare(`WITH ${prefix}
       pieces AS MATERIALIZED (SELECT json_extract(value,'$.key') AS bucketKey,json_extract(value,'$.start') AS start,
         json_extract(value,'$.end') AS end,json_extract(value,'$.endpoint') AS endpoint FROM json_each(?))
-      SELECT ${split ? "c.id,c.ts" : "NULL AS id,NULL AS ts"},p.bucketKey,p.endpoint,c.session_id AS sessionId,c.run_id AS runId,c.actor,c.role,c.agent,c.model,MAX(c.ts) AS lastActive,
+      SELECT ${split ? "c.id,c.ts" : "NULL AS id,NULL AS ts"},p.bucketKey,p.endpoint,c.session_id AS sessionId,c.run_id AS runId,c.actor,c.role,c.agent,c.model,${includeBackground ? `${purpose} AS purposeKey,` : ""}MAX(c.ts) AS lastActive,
         SUM(c.aic) AS credits,COUNT(*) AS calls,SUM(c.price_status='unpriced') AS unpricedCalls,
         SUM(c.input) AS input,SUM(c.cache_read) AS cacheRead,SUM(c.cache_write) AS cacheWrite,SUM(c.output) AS output,
         SUM(c.cache_write_1h) AS cacheWrite1h,SUM(c.reasoning) AS reasoning
       FROM pieces p CROSS JOIN ${from} WHERE c.ts>=p.start AND c.ts<p.end AND ${selected}
-      GROUP BY p.bucketKey,p.endpoint,c.session_id,c.run_id,c.actor,c.role,c.agent,c.model${split ? ",c.id" : ""}`).all(JSON.stringify(pieces)) as Aggregate[];
+      GROUP BY p.bucketKey,p.endpoint,c.session_id,c.run_id,c.actor,c.role,c.agent,c.model${includeBackground ? ",purposeKey" : ""}${split ? ",c.id" : ""}`).all(JSON.stringify(pieces)) as Aggregate[];
     ownership(ctx, grouped.flatMap(r=>r.sessionId===null ? [] : [r.sessionId]));
     const correction = chargeFactors(ctx, grouped);
     for(const row of grouped) {
@@ -374,7 +377,8 @@ export function readUsageCube(ctx:DashboardQueryContext, query:RangeQuery, scope
       if(scope && (scope.sessionId===UNATTRIBUTED_SESSION_ID ? owner!==null : owner!==scope.sessionId)) continue;
       const metadata=row.runId===null ? undefined : data.visibleRuns.get(row.runId);
       const role=row.role ?? (metadata && new Set(metadata.map(r=>r.role)).size===1 ? metadata[0]!.role : null);
-      rows.push({bucketKey:row.bucketKey,sessionId:owner,runId:row.runId,role:flowRole(row.actor,role,row.agent ?? (metadata && new Set(metadata.map(r=>r.agent)).size===1 ? metadata[0]!.agent : null)),model:dashboardLabel("model",row.model) ?? "Unknown model",value:valueFrom(row,correction(row))});
+      rows.push({bucketKey:row.bucketKey,sessionId:owner,runId:row.runId,role:flowRole(row.actor,role,row.agent ?? (metadata && new Set(metadata.map(r=>r.agent)).size===1 ? metadata[0]!.agent : null)),model:dashboardLabel("model",row.model) ?? "Unknown model",value:valueFrom(row,correction(row)),
+        ...(includeBackground ? backgroundFact(row) : {})});
       const times=activity.get(owner) ?? new Map<number,number>();
       times.set(row.bucketKey,Math.max(times.get(row.bucketKey)??0,row.lastActive));activity.set(owner,times);
     }
@@ -395,11 +399,11 @@ const sessionCubeStyles = new WeakMap<UsageCube, ReadonlyMap<string, ModelStyle>
 export function readSessionUsageCube(ctx: DashboardQueryContext, span: Period, scope: SessionUsageScope): UsageCube {
   const split = splitCharges(ctx);
   const rows = (ctx.db.prepare(`${scope.sql} SELECT ${split ? "c.id,c.ts" : "NULL AS id,NULL AS ts"},(CAST(c.ts/${DAY_MS} AS INTEGER)+1)*${DAY_MS} AS endpoint,
-    c.session_id AS sessionId,c.run_id AS runId,c.actor,c.role,c.agent,c.model,MAX(c.ts) AS lastActive,
+    c.session_id AS sessionId,c.run_id AS runId,c.actor,c.role,c.agent,c.model,c.aux_purpose AS purposeKey,MAX(c.ts) AS lastActive,
     SUM(c.aic) AS credits,COUNT(*) AS calls,SUM(c.price_status='unpriced') AS unpricedCalls,
     SUM(c.input) AS input,SUM(c.cache_read) AS cacheRead,SUM(c.cache_write) AS cacheWrite,SUM(c.output) AS output,
     SUM(c.cache_write_1h) AS cacheWrite1h,SUM(c.reasoning) AS reasoning
-    FROM session_candidates c GROUP BY endpoint,c.session_id,c.run_id,c.actor,c.role,c.agent,c.model${split ? ",c.id" : ""}`).all(scope.bindings) as Aggregate[]).filter(scope.owns);
+    FROM session_candidates c GROUP BY endpoint,c.session_id,c.run_id,c.actor,c.role,c.agent,c.model,c.aux_purpose${split ? ",c.id" : ""}`).all(scope.bindings) as Aggregate[]).filter(scope.owns);
   const correction = chargeFactors(ctx, rows);
   const metadata = new Map<string, { role: string | null; agent: string | null }[]>();
   for (const row of ctx.db.prepare(`SELECT id,role,agent FROM ${sourcesFor(ctx).runs} WHERE id IN (SELECT value FROM json_each(?))`).all(JSON.stringify([...new Set(rows.flatMap(row => row.runId === null ? [] : [row.runId]))])) as { id: string; role: string | null; agent: string | null }[]) {
@@ -410,7 +414,7 @@ export function readSessionUsageCube(ctx: DashboardQueryContext, span: Period, s
     const fact = (key: "role" | "agent") => new Set(facts.map(r => r[key])).size === 1 ? facts[0]![key] : null;
     return { bucketKey: row.endpoint - DAY_MS, sessionId: scope.ownerId, runId: row.runId,
       role: flowRole(row.actor, row.role ?? fact("role"), row.agent ?? fact("agent")),
-      model: dashboardLabel("model", row.model) ?? "Unknown model", value: valueFrom(row, correction(row)) };
+      model: dashboardLabel("model", row.model) ?? "Unknown model", value: valueFrom(row, correction(row)), ...backgroundFact(row) }; 
   });
   const total = sumValues(projected.map(row => row.value));
   const cube: UsageCube = { total, selectedTotal: total, buckets: [], rows: projected };
@@ -475,6 +479,24 @@ export function modelStyles(ctx:DashboardQueryContext):ReadonlyMap<string,ModelS
   return styles;
 }
 function selectedRows(cube:UsageCube):UsageCube["rows"] {const selected=cubeContexts.get(cube)?.selected;return !selected?.size ? cube.rows:cube.rows.filter(r=>selected.has(r.bucketKey));}
+function backgroundFact(row: Aggregate): { purpose?: BackgroundPurpose; decision?: boolean } {
+  if (row.actor !== "aux" && row.actor !== "warmer") return {};
+  const purpose = row.actor === "warmer" ? "warming" : knownAuxPurpose(row.purposeKey ?? null) ?? "other";
+  return { purpose, decision: purpose === "choice" && row.model === "microsoft-decision-1" };
+}
+export function backgroundRows(cube: UsageCube): readonly BackgroundRow[] {
+  const groups = new Map<BackgroundPurpose, typeof cube.rows[number][]>();
+  for (const row of selectedRows(cube)) if (row.purpose) {
+    const group = groups.get(row.purpose) ?? []; group.push(row); groups.set(row.purpose, group);
+  }
+  return [...groups].map(([purpose, rows]) => {
+    const points = cubeContexts.has(cube) ? [...new Set(rows.map(row => row.bucketKey))].sort((a, b) => a - b).map(key => {
+      const value = sumValues(rows.filter(row => row.bucketKey === key).map(row => row.value));
+      return { key, credits: value.credits, tokens: value.tokens.total, calls: value.calls, unpricedCalls: value.unpricedCalls };
+    }) : undefined;
+    return { purpose, value: sumValues(rows.map(row => row.value)), decisionOnly: purpose === "choice" && rows.every(row => row.decision), ...(points ? { points } : {}) };
+  });
+}
 const weight=(value:Value,unit:"credits"|"tokens")=>unit==="tokens" ? value.tokens.total:value.credits??0;
 const share=(v:number,total:number)=>total>0 ? v/total:0;
 const flowOrder:FlowRole[]=["own","workers","reviewers","scouts","other-runs","compaction","background"];

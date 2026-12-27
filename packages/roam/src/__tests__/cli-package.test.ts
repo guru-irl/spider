@@ -127,7 +127,7 @@ it("uses fixed transfer defaults and permits explicit raises", () => {
     workspaceBytes: 268_435_456, sessionBytes: 1_073_741_824, agentBytes: 268_435_456, stagingBytes: 4_294_967_296,
     fileMs: 30_000, controlMs: 60_000, exportMs: 120_000, importMs: 600_000,
     directMs: 600_000, launchMs: 60_000, readyMs: 60_000, transferMs: 1_800_000,
-    peerConcurrency: 2, retryDelaysMs: [1_000, 2_000, 4_000], retentionMs: 604_800_000,
+    peerConcurrency: 4, retryDelaysMs: [1_000, 2_000, 4_000], retentionMs: 604_800_000,
   });
   const raised = loadConfig(save(root, { ...config(), limits: { chunkBytes: 400_000 } }));
   expect(raised.limits.chunkBytes).toBe(400_000);

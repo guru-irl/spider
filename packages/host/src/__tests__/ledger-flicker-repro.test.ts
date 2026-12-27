@@ -52,7 +52,8 @@ function fixture(rows = 12) {
     } };
   };
   const store = openDecisionStore(db, owner.sessionId);
-  const session = new DecisionSession(owner.sessionId as never, ctx, { store, close() {} }, () => true, () => {});
+  const session = new DecisionSession(owner.sessionId as never, ctx, { store, close() {} }, () => true, () => {},
+    async () => ({ kind: "unavailable" }));
   const human = registerHumanLedger({ registerCommand() {} }, current, () => session, "text");
   let component!: Component;
   let requests = 0;

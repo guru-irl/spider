@@ -157,6 +157,67 @@ it("artifact reference checks retain exact pending work and recorded evidence", 
   expect(journal.hasArtifactReference("unrelated")).toBe(false);
 });
 
+it("releases exact references while decoding an identical result once", () => {
+  const { file } = fixture(), journal = openJournal(file);
+  const large = { artifactId: "result-only", payload: "x".repeat(8192) };
+  journal.begin({ ...operation, id: "mixed", args: {} });
+  journal.record("mixed", "staged", { file: "/fixture/action-only.ndjson" });
+  journal.record("mixed", "done", large);
+  journal.begin({ ...operation, id: "other", args: {} });
+  journal.record("other", "done", { artifactId: "extra-target" });
+  journal.begin({ ...operation, id: "result", args: {} });
+  journal.record("result", "done", { artifactId: "result-only" });
+  journal.begin({ ...operation, id: "pending", args: { artifactId: "pending-only" } });
+  expect(journal.referenceCheck()("action-only")).toBe(true);
+  expect(journal.referenceCheck()("pending-only")).toBe(true);
+  const encoded = JSON.stringify(large), parse = JSON.parse;
+  let decodes = 0;
+  const spy = vi.spyOn(JSON, "parse").mockImplementation((text, reviver) => {
+    if (text === encoded) decodes++;
+    return parse(text, reviver);
+  });
+  try { journal.releaseArtifact("missing.ndjson"); } finally { spy.mockRestore(); }
+  expect(decodes).toBe(1);
+  const released = () => {
+    const db = openDb(file);
+    try { return (db.prepare("SELECT operation_id FROM roam_operations WHERE released=1 ORDER BY operation_id").all() as { operation_id: string }[]).map(row => row.operation_id); }
+    finally { db.close(); }
+  };
+  expect(released()).toEqual([]);
+  journal.releaseArtifact("target");
+  expect(released()).toEqual([]);
+  journal.releaseArtifact("action-only");
+  expect(released()).toEqual(["mixed"]);
+  expect(journal.referenceCheck()("result-only")).toBe(true);
+  journal.releaseArtifact("result-only");
+  expect(released()).toEqual(["mixed", "result"]);
+  journal.releaseArtifact("pending-only");
+  expect(released()).toEqual(["mixed", "result"]);
+  expect(journal.referenceCheck()("pending-only")).toBe(true);
+  journal.releaseArtifact("extra-target");
+  expect(released()).toEqual(["mixed", "other", "result"]);
+});
+
+it.each(["result", "action", "references"])("keeps all releases rolled back on malformed %s evidence", field => {
+  const { file } = fixture(), journal = openJournal(file);
+  for (const id of ["matching", "broken"]) {
+    journal.begin({ ...operation, id, args: {} });
+    journal.record(id, "staged", { artifactId: "target" });
+    journal.record(id, "done", { artifactId: "target" });
+  }
+  const db = openDb(file);
+  try {
+    if (field === "action") db.prepare("UPDATE roam_operation_actions SET result_json='{' WHERE operation_id='broken' AND action='staged'").run();
+    else if (field === "result") db.prepare("UPDATE roam_operations SET result_json='{' WHERE operation_id='broken'").run();
+    else db.prepare("UPDATE roam_operations SET references_json='{' WHERE operation_id='broken'").run();
+  } finally { db.close(); }
+  expect(() => journal.releaseArtifact("target")).toThrow();
+  expect(() => journal.referenceCheck()).toThrow();
+  const check = openDb(file);
+  try { expect(check.prepare("SELECT count(*) AS count FROM roam_operations WHERE released=1").get()).toEqual({ count: 0 }); }
+  finally { check.close(); }
+});
+
 it("failed read-only calls cannot retain unrelated artifacts", () => {
   const { file } = fixture(), journal = openJournal(file);
   for (const kind of ["stores", "inventory", "cursor"]) journal.begin({ ...operation, id: kind, kind, args: {} });

@@ -12,10 +12,12 @@ afterEach(() => { for (const root of roots.splice(0)) fs.rmSync(root, { recursiv
 function extract(plan: string, task: string): string {
   const root = fs.mkdtempSync(testScratchPath("brief-header-"));
   roots.push(root);
-  const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
+  const env = { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
   expect(spawnSync("git", ["init", "-q"], { cwd: root, env }).status).toBe(0);
+  expect(spawnSync("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+    "commit", "--allow-empty", "-qm", "base"], { cwd: root, env }).status).toBe(0);
   fs.writeFileSync(path.join(root, "plan.md"), plan);
-  const result = spawnSync("bash", [script, "plan.md", task, "brief.md"], { cwd: root, encoding: "utf8", env });
+  const result = spawnSync("bash", [script, "plan.md", task, "brief.md"], { cwd: root, env, encoding: "utf8" });
   expect(result.status, result.stderr).toBe(0);
   return fs.readFileSync(path.join(root, "brief.md"), "utf8");
 }

@@ -7,6 +7,7 @@ import { formatLocalTime, formatValue, formatTokens } from "./format.js";
 import { renderTable, tableRegion } from "./tables.js";
 import { chartPair } from "./charts.js";
 import { renderFlow } from "./flow.js";
+import { renderBackground } from "./background.js";
 import { renderRangePicker, type RangePicker } from "./range-picker.js";
 import { modelLabel, renderModelMarker, type ModelNames } from "./model-style.js";
 import { disposeSessionRoute, formatDuration, pinSessionRun, renderSessionRoute, sessionActivitySpan } from "./session-route.js";
@@ -138,7 +139,9 @@ export function mountSession(ctx: DashboardPageContext): DashboardPage {
     const flow = element(document, "section", undefined, "session-flow-section"); const unitFlow = unit === "credits" ? data.flow : { ...data.flow,
       edges: data.flow.edges.map(e => ({ ...e, share: data!.flow.total.tokens.total > 0 ? e.value.tokens.total / data!.flow.total.tokens.total : 0 })),
       models: data.flow.models.map(m => ({ ...m, share: data!.flow.total.tokens.total > 0 ? m.value.tokens.total / data!.flow.total.tokens.total : 0 })),
-    }; flow.append(renderFlow(document, unitFlow, unit, `session-flow-${id}`, modelNames)); root.append(flow);
+    }; flow.append(renderFlow(document, unitFlow, unit, `session-flow-${id}`, modelNames));
+    if (data.background?.length) flow.append(renderBackground(document, data.background, unit));
+    root.append(flow);
     const runs = element(document, "section", undefined, "session-runs-section"); root.append(runs); drawRuns(runs);
     const models = element(document, "section", undefined, "session-models-section"); models.append(element(document, "h2", "Models in this session"));
     const modelTable = renderTable(document, { caption: "Models in this session", columns: ["Model", "Calls", "Credits", "Tokens", "Share"], rows: data.models.map(m => { const name = element(document, "span", undefined, "run-model mono"); name.append(renderModelMarker(document, m.style), modelLabel(document, m.id, modelNames)); return [name, formatTokens(m.value.calls), creditCell(m.value), formatTokens(m.value.tokens.total), `${new Intl.NumberFormat("en-US", { maximumFractionDigits: 1 }).format((unit === "tokens" ? data!.total.tokens.total > 0 ? m.value.tokens.total / data!.total.tokens.total : 0 : m.share) * 100)}%`]; }) }); models.append(tableRegion(document, modelTable)); root.append(models);

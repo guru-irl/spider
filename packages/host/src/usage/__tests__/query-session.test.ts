@@ -80,6 +80,26 @@ it("header models flow and direct run totals reconcile without recursively charg
   expect(data.compaction).toEqual([{ ts: S + 3, value: expect.objectContaining({ credits: 7 }) }]);
 });
 
+it("shows corrected background purpose totals without Session points", () => {
+  seed([call("status", S, 4, { actor: "aux", auxPurpose: "ledger-report" }),
+    call("choice", S + 1, 0, { actor: "aux", auxPurpose: "worker-routing", model: "microsoft-decision-1", price: { status: "unpriced", reason: "unknown-model" } }),
+    call("warm", S + 2, 8, { actor: "warmer" })]);
+  ctx = withChargeFactor(ctx, () => 0.5);
+  const data = querySession(ctx, H, "UTC");
+  expect(data.background).toBeDefined();
+  expect(data.background!.find(row => row.purpose === "status")!.value).toMatchObject({ credits: 2, calls: 1 });
+  expect(data.background!.find(row => row.purpose === "choice")).toMatchObject({ decisionOnly: true, value: { credits: null, calls: 1, unpricedCalls: 1 } });
+  expect(data.background!.every(row => row.points === undefined)).toBe(true);
+  expect(sumValues(data.background!.map(row => row.value))).toEqual(sumValues(data.flow.edges.filter(edge => edge.role === "background").map(edge => edge.value)));
+});
+
+it("separates same-model background purposes without corrections", () => {
+  seed([call("ledger", S, 8, { actor: "aux", auxPurpose: "todo-review" }),
+    call("status", S + 1, 4, { actor: "aux", auxPurpose: "ledger-report" })]);
+  const rows = querySession(ctx, H, "UTC").background!;
+  expect(rows.map(row => [row.purpose, row.value.credits, row.value.calls]).sort()).toEqual([["ledger", 8, 1], ["status", 4, 1]]);
+});
+
 it("canonical reports copies and covered descendants never reappear in the lifetime span or run totals", () => {
   seed([call("own", S, 2), call("native", S + 1, 3, { actor: "subagent", runId: "a", responseId: "same" }), call("copy", S + 1, 3, { copied: true, responseId: "same", sourceFile: "synthetic/copy", sessionId: "copy-session" }), call("report", S + 100 * D, 99, { actor: "subagent", runId: "a", aggregate: true, sourceKind: "report" }), call("cover", S + 2, 5, { actor: "subagent", runId: "cover", aggregate: true, sourceKind: "report" }), call("covered", S + 200 * D, 77, { actor: "subagent", runId: "covered" })], [run("a"), run("cover"), run("covered", { parentRunId: "cover" })]);
   f.ledger.apply(dashboardBatch([], { coverageEdges: [{ reportRunId: "cover", includedRunId: "covered", evidence: "transcript" }] })); refresh();

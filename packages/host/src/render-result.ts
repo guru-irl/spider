@@ -869,7 +869,7 @@ function renderSpiderResultBody(
   const sub = String(context?.args?.sub ?? context?.args?.command ?? "");
   const details = result?.details;
   if (action === "ledger") {
-    const ledger = renderLedgerResult(result ?? {}, context?.args?.op, context?.isError === true || result?.isError === true, expanded, t);
+    const ledger = renderLedgerResult(result ?? {}, context?.args?.op, context?.isError === true || result?.isError === true, expanded, t, context?.args);
     if (ledger) return ledger;
   }
   const copyTransfer = action === "exec" ? execCopyTransfer(context?.args) : undefined;
@@ -1093,12 +1093,17 @@ export function toolCardBarColor(name: unknown, args: unknown, result: unknown, 
 }
 
 const TITLE_BAR_COLOR = Symbol("spider-title-bar-color");
+const LEDGER_TITLE_NUMBER = Symbol("spider-ledger-title-number");
 
 /** The tool and command messages share the same render-time width boundary. */
 export function renderSpiderResult(result: any, options: any, theme: any, context: any): Component {
   if (context?.state && typeof context.state === "object") {
     const resultForColor = context?.isError === true ? { ...(result ?? {}), isError: true } : result;
     context.state[TITLE_BAR_COLOR] = toolCardBarColor("spider", context.args, resultForColor, options?.isPartial);
+    if (context.args?.action === "ledger" && context.args?.op !== "list" && !resultForColor?.isError) {
+      const value = result?.details?.work?.displayNumber ?? result?.details?.rows?.[0]?.info?.displayNumber;
+      if (Number.isSafeInteger(value) && value > 0) context.state[LEDGER_TITLE_NUMBER] = value;
+    }
   }
   const runs: RunLike[] = context?.args?.action === "run"
     ? Array.isArray(result?.details?.runs) ? result.details.runs : result?.details?.run ? [result.details.run] : []
@@ -1159,8 +1164,9 @@ export function renderSpiderCall(args: any, theme: any, context: any, barColor?:
         "add", "update", "record", "block", "pause", "resume", "reopen", "deliver", "abandon"];
       if (ops.includes(args?.op)) {
         const parts = [args.op];
-        if (args.op !== "add" && typeof args.id === "string" &&
-            /^(?:L[1-9]\d{0,19}|[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})$/iu.test(args.id)) parts.push(args.id);
+        const number = context?.state?.[LEDGER_TITLE_NUMBER];
+        if (Number.isSafeInteger(number) && number > 0) parts.push(`L${number}`);
+        else if (args.op !== "add" && typeof args.id === "string" && /^L[1-9]\d{0,19}$/u.test(args.id)) parts.push(args.id);
         if (args.op === "field" && ["goal", "doneWhen", "next", "checkpoint", "reason", "waitingFor", "resumeWhen", "outcome", "warning",
           "decision", "evidence", "result", "stepFacts", "requiredResult", "label", "destination", "kind", "state", "dependencyOwner", "requiredOutcome"].includes(args.field)) parts.push(args.field);
         if (args.op === "list" && ["active", "all", "next", "ongoing", "blocked", "paused", "delivered", "abandoned"].includes(args.state)) parts.push(args.state);
@@ -1192,7 +1198,7 @@ export function renderSpiderCall(args: any, theme: any, context: any, barColor?:
         { theme: adaptTheme(t), width: w, expanded: context?.expanded === true }, line)
       : [clip(line, w)];
     return restoreCardBackground(lines, theme, cardBackground(context));
-  }, undefined, titleColor);
+  }, undefined, () => `${titleColor() ?? ""}:${context?.state?.[LEDGER_TITLE_NUMBER] ?? ""}`);
 }
 
 interface NotificationOptions { expanded?: boolean; outputPad?: number }

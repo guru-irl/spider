@@ -146,15 +146,19 @@ describe("chat message and call caching", () => {
     const fixture = resultCases.find(item => item.name === "ledger")!;
     const theme = countingTheme().theme;
     const collapsed = makeResult(fixture, theme).render(28);
-    expect(stripTerminalSequences(collapsed.join("\n"))).toContain("L7 · ongoing · Check");
-    expect(stripTerminalSequences(collapsed[0]!)).toContain("…");
+    const compactText = stripTerminalSequences(collapsed.join("\n"));
+    expect(compactText).toMatch(/L7\s+Check/);
+    expect(compactText).toContain("…");
+    expect(compactText).not.toContain("publishing the release");
     const expanded = makeResult(fixture, theme, true);
     const wide = expanded.render(90);
     const narrow = expanded.render(28);
     expect(narrow.length).toBeGreaterThan(wide.length);
     expect([...collapsed, ...narrow].every(line => visibleWidth(line) <= 28)).toBe(true);
-    expect(narrow.map(line => stripTerminalSequences(line).trim()).join(" "))
-      .toBe("L7 · ongoing · Check the manifest before publishing the release Next: Read the logs");
+    const fullText = narrow.map(line => stripTerminalSequences(line).trim()).join(" ").replace(/\s+/gu, " ");
+    expect(fullText).toContain("Check the manifest before publishing the release");
+    expect(fullText).toContain("Next: Read the logs");
+    expect(fullText.match(/\bL7\b/gu)).toHaveLength(1);
   });
 
   it("keeps saved todo text instead of rebuilding a checklist from details", () => {

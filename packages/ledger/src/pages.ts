@@ -14,7 +14,18 @@ export interface PageRow extends Summary {
   moreText?: boolean;
 }
 
+export interface PageWork {
+  displayNumber: number;
+  goal: string;
+  state: string;
+  done: number;
+  total: number;
+  steps?: { text: string; disposition: string }[];
+  moreSteps?: boolean;
+}
+
 interface CoverageNotice {
+  work?: PageWork;
   incomplete?: boolean;
   /** The local audit hit its bound. This does not establish a history gap. */
   unverified?: true;
@@ -41,14 +52,14 @@ function failure(text: string): ToolReply {
   return { content: [{ type: "text", text }], details: { rows: [] }, isError: true };
 }
 
-function render(rows: Summary[], { incomplete, unverified }: CoverageNotice, cursor?: string): ToolReply {
+function render(rows: Summary[], { incomplete, unverified, work }: CoverageNotice, cursor?: string): ToolReply {
   const lines = rows.map(row => {
     const { displayNumber, revision } = row.info ?? {};
     const work = typeof displayNumber === "number" && typeof revision === "number"
       ? `L${displayNumber}, revision ${revision}: ` : "";
     return `${row.id}: ${work}${row.text}`;
   });
-  const details: ToolReply["details"] = { rows };
+  const details: ToolReply["details"] = { rows, ...(work ? { work } : {}) };
   if (incomplete) {
     lines.unshift("Incomplete results.");
     details.incomplete = true;
@@ -86,6 +97,22 @@ export function fitReply(page: Page, budget = 8192): ToolReply {
   const cap = Math.min(8192, budget);
   const fits = (reply: ToolReply) => Buffer.byteLength(JSON.stringify(reply)) <= cap;
   const tooLarge = failure("Result too large. Narrow the request.");
+  // Leave room for the actual row and its continuation. Context is only an
+  // aid to the card; the field and steps operations retain their full pages.
+  if (!("error" in page) && page.work) {
+    const work: PageWork = { ...page.work, steps: page.work.steps?.map(step => ({ ...step })) };
+    const budget = Math.floor(cap / 3);
+    while (work.steps?.length && Buffer.byteLength(JSON.stringify(work)) > budget) {
+      work.steps.pop();
+      work.moreSteps = true;
+    }
+    while (work.goal && Buffer.byteLength(JSON.stringify(work)) > budget) {
+      const scalars = Array.from(work.goal);
+      if (scalars.length <= 2) { work.goal = ""; break; }
+      work.goal = `${scalars.slice(0, Math.floor(scalars.length / 2)).join("")}…`;
+    }
+    page = { ...page, work: Buffer.byteLength(JSON.stringify(work)) <= budget ? work : undefined };
+  }
   // The encoded length grows monotonically for partial replies: cursor size
   // depends on the number of offset digits, not the random ciphertext.
   function fragment(scalars: string[], build: (part: string, length: number) => ToolReply): ToolReply {
@@ -111,18 +138,25 @@ export function fitReply(page: Page, budget = 8192): ToolReply {
     return fragment(prefix(page.error, cap), part => failure(`${part}…`));
   }
 
-  const count = Math.min(page.rows.length, pageLimit(page.limit));
-  let best = render([], page);
+  let selectedPage: Exclude<Page, { error: string }> = page;
+  const count = Math.min(selectedPage.rows.length, pageLimit(selectedPage.limit));
+  let best = render([], selectedPage);
   if (!fits(best)) return tooLarge;
   for (let i = 0; i < count; i++) {
-    const { id, sortKey, info, text, offset = 0, moreText } = page.rows[i];
-    const candidate = (part: string, next: number) => {
-      const cursor = next || i + 1 < page.rows.length ? page.cursors.seal({ id, sortKey, offset: next }) : undefined;
-      return render([...best.details.rows, { id, text: part, info }], page, cursor);
+    const { id, sortKey, info, text, offset = 0, moreText } = selectedPage.rows[i];
+    const candidate = (part: string, next: number, context = selectedPage) => {
+      const cursor = next || i + 1 < selectedPage.rows.length ? selectedPage.cursors.seal({ id, sortKey, offset: next }) : undefined;
+      return render([...best.details.rows, { id, text: part, info }], context, cursor);
     };
     if (moreText && !text) return i ? best : tooLarge;
     if (text.length <= cap) {
-      const whole = candidate(text, moreText ? offset + Array.from(text).length : 0);
+      const next = moreText ? offset + Array.from(text).length : 0;
+      let whole = candidate(text, next);
+      if (!fits(whole) && selectedPage.work) {
+        const lean = { ...selectedPage, work: undefined };
+        const withoutWork = candidate(text, next, lean);
+        if (fits(withoutWork)) { selectedPage = lean; whole = withoutWork; }
+      }
       if (fits(whole)) {
         if (moreText) return whole;
         best = whole;

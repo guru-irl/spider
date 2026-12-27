@@ -158,7 +158,7 @@ it("labels Ledger calls with only recognized operations and public selectors", (
   expect(safe).toContain("next");
   expect(safe).not.toMatch(/cursor-secret|payload-secret/);
   const id = "12345678-1234-4234-8234-123456789abc";
-  expect(plain(call({ op: "view", id }))).toContain(id);
+  expect(plain(call({ op: "view", id }))).not.toContain(id);
   const unsafe = plain(call({ op: "record", id: "/private/ledger.db", field: "../../secret", reason: "secret payload", cursor: "secret-cursor" }));
   expect(unsafe).toContain("record");
   expect(unsafe).not.toMatch(/private|secret|ledger\.db/);

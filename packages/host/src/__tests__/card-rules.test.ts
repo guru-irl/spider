@@ -101,7 +101,7 @@ test("the exec prompt and command align with the title in both styles", () => {
 
 test("Nerd Font Ledger receipts distinguish success from a review warning", () => {
   const output = fixtures.find(f => f.name === "ledger add")?.render(120, false, "nerd").map(stripTerminalSequences).join("\n");
-  expect(output).toContain("\u{F012C}  L935, revision 1");
+  expect(output).toContain("\u{F012C}  L935");
   expect(output).toContain("\u{F002A}  Duplicate review skipped: offline");
 });
 
@@ -162,9 +162,9 @@ test.each([
   ["remember with message", "Staged; see memory entry", "staged"],
   ["saved todo view", "Release checklist", "No open items"],
   ["ledger incomplete", "Incomplete results.", "No results in available coverage."],
-  ["ledger list", "L935 · ongoing", "L936 · next"],
-  ["ledger view", "Done when: Manifest matches", "Latest: Build finished"],
-  ["ledger deliver", "✓", "L935, revision 3"],
+  ["ledger list", "L935  Check the packaging job", "L936  Read the build logs"],
+  ["ledger view", "Done when  Manifest matches", "Now  Build finished"],
+  ["ledger deliver", "✓", "L935"],
   ["search ledger and status", "Work: work-935", "Report: publication-2"],
   ["status view", "v2 published", "Next: Verify the manifest"],
   ["status history", "newer facts: yes", "Packaging checked"],

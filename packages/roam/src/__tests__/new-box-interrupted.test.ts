@@ -26,6 +26,7 @@ import { sealedThrough } from "../ledger-upgrade-sync";
 import { createStorePort } from "../stores";
 import { createSync } from "../sync";
 import { admitSession, joinUnplannedStore } from "../unplanned-join";
+import * as unplannedJoin from "../unplanned-join";
 import { loadPeerState } from "../peer-state";
 import { createV0SyncTransport } from "../relocate/remote";
 import { createV0Runtime } from "../relocate/runtime";
@@ -410,6 +411,10 @@ it.each(["native", "pre-roamed"] as const)("fills a joined %s repository, includ
     const sync = createSync({ config: hubConfig, globalDb: hubDb, stores: hubStores, transport, journal: hubJournal,
       stagingRoot: hubRoot, clock: { now: Date.now, later: () => () => {} } });
     expect((await sync.sync(BOX)).filter(row => row.code)).toEqual([]);
+    const needed = vi.spyOn(unplannedJoin, "repoStartNeeded");
+    expect((await sync.sync(BOX)).filter(row => row.code)).toEqual([]);
+    expect(needed).not.toHaveBeenCalled();
+    needed.mockRestore();
     calls.length = 0;
     stripCapability = true;
     expect((await sync.sync(BOX)).filter(row => row.code)).toEqual([]);

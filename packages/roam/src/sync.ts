@@ -311,7 +311,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
     return config.role === "hub" && repoStartNeeded(globalDb, key);
   }
   function requireRepoStart(peer: Peer, key: StoreKey, value: JsonObject): void {
-    if (needsRepoStart(key) && value.repoMemoryStartV1 !== true)
+    if (value.repoMemoryStartV1 !== true && needsRepoStart(key))
       throw new SyncFailure(1, `${peer.alias} has to be updated first`);
   }
   async function remoteCursor(peer: Peer, key: StoreKey, stream: string, remaining?: Remaining, move?: MoveTransportScope) {

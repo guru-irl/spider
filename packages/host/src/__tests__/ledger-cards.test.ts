@@ -117,6 +117,13 @@ it("shows an exact duplicate notice from the prepared-add adapter without implyi
   expect(body).toContain("Duplicate: existing work returned. Proposed changes were not applied.");
   const narrow = lines("add", duplicate, 20, true).map(line => line.replace("▲", "").trim()).join(" ").replace(/\s+/gu, " ");
   expect(narrow).toContain("Duplicate: existing work returned. Proposed changes were not applied.");
+  // Without the stored goal, the card names the existing work, not the refused proposal.
+  const { goal: _goal, ...info } = duplicate.details.rows[0].info ?? {};
+  const unread = { ...duplicate, details: { rows: [{ ...duplicate.details.rows[0], info }] } };
+  const card = renderSpiderResult(unread, { expanded: false }, theme, { args: add, iconStyle: "text" })
+    .render(80).map(stripTerminalSequences).join("\n");
+  expect(card).toContain("L1");
+  expect(card).not.toContain(add.goal);
   expect((await execute({ op: "field", id: "L1", field: "next" })).details.rows[0].text).toBe("Inspect release");
 });
 

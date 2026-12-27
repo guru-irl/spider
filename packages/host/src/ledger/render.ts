@@ -78,7 +78,8 @@ export function renderLedgerResult(result: { details?: unknown; content?: unknow
         const row = reply.rows[0];
         const info = row.info ?? {};
         const match = /^(L[1-9]\d*, revision \d+)(?:\. ([\s\S]*))?$/u.exec(clean(row.text));
-        const sourceGoal = typeof info.goal === "string" && info.goal.trim() ? info.goal : args?.goal;
+        // A notice can mean that the proposal was not applied, so its goal may not be the stored one.
+        const sourceGoal = typeof info.goal === "string" && info.goal.trim() ? info.goal : match?.[2] ? undefined : args?.goal;
         const fallback = positive(info.displayNumber) ? `L${info.displayNumber}` : match?.[1]?.replace(/, revision \d+$/u, "") || inline(row.text);
         add(mark(inline(info.state), !inline(info.state)), sourceGoal || fallback);
         const warning = match?.[2] ? warningText(match[2]) : "";

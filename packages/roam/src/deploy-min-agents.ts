@@ -21,12 +21,14 @@ import { supervisorOwnsHome } from './relocate/supervisor';
 import type { SessionId } from './relocate/types';
 import { definition, replayTerminal, terminalKeep, type TerminalDefinition } from './deploy-min-terminal';
 import { localHerdrConnection, probeLocalProcess } from './relocate/local';
+import { localShellInspection, shellProgram } from './relocate/restored-shell';
 import { hubServiceFile, hubServiceLabel } from './launchd';
 import { launchctlBinary, systemctlBinary } from './service-manager';
 
 const supervisor = 'spider-roam-supervisor-v0.service';
 export const routerTimerUnits = ['steamer-autostart.timer', 'steamer-watchdog.timer'] as const;
-export type Agent = { address: string; file: string; record: TerminalDefinition; session?: string; name?: 'steamer' };
+type CapturedShell = { pid: number; birth: string; program: string; coreId: string };
+export type Agent = { address: string; file: string; record: TerminalDefinition; session?: string; name?: 'steamer'; shell?: CapturedShell };
 type CapturedAgent = Agent & { registeredBefore?: boolean | null };
 export type RestartItem = { session: string; agent: CapturedAgent; launcher: 'supervisor' | 'deploy' | 'timer' };
 export type RestartOwner = { kind: 'free' | 'uncertain' } | { kind: 'live'; pid: number; birth: string; address: string | null };
@@ -37,10 +39,36 @@ export type RestartPorts = {
   restore(item: RestartItem, owner: Extract<RestartOwner, { kind: 'live' }>): Promise<void>;
   registered(item: RestartItem, owner: Extract<RestartOwner, { kind: 'live' }>): Promise<boolean | undefined>;
   locked(item: RestartItem, owner: Extract<RestartOwner, { kind: 'live' }>): Promise<boolean>;
+  cleanup?(item: RestartItem, owner: Extract<RestartOwner, { kind: 'live' }>): Promise<void>;
   servicesActive(): Promise<boolean>;
   now(): number; pause(ms: number): Promise<void>; log(message: string): void;
 };
 export type RestartFailure = { session: string; reason: string; causeCode?: IdLockCause };
+
+type ShellCleanupPorts = {
+  coreId: string;
+  record(address: string): Promise<unknown>;
+  birth(pid: number, program: string): Promise<string | null | undefined> | string | null | undefined;
+  children(pid: number): Promise<boolean>;
+  confirmed(): Promise<boolean>;
+  kill(address: string): Promise<void>;
+};
+
+/** Leave the old pane alone unless it is still the same idle shell and the replacement still holds. */
+export async function closeCapturedShell(agent: Agent, ports: ShellCleanupPorts): Promise<void> {
+  const shell = agent.shell;
+  if (!shell || shell.coreId !== ports.coreId) throw Error('old shell identity unavailable');
+  if (!await ports.confirmed()) throw Error('replacement Pi is no longer confirmed');
+  if (await ports.children(shell.pid)) throw Error('old shell has children');
+  // Read the terminal last, so anything started during the checks above still shows.
+  const row = await ports.record(agent.address) as { address?: unknown; state?: unknown; pid?: unknown; argv?: unknown; foreground?: { pid?: unknown } | null };
+  // The supervisor may have closed it already.
+  if (row?.state === 'finished') return;
+  if (row?.address !== agent.address || row.state !== 'live' || row.pid !== shell.pid || shellProgram(row.argv) !== shell.program ||
+      row.foreground?.pid !== shell.pid || await ports.birth(shell.pid, shell.program) !== shell.birth) throw Error('old shell changed or is not in the foreground');
+  // The full address keeps a replaced Herdr, which reuses short ones, from closing another pane.
+  await ports.kill(`${shell.coreId}/${agent.address}`);
+}
 
 async function readIntercomRoster(scopeId: string) {
   // Use the ordinary roster protocol so trial/rollback can check a restored
@@ -394,6 +422,13 @@ export async function restartSaved(items: RestartItem[], ports: RestartPorts,
             if (!await ports.locked(item, owner)) { stable = undefined; continue; }
             if (item.agent.registeredBefore === true && stable.registered === false) throw Error('Pi did not register with the local intercom broker');
             if (item.agent.registeredBefore === true && stable.registered === undefined) ports.log(`${item.session}: broker registration could not be verified`);
+            const replaced = !owned && !!address || owned && options.signalled?.some(old => old.session === item.session &&
+              (old.pid !== owner.pid || old.birth !== owner.birth));
+            if (item.agent.shell) {
+              if (!replaced || !ports.cleanup) ports.log(`${item.session}: old shell left open: replacement launch not confirmed`);
+              else try { await ports.cleanup(item, owner); }
+              catch (error) { ports.log(`${item.session}: old shell left open: ${error instanceof Error ? error.message : String(error)}`); }
+            }
             return null;
           }
           if (ports.now() >= deadline + settleMs) throw Error('Pi did not remain stable');
@@ -688,15 +723,31 @@ export function agents(root: string, dir: string, alias: string, controller: str
         const warning = `${p.sessionName || p.sessionId || `PID ${p.pid}`}: pane unavailable; if not already running, resume manually with ${command}${file ? '' : ' and select the session'}`;
         warnings.push(warning); console.warn(warning); continue;
       }
+      let shell: CapturedShell | undefined;
       if (raw.pid !== p.pid) {
+        // Prove the recorded terminal really contained this Pi before keeping it as a cleanup candidate.
+        try {
+          const program = shellProgram(raw.argv);
+          if (program && Number.isSafeInteger(raw.pid) && raw.pid > 1) {
+            const birth = await localShellInspection.shell(raw.pid, program);
+            const tree = birth && await localShellInspection.tree(raw.pid);
+            if (birth && tree && tree.descendants.some(child => child.pid === p.pid && child.startIdentity === p.startIdentity) &&
+                await localShellInspection.shell(raw.pid, program) === birth)
+              shell = { pid: raw.pid, birth, program, coreId: core.coreId };
+          }
+        } catch { /* Missing process evidence only prevents cleanup. */ }
+        if (!shell) { const warning = `${header.id}: old shell could not be verified; it will be left open`; warnings.push(warning); console.warn(warning); }
         // A shell's argv would reopen only the shell, not its interactive Pi.
-        record.argv = ['/usr/bin/env', `PATH=${env.PATH}`, process.env.SPIDER_ROAM_PI || join(dirname(process.execPath), 'pi'), ...p.extensionArguments, '--session', file];
+        const { restart_env: own } = record;
+        const install = ['PI_CODING_AGENT_DIR', 'SPIDER_GLOBAL_ROOT'].flatMap(key =>
+          own[key] !== undefined || env[key] === undefined ? [] : [`${key}=${env[key]}`]);
+        record.argv = ['/usr/bin/env', `PATH=${env.PATH}`, ...install, process.env.SPIDER_ROAM_PI || join(dirname(process.execPath), 'pi'), ...p.extensionArguments, '--session', file];
         record.cwd = header.cwd;
       } else {
         record.argv = record.argv.filter((arg, i, argv) => !arg.startsWith('--session=') && arg !== '--session' && argv[i - 1] !== '--session');
         record.argv.push('--session', file);
       }
-      saved.push({ address, file, record, session: header.id, name: (raw as { name?: unknown }).name === 'steamer' ? 'steamer' : undefined });
+      saved.push({ address, file, record, session: header.id, name: (raw as { name?: unknown }).name === 'steamer' ? 'steamer' : undefined, ...(shell && { shell }) });
       captures.push({ agent: saved[saved.length - 1], session: header.id, pid: p.pid, birth: p.startIdentity });
     }
     try { writeFileSync(join(dir, 'stop-warnings.json'), JSON.stringify(warnings), { mode: 0o600 }); }
@@ -822,6 +873,23 @@ export function agents(root: string, dir: string, alias: string, controller: str
             const current = await inspectRestartOwner(join(root, 'herdr'), item.session, item.agent.file, probeLocalProcess, boot);
             return current.kind === 'uncertain' ? undefined : current.kind === 'live' && current.pid === candidate.pid && current.birth === candidate.birth;
           } }),
+          async cleanup(item, owner) {
+            await closeCapturedShell(item.agent, {
+              coreId: core.coreId,
+              record: address => getTerminalRecord(binary, env, core.coreId, address),
+              birth: (pid, program) => localShellInspection.shell(pid, program),
+              async children(pid) {
+                const tree = await localShellInspection.tree(pid);
+                if (!tree) throw Error('cannot inspect shell children');
+                return tree.descendants.length > 0;
+              },
+              async confirmed() {
+                const current = await inspectRestartOwner(join(root, 'herdr'), item.session, item.agent.file, probeLocalProcess, boot);
+                return current.kind === 'live' && current.pid === owner.pid && current.birth === owner.birth && await ports.locked(item, owner);
+              },
+              kill: address => currentClient.kill(address as TerminalAddress),
+            });
+          },
           servicesActive: knownService, now: () => performance.now(), pause: delay, log: note,
         };
         const file = join(dir, 'signalled-agents.json');

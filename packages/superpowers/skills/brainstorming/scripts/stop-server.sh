@@ -111,7 +111,7 @@ if [[ -f "$PID_FILE" ]]; then
   mark_stopped "stop-server.sh"
 
   # Only delete sessions created in the project scratch fallback.
-  if [[ "$SESSION_DIR" == */.spider/scratch/superpowers/brainstorm/* ]]; then
+  if [[ "$SESSION_DIR" =~ /\.spider/scratch/superpowers/brainstorm/[0-9]+-[0-9]+$ ]]; then
     rm -rf "$SESSION_DIR"
   fi
 

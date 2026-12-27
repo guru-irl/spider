@@ -54,8 +54,6 @@ the controller must read the report and decide scope first.
 
 Before dispatch, record `BASE=$(git rev-parse --verify HEAD)` in the Ledger, not `HEAD~1`. `$D` is the evidence directory from the shared protocol. Run `bash /absolute/skills/subagent-driven-development/scripts/task-brief PLAN_FILE N "$D/task-N-brief.md"` via `spider exec`, substituting the installed script path, saved plan path and task number. Stop on extraction failure rather than reusing an old brief. Supply the absolute brief and `"$D/task-N-report.md"` paths, scene-setting context, relevant interfaces, Global Constraints and the [implementer template](implementer-prompt.md). Never paste the whole plan or past conversation. A genuinely small batch of independent same-shape edits may share one brief and review; name every file explicitly. Workers must not dispatch nested workers or reviewers.
 
-The brief opens with the shared plan header. Global Constraints bind the task; the rest of the header is context.
-
 After recording BASE, refresh the workstream and check the step and any existing assignment before binding. Dispatch a single worker:
 
 ```json

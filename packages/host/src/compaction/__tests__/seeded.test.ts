@@ -15,15 +15,18 @@ test.each([false, true])('matches pi with excluded shell output and self-kept ch
   sm.appendMessage(user('EARLY ' + 'h'.repeat(1200)));
   sm.appendMessage({ ...assistant(''), content: [{ type: 'toolCall', id: 'read', name: 'read', arguments: { path: 'seen.ts' } }], stopReason: 'toolUse' });
   sm.appendMessage({ role: 'toolResult', toolCallId: 'read', toolName: 'read', content: [{ type: 'text', text: 'ok' }], isError: false, timestamp: 3 });
-  const middle = sm.appendMessage(user('MIDDLE ' + 'm'.repeat(100)));
   const bash = { role: 'bashExecution' as const, command: 'secret', output: 'x'.repeat(5000), exitCode: 0,
     cancelled: false, truncated: false, timestamp: 4, excludeFromContext: true };
+  const older = { ...bash, command: 'older secret' };
+  sm.appendMessage(older);
+  const middle = sm.appendMessage(user('MIDDLE ' + 'm'.repeat(100)));
   const excluded = sm.appendMessage(bash);
   sm.appendMessage(user('end'));
   f.ctx.sessionManager = sm;
   const prep = prepareCompaction(sm.getBranch(), { enabled: false, reserveTokens: 1000, keepRecentTokens: 20 });
   expect(prep).toBeDefined();
   expect(prep.firstKeptEntryId).toBe(pi.estimateTokens(bash) === 0 ? middle : excluded);
+  expect([...prep.messagesToSummarize, ...prep.turnPrefixMessages]).toContainEqual(older);
   const draft = (await f.handlers.get('turn_end')({ outcome: 'completed', entries: [], toolResults: [{}] }, f.ctx))?.entries.at(-1);
   expect(draft?.firstKeptEntryId).toBe(prep.firstKeptEntryId);
   expect(summaryCalls.at(-1).currentMessages).toEqual([...prep.messagesToSummarize, ...prep.turnPrefixMessages]);

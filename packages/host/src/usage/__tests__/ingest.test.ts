@@ -120,6 +120,27 @@ it("selects reports or retained own-transcript detail and direct DB aux", async 
   rmSync(c.path); await scan({ ...d, sources: [p, c] }); expect(selected()).toHaveLength(3);
   ledger.close(); ledger = openUsageLedger(join(root, "fresh.db")); await scan({ ...d, ledgerFile: join(root, "fresh.db") }); expect(ledger.health().aggregateCalls).toBe(1);
 });
+it("imports all known child purposes once across a rescan", async () => {
+  const r = run("child"), p = source("parent"), c = source("child", r);
+  write(p, [header("owner"), report("report", r.id, { ...usage, input: 9000 })]);
+  write(c, [header("child-session"), message("detail")]);
+  const recent = event(9, r, "memory-review");
+  const d = discovery([p, c], [r], { runEvents: [recent] });
+  await scan(d);
+  const purposes = ["ledger-report", "worker-routing", "ledger-review", "todo-review", "learner", "skill-review", "skill-curate"];
+  const all = { ...d, runEvents: [...purposes.map((purpose, i) => event(i + 1, r, purpose)), recent] };
+  await scan(all);
+  const aux = rows("SELECT DISTINCT aux_purpose FROM calls WHERE source_kind='run-db-aux'");
+  expect(aux).toHaveLength(8);
+  expect(rows("SELECT * FROM calls WHERE source_kind='run-db-aux'")).toHaveLength(8);
+  expect(selected().map(row => row.entry_id)).toContain("detail");
+  expect(selected().map(row => row.entry_id)).not.toContain("report");
+  expect(selected().reduce((n, row) => n + row.input, 0)).toBe(9000);
+  await scan(all);
+  expect(rows("SELECT * FROM calls WHERE source_kind='run-db-aux'")).toHaveLength(8);
+  expect(selected().reduce((n, row) => n + row.input, 0)).toBe(9000);
+});
+
 it("does not let inherited detail displace a fork run report", async () => {
   const r = run("fork"), p = source("parent"), c = source("fork", r); write(p, [header(), report("r", r.id)]); write(c, [header("fork", { parentSession: "missing" }), message("copy", {}, at - 2000)]);
   await scan(discovery([p, c], [r])); expect(ledger.health().aggregateCalls).toBe(1); expect(rows().find(r => r.entry_id === "copy").copied).toBe(1);

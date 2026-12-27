@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
 import * as processIdentity from "../../../subagents/src/process-identity";
+import * as registry from "@spider/herdr/sessions/registry";
 import { main } from "../cli";
 import * as productionHub from "../production-hub";
 import { beginPause, endPause } from "../maintenance";
@@ -31,10 +32,12 @@ it.each(["hub", "hub-v0"])("does not initialize the %s during a pause", async co
     return { stop: async () => {} };
   };
   vi.spyOn(productionHub, "startProductionHub").mockImplementation(start as typeof productionHub.startProductionHub);
-  const result = main(["roam", command], { out() {}, err() {} }, { v0: { hub: start } });
+  const errors: string[] = [];
+  const result = main(["roam", command], { out() {}, err(text) { errors.push(text); } }, { v0: { hub: start } });
   setImmediate(() => process.emit("SIGTERM"));
   expect(await result).toBe(0);
   expect([opens, recoveries, syncStarts]).toEqual([0, 0, 0]);
+  expect(errors.join("")).toMatch(/parked.*maintenance/i);
 });
 
 it.each(["hub", "hub-v0"])("starts one fresh %s and drains a signal received during initialization", async command => {
@@ -52,9 +55,24 @@ it.each(["hub", "hub-v0"])("starts one fresh %s and drains a signal received dur
 
 it.each(["hub", "hub-v0"])("reports a failed %s initialization", async command => {
   fixture();
-  const start = async () => { throw new Error("fixture startup error"); };
+  const cause = Object.assign(new Error("lock unavailable"), { code: "lock-owner-uncertain" });
+  const failure = Object.assign(new Error("fixture startup error", { cause }), { name: "LedgerUpgradeHold", code: "SQLITE_BUSY" });
+  const start = async () => { throw failure; };
+  const errors: string[] = [];
   vi.spyOn(productionHub, "startProductionHub").mockImplementation(start as typeof productionHub.startProductionHub);
-  expect(await main(["roam", command], { out() {}, err() {} }, { v0: { hub: start } })).toBe(1);
+  expect(await main(["roam", command], { out() {}, err(text) { errors.push(text); } }, { v0: { hub: start } })).toBe(1);
+  expect(errors.join("")).toContain("LedgerUpgradeHold");
+  expect(errors.join("")).toContain("SQLITE_BUSY");
+  expect(errors.join("")).toContain("lock-owner-uncertain");
+  expect(errors.join("")).not.toContain(" at ");
+});
+
+it("does not log secrets from a startup failure", async () => {
+  fixture();
+  const errors: string[] = [];
+  const start = async () => { throw new Error("token=supersecret /private/path Bearer abcsecret"); };
+  expect(await main(["roam", "hub-v0"], { out() {}, err(text) { errors.push(text); } }, { v0: { hub: start } })).toBe(1);
+  expect(errors.join("")).not.toMatch(/supersecret|private\/path|abcsecret/);
 });
 
 // A real child tests the referenced timer and signal lifecycle, not just callbacks.
@@ -133,14 +151,32 @@ it.each(["SIGTERM", "SIGINT"] as const)("keeps a denied hub parked across releas
   expect(await fresh.exited).toEqual({ code: 0, signal: null });
 });
 
-it.each(["hub", "hub-v0"])("holds %s on a corrupt maintenance marker", async command => {
+it.each(["hub", "hub-v0"])("exits without starting %s on a corrupt maintenance marker", async command => {
   const root = fixture();
   writeFileSync(join(root, "roam", "maintenance.json"), "broken", { mode: 0o600 });
   let starts = 0;
   const start = async () => { starts++; return { stop: async () => {} }; };
   vi.spyOn(productionHub, "startProductionHub").mockImplementation(start as typeof productionHub.startProductionHub);
   const pending = main(["roam", command], { out() {}, err() {} }, { v0: { hub: start } });
-  setImmediate(() => process.emit("SIGTERM"));
-  expect(await pending).toBe(0);
+  const signal = setImmediate(() => process.emit("SIGTERM"));
+  const code = await pending;
+  clearImmediate(signal);
+  expect(code).toBe(1);
   expect(starts).toBe(0);
+});
+
+it.each(["hub", "hub-v0"])("exits when the %s maintenance lock is temporarily unavailable", async command => {
+  fixture();
+  vi.spyOn(registry, "withProcessLock").mockRejectedValue(Object.assign(new Error("lock unavailable"), { code: "lock-owner-uncertain" }));
+  let starts = 0;
+  const errors: string[] = [];
+  const start = async () => { starts++; return { stop: async () => {} }; };
+  vi.spyOn(productionHub, "startProductionHub").mockImplementation(start as typeof productionHub.startProductionHub);
+  const result = main(["roam", command], { out() {}, err(text) { errors.push(text); } }, { v0: { hub: start } });
+  const signal = setImmediate(() => process.emit("SIGTERM"));
+  const code = await result;
+  clearImmediate(signal);
+  expect(code).toBe(1);
+  expect(starts).toBe(0);
+  expect(errors.join("")).toContain("lock-owner-uncertain");
 });

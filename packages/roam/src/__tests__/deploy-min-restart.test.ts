@@ -1,5 +1,5 @@
 import { expect, it, onTestFinished, vi } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import childProcess from 'node:child_process';
 import nodeFs from 'node:fs';
@@ -11,12 +11,14 @@ import { IntercomClient } from '@spider/intercom/broker/client';
 import * as hc from '@spider/herdr/client/hc';
 import * as handoff from '@spider/herdr/jobs/handoff';
 import * as local from '../relocate/local';
+import * as terminal from '../deploy-min-terminal';
+import { localShellInspection } from '../relocate/restored-shell';
 import { claimIdLock } from '@spider/herdr/sessions/id-lock';
 import * as idLock from '@spider/herdr/sessions/id-lock';
 import { createProcessPresence, type PresenceRecord } from '@spider/herdr/sessions/presence';
 import { CommittedRestartError, deployFleet, type Step } from '../deploy-min';
 import { committedSiteFailures } from '../deploy-min-owner';
-import { agents, captureRegistrations, classifyRestartHome, createRestartIntercomCheck, findRunningTerminal, inspectRestartOwner, prepareRestartItems, restoreRestartMetadata, restartSaved, waitForService, type RestartPorts, type RestartItem } from '../deploy-min-agents';
+import { agents, captureRegistrations, classifyRestartHome, closeCapturedShell, createRestartIntercomCheck, findRunningTerminal, inspectRestartOwner, prepareRestartItems, restoreRestartMetadata, restartSaved, waitForService, type RestartPorts, type RestartItem } from '../deploy-min-agents';
 import { createReplica } from '../../../db-core/src/__tests__/roam-v14-replica';
 import { BOX, HUB } from '../../../db-core/src/__tests__/fixtures/upgrade-plan';
 import { supervisorOwnsHome } from '../relocate/supervisor';
@@ -80,6 +82,58 @@ function restartFixture() {
   };
   return { ports, launches, restored, messages };
 }
+
+it.each(['idle', 'login-prefix', 'plain-bash', 'closed', 'child', 'late-exec', 'pid', 'foreground', 'no-foreground', 'argv', 'script', 'birth', 'lost-replacement', 'kill-error', 'failed', 'already-running'] as const)(
+  'cleans up a captured shell only after a confirmed replay (%s)', async scenario => {
+    const row = item('saved', 'deploy');
+    const shell = { pid: 70, birth: 'shell-birth', program: scenario === 'plain-bash' ? 'bash' : 'zsh', coreId: 'core' };
+    const closes = ['idle', 'login-prefix', 'plain-bash'].includes(scenario);
+    Object.assign(row.agent, { shell });
+    const { ports, launches, messages } = restartFixture();
+    const killed: string[] = [], events: string[] = [];
+    let checked = false;
+    ports.observe = async () => scenario === 'already-running' || launches.length
+      ? { kind: 'live', pid: 71, birth: 'new', address: 'new-1' } : { kind: 'free' };
+    ports.terminal = async () => scenario === 'failed' ? { state: 'finished' } : { state: 'live', pid: 71 };
+    Object.assign(ports, { cleanup: async () => {
+      events.push('cleanup');
+      await closeCapturedShell(row.agent, {
+        coreId: 'core',
+        async record() { return { address: 'old', state: scenario === 'closed' ? 'finished' : 'live',
+          pid: scenario === 'pid' ? 72 : 70, argv: scenario === 'argv' || scenario === 'late-exec' && checked ? ['vim'] : scenario === 'script' ? ['/bin/zsh', 'job.sh'] : scenario === 'login-prefix' ? ['-zsh'] : scenario === 'plain-bash' ? ['/bin/bash'] : ['/bin/zsh', '-l'],
+          ...(scenario === 'no-foreground' ? {} : { foreground: { pid: scenario === 'foreground' ? 73 : 70 } }) }; },
+        birth: () => scenario === 'birth' ? 'other' : 'shell-birth',
+        async children() { checked = true; return scenario === 'child'; },
+        async confirmed() { return scenario !== 'lost-replacement'; },
+        async kill(address: string) { if (scenario === 'kill-error') throw Error('fixture failure'); killed.push(address); },
+      });
+    } });
+    const failures = await restartSaved([row], ports);
+    expect(killed).toEqual(closes ? ['core/old'] : []);
+    if (scenario === 'failed') expect(failures).toMatchObject([{ session: 'saved' }]);
+    else expect(failures).toEqual([]);
+    if (scenario === 'failed' || scenario === 'already-running') {
+      expect(events).toEqual([]);
+      if (scenario === 'already-running') expect(messages.join(' ')).toMatch(/shell.*left open/i);
+    } else {
+      expect(events).toEqual(['cleanup']);
+      expect(ports.now()).toBeGreaterThanOrEqual(35_000);
+      if (closes || scenario === 'closed') expect(messages.join(' ')).not.toMatch(/left open/i);
+      else expect(messages.join(' ')).toMatch(/shell.*left open/i);
+    }
+  });
+
+it.each([true, false])('cleans up a supervisor shell only when the old Pi was signalled (signalled=%s)', async signalled => {
+  const row = item('saved', 'supervisor');
+  Object.assign(row.agent, { shell: { pid: 70, birth: 'shell-birth', program: 'zsh', coreId: 'core' } });
+  const { ports, messages } = restartFixture(), cleaned: string[] = [];
+  ports.observe = async () => ({ kind: 'live', pid: 71, birth: 'new', address: 'new' });
+  Object.assign(ports, { cleanup: async () => { cleaned.push(row.session); } });
+  const result = await restartSaved([row], ports, { signalled: signalled ? [{ session: 'saved', pid: 72, birth: 'old' }] : [] });
+  expect(result).toEqual([]);
+  expect(cleaned).toEqual(signalled ? ['saved'] : []);
+  if (!signalled) expect(messages.join(' ')).toMatch(/shell.*left open/i);
+});
 
 it('allows a full startup window after a slow old Pi exits', async () => {
   const row = item('saved', 'deploy');
@@ -469,6 +523,112 @@ it('does not need a signal journal when a saved agent has already exited', async
   expect(kill).not.toHaveBeenCalled();
 });
 
+it.each(['custom', 'defaults', 'captured', 'unset', 'agent-only', 'root-only', 'unrelated'] as const)('captures the %s install for a shell-hosted Pi without copying other environment', async install => {
+  const base = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, 'shell-config-'));
+  onTestFinished(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); rmSync(base, { recursive: true, force: true }); });
+  vi.stubEnv('HOME', base);
+  const root = install === 'custom' || install === 'unrelated' ? join(base, 'roam', 'global') : join(base, '.pi', 'agent', 'spider');
+  const agentDir = install === 'custom' || install === 'unrelated' ? join(base, 'roam', 'agent settings') : join(base, '.pi', 'agent');
+  const dir = join(base, 'run'), file = join(base, 'conversation with spaces.jsonl'), pid = 987651;
+  mkdirSync(dir, { recursive: true });
+  vi.stubEnv('PI_CODING_AGENT_DIR', install === 'unset' || install === 'root-only' ? undefined : agentDir);
+  vi.stubEnv('SPIDER_GLOBAL_ROOT', install === 'unset' || install === 'agent-only' ? undefined : root);
+  vi.stubEnv('SPIDER_ROAM_PI', '/fixture/bin/pi');
+  vi.stubEnv('SECRET_FOR_TEST', 'must-not-copy');
+  // Settings Herdr saved for this terminal win over those of the deploy.
+  const restart_env: Record<string, string> = install === 'captured' ? { PI_CODING_AGENT_DIR: '/own/agent', SPIDER_GLOBAL_ROOT: '/own/spider' } : {};
+  writeFileSync(file, JSON.stringify({ type: 'session', id: 'saved', cwd: '/work', version: 3 }) + '\n');
+  await createProcessPresence(join(root, 'herdr')).record({ sessionId: 'saved' as PresenceRecord['sessionId'],
+    sessionFile: file, pid, startIdentity: 'birth', kind: 'top-level', sessionName: null,
+    extensionArguments: ['-e', '/fixture/extension.ts'], hcAddress: 'old' as PresenceRecord['hcAddress'] });
+  let stopped = false;
+  vi.spyOn(handoff, 'processStartIdentity').mockImplementation(() => stopped ? null : 'birth');
+  vi.spyOn(local, 'probeLocalProcess').mockResolvedValue({ kind: 'live', pi: true, startIdentity: 'birth' });
+  vi.spyOn(hc, 'observeCoreIdentity').mockResolvedValue({ coreId: 'fixture', socket: 'fixture', sessionNamespace: 'fixture' } as Awaited<ReturnType<typeof hc.observeCoreIdentity>>);
+  vi.spyOn(hc, 'getTerminalRecord').mockResolvedValue({ pid: pid + 1, state: 'live', keep: false,
+    argv: ['/bin/zsh', '-l'], cwd: '/work', labels: { 'herdr.space': 'space-a', 'herdr.tab': 'tab-a' }, restart_env });
+  vi.spyOn(localShellInspection, 'shell').mockResolvedValue('shell-birth');
+  vi.spyOn(localShellInspection, 'tree').mockResolvedValue({ descendants: [{ pid: install === 'unrelated' ? pid + 2 : pid, startIdentity: 'birth', command: 'pi' }], groups: [] });
+  vi.spyOn(console, 'warn').mockImplementation(() => {});
+  vi.spyOn(IntercomClient.prototype, 'connect').mockResolvedValue();
+  vi.spyOn(IntercomClient.prototype, 'disconnect').mockResolvedValue();
+  vi.spyOn(IntercomClient.prototype, 'listSessions').mockResolvedValue([]);
+  vi.spyOn(process, 'kill').mockImplementation(() => { stopped = true; return true; });
+  await agents(root, dir, 'fixture', '', 'fixture').stop();
+  const saved = JSON.parse(readFileSync(join(dir, 'agents.json'), 'utf8'));
+  expect(saved).toHaveLength(1);
+  expect(saved[0].record.argv).toEqual(['/usr/bin/env', expect.stringMatching(/^PATH=/),
+    ...(install === 'captured' ? [] : [`PI_CODING_AGENT_DIR=${agentDir}`, `SPIDER_GLOBAL_ROOT=${root}`]),
+    '/fixture/bin/pi', '-e', '/fixture/extension.ts', '--session', file]);
+  expect(saved[0].record.cwd).toBe('/work');
+  expect(saved[0].record.labels).toEqual({ 'herdr.space': 'space-a', 'herdr.tab': 'tab-a' });
+  if (install === 'unrelated') {
+    expect(saved[0].shell).toBeUndefined();
+    expect(readFileSync(join(dir, 'stop-warnings.json'), 'utf8')).toContain('left open');
+  } else expect(saved[0].shell).toEqual({ pid: pid + 1, birth: 'shell-birth', program: 'zsh', coreId: 'fixture' });
+  expect(saved[0].record.restart_env).toEqual(restart_env);
+  expect(JSON.stringify(saved[0].record)).not.toContain('must-not-copy');
+});
+
+it.each(['darwin', 'linux'])('closes the captured idle shell through Herdr after the replacement is confirmed on %s', async os => {
+  const root = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, 'shell-restart-'));
+  // A box reads its home catalog; a session that never moved has no row there.
+  const homes = createReplica('global', BOX);
+  homes.db.close(); renameSync(join(homes.root, 'store.db'), join(root, 'spider.db'));
+  onTestFinished(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); syncBuiltinESMExports(); rmSync(root, { recursive: true, force: true }); });
+  const file = join(root, 'session.jsonl'), oldPid = 987651, shellPid = 987652, newPid = 987653;
+  writeFileSync(file, JSON.stringify({ type: 'session', id: 'saved', cwd: '/work', version: 3 }) + '\n');
+  const presence = createProcessPresence(join(root, 'herdr'));
+  await presence.record({ sessionId: 'saved' as PresenceRecord['sessionId'], sessionFile: file, pid: oldPid,
+    startIdentity: 'old-birth', kind: 'top-level', sessionName: null, hcAddress: 'old' as PresenceRecord['hcAddress'] });
+  let stopped = false, started = false, time = 0;
+  vi.stubEnv('HC_SESSION', 'fixture'); vi.stubEnv('HC_SOCKET', join(root, 'fixture.sock'));
+  vi.spyOn(handoff, 'processStartIdentity').mockImplementation(pid => pid === oldPid ? stopped ? null : 'old-birth' : pid === newPid && started ? 'new-birth' : null);
+  vi.spyOn(local, 'probeLocalProcess').mockImplementation(async pid => pid === oldPid && !stopped
+    ? { kind: 'live', pi: true, startIdentity: 'old-birth' } : pid === newPid && started
+      ? { kind: 'live', pi: true, startIdentity: 'new-birth' } : { kind: 'absent' });
+  vi.spyOn(localShellInspection, 'shell').mockResolvedValue('shell-birth');
+  vi.spyOn(localShellInspection, 'tree').mockImplementation(async () => ({ descendants: stopped ? [] : [{ pid: oldPid, startIdentity: 'old-birth', command: 'pi' }], groups: [] }));
+  vi.spyOn(hc, 'observeCoreIdentity').mockResolvedValue({ coreId: 'fixture', socket: 'fixture', sessionNamespace: 'fixture' } as Awaited<ReturnType<typeof hc.observeCoreIdentity>>);
+  const old = { address: 'old', pid: shellPid, state: 'live', keep: false,
+    argv: os === 'linux' ? ['/bin/bash'] : ['/bin/zsh', '-l'], cwd: '/work', labels: { 'herdr.space': 'space-a', 'herdr.tab': 'tab-a' }, restart_env: {}, foreground: { pid: shellPid } };
+  vi.spyOn(hc, 'getTerminalRecord').mockImplementation(async (_binary, _env, _core, address) => address === 'old' ? old
+    : { address: 'new', pid: newPid, state: 'live', argv: ['pi'], labels: old.labels });
+  const kill = vi.fn(async (_address: string) => {});
+  vi.spyOn(hc, 'createHcClient').mockReturnValue({ kill, dispose: async () => {} } as never);
+  vi.spyOn(IntercomClient.prototype, 'connect').mockResolvedValue();
+  vi.spyOn(IntercomClient.prototype, 'disconnect').mockResolvedValue();
+  vi.spyOn(IntercomClient.prototype, 'listSessions').mockResolvedValue([]);
+  vi.spyOn(idLock, 'localBootId').mockResolvedValue('fixture-boot');
+  vi.spyOn(idLock, 'inspectIdLock').mockImplementation(async () => started ? {
+    bootId: 'fixture-boot', pendingOperationId: null, identity: { pid: newPid, startIdentity: 'new-birth' },
+  } as never : null);
+  vi.spyOn(terminal, 'replayTerminal').mockImplementation(async (_socket, _core, record) => {
+    expect(record.labels).toEqual(old.labels);
+    started = true;
+    await presence.record({ sessionId: 'saved' as PresenceRecord['sessionId'], sessionFile: file, pid: newPid,
+      startIdentity: 'new-birth', kind: 'top-level', sessionName: null, hcAddress: 'new' as PresenceRecord['hcAddress'] });
+    return { address: 'new' };
+  });
+  vi.spyOn(process, 'kill').mockImplementation((pid, signal) => {
+    expect(pid).toBe(oldPid); expect(signal).toBe('SIGTERM'); stopped = true; return true;
+  });
+  vi.spyOn(performance, 'now').mockImplementation(() => time);
+  vi.spyOn(timers, 'setTimeout').mockImplementation(async ms => { time += Number(ms); });
+  syncBuiltinESMExports();
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+  Object.defineProperty(process, 'platform', { ...platform, value: os });
+  let site: ReturnType<typeof agents>;
+  try { site = agents(root, root, 'fixture', '', BOX); }
+  finally { Object.defineProperty(process, 'platform', platform); }
+  await site.stop();
+  await site.restart(false);
+  expect(kill).toHaveBeenCalledOnce();
+  expect(kill).toHaveBeenCalledWith('fixture/old');
+  expect(time).toBeGreaterThanOrEqual(35_000);
+  expect(JSON.parse(readFileSync(join(root, 'restart-failures.json'), 'utf8'))).toEqual([]);
+});
+
 it('writes the pre-stop broker registration before signalling a saved session', async () => {
   const root = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, 'capture-'));
   onTestFinished(() => { vi.restoreAllMocks(); rmSync(root, { recursive: true, force: true }); });
@@ -833,7 +993,7 @@ it('keeps the router timer as the sole launcher', async () => {
 });
 
 it('checks a live ID lock even without a presence file', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'deploy-lock-')), file = join(root, 'session.jsonl');
+  const root = mkdtempSync(join(realpathSync(tmpdir()), 'deploy-lock-')), file = join(root, 'session.jsonl');
   onTestFinished(() => rmSync(root, { recursive: true, force: true }));
   writeFileSync(file, 'fixture');
   const birth = 'fixture-start';

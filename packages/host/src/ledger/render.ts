@@ -157,7 +157,7 @@ export function renderLedgerResult(result: { details?: unknown; content?: unknow
               if (expanded) {
                 detail("Result", info.result); detail("Reason", info.reason);
                 detail("State", info.state);
-                if (typeof info.destination === "string" && /^https?:\/\//u.test(info.destination)) detail("Destination", info.destination);
+                detail("Destination", info.destination);
               }
             }
           }

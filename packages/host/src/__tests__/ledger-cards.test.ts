@@ -316,6 +316,18 @@ it("shows step disposition and evidence kind before expansion", async () => {
   expect(text("history", history, 100, true)).not.toContain(history.details.rows[0].id);
 });
 
+it("shows evidence that is not a web address when expanded", async () => {
+  const { execute } = fixture();
+  await execute(add, "create");
+  await execute({ op: "record", id: "L1", expectedRevision: 1, checkpoint: "Approved", references: [
+    { kind: "decision", label: "Approval", destination: "D12" },
+    { kind: "run-event", label: "Check", destination: "run-event:check-7" },
+  ] }, "record");
+  const card = text("evidence", await execute({ op: "evidence", id: "L1" }), 100, true);
+  expect(card).toContain("D12");
+  expect(card).toContain("run-event:check-7");
+});
+
 it("shows a multiline goal in the compact and expanded list", async () => {
   const { execute } = fixture();
   await execute({ ...add, goal: "Release plan\nShip widgets" }, "create");

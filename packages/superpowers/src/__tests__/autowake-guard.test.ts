@@ -18,8 +18,10 @@ describe("auto-wake rewrite guard", () => {
     expect(md).toMatch(/handoff:\s*"?intercom"?/);
     expect(md).not.toMatch(/Subagent \(general-purpose\):/);
   });
-  it("tells the controller not to reset a ledger naming another plan", () => {
-    expect(read("subagent-driven-development/SKILL.md")).toMatch(/names another plan, stop; do not reset, reuse or delete it/i);
+  it("continues only Ledger work that names the same plan", () => {
+    const protocol = read("using-superpowers/references/pi-tools.md").split("## Plan execution")[1] ?? "";
+    expect(protocol).toMatch(/match the exact plan path/i);
+    expect(protocol).toMatch(/resolve ambiguity before writing/i);
   });
   it("hands off before bulk reads and resumes from the saved plan", () => {
     const controller = read("using-superpowers/SKILL.md");
@@ -31,9 +33,9 @@ describe("auto-wake rewrite guard", () => {
     for (const requirement of [/goal/i, /constraints/i, /evidence paths/i, /no.*(?:dumps|full.*conversation)/i]) expect(triage).toMatch(requirement);
     expect(triage).toMatch(/read.*(?:saved|returned).*plan[\s\S]*use.*(?:plan|file)[\s\S]*before implementation/i);
     for (const rel of ["executing-plans/SKILL.md", "subagent-driven-development/SKILL.md"]) {
-      const skill = read(rel);
-      expect(skill).toMatch(/read.*plan[\s\S]*use.*(?:plan|file)[\s\S]*before.*(?:setup|workspace)/i);
+      expect(read(rel)).toContain("pi-tools.md#plan-execution");
     }
+    expect(read("using-superpowers/references/pi-tools.md")).toMatch(/## Plan execution[\s\S]*read the plan[\s\S]*before task 1[\s\S]*before edits, create the evidence directory/i);
     const planner = read("writing-plans/SKILL.md");
     expect(planner.indexOf("delegated child")).toBeGreaterThan(-1);
     expect(planner.indexOf("delegated child")).toBeLessThan(planner.indexOf("## Execution Handoff"));

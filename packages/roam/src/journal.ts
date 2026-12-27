@@ -256,6 +256,9 @@ function repairCompletedProvisions(db: Db): void {
 }
 
 const artifactKinds = new Set(["export", "artifact-transfer", "artifact-pull", "sync-accept", "import", "move", "session-start"]);
+const referenceKinds = new Set([...artifactKinds, "relocate-v0", "assemble", "release-export", "split"]);
+const nonArtifactKinds = new Set(["ledger-proof", "stores", "inventory", "cursor", "receipt", "provision", "provision-cli",
+  "explicit-participant-control", "enable-capture", "remove-peer", "forget-machine", "restore-destroyed-home"]);
 export function readOnlyOperation(kind: string): boolean { return ["stores", "inventory", "cursor", "receipt", "split"].includes(kind); }
 function referenceTerms(value: string): string[] { return [value, basename(value).replace(/\.ndjson$/, "")]; }
 function referenceHash(value: string): string { return createHash("sha256").update(value).digest("hex"); }
@@ -360,9 +363,18 @@ export function openJournal(file: string): ArtifactJournal {
   const referenceCheck = (): ((value: string) => boolean) => withDatabase(file, db => {
     if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='freeze_journal'").get() &&
         db.prepare("SELECT 1 FROM freeze_journal WHERE state IS NULL OR state NOT IN ('complete','aborted') LIMIT 1").get()) return () => true;
+    // Normal v0 IDs are indexed by their prefix. All other IDs remain checked below.
+    if (db.prepare("SELECT 1 FROM roam_operations WHERE operation_id >= 'v0-' AND operation_id < 'v0.' AND kind='relocate-v0' LIMIT 1").get()) return () => true;
     const references = new Set<string>();
-    for (const row of db.prepare("SELECT * FROM roam_operations WHERE released=0").all() as ReferenceRow[]) {
-      if (!artifactKinds.has(row.kind)) continue;
+    const known = [...referenceKinds, ...nonArtifactKinds];
+    const slots = known.map(() => "?").join(",");
+    for (const row of db.prepare(`SELECT * FROM roam_operations WHERE kind<>'ledger-proof'
+      AND (released=0 OR kind='relocate-v0' OR kind NOT IN (${slots}))`).iterate(...known) as Iterable<ReferenceRow>) {
+      if (nonArtifactKinds.has(row.kind)) continue;
+      if (!referenceKinds.has(row.kind)) return () => true;
+      // The journal alone cannot prove that a v0 move has finished on this machine.
+      // A crash can also leave staged files whose identifiers were not recorded yet.
+      if (row.kind === "relocate-v0") return () => true;
       if (row.result_json === null && row.references_json === null) return () => true;
       for (const ref of rowReferences(db, row)) references.add(ref);
     }
@@ -488,6 +500,8 @@ export function openJournal(file: string): ArtifactJournal {
         for (const row of rows) {
           const parentId = row.operation_id.endsWith("-install") ? row.operation_id.slice(0, -"-install".length) : null;
           if (reservation?.get(row.machine_id, row.operation_id, parentId)) continue;
+          // Move records can still prove a current arrival or an interrupted relay.
+          if (row.kind === "relocate-v0") continue;
           // Keep the receipts that bind permanent identity changes to their original request.
           if (row.kind === "forget-machine" || row.kind === "restore-destroyed-home" || row.kind === peerRemovalKind) continue;
           if (row.kind === "provision" && parentId && db.prepare(`SELECT 1 FROM roam_operations

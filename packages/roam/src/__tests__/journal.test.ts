@@ -157,6 +157,34 @@ it("artifact reference checks retain exact pending work and recorded evidence", 
   expect(journal.hasArtifactReference("unrelated")).toBe(false);
 });
 
+it("keeps a move's derived transcript artifacts before capture is recorded", () => {
+  const { file } = fixture(), journal = openJournal(file);
+  const id = "v0-44444444-4444-4444-8444-444444444444";
+  journal.begin({ ...operation, id, kind: "relocate-v0", args: {} });
+  const transcript = "session-92da0f9d50893b8738b9147375f2b3dc0e7c79e197d54b1bf3e89090871c67e5";
+  expect(journal.hasArtifactReference(transcript)).toBe(true);
+  expect(journal.hasArtifactReference(`tail-${transcript}`)).toBe(true);
+  // A crash can happen after staging but before an artifact ID is journaled.
+  expect(journal.hasArtifactReference("not-yet-recorded")).toBe(true);
+});
+
+it("does not discard a locally cancelled v0 move or its files without a finished-move proof", () => {
+  const { file } = fixture(), journal = openJournal(file);
+  const move = { ...operation, id: "v0-44444444-4444-4444-8444-444444444444", kind: "relocate-v0", args: {} };
+  journal.begin(move);
+  journal.record(move.id, "capture", { artifactId: "held-move-file" });
+  journal.cancel(move.id);
+  expect(journal.hasArtifactReference("held-move-file")).toBe(true);
+  expect(journal.prune(Date.now() + 2000, 1000)).toEqual([]);
+  expect(journal.begin(move).kind).toBe("done");
+});
+
+it("fails closed when an unknown operation could own a staged file", () => {
+  const { file } = fixture(), journal = openJournal(file);
+  journal.begin({ ...operation, id: "future", kind: "future-unknown-operation", args: { opaque: "unrecognized" } });
+  expect(journal.hasArtifactReference("possibly-owned-by-future-operation")).toBe(true);
+});
+
 it("failed read-only calls cannot retain unrelated artifacts", () => {
   const { file } = fixture(), journal = openJournal(file);
   for (const kind of ["stores", "inventory", "cursor"]) journal.begin({ ...operation, id: kind, kind, args: {} });

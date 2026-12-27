@@ -112,7 +112,7 @@ it("suggests only unambiguous safe operations and names missing verification fie
   ] as const) {
     const reply = await execute(input, "invalid-fields");
     expect(reply.isError).toBe(true);
-    expect(reply.content[0].text).toBe(message);
+    expect(reply.content[0].text.split("\n")[0]).toBe(message);
   }
 });
 

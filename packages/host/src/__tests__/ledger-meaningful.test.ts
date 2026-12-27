@@ -75,7 +75,7 @@ it("describes each stored change and the selected work at every card width", asy
   await take({ op: "abandon", id: "L1", expectedRevision: 9, reason: "Replaced by a new service" }, [create.goal, "Replaced by a new service"], "abandon");
   for (const { args, reply, words } of cases) {
     const output = shown(args, reply);
-    const signs: Record<string, string> = { add: "✓", update: "○", record: "●", block: "▲", resume: "●", pause: "■", deliver: "✓", reopen: "●", abandon: "×" };
+    const signs: Record<string, string> = { add: "○", update: "○", record: "●", block: "▲", resume: "●", pause: "■", deliver: "✓", reopen: "●", abandon: "×" };
     const sign = signs[String(args.op)];
     expect(render(args, reply, 130, true)[1], String(args.op)).toContain(sign);
     for (const word of words) expect(output, `${args.op}: ${word}`).toContain(word);

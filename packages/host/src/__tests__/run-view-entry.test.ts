@@ -11,7 +11,7 @@ import { testRunViewTui } from './fixtures/run-view-tui.js';
 
 const off: Array<() => void> = [];
 afterEach(() => { for (const cleanup of off.splice(0).reverse()) cleanup(); teardownAll(); vi.restoreAllMocks(); });
-const esc = '\x1b', enter = '\r', up = '\x1b[A', down = '\x1b[B';
+const esc = '\x1b', enter = '\r', up = '\x1b[A', down = '\x1b[B', search = '\x1b[102;6u';
 const selected = (screen: string) => screen.split('\n').find(row => row.includes(icon('text', 'select')));
 const jsonl = (record: unknown) => JSON.stringify(record) + '\n';
 
@@ -98,6 +98,14 @@ test.each([
   expect(f.editor.getText()).toBe('unsent parent draft');
   expect(parentKey).not.toHaveBeenCalled(); expect(edits).not.toHaveBeenCalled();
   await f.send('!'); expect(f.editor.getText()).toBe('unsent parent dra!ft');
+});
+
+test.each(['fullscreen', 'regular'] as const)('Pi 1.10 opens Run View in %s mode', async mode => {
+  const f = fixture(mode, { version: '1.10.0' });
+  await f.direct();
+  expect(f.screen()).toContain('Saved child output.');
+  await f.send(esc);
+  expect(f.tui.getFocusedComponent()).toBe(f.editor);
 });
 
 test.each(['fullscreen', 'regular'] as const)('a direct %s open returns to the parent with one Esc', async mode => {
@@ -206,7 +214,7 @@ test('only the focused run suppresses native search; reload keeps a foreign dial
   const originalSearch = Reflect.get(f.tui, 'toggleSearch');
   await f.table(); await f.send(enter);
   const run = f.tui.getFocusedComponent();
-  await f.send('\x06');
+  await f.send(search);
   expect(f.tui.getFocusedComponent()).toBe(run);
   const foreign = { render: () => ['Foreign dialog'], invalidate() {}, handleInput: vi.fn() };
   const handle = f.tui.showOverlay(foreign, { width: '50%' });
@@ -224,6 +232,28 @@ test('only the focused run suppresses native search; reload keeps a foreign dial
   await f.settle();
   expect(f.tui.getFocusedComponent()).toBe(f.editor);
   await f.send('!'); expect(f.editor.getText()).toBe('unsent parent dra!ft');
+});
+
+test('native search works over another dialog and after Run View closes', async () => {
+  const f = fixture('fullscreen');
+  await f.direct();
+  const run = f.tui.getFocusedComponent();
+  await f.send(search);
+  expect(f.tui.getFocusedComponent()).toBe(run);
+  const foreign = { render: () => ['Foreign dialog'], invalidate() {} };
+  const handle = f.tui.showOverlay(foreign, { width: '50%' });
+  try {
+    await f.send(search);
+    expect(f.tui.getFocusedComponent()).not.toBe(foreign);
+    await f.send(search);
+    expect(f.tui.getFocusedComponent()).toBe(foreign);
+  } finally { handle.hide(); }
+  await f.send(esc);
+  expect(f.tui.getFocusedComponent()).toBe(f.editor);
+  await f.send(search);
+  expect(f.tui.getFocusedComponent()).not.toBe(f.editor);
+  await f.send(search);
+  expect(f.tui.getFocusedComponent()).toBe(f.editor);
 });
 
 test('Pi teardown settles the cover and does not leave a search guard installed', async () => {
@@ -323,8 +353,8 @@ test.each([
   expect(notify).not.toHaveBeenCalled();
 });
 
-test('an unsupported Pi keeps the table available and leaves focus there', async () => {
-  const f = fixture('regular', { version: '1.2.0' });
+test.each(['1.2.0', '1.11.0'])('unsupported Pi %s keeps the table available and leaves focus there', async version => {
+  const f = fixture('regular', { version });
   await f.table();
   const focus = f.tui.getFocusedComponent();
   await f.send(enter);

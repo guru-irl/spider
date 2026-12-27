@@ -151,7 +151,7 @@ export function installAgentsUI(pi: HostPi, ctx: { ui: AgentsHostUi }, deps: Dep
             return false;
           }
           if (!supportsRunView(deps.piVersion)) {
-            ctx.ui.notify("Run view needs Pi 1.5.2 or 1.6.0. The Agents table still works.", "info");
+            ctx.ui.notify("Run view needs Pi 1.5.2, 1.6.0 or 1.10.0. The Agents table still works.", "info");
             return false;
           }
           const restoreSearch = guardParentSearch(tui, deps.piVersion, () => run ? component : undefined);

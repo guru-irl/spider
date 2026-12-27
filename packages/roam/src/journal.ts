@@ -372,6 +372,8 @@ export function openJournal(file: string): ArtifactJournal {
       AND (released=0 OR kind='relocate-v0' OR kind NOT IN (${slots}))`).iterate(...known) as Iterable<ReferenceRow>) {
       if (nonArtifactKinds.has(row.kind)) continue;
       if (!referenceKinds.has(row.kind)) return () => true;
+      // A completed release no longer needs the export it already removed.
+      if (row.kind === "release-export" && row.result_json !== null) continue;
       // The journal alone cannot prove that a v0 move has finished on this machine.
       // A crash can also leave staged files whose identifiers were not recorded yet.
       if (row.kind === "relocate-v0") return () => true;

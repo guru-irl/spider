@@ -32,6 +32,18 @@ it.each([
   expect(await jsonFiles(directory)).toEqual([]);
 });
 
+it('reads a live holder once per lock call even while polling', async () => {
+  const identity = 'linux:123';
+  await ticket(identity);
+  const read = vi.spyOn(processIdentity, 'processStartTime').mockImplementation(pid => pid === oldPid ? identity : 'posix:self');
+  let now = 0;
+  vi.spyOn(Date, 'now').mockImplementation(() => { now += 250; return now; });
+  for (let call = 1; call <= 2; call++) {
+    await expect(withMaintenanceLock(root, async () => {})).rejects.toMatchObject({ code: 'lock-occupied' });
+    expect(read.mock.calls.filter(([pid]) => pid === oldPid)).toHaveLength(call);
+  }
+});
+
 it('keeps a ticket when the same owner is still live', async () => {
   const identity = 'linux:123';
   const directory = await ticket(identity);

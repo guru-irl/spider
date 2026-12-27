@@ -34,6 +34,30 @@ it('reports an unavailable probe after a bounded run of failed readings', async 
   expect(ps.calls()).toBeGreaterThan(1);
 });
 
+it('accepts a process listing that takes two seconds', async () => {
+  vi.useFakeTimers();
+  let calls = 0;
+  vi.spyOn(childProcess, 'execFile').mockImplementation((...args: any[]) => {
+    calls++;
+    const callback = args[args.length - 1] as (error: Error | null, output: string, stderr: string) => void;
+    setTimeout(() => callback(null, '100 1\n300 100\n', ''), 2000);
+    return { kill() {}, unref() {}, stdout: { destroy() {} }, stderr: { destroy() {} } } as never;
+  });
+  const result = processContainsCaller(100, {}, 300).then(value => value, () => 'unavailable');
+  await vi.advanceTimersByTimeAsync(10_001);
+  expect(await result).toBe(true);
+  expect(calls).toBe(1);
+});
+
+it('does not retry a missing process-listing program', async () => {
+  vi.useFakeTimers();
+  const ps = processList([Object.assign(new Error('not found'), { code: 'ENOENT' })]);
+  const result = processContainsCaller(100, {}, 300).then(() => 'accepted', error => error.code);
+  await vi.advanceTimersByTimeAsync(10_001);
+  expect(await result).toBe('caller-probe-unavailable');
+  expect(ps.calls()).toBe(1);
+});
+
 it('does not retry a successful listing with the wrong ancestry', async () => {
   vi.useFakeTimers();
   const ps = processList(['100 1\n300 2\n', '100 1\n300 100\n']);

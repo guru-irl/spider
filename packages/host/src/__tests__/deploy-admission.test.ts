@@ -30,6 +30,7 @@ import { startMaintenanceHub } from '@spider/roam/maintenance-hub';
 import * as maintenance from '@spider/roam/maintenance';
 import { beginPause, endPause, readPauseGeneration } from '@spider/roam/maintenance';
 import { admitDeploy, setAdmission, withDeploySpawn } from '@spider/roam/deploy-admission';
+import * as deploy from '@spider/roam/deploy-admission';
 
 const run = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const session = piSessionId();
@@ -95,6 +96,27 @@ it('queued starts cannot cross generations', async () => {
   await expect(withDeploySpawn(root, generation, async () => { resumeSpawns++; })).rejects.toThrow();
   expect(resumeSpawns).toBe(0);
 });
+it('waits for the maintenance lock before offering a resume', async () => {
+  const root = fixture();
+  vi.useFakeTimers();
+  const terminal = { coreId: 'core', terminalId: 'term', address: 'term', socket: join(root, 'socket'), sessionNamespace: 'fixture' };
+  const hc = vi.spyOn(hcApi, 'createHcClient').mockReturnValue({ caller: async () => terminal, dispose: async () => {} } as never);
+  const offer = vi.spyOn(resumeApi, 'offerResume').mockResolvedValue({ terminal, sessionId: session, sessionFile: join(root, 'session.jsonl'), cwd: root, name: 'saved', argv: [], environment: { agentDirectory: root, extensionArguments: [] } } as never);
+  let attempts = 0;
+  const lock = vi.spyOn(deploy, 'withDeployAdmission').mockImplementation(async (_root, work) => {
+    if (++attempts < 3) throw Object.assign(new Error('busy'), { code: 'lock-occupied' });
+    return work();
+  });
+  const isolated = { processInventory: () => ({} as ReturnType<typeof import('../herdr/process-inventory').createProcessInventory>) };
+  const ports = createProductionHerdrCliPorts(root, { ...process.env, SPIDER_GLOBAL_ROOT: root }, {}, isolated);
+  onTestFinished(async () => { await ports.dispose(); hc.mockRestore(); offer.mockRestore(); lock.mockRestore(); vi.useRealTimers(); });
+  const request = { config: { globalRoot: root, agentDirectory: root, core: { binary: '/fixture/hc' }, resume: 'offer' }, configPath: join(root, 'config.json') } as never;
+  const pending = ports.resumeOffer!(request);
+  await vi.advanceTimersByTimeAsync(30_000);
+  expect(await pending).toContain('SPIDER_HERDR_RESUME_GENERATION=0');
+  expect(attempts).toBe(3);
+});
+
 it('rejects a Herdr offer generated before a completed pause', async () => {
   const root = fixture();
   const terminal = { coreId: 'core', terminalId: 'term', address: 'term', socket: join(root, 'socket'), sessionNamespace: 'fixture' };

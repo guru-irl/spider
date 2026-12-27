@@ -9,6 +9,7 @@ import { LedgerUpgradeHold } from "@spider/db-core/roam/upgrade-state";
 import { main } from "../cli";
 import * as productionHub from "../production-hub";
 import { beginPause, endPause } from "../maintenance";
+import { serviceFailure, startMaintenanceHub } from "../maintenance-hub";
 
 const run = "a1111111-1111-4111-8111-111111111111";
 function fixture(): string {
@@ -68,15 +69,14 @@ it.each(["hub", "hub-v0"])("reports a failed %s initialization", async command =
   expect(errors.join("")).not.toContain(" at ");
 });
 
-it("identifies a migration hold without logging its private store", async () => {
+it("identifies the store and action in a migration hold", async () => {
   fixture();
   const errors: string[] = [];
   const start = async () => { throw new LedgerUpgradeHold({ code: "migration-required", machine: "private.invalid", store: "/private/store", root: null, needs: "Inspect the store." }); };
   expect(await main(["roam", "hub-v0"], { out() {}, err(text) { errors.push(text); } }, { v0: { hub: start } })).toBe(1);
   expect(errors.join("")).toContain("LedgerUpgradeHold");
   expect(errors.join("")).toContain("migration-required");
-  expect(errors.join("")).toContain("Ledger migration required");
-  expect(errors.join("")).not.toMatch(/private\.invalid|private\/store/);
+  expect(errors.join("")).toContain("Ledger migration required for /private/store: Inspect the store.");
 });
 
 it("does not log secrets from a startup failure", async () => {
@@ -84,7 +84,30 @@ it("does not log secrets from a startup failure", async () => {
   const errors: string[] = [];
   const start = async () => { throw new Error("token=supersecret /private/path Bearer abcsecret"); };
   expect(await main(["roam", "hub-v0"], { out() {}, err(text) { errors.push(text); } }, { v0: { hub: start } })).toBe(1);
-  expect(errors.join("")).not.toMatch(/supersecret|private\/path|abcsecret/);
+  expect(errors.join("")).not.toMatch(/supersecret|abcsecret/);
+});
+
+it("scrubs tokens in all error fields, preserves useful text, and bounds causes", () => {
+  const secret = 'ghp_' + 'z'.repeat(24);
+  const tail = new Error('fifth cause');
+  const fourth = new Error('fourth cause', { cause: tail });
+  const third = new Error('third cause', { cause: fourth });
+  const second = Object.assign(new Error(`path /fixture/store ${secret}`, { cause: third }), { code: `CUSTOM ${secret}` });
+  const first = Object.assign(new Error(`first\nmessage ${secret} ` + 'x'.repeat(400), { cause: second }), { name: `Custom ${secret}` });
+  const output = serviceFailure(first);
+  expect(output).not.toContain(secret);
+  expect(output).not.toContain('\n');
+  expect(output).toContain('/fixture/store');
+  expect(output).toContain('fourth cause');
+  expect(output).not.toContain('fifth cause');
+  expect(output).not.toContain('x'.repeat(301));
+});
+
+it("retains the cause when reading admission fails", async () => {
+  const root = fixture();
+  writeFileSync(join(root, 'roam', 'deploy-admission.json'), '{', { mode: 0o600 });
+  await expect(startMaintenanceHub(root, async () => ({ stop: async () => {} })))
+    .rejects.toMatchObject({ message: 'Admission state unavailable', cause: expect.any(Error) });
 });
 
 // A real child tests the referenced timer and signal lifecycle, not just callbacks.

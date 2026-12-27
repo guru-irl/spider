@@ -32,7 +32,7 @@ function fixture(lockSessionId: NonNullable<AdmissionPorts['lockSessionId']>) {
     async load() { return { home: null, states: [], origin: null, participating: false, captureSafe: true, unfinishedFreeze: false, initialConflict: false }; } };
   const gate = registerAdmission(host.pi as never, ports); gates.push(gate);
   const emit = async (name: string, event: object = {}) => { for (const handler of host.hooks.get(name) ?? []) await handler(event, host.ctx); };
-  return { gate, emit };
+  return { gate, emit, ports };
 }
 const busy = (code = 'lock-occupied') => Object.assign(new Error('lock unavailable'), { code });
 
@@ -50,6 +50,28 @@ it.each(['lock-occupied', 'lock-owner-uncertain'])('waits for a temporary %s bef
   expect(f.gate.inspect().kind).toBe('ordinary');
   expect(claims).toBe(1);
   expect(attempts).toBe(3);
+});
+
+it.each(['acquire', 'ready'] as const)('waits for contention during managed-home %s', async stage => {
+  vi.useFakeTimers();
+  let attempts = 0, claims = 0, locks = 0, ready = 0;
+  vi.spyOn(deploy, 'withDeployAdmission').mockImplementation(async (_root, work) => {
+    attempts++;
+    if (attempts === (stage === 'acquire' ? 2 : 3)) throw busy();
+    return work();
+  });
+  const f = fixture(async () => { claims++; return async () => {}; });
+  const home = { sessionId: 'session-1', machineId: 'local.invalid', epoch: 1, moveId: null,
+    updatedAt: 1, state: 'running', destination: null } as const;
+  f.ports.v0Lookup = async () => ({ kind: 'managed', home: home as never });
+  f.ports.lock = async () => { locks++; return async () => {}; };
+  f.ports.v0Ready = async () => { ready++; return { close: async () => {} }; };
+  const starting = f.emit('session_start', { reason: 'startup' });
+  await vi.advanceTimersByTimeAsync(30_000);
+  await starting;
+  expect(f.gate.inspect().kind).toBe('ordinary');
+  expect([claims, locks, ready]).toEqual([1, 1, 1]);
+  expect(attempts).toBe(4);
 });
 
 it('refuses after the admission lock remains busy for the bounded wait', async () => {

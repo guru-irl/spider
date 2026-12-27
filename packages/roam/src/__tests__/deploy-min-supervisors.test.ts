@@ -1,5 +1,5 @@
 import { expect, it, onTestFinished, vi } from 'vitest';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import childProcess from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
@@ -8,6 +8,27 @@ import timers from 'node:timers/promises';
 import * as agentModule from '../deploy-min-agents';
 import * as usage from '../deploy-min-usage';
 import { runDeploySite, type Site } from '../deploy-min-site';
+import * as serviceManager from '../service-manager';
+import { tmpdir } from 'node:os';
+
+it.each(['activating', 'reloading', 'active', 'inactive'])('quiets a supervisor in %s state', async state => {
+  const root = mkdtempSync(join(tmpdir(), 'quiet-supervisor-'));
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+  Object.defineProperty(process, 'platform', { ...platform, value: 'linux' });
+  vi.spyOn(serviceManager, 'systemctlBinary').mockReturnValue('/fixture/systemctl');
+  vi.spyOn(childProcess, 'spawnSync').mockReturnValue({ status: state === 'active' ? 0 : 3, stdout: state + '\n', stderr: '' } as never);
+  const stop = vi.spyOn(childProcess, 'execFileSync').mockReturnValue('' as never);
+  syncBuiltinESMExports();
+  onTestFinished(() => { vi.restoreAllMocks(); syncBuiltinESMExports(); Object.defineProperty(process, 'platform', platform); rmSync(root, { recursive: true, force: true }); });
+  await agentModule.agents(root, root, 'fixture', '', 'fixture').quiet();
+  if (state === 'inactive') {
+    expect(stop).not.toHaveBeenCalled();
+    expect(existsSync(join(root, 'service'))).toBe(false);
+  } else {
+    expect(stop).toHaveBeenCalledWith('/fixture/systemctl', ['--user', 'stop', 'spider-roam-supervisor-v0.service']);
+    expect(readFileSync(join(root, 'service'), 'utf8')).toBe('spider-roam-supervisor-v0.service');
+  }
+});
 
 it.each(['exits', 'remains', 'unreadable', 'unreadable-late'] as const)('waits after Pi exit without signalling supervisors (%s)', async mode => {
   const root = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, 'supervisors-'));

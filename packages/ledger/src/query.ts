@@ -88,7 +88,7 @@ function projection(request: ReadRequest): Projection | undefined {
       const state = request.op !== "list" || request.state === "all" ? "" : request.state === undefined
         ? " AND w.state IN ('next','ongoing','blocked')" : " AND w.state=@state";
       const details = request.op === "view" ? `, w.done_when AS doneWhen, w.checkpoint AS checkpoint, w.outcome AS outcome,
-        w.reason AS reason, w.waiting_for AS waitingFor, w.warning AS warning` : "";
+        w.reason AS reason, w.waiting_for AS waitingFor, w.resume_when AS resumeWhen, w.warning AS warning` : "";
       return { descending: true, sql: `SELECT w.id, w.updated_at AS sortKey, ${chunk("w.id", "w.goal")},
         w.display_number AS displayNumber, w.state, w.revision, ${request.op === "list" ? "CASE WHEN length(w.next)>96 THEN substr(w.next,1,96)||'…' ELSE w.next END" : "w.next"} AS next${details}
         ${from()}${state} AND (@since IS NULL OR w.updated_at>=@since) AND (@until IS NULL OR w.updated_at<@until)` };
@@ -143,15 +143,6 @@ function rows(db: Db, scope: { project: string; session: string }, request: Read
     match: request.op === "search" ? sanitizeQuery(request.query, "OR") : null,
   }) as StoredRow[];
   return result.map(({ id, sortKey, text, ...info }) => {
-    if (request.op === "list" || request.op === "view") {
-      while (Buffer.byteLength(JSON.stringify(info)) > 2500) {
-        const longest = Object.entries(info).filter(([key, value]) => key !== "state" && typeof value === "string" && value.length > 1)
-          .sort((a, b) => Buffer.byteLength(JSON.stringify(b[1])) - Buffer.byteLength(JSON.stringify(a[1])))[0];
-        if (!longest) break;
-        const scalars = Array.from(longest[1] as string);
-        info[longest[0]] = `${scalars.slice(0, Math.floor(scalars.length / 2)).join("")}…`;
-      }
-    }
     const resumed = position?.id === id && position.sortKey === String(sortKey) ? offset : 0;
     const scalars = Array.from(text);
     if (request.op === "search") {
@@ -176,7 +167,7 @@ function workContext(db: Db, scope: { project: string; session: string }, reques
     FROM ledger_steps WHERE work_id=? AND disposition<>'removed'`).get(work.id) as { total: number; done: number };
   const context: PageWork = { displayNumber: work.displayNumber, goal: work.goal, state: work.state, ...progress };
   if (request.op === "view") {
-    context.steps = db.prepare(`SELECT required_result AS text, disposition FROM ledger_steps
+    context.steps = db.prepare(`SELECT id, required_result AS text, disposition FROM ledger_steps
       WHERE work_id=? ORDER BY position LIMIT 100`).all(work.id) as PageWork["steps"];
   }
   return context;

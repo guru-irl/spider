@@ -65,6 +65,13 @@ describe("report milestones", () => {
     },
   );
 
+  it("ignores ordinary progress without an older publication and coalesces it when one exists", () => {
+    const event = { kind: "ordinary-progress", eventId: "note" } as const;
+    expect(decideReportRequest(event, { alreadyRequested: false })).toEqual({ action: "ignore" });
+    expect(decideReportRequest(event, { alreadyRequested: false, lastPublishedAt: "2000-01-01T00:00:00.000Z",
+      pending: { urgency: "immediate" } })).toEqual({ action: "coalesce", urgency: "immediate" });
+  });
+
   it("coalesces completions without hiding an urgent blocker", () => {
     expect(decideReportRequest({ kind: "finished", eventId: "one" }, { alreadyRequested: false, pending: { urgency: "normal" } })).toEqual({ action: "coalesce", urgency: "normal" });
     expect(decideReportRequest({ kind: "blocked", eventId: "two" }, { alreadyRequested: false, pending: { urgency: "normal" } })).toEqual({ action: "coalesce", urgency: "immediate" });

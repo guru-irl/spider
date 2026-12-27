@@ -170,7 +170,7 @@ function report(selection: StatusSelection, frame: Frame): View {
         return { first, view, reportId };
       }
       view.at = timestamp(info.publishedAt);
-      if (info.newerFacts) view.warnings.push("facts changed since");
+      if (info.newerFacts) view.warnings.push("Older report, facts have changed since");
       if (info.corrects) view.warnings.push("corrected");
       if (typeof info.unresolvedReviewCount === "number" && info.unresolvedReviewCount > 0) {
         view.warnings.push(`${info.unresolvedReviewCount} to review`);

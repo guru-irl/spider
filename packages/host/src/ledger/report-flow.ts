@@ -141,7 +141,9 @@ export function createReportFlow(grant: LedgerGrant, host: ReportHost): ReportFl
         .get(project, sessionId, event.eventId);
       const pending = db.prepare(`SELECT urgent FROM ledger_pending WHERE project=? AND session_id=?`)
         .get(project, sessionId) as { urgent: number } | undefined;
-      const decision = decideReportRequest(event, { alreadyRequested: !!cause,
+      const lastPublishedAt = event.kind === "ordinary-progress" ? db.prepare(`SELECT published_at FROM ledger_publications
+        WHERE project=? AND session_id=? ORDER BY version DESC LIMIT 1`).pluck().get(project, sessionId) as string | undefined : undefined;
+      const decision = decideReportRequest(event, { alreadyRequested: !!cause, lastPublishedAt,
         pending: pending && { urgency: pending.urgent ? "immediate" : "normal" } });
       if (decision.action === "ignore") return false;
       const group = requestReport(db, owner, { eventId: event.eventId, ready: decision.urgency === "immediate" });

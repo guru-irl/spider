@@ -99,6 +99,71 @@ it("groups committed causes on the store request and delivers just one local occ
   expect(pending()).toBeUndefined();
 });
 
+it("starts one new report for ordinary progress once the last report is 30 minutes old", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  onTestFinished(() => vi.useRealTimers());
+  vi.setSystemTime(new Date("2026-01-01T12:00:00Z"));
+  const f = fixture();
+  const work = f.add();
+  const started = commitChange(f.db, f.grant.owner, { op: "record", id: work.id, expectedRevision: 1,
+    operationId: "start", checkpoint: "Work started" });
+  f.flow.request(refresh, { revision: started.ownerRevision, parts: [overview, section(started)] });
+  expect(await f.jobs[0]).toMatchObject({ status: "published" });
+  const unbind = bindReportMilestones(f.db, f.grant.owner, f.flow.request);
+  onTestFinished(unbind);
+  f.model.resolve = () => ({ section: async () => JSON.stringify({ text: "Progress recorded" }), overview: async () => summary() });
+  vi.setSystemTime(new Date("2026-01-01T12:29:59.999Z"));
+  commitChange(f.db, f.grant.owner, { op: "record", id: work.id, expectedRevision: 2,
+    operationId: "recent", checkpoint: "First result" });
+  expect(f.jobs).toHaveLength(1);
+  vi.setSystemTime(new Date("2026-01-01T12:30:00Z"));
+  f.db.transaction(() => {
+    for (let revision = 3; revision < 7; revision++) commitChange(f.db, f.grant.owner, {
+      op: "record", id: work.id, expectedRevision: revision, operationId: `more-${revision}`, checkpoint: `Result ${revision}`,
+    });
+  })();
+  expect(f.jobs).toHaveLength(2);
+  expect(await f.jobs[1]).toMatchObject({ status: "published", publication: { version: 2, coveredRevision: 7 } });
+  expect(f.db.prepare("SELECT count(*) FROM ledger_publications").pluck().get()).toBe(2);
+});
+
+it("publishes only the latest report when progress arrives during a draft", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  onTestFinished(() => vi.useRealTimers());
+  vi.setSystemTime(new Date("2026-01-01T12:00:00Z"));
+  const f = fixture();
+  const work = f.add();
+  const started = commitChange(f.db, f.grant.owner, { op: "record", id: work.id, expectedRevision: 1,
+    operationId: "start", checkpoint: "Work started" });
+  f.flow.request(refresh, { revision: started.ownerRevision, parts: [overview, section(started)] });
+  expect(await f.jobs[0]).toMatchObject({ status: "published" });
+  const unbind = bindReportMilestones(f.db, f.grant.owner, f.flow.request);
+  onTestFinished(unbind);
+  let notify!: () => void, release!: (text: string) => void;
+  const entered = new Promise<void>(resolve => { notify = resolve; });
+  const delayed = new Promise<string>(resolve => { release = resolve; });
+  onTestFinished(() => release(JSON.stringify({ text: "Old result" })));
+  let first = true;
+  f.model.resolve = () => ({ section: async () => {
+    if (first) { first = false; notify(); return delayed; }
+    return JSON.stringify({ text: "Latest result" });
+  }, overview: async () => summary() });
+  vi.setSystemTime(new Date("2026-01-01T12:30:00Z"));
+  commitChange(f.db, f.grant.owner, { op: "record", id: work.id, expectedRevision: 2,
+    operationId: "first", checkpoint: "First result" });
+  await entered;
+  f.db.transaction(() => {
+    for (let revision = 3; revision < 6; revision++) commitChange(f.db, f.grant.owner, {
+      op: "record", id: work.id, expectedRevision: revision, operationId: `more-${revision}`, checkpoint: `Result ${revision}`,
+    });
+  })();
+  release(JSON.stringify({ text: "Old result" }));
+  const outcomes = await Promise.all(f.jobs);
+  expect(outcomes).toMatchObject([{ status: "published" }, { status: "pending" },
+    { status: "published", publication: { version: 2, coveredRevision: 6 } }]);
+  expect(f.db.prepare("SELECT count(*) FROM ledger_publications").pluck().get()).toBe(2);
+});
+
 function addBacklog({ db, grant }: ReturnType<typeof fixture>): Receipt[] {
   return db.transaction(() => Array.from({ length: 98 }, (_, i) => commitChange(db, grant.owner, {
     op: "add", operationId: `add-${i}`, goal: `Verify sample ${i} ${"description ".repeat(12 + i % 53).trim()}`,

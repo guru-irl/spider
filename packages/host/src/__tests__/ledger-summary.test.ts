@@ -180,7 +180,7 @@ it("shows newer facts in Status without claiming a draft until this owner reques
   commitChange(f.db, owner, { op: "update", operationId: "revise", id, expectedRevision: 1, next: "Ship", reason: "Ready" });
   const before = f.changes();
   const done = f.openStatus();
-  expect(f.screen()).toContain("facts changed since");
+  expect(f.screen()).toContain("Older report, facts have changed since");
   expect(f.screen()).not.toContain("Draft pending");
   expect(f.changes()).toBe(before);
   requestReport(f.db, owner, { eventId: "refresh-newer-facts", ready: false });

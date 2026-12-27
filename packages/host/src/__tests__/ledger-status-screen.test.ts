@@ -239,7 +239,7 @@ it("opens the full latest report and retains the selected dated version after pu
   for (let i = 1; i <= 6; i++) publish(i, i === 6 ? 6 : 1);
   commitChange(db, owner, add("Later"));
   const p = panel(() => selection);
-  for (const label of ["Release 6", "facts changed since", "3 to review", "Update 6.1", "Update 6.6"]) expect(p.text()).toContain(label);
+  for (const label of ["Release 6", "Older report, facts have changed since", "3 to review", "Update 6.1", "Update 6.6"]) expect(p.text()).toContain(label);
   expect(p.text()).not.toMatch(/2026-01-06|Release 5|Proof|←→ page/);
   expect(p.press("h")).toContain("Jan 5");
   expect(p.text()).not.toContain("Release 1");
@@ -454,7 +454,7 @@ it("retains a later section when work moves on, without replaying stale cursors"
   expect(p.press(right)).toContain("Update 1.60");
   commitChange(db, owner, add("Move"));
   p.refresh();
-  expect(p.text()).toContain("facts changed since");
+  expect(p.text()).toContain("Older report, facts have changed since");
   p.press("\r");
   expect(targets).toEqual([{ kind: "work", reportId: "report-1", workId: "work-60" }]);
   expect(p.press(left)).toContain("Release 1");
@@ -825,7 +825,7 @@ it("places the table between the saved overview and details without changing evi
   const p = panel(() => selection);
   expect(p.press("h")).not.toContain("Workstream");
   const wide = p.press(down, "\r");
-  expect(wide).toMatch(/facts changed since[\s\S]*Release 1[\s\S]*Workstream +State +Next action\s+Ship 界面 +Ongoing +Verify[\s\S]*Task 6 +Ongoing +Verify\s+▌ ● Ship 界面/);
+  expect(wide).toMatch(/Older report, facts have changed since[\s\S]*Release 1[\s\S]*Workstream +State +Next action\s+Ship 界面 +Ongoing +Verify[\s\S]*Task 6 +Ongoing +Verify\s+▌ ● Ship 界面/);
   expect(wide).not.toMatch(/Live goal|Live next|\u202e/);
   const [header, first, second] = wide.split("\n").filter(line => /Workstream|Ongoing/.test(line));
   for (const row of [first, second]) {
@@ -1051,7 +1051,7 @@ it("shows only true warnings and dates retained reports without displaying their
   const p = panel(() => selection, theme);
   expect(p.text()).toMatch(/incomplete.*corrected/);
   expect(p.render().join("\n")).toContain(theme.fg("warning", "incomplete"));
-  expect(p.text()).not.toMatch(/report-1|facts changed since|unresolved|to review/);
+  expect(p.text()).not.toMatch(/report-1|Older report, facts have changed since|unresolved|to review/);
   expect(p.press("l")).toMatch(/Jan 1, \d\d:\d\d[\s\S]*Retained headline[\s\S]*Saved fact/);
   expect(p.text()).not.toMatch(/v99|2026-01-01T/);
   p.press(esc);

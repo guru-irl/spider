@@ -149,7 +149,7 @@ function appendEvent(db: Db, owner: Owner, work: Work, command: Change, time: st
 
 type WorkMilestone = {
   eventId: string;
-  kind: "started" | "progress" | "blocked" | "decision" | "paused" | "resumed" | "finished";
+  kind: "started" | "progress" | "ordinary-progress" | "blocked" | "decision" | "paused" | "resumed" | "finished";
 };
 
 // Bind to the exact write handle, not a path or process-wide event bus.
@@ -243,6 +243,8 @@ function commit(db: Db, owner: Owner, command: Change, review?: AddReview): Rece
       } else {
         db.prepare(`UPDATE ledger_pending SET requested_revision=?, lease_id=NULL WHERE project=? AND session_id=?`)
           .run(work.ownerRevision, owner.project, owner.sessionId);
+        if (command.op === "record" && previous?.state === "ongoing")
+          emitWorkMilestone(db, owner, { kind: "ordinary-progress", eventId: `parent:${operation}` });
       }
     }
     const result = receipt(work, command.op === "add" && previous === undefined);

@@ -6,6 +6,7 @@ import type { OverviewDataV4, RangeQuery } from "../dashboard-v4-contract.js";
 import type { RunMeta, SessionMeta } from "../ledger.js";
 import { OVERVIEW_V4_ROUTES, queryOverviewV4 } from "../query-overview-v4.js";
 import { sumValues } from "../query-redesign-shared.js";
+import { querySession } from "../query-session.js";
 import { createDashboardFixture, dashboardBatch, dashboardCall, DASHBOARD_DAY as D,
   DASHBOARD_MONTH as S, type DashboardFixture } from "./fixtures/dashboard-ledger.js";
 
@@ -103,6 +104,10 @@ it("reconciles purpose totals with selected background edges", () => {
     expect(rows.find(row => row.purpose === "warming")!.value.credits).toBe(5);
     expect(rows.find(row => row.purpose === "other")!.value.credits).toBe(1);
   }
+  const overview = queryOverviewV4(ctx, q()), session = querySession(ctx, "parent-session", "UTC", { from: S, to: S + 3 * D });
+  const totals = (rows: NonNullable<OverviewDataV4["background"]>) => Object.fromEntries(rows.map(row => [row.purpose, row.value]));
+  expect(totals(session.background!)).toEqual(totals(overview.background!));
+  expect(session.background!.every(row => row.points === undefined)).toBe(true);
 });
 
 it("keeps repeated local hours as distinct background points", () => {

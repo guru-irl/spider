@@ -18,7 +18,7 @@ import { HARD_BULK_APPLY_ROWS, HARD_BULK_BYTES, HARD_BULK_ROWS, InvalidBulkPaylo
 import { DESCRIPTORS } from "./descriptors";
 import { assertClockWithinSkew, compareHlc, FutureRoamingClockError, observeHlc } from "./hlc";
 import { localEntries, readLocal, writeLocal } from "./local-state";
-import { isMemoryReplay, MEMORY_REPLAY_PREFIX, sameMemoryVersion } from "./memory-replay";
+import { isMemoryReplay, MEMORY_REPLAY_PREFIX, REPO_START_PREFIX, samePublishedMemoryVersion } from "./memory-replay";
 import { stableLedgerHome, frozenLedgerOwner, ledgerImportOwner, hubMayPublishHome, isMemoryEntity, peerMayRecordOriginConflict, peerMayWrite, peerRowSkip } from "./row-authority";
 import type {
   ApplyReceipt, BatchArtifact, BatchHeader, BatchRecord, Change, OrdinaryChange, ReplicaWriter, StoredRecord, Descriptor, Hlc, JsonObject,
@@ -414,6 +414,8 @@ function mergeChanges(db: Db, records: readonly RecordChange[], meta: Meta, opti
     if (mode.kind === "scoped") assertAuthorAndClock(change, sender, options);
     const seen = findChange.get(change.changeId) as StoredChange | undefined;
     const match = seen && matchEnvelope(seen, change, options.hubMachine);
+    if (peer !== null && change.changeId.startsWith(REPO_START_PREFIX) && match !== "exact")
+      throw new Error("Unproved repository memory start from peer");
     let owner: ReturnType<typeof ledgerImportOwner> | undefined;
     let historyEpoch: number | undefined;
     if (isLedgerChange(change)) {
@@ -503,7 +505,7 @@ function mergeChanges(db: Db, records: readonly RecordChange[], meta: Meta, opti
     const comparison = old ? compareHlc(change.clock, asClock(old)) : 1;
     let repair = false;
     if (old && comparison === 0) {
-      const winner = sameMemoryVersion(change.entity, old.change_id, change.changeId)
+      const winner = samePublishedMemoryVersion(change.entity, old.change_id, change.changeId)
         ? findChange.get(old.change_id) as StoredChange | undefined : undefined;
       const match = winner ? matchEnvelope({ ...winner, change_id: change.changeId }, change, options.hubMachine) : "different";
       if (match === "different") throw new Error(`Equal roaming clocks conflict for ${change.entity}/${change.rowKey}`);
@@ -607,7 +609,7 @@ function readBack(db: Db, input: ScopedInput): void {
       }
       if (comparison === 0 && winner.changeId !== record.changeId) {
         const { seq: _sequence, ...change } = record;
-        if (isLedgerEntity(record.entity) || !sameMemoryVersion(record.entity, winner.changeId, record.changeId) ||
+        if (isLedgerEntity(record.entity) || !samePublishedMemoryVersion(record.entity, winner.changeId, record.changeId) ||
             matchEnvelope({ ...row, change_id: record.changeId }, change, options.hubMachine) === "different") {
           throw new Error("Unproved winning scoped version");
         }

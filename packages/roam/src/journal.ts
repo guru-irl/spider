@@ -284,8 +284,10 @@ export interface ArtifactJournal extends Journal {
 type ReferenceRow = { operation_id: string; machine_id: string; kind: string; result_json: string | null; references_json: string | null; released: number; completed_at: number | null };
 function rowReferences(db: Db, row: ReferenceRow): Set<string> {
   const refs = new Set<string>(row.references_json === null ? [] : JSON.parse(row.references_json) as string[]);
-  for (const action of db.prepare("SELECT result_json FROM roam_operation_actions WHERE operation_id=?").all(row.operation_id) as { result_json: string }[])
+  for (const action of db.prepare("SELECT result_json FROM roam_operation_actions WHERE operation_id=?").all(row.operation_id) as { result_json: string }[]) {
+    if (action.result_json === row.result_json) continue;
     for (const value of resultReferences(parseResult(action.result_json))) refs.add(referenceHash(value));
+  }
   if (row.result_json !== null) for (const value of resultReferences(parseResult(row.result_json))) refs.add(referenceHash(value));
   return refs;
 }
@@ -457,8 +459,10 @@ export function openJournal(file: string): ArtifactJournal {
     releaseArtifact(value) {
       const terms = referenceTerms(value).map(referenceHash);
       withDatabase(file, db => db.raw.transaction(() => {
-        for (const row of db.prepare("SELECT * FROM roam_operations WHERE result_json IS NOT NULL AND released=0").all() as ReferenceRow[])
-          if (terms.some(term => rowReferences(db, row).has(term))) db.prepare("UPDATE roam_operations SET released=1 WHERE operation_id=?").run(row.operation_id);
+        for (const row of db.prepare("SELECT * FROM roam_operations WHERE result_json IS NOT NULL AND released=0").all() as ReferenceRow[]) {
+          const refs = rowReferences(db, row);
+          if (terms.some(term => refs.has(term))) db.prepare("UPDATE roam_operations SET released=1 WHERE operation_id=?").run(row.operation_id);
+        }
       }).immediate());
     },
     cancel(id) {

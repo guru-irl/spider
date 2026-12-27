@@ -73,7 +73,7 @@ Ask an agent running on the Mac to move itself. The agent calls the `spider` too
 
 If the session has never moved before, interactive Pi must be the program Herdr started in the pane. A Pi you started from a shell in the pane does not qualify. If your session does not qualify, close Pi and run `spider roam relocate <session> <machine>` from the Mac. Use the same command from the Mac to move a session that is already on a box.
 
-A session started directly on a box joins roaming as a participant when its folder's stores were linked by an earlier arrival. Move that session to the Mac first before sending it to another box. A stopped box-born session must be started on its box before its first move. In any other folder, the session runs locally outside roaming and cannot move. For that local session, Pi shows one notice per start. To roam from an unlinked folder, start the session on the hub and move it to the box.
+A session started directly on a box joins roaming as a participant when its folder's stores were linked by an earlier arrival. From the Mac, you can move it to the Mac or to [another box](#move-between-boxes). A stopped box-born session must be started on its box before its first move. In any other folder, the session runs locally outside roaming and cannot move. For that local session, Pi shows one notice per start. To roam from an unlinked folder, start the session on the hub and move it to the box.
 
 ### Check a move first
 

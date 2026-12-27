@@ -1,12 +1,13 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
-import { expect, it, vi } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
 import { openDb } from "@spider/db-core";
 import { createReplica as createCurrentReplica } from "@spider/db-core/testutil";
 import { assignStoreKey } from "@spider/db-core/roam/ledger-seed";
 import { seedSession } from "@spider/db-core/roam/seed";
+import { writeSessionStart } from "@spider/db-core/roam/session-start";
 import { readPeerRowSkips } from "@spider/db-core/roam/apply";
 import { unresolvedDependencies } from "@spider/db-core/roam/upgrade-readback";
 import { linkVerifiedStore, readStoreLink } from "@spider/db-core/roam/store-links";
@@ -22,7 +23,12 @@ import { openJournal } from "../journal";
 import { sealedThrough } from "../ledger-upgrade-sync";
 import { createStorePort } from "../stores";
 import { createSync } from "../sync";
-import { joinUnplannedStore } from "../unplanned-join";
+import { admitSession, joinUnplannedStore } from "../unplanned-join";
+import { loadPeerState } from "../peer-state";
+import { createV0SyncTransport } from "../relocate/remote";
+import { createV0Runtime } from "../relocate/runtime";
+import { openOutgoingStaging, openStaging } from "../staging";
+import * as artifacts from "../artifacts";
 import * as repoExport from "@spider/db-core/roam/export";
 import * as relocationTransfer from "../relocate/transfer";
 
@@ -30,6 +36,240 @@ const KEY = "repo:fixture-repo" as const;
 const config = (machineId: string, role: "hub" | "box", peer: Peer | Peer[]): RoamConfig => ({ enabled: true, role, machineId, hubMachineId: HUB,
   peers: role === "hub" ? Array.isArray(peer) ? peer : [peer] : [], discoveryRoots: [], coreUnit: "fixture", syncMs: 10000,
   limits: { ...DEFAULT_LIMITS, retryDelaysMs: [] }, intercom: disabledIntercom() });
+
+async function interruptedFixture() {
+  const f = await convertedFixture({ peerAliases: ["hub.fixture.invalid", "box.invalid"], beforeConvert(input) {
+    const hub = input.sources.find(site => site.machine === HUB)!;
+    const repoHolder = input.sources.find(site => site.machine === BOX)!.additional.find(store => store.scope === "repo")!.path;
+    const script = join(input.control, "seed-interrupted-baseline.mjs");
+    writeFileSync(script, `
+import { registerHooks } from 'node:module';
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+const [archive, root, hubRepo, boxRepo, hubGlobal, ...boxGlobals] = process.argv.slice(2);
+registerHooks({ resolve(specifier, context, next) { try { return next(specifier, context); } catch (error) {
+  if (error.code === 'ERR_MODULE_NOT_FOUND' && specifier.startsWith('.')) return next(specifier + '.ts', context); throw error;
+} } });
+Object.assign(process.env, { VITEST: 'true', SPIDER_GLOBAL_ROOT: root, SPIDER_TEST_FIXTURE_CHECKOUT: process.cwd() });
+const load = path => import(pathToFileURL(resolve(archive, 'packages/db-core/src', path)).href);
+const { openDb } = await load('db.ts');
+const { exportBatch } = await load('roam/export.ts');
+const { validateBatch } = await load('roam/codec.ts');
+const { applyBatch } = await load('roam/apply.ts');
+const { createReplicaEffects } = await load('roam/effects.ts');
+async function send(from, to, id, upload) {
+  const { machine_id, stream_id, store_key } = from.prepare('SELECT * FROM roam_meta').get();
+  const after = to.prepare('SELECT last_seq FROM roam_cursors WHERE peer_machine=? AND peer_stream=?').pluck().get(machine_id, stream_id) ?? 0;
+  const batch = await exportBatch(from, { after, targetBytes: 65536, batchId: id, relayRefs: upload }, { encode: (_, body) => body });
+  if (!batch.header.count) return;
+  const valid = await validateBatch(batch, { storeKey: store_key, senderMachine: machine_id, senderStream: stream_id, now: Date.now(), peerToHub: upload });
+  applyBatch(to, valid, { hubMachine: '${HUB}', now: Date.now(), effects: createReplicaEffects(() => {}), sessionHome: () => null });
+}
+const repo = openDb(hubRepo), holder = openDb(boxRepo), global = openDb(hubGlobal);
+try {
+  const statuses = ['active','archived','staged','rejected'];
+  const insert = repo.prepare("INSERT INTO memory(uuid,category,content,status,link,source,created_at) VALUES (?,'insight',?,?,?,'user',1)");
+  for (let i=0;i<12;i++) insert.run('old-'+i, 'historical '+i+' '+String(i).repeat(100), statuses[i%4], 'https://example.invalid');
+  insert.run('old-deleted','deleted memory','active',null);
+  repo.prepare("DELETE FROM memory WHERE uuid='old-deleted'").run();
+  holder.prepare("INSERT INTO memory(uuid,category,content,status,source,created_at) VALUES ('foreign','insight','foreign old memory','archived','user',1)").run();
+  await send(holder, repo, 'old-repo-upload', true);
+  await send(repo, holder, 'old-repo-download', false);
+  await send(holder, repo, 'old-repo-ack', true);
+  const general = global.prepare("INSERT INTO global_memory(uuid,category,content,scope,status,source,created_at) VALUES (?,'insight',?,'global',?,'user',1)");
+  for (const status of statuses) general.run('general-'+status, status+' general memory', status);
+  for (let i=0;i<boxGlobals.length;i++) {
+    const box = openDb(boxGlobals[i]);
+    try { await send(global, box, 'general-down-'+i, false); await send(box, global, 'general-ack-'+i, true); }
+    finally { box.close(); }
+  }
+} finally { repo.close(); holder.close(); global.close(); }
+`);
+    execFileSync(process.execPath, [script, process.env.LEDGER_V14_SOURCE!, input.root, hub.repos[0].path, repoHolder,
+      join(hub.globalRoot, "spider.db"), ...input.sources.filter(site => site.machine !== HUB).map(site => join(site.globalRoot, "spider.db"))], { stdio: "pipe" });
+  } });
+  const global = f.hub.options.globalDb, repo = f.hub.options.ledger!.open(KEY), work = f.hub.options.ledger!.open(WORK_KEY);
+  const targetGlobal = f.runtimes.get(OTHER)!.options.globalDb;
+  const general = (db: typeof global) => db.prepare("SELECT uuid,content,status FROM global_memory WHERE uuid LIKE 'general-%' ORDER BY uuid").all();
+  expect(general(global)).toHaveLength(4);
+  expect(general(targetGlobal)).toEqual(general(global));
+  expect(sealedThrough(repo)).toBeGreaterThan(0);
+  for (const [key, db] of [[KEY, repo], [WORK_KEY, work]] as const) if (!readStoreLink(global, key)) {
+    const streamId = db.prepare("SELECT stream_id FROM roam_meta").pluck().get() as string, stat = statSync(db.raw.name, { bigint: true });
+    linkVerifiedStore(global, { key, file: db.raw.name, storage: "native", machineId: HUB,
+      streamId, dev: String(stat.dev), ino: String(stat.ino) });
+  }
+  f.addOldWork();
+  let seeded;
+  do { seeded = seedSession(work, OLD, 1, WORK_KEY, 65536, global); } while (!seeded.complete && !seeded.retryable);
+  expect(seeded.complete).toBe(true);
+  work.prepare("INSERT INTO runs(id,session_id,agent,status,origin_machine) VALUES ('excluded-run',?,'worker','done',?)").run(OLD, HUB);
+  work.prepare("INSERT INTO run_events(uuid,run_id,session_id,ts,type,summary) VALUES ('excluded-event','excluded-run',?,1,'note','excluded')").run(OLD);
+  work.prepare("INSERT INTO runs(id,session_id,agent,status,origin_machine) VALUES ('admitted-run',?,'worker','done',?)").run(PARENT, HUB);
+  work.prepare("INSERT INTO run_events(uuid,run_id,session_id,ts,type,summary) VALUES ('admitted-event','admitted-run',?,1,'note','admitted')").run(PARENT);
+  repo.prepare("INSERT INTO memory(uuid,category,content,status,source,created_at) VALUES ('after-cut','insight','post-cut memory','active','user',2)").run();
+  const peer = f.hub.options.config.peers.find(row => row.machineId === OTHER)!;
+  const transport = createV0SyncTransport(f.hub.options.transport);
+  for (const key of [KEY, WORK_KEY] as const) await joinUnplannedStore({ config: f.hub.options.config, globalDb: global, peer, key,
+    transport, operationId: `interrupted-${key === KEY ? "repo" : "work"}` });
+  const stream = work.prepare("SELECT stream_id FROM roam_meta").pluck().get() as string;
+  const start = await writeSessionStart(work, { globalDb: global, key: WORK_KEY, root: PARENT, epoch: 1, machine: OTHER, reusable: () => false });
+  expect(admitSession(global, OTHER, WORK_KEY, stream, PARENT, start)).toBe("admitted");
+  const target = f.runtimes.get(OTHER)!.options.ledger!.open(KEY);
+  const targetStream = target.prepare("SELECT stream_id FROM roam_meta").pluck().get() as string;
+  target.raw.transaction(() => writeLocal(target, "memory-replay-v1", targetStream, true)).immediate();
+  return f;
+}
+
+it.each(["pair committed", "pending before staging", "partial artifact", "committed reply lost"] as const)(
+  "recovers an in-process restart after %s", async fault => {
+    const f = await interruptedFixture();
+    const limit = { targetBatchBytes: 2200, hardBatchBytes: 4096, chunkBytes: 1024, manifestBytes: 1024, bulkCutoffBytes: 512 * 1024,
+      bulkMaxBytes: 512 * 1024, peerConcurrency: 1, retryDelaysMs: [] };
+    for (const runtime of f.runtimes.values()) Object.assign(runtime.options.config.limits, limit);
+    const source = f.hub.options.ledger!.open(KEY), seal = sealedThrough(source);
+    const sourceStream = source.prepare("SELECT stream_id FROM roam_meta").pluck().get() as string;
+    const target = f.runtimes.get(OTHER)!.options.ledger!.open(KEY);
+    const cursor = () => target.prepare("SELECT last_seq FROM roam_cursors WHERE peer_machine=? AND peer_stream=?").pluck().get(HUB, sourceStream) as number;
+    const count = () => target.prepare("SELECT count(*) FROM memory").pluck().get() as number;
+    const pending = () => loadPeerState(f.hub.options.globalDb, OTHER, f.hub.options.config.limits.targetBatchBytes).pending[`push:${KEY}`];
+    expect(cursor()).toBe(seal);
+    expect(count()).toBe(0);
+    const disabled = process.env.LATE_DISABLE_FAULT === fault;
+    let fired = false, acknowledged = 0;
+    const transferFailures: unknown[] = [];
+    const transferArtifact = artifacts.transferArtifact;
+    vi.spyOn(artifacts, "transferArtifact").mockImplementation(async (...args) => {
+      const result = await transferArtifact(...args);
+      if (result.code) transferFailures.push({ code: result.code, reason: result.reason });
+      return result;
+    });
+    const actualExport = repoExport.exportBatch;
+    let observedWorkFrames = 0;
+    vi.spyOn(repoExport, "exportBatch").mockImplementation(async (...args) => {
+      const artifact = await actualExport(...args);
+      if (artifact.header.storeKey === WORK_KEY) {
+        const records = readFileSync(artifact.file, "utf8").split("\n").slice(1).join("\n");
+        expect(records).not.toContain(OLD);
+        expect(records).not.toContain("excluded-run");
+        expect(records).not.toContain("excluded-event");
+        observedWorkFrames++;
+      }
+      return artifact;
+    });
+    let stageSpy: ReturnType<typeof vi.spyOn> | undefined, wireSpy: ReturnType<typeof vi.spyOn> | undefined;
+    if (fault === "pending before staging" && !disabled) {
+      const stage = artifacts.stageArtifact;
+      stageSpy = vi.spyOn(artifacts, "stageArtifact").mockImplementation(async (...args) => {
+        if (pending()?.batch?.file === args[0]) { fired = true; throw new Error("fixture stopped before staging"); }
+        return stage(...args);
+      });
+    }
+    if (fault === "partial artifact" && !disabled) {
+      const raw = f.hub.options.transport, exec = raw.exec.bind(raw);
+      wireSpy = vi.spyOn(raw, "exec").mockImplementation(async (peer, argv, options) => {
+        const frame = options.stdin && JSON.parse(options.stdin.toString());
+        const transfer = frame?.kind === "artifact" && frame.input?.operation?.args?.artifactId === pending()?.id;
+        if (peer.machineId === OTHER && transfer && frame.input.action === "chunk") {
+          if (frame.input.index > 0) { fired = true; throw new Error("fixture stopped during artifact"); }
+          const reply = await exec(peer, argv, options); acknowledged++; return reply;
+        }
+        return exec(peer, argv, options);
+      });
+    }
+    if (fault === "committed reply lost" && !disabled) f.onReply((kind, value) => {
+      const p = pending();
+      if (kind !== "data" || !p || !value || typeof value !== "object" || !("value" in value)) return;
+      const outcome = (value as { value: { outcome?: { code?: number; operationId?: string } } }).value.outcome;
+      if (outcome?.operationId === `import-${p.id}` && outcome.code === 0) { fired = true; throw new Error("fixture lost committed reply"); }
+    });
+    if (fault === "pair committed") {
+      if (disabled) await f.hub.sync.sync(OTHER);
+      expect(count()).toBe(0);
+      expect(cursor()).toBe(seal);
+      fired = true;
+    } else {
+      const stopped = await f.hub.sync.sync(OTHER);
+      expect(fired, JSON.stringify(stopped)).toBe(true);
+      expect(stopped.some(row => row.code !== 0)).toBe(true);
+      const p = pending();
+      expect(p?.batch).toBeTruthy();
+      if (!p?.batch) throw new Error("Missing durable pending batch");
+      if (fault === "pending before staging") {
+        expect(cursor()).toBe(seal);
+        expect(target.prepare("SELECT 1 FROM roam_receipts WHERE batch_id=?").get(p.id)).toBeUndefined();
+        const root = join(f.hub.options.root, "roam", "staging");
+        if (existsSync(join(root, "outgoing", "quota.db"))) {
+          const outgoing = openOutgoingStaging(root, f.hub.options.config.limits, false);
+          try { expect(outgoing.inspect(p.id).current).toBeNull(); } finally { outgoing.close(); }
+        }
+      } else if (fault === "partial artifact") {
+        expect(acknowledged).toBe(1);
+        expect(cursor()).toBe(seal);
+        expect(count()).toBe(0);
+        const staging = openStaging(join(f.runtimes.get(OTHER)!.options.root, "roam", "staging"), HUB, f.runtimes.get(OTHER)!.options.config.limits);
+        try {
+          const manifest = staging.manifestFor(`send-${p.id}`), missing = staging.missing(manifest);
+          expect(manifest.chunks.length).toBeGreaterThan(1);
+          expect(missing.length).toBeGreaterThan(0);
+          expect(missing.length).toBeLessThan(manifest.chunks.length);
+        } finally { staging.close(); }
+      } else {
+        expect(cursor()).toBe(p.batch.header.through);
+        expect(target.prepare("SELECT through_seq,sha256 FROM roam_receipts WHERE batch_id=?").get(p.id))
+          .toEqual({ through_seq: p.batch.header.through, sha256: p.batch.sha256 });
+        expect(count()).toBeGreaterThan(0);
+        expect(count()).toBeLessThan(14);
+      }
+    }
+    expect(fired).toBe(true);
+    stageSpy?.mockRestore(); wireSpy?.mockRestore();
+    const artifactRefusals: unknown[] = [];
+    f.onReply((kind, value) => { if (kind === "artifact" && value && typeof value === "object" && "ok" in value && value.ok === false) artifactRefusals.push(value); });
+    const root = f.runtimes.get(OTHER)!.options.root;
+    await f.runtimes.get(OTHER)!.close();
+    await f.restartHub();
+    const restarted = createV0Runtime(root, { transport: f.hub.options.transport });
+    f.runtimes.set(OTHER, restarted);
+    onTestFinished(() => restarted.close());
+    for (const runtime of f.runtimes.values()) Object.assign(runtime.options.config.limits, limit);
+    const resumed = await f.hub.sync.sync(OTHER);
+    expect(resumed.filter(row => row.code), JSON.stringify({ resumed, transferFailures, artifactRefusals })).toEqual([]);
+    const hubRepo = f.hub.options.ledger!.open(KEY), boxRepo = restarted.options.ledger!.open(KEY);
+    const descriptor = (db: typeof hubRepo) => db.prepare(`SELECT uuid,category,content,link,status,source,confidence,session_id,
+      created_at,updated_at,justification,evidence,machine_id FROM memory ORDER BY uuid`).all();
+    expect(descriptor(boxRepo)).toEqual(descriptor(hubRepo));
+    const versions = (db: typeof hubRepo) => (db.prepare(`SELECT row_key,change_id,deleted,hlc_ms,hlc_count,origin_machine,origin_stream
+      FROM roam_versions WHERE entity='memory' ORDER BY row_key`).all() as Array<{ change_id: string }>).map(row => ({ ...row,
+        change_id: row.change_id.replace(/^memory-replay-v1:repo-cut-v1:/, "").replace(/^memory-replay-v1:/, "") }));
+    expect(versions(boxRepo)).toEqual(versions(hubRepo));
+    expect(boxRepo.prepare("SELECT row_key,count(*) AS n FROM roam_changes WHERE change_id LIKE 'memory-replay-v1:repo-cut-v1:%' GROUP BY row_key HAVING n>1").all()).toEqual([]);
+    expect(boxRepo.prepare("SELECT count(*) FROM roam_changes WHERE change_id LIKE 'memory-replay-v1:repo-cut-v1:%'").pluck().get()).toBe(14);
+    const lexical = boxRepo.prepare("SELECT uuid FROM memory_fts ORDER BY uuid").pluck().all();
+    expect(lexical).toEqual(boxRepo.prepare("SELECT uuid FROM memory WHERE status='active' ORDER BY uuid").pluck().all());
+    expect(boxRepo.prepare("SELECT owner_id FROM embed_queue WHERE owner_kind='memory' ORDER BY owner_id").pluck().all())
+      .toEqual(boxRepo.prepare("SELECT uuid FROM memory WHERE status IN ('active','staged') ORDER BY uuid").pluck().all());
+    const hubWork = f.hub.options.ledger!.open(WORK_KEY), boxWork = restarted.options.ledger!.open(WORK_KEY);
+    expect(sessionData(boxWork.raw.name, PARENT)).toEqual(sessionData(hubWork.raw.name, PARENT));
+    expect(boxWork.prepare("SELECT id FROM runs WHERE session_id=?").pluck().all(PARENT)).toEqual(["admitted-run"]);
+    expect(boxWork.prepare("SELECT uuid FROM run_events WHERE session_id=?").pluck().all(PARENT)).toEqual(["admitted-event"]);
+    expect(boxWork.prepare("SELECT id FROM sessions WHERE id=?").all(OLD)).toEqual([]);
+    expect(boxWork.prepare("SELECT id FROM runs WHERE session_id=?").all(OLD)).toEqual([]);
+    expect(boxWork.prepare("SELECT uuid FROM run_events WHERE session_id=?").all(OLD)).toEqual([]);
+    expect(boxWork.prepare("SELECT id FROM ledger_work WHERE session_id=?").all(OLD)).toEqual([]);
+    const excluded = sessionData(boxWork.raw.name, OLD);
+    expect(excluded.session).toEqual([]);
+    for (const rows of Object.values(excluded.ledger)) expect(rows).toEqual([]);
+    const general = (db: typeof hubRepo) => db.prepare("SELECT uuid,content,status FROM global_memory WHERE uuid LIKE 'general-%' ORDER BY uuid").all();
+    expect(general(restarted.options.globalDb)).toEqual(general(f.hub.options.globalDb));
+    expect(observedWorkFrames).toBeGreaterThan(0);
+    expect(f.owners.get(PARENT)?.map(owner => owner.machine)).toEqual([HUB]);
+    expect(unresolvedDependencies(boxRepo, KEY)).toEqual({ all: false, roots: new Set() });
+    boxRepo.prepare("INSERT INTO memory(uuid,category,content,status,source,created_at) VALUES ('later-box','insight','later box','active','user',4)").run();
+    expect((await f.hub.sync.sync(OTHER)).filter(row => row.code)).toEqual([]);
+    expect(hubRepo.prepare("SELECT content FROM memory WHERE uuid='later-box'").pluck().get()).toBe("later box");
+    expect(await f.hub.sync.sync(OTHER)).toEqual([]);
+  }, 90_000);
 
 it.each(["native", "pre-roamed"] as const)("fills a joined %s repository, including existing memory", async kind => {
   vi.stubEnv("GIT_CEILING_DIRECTORIES", process.env.SPIDER_GLOBAL_ROOT!);

@@ -28,7 +28,7 @@ it.each(['fix(roam): retain sessions', 'feat(ui)!: change the display', `fix: ${
   expect(run(title).status).toBe(0);
 });
 
-it.each(['Fix(roam): uppercase type', 'update(roam): unknown type', 'fix(): empty scope', 'fix(roam) missing colon', 'fix: ', `fix: ${'a'.repeat(68)}`, 'fix: one\ntwo'])('rejects a malformed title: %s', title => {
+it.each(['Fix(roam): uppercase type', 'update(roam): unknown type', 'fix(): empty scope', 'fix(roam) missing colon', 'fix: ', `fix: ${'a'.repeat(68)}`, 'fix: one\ntwo', 'fix: one\n'])('rejects a malformed title: %s', title => {
   const result = run(title);
   expect(result.status).toBe(1);
   expect(result.stderr).toMatch(/title/i);
@@ -54,6 +54,31 @@ it('ignores multiline comments when checking section content', () => {
   expect(result.status).toBe(1);
   expect(result.stderr).toContain('Motivation');
   expect(result.stderr).not.toContain('secret');
+});
+
+it('does not count an empty list item as section text', () => {
+  const result = run('fix: retain sessions', goodBody.replace('A session was lost.', '- [ ]'));
+  expect(result.status).toBe(1);
+  expect(result.stderr).toContain('Motivation');
+});
+
+it('accepts headings separated from their names by tabs', () => {
+  expect(run('fix: retain sessions', goodBody.replaceAll('## ', '##\t')).status).toBe(0);
+});
+
+it.each(['```', '~~~'])('does not count headings inside a %s code block', fence => {
+  const body = `${fence}md\n${goodBody}${fence}\n`;
+  const result = run('fix: retain sessions', body);
+  expect(result.status).toBe(1);
+  expect(result.stderr).toContain('Motivation');
+});
+
+it('ignores a heading inside a code block within a filled section', () => {
+  const body = goodBody.replace('A session was lost.', 'A session was lost.\n```md\n## Changes\n```');
+  expect(run('fix: retain sessions', body).status).toBe(0);
+  const result = run('fix: retain sessions', body.replace('- Sessions stay open.', ''));
+  expect(result.status).toBe(1);
+  expect(result.stderr).toContain('Changes');
 });
 
 it('accepts CRLF and an optional notes section', () => {
@@ -94,11 +119,13 @@ it('rejects the unchanged pull request template', () => {
 
 it('runs the check for pull request edits without exposing the event to a shell expression', () => {
   const workflow = parse(readFileSync(join(root, '.github/workflows/pull-request.yml'), 'utf8'));
+  expect(Object.keys(workflow.on)).toEqual(['pull_request']);
   expect(workflow.on.pull_request.types).toEqual(['opened', 'edited', 'reopened', 'synchronize']);
   expect(workflow.permissions).toEqual({ contents: 'read' });
   const jobs = Object.values(workflow.jobs) as { name: string; steps: { uses?: string; run?: string }[] }[];
   expect(jobs).toHaveLength(1);
   expect(jobs[0].name).toBe('title and description');
+  expect(jobs[0].steps).toHaveLength(2);
   expect(jobs[0].steps[0].uses).toBe('actions/checkout@11d5960a326750d5838078e36cf38b85af677262');
   expect(jobs[0].steps[1].run).toBe('node scripts/check-pull-request.mjs');
 });

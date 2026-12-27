@@ -124,7 +124,7 @@ To refresh the main shard weights, download `test-results-*` from a completed fu
 
 - File bugs and feature requests in [GitHub issues](https://github.com/guru-irl/spider/issues). Include steps to reproduce and the relevant versions.
 - Fork the repository, clone your fork, and create a feature branch. Push the branch to your fork and open a PR against this repository.
-- Write commit subjects as `type(scope): subject` or `type: subject`, for example `fix(subagents): handle cancellation` or `ci: update checks`.
+- Use a plain-language `type(scope): what changes` or `type: what changes` for commit subjects and PR titles because squash merges use the PR title, and fill in the [PR template](.github/PULL_REQUEST_TEMPLATE.md) to pass the title and description check.
 - Target `main`. Keep each change focused, and explain any change in behavior and how you verified it.
 - Add regression tests for code fixes, and update the documentation for changes users can see.
 - The required CI check is `typecheck · test · build`, and the branch must be up to date with `main`.

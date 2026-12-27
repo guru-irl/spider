@@ -4,6 +4,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { processStartIdentity } from '@spider/herdr/jobs/handoff';
 import { privateDirectory } from '@spider/herdr/sessions/registry';
 import { join } from 'node:path';
+import { createConnection } from 'node:net';
 // @ts-expect-error The shim is an executable JavaScript build helper.
 import { extensionShim } from '../../../scripts/extension-shim.mjs';
 import { gzipSync, gunzipSync } from 'node:zlib';
@@ -13,6 +14,7 @@ import { convertUsage, restoreUsage, stopUsageDashboard } from './deploy-min-usa
 import { once, type Step } from './deploy-min';
 import type { Part } from './deploy-min-facts';
 import { requestV0Services, V0ControlTimeoutError, type V0SyncOutcome } from './relocate/service';
+import { assertPrivateV0Socket, v0SocketPath } from './relocate/control-socket';
 import { safeControlOutcome } from './commands';
 import { isPeerFailureReason, recoveryRefusalCode } from './peer-errors';
 import { fixedSyncReasons, globalChanged, globalIncomplete, holderUnavailable } from './sync-reason';
@@ -196,7 +198,7 @@ export function earlierStepRunning(dir: string, token: string, alive: (pid: numb
   return false;
 }
 
-export const stepScript = `const mod = await import(process.argv[1]); const site = JSON.parse(process.argv[2]); await mod.runDeploySite(site,process.argv[3],process.argv[4]); const fs = await import('node:fs'); const path = await import('node:path'); if (process.argv[3] === 'convert' && fs.existsSync(path.join(site.dir,'usage-upgraded'))) console.log(site.alias + ': usage upgraded'); try { console.log('SPIDER_USAGE_WARNINGS ' + fs.readFileSync(path.join(site.dir,'usage-warnings.json'),'utf8')); } catch {}`;
+export const stepScript = `const mod = await import(process.argv[1]); const site = JSON.parse(process.argv[2]); await mod.runDeploySite(site,process.argv[3],process.argv[4]); const fs = await import('node:fs'); const path = await import('node:path'); if (process.argv[3] === 'stop') try { for (const w of JSON.parse(fs.readFileSync(path.join(site.dir,'stop-warnings.json'),'utf8'))) if (w.includes('not registered, not updated; restart it yourself') || w.includes('Pi process inventory unavailable')) console.log(w); } catch {} if (process.argv[3] === 'convert' && fs.existsSync(path.join(site.dir,'usage-upgraded'))) console.log(site.alias + ': usage upgraded'); try { console.log('SPIDER_USAGE_WARNINGS ' + fs.readFileSync(path.join(site.dir,'usage-warnings.json'),'utf8')); } catch {}`;
 /** Start the step once, then wait for its done or failed marker. A retry after
  * a dropped connection finds the step running and only waits. */
 export async function waitDetached(files: { done: string; busy: string; failed: string }, launch: () => void, io: {
@@ -299,6 +301,27 @@ async function warmSync(root: string): Promise<void> {
   logSyncResult(prefix, started, result, timedOut);
 }
 
+async function checkHub(root: string): Promise<void> {
+  const end = performance.now() + 10_000;
+  for (;;) {
+    try {
+      const path = v0SocketPath(root);
+      assertPrivateV0Socket(path);
+      await new Promise<void>((resolve, reject) => {
+        const socket = createConnection({ path });
+        socket.setTimeout(1000, () => { socket.destroy(); reject(Error('timeout')); });
+        socket.once('error', reject);
+        socket.once('connect', () => { socket.destroy(); resolve(); });
+      });
+      return;
+    } catch (error) {
+      if (!['ENOENT', 'ECONNREFUSED'].includes((error as NodeJS.ErrnoException)?.code ?? '')) return;
+    }
+    if (performance.now() >= end) throw Object.assign(Error(`The hub is not running; nobody was stopped. Start the hub (log: ${join(root, 'roam/logs/hub-v0.err.log')}) and submit the deploy again.`), { code: 'hub-not-running' });
+    await delay(Math.min(1000, end - performance.now()));
+  }
+}
+
 async function syncDeploy(site: Site): Promise<void> {
   const { root, syncAfter, syncPeers } = site;
   // Use the staged deploy's client with the already-installed hub. The same
@@ -330,6 +353,7 @@ async function syncDeploy(site: Site): Promise<void> {
 
 async function runStep(site: Site, step: Step): Promise<void> {
   const { root, dir, machine, trial, run } = site;
+  if (step === 'hub-check') return checkHub(root);
   const launch = agents(root, dir, site.alias, site.controller, machine);
   const stores = join(dir, 'stores.json');
   const readStores = () => JSON.parse(readFileSync(stores, 'utf8')) as ReturnType<typeof backupStores>;

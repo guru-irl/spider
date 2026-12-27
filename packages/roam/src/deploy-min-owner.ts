@@ -121,6 +121,11 @@ export async function ownMinimal(hub: Site): Promise<void> {
   let succeeded = false;
   try { await ownOnce(hub, times); succeeded = true; }
   catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === 'hub-not-running') {
+      console.error(new Date().toISOString(), 'Deploy stopped:', (error as Error).message);
+      process.exitCode = 1;
+      return;
+    }
     if (error instanceof CommittedRestartError) console.error(new Date().toISOString(), error.message);
     else console.error(new Date().toISOString(), 'Deploy stopped:', error);
     throw error;
@@ -171,7 +176,7 @@ async function ownOnce(hub: Site, times: ReturnType<typeof createDeployTimes>): 
         writeFileSync(join(hub.dir, 'children.json'), JSON.stringify(stopped));
       }
     } catch (error) {
-      if (step === 'warm-sync') throw error;
+      if (step === 'warm-sync' || step === 'hub-check') throw error;
       console.error(site.alias, step, error);
       if (!committed) throw error;
       let rows: { session: string; reason: string; address?: string }[] = [], timers: string[] = [];
@@ -194,7 +199,10 @@ async function ownOnce(hub: Site, times: ReturnType<typeof createDeployTimes>): 
       if (step === 'restart' || step === 'controller') {
         try {
           const warnings = JSON.parse((await site.get(`${step}-warnings.json`)).toString()) as string[];
-          for (const warning of warnings) console.warn(`${site.alias}/${warning}`);
+          for (const warning of warnings) {
+            if (warning.includes('not registered, not updated; restart it yourself') || warning.includes('Pi process inventory unavailable')) continue;
+            console.warn(`${site.alias}/${warning}`);
+          }
         } catch { /* A missing warning file cannot mask the restart result. */ }
       }
       stepDone();

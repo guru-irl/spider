@@ -1,4 +1,4 @@
-export type Step = 'warm-sync' | 'stop' | 'sync' | 'quiet' | 'backup' | 'install' | 'collect' | 'convert' | 'repos' |
+export type Step = 'warm-sync' | 'hub-check' | 'stop' | 'sync' | 'quiet' | 'backup' | 'install' | 'collect' | 'convert' | 'repos' |
   'services' | 'restart' | 'controller' | 'restore' | 'revert' | 'cleanup';
 
 /** Site calls overlap. Merge their intervals so a step reports wall time, not peer-seconds. */
@@ -110,9 +110,11 @@ export async function deployFleet<Site>(sites: Site[], trial: boolean,
       else errors.push(result.reason);
     }
   }
+  try { await run(sites[0], 'warm-sync', false); }
+  catch { console.log('sync round=early status=unavailable; continuing'); }
+  try { await run(sites[0], 'hub-check', false); }
+  catch (error) { if ((error as NodeJS.ErrnoException)?.code === 'hub-not-running') throw error; }
   try {
-    try { await run(sites[0], 'warm-sync', false); }
-    catch { console.log('sync round=early status=unavailable; continuing'); }
     await keepNames?.('save');
     // Box supervisors relaunch homed sessions, so they stop before the Pis.
     // The hub keeps its service for the final sync.

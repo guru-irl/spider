@@ -1,4 +1,7 @@
 import { expect, it, onTestFinished, vi } from 'vitest';
+vi.mock('../relocate/local-process', async original => ({
+  ...await original<typeof import('../relocate/local-process')>(), localPiInventory: vi.fn().mockResolvedValue([]),
+}));
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import childProcess from 'node:child_process';

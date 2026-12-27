@@ -27,6 +27,7 @@ export function insideDirectory(root: string, path: string): boolean {
   const rel = relative(root, path);
   return rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 }
+const piCandidates = (rows: ProcessRow[]) => rows.filter(row => row.uid === process.getuid?.() && isPiTitle(row.command));
 async function processes(): Promise<ProcessRow[]> {
   const { stdout } = await execute("/bin/ps", ["-ww", "-A", "-o", "pid=,ppid=,pgid=,uid=,stat=,comm="], runOptions);
   return stdout.trimEnd().split("\n").flatMap(line => {
@@ -127,12 +128,28 @@ async function subagentSession(child: ProcessRow, parent: ProcessRow | undefined
       state.childStartTime === processStartIdentity(child.pid)) return state.sessionId;
 }
 
+export async function localPiInventory(): Promise<readonly { pid: number; birth: string; cwd?: string }[]> {
+  const inventory = await processes(), candidates = piCandidates(inventory);
+  if (!candidates.length) return [];
+  const darwin = process.platform === 'darwin' ? await darwinCwds(candidates.map(row => row.pid)) : undefined;
+  if (!darwin && process.platform !== 'linux') throw Error('Local Pi inventory unavailable');
+  const result: { pid: number; birth: string; cwd?: string }[] = [];
+  for (const row of candidates) {
+    const birth = processStartIdentity(row.pid);
+    if (!birth || await subagentSession(row, inventory.find(parent => parent.pid === row.parent))) continue;
+    let cwd = darwin?.get(row.pid);
+    if (!darwin) try { cwd = await readlink(`/proc/${row.pid}/cwd`); } catch { /* Folder unavailable. */ }
+    if (processStartIdentity(row.pid) === birth) result.push({ pid: row.pid, birth, ...(cwd && isAbsolute(cwd) ? { cwd } : {}) });
+  }
+  return result;
+}
+
 export async function locklessPiInCheckout(checkout: string, scope: { lockRoot: string; sessionId: string },
   environment: { platform: NodeJS.Platform; readCwd: (pid: number) => Promise<string> } = {
     platform: process.platform, readCwd: pid => readlink(`/proc/${pid}/cwd`),
   }): Promise<readonly string[]> {
   const inventory = await processes();
-  const candidates = inventory.filter(row => row.uid === process.getuid?.() && isPiTitle(row.command));
+  const candidates = piCandidates(inventory);
   if (!candidates.length) return [];
   const darwin = environment.platform === "darwin" ? await darwinCwds(candidates.map(row => row.pid)) : undefined;
   if (!darwin && environment.platform !== "linux") throw new Error("Local pi cwd inspection is unavailable");

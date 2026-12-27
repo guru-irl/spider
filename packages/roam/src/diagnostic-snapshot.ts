@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { assertTestDbPath, openDbReadOnly, type Db } from "@spider/db-core";
-import { Changed, Unpublished, fileStamp, ownedFileStat, stamp, timestampWindowMs, walIndex, type SnapshotSource } from "./diagnostic-snapshot-files";
+import { Changed, Unpublished, fileStamp, ownedFileStat, performSnapshotFileRequest, stamp, timestampWindowMs, walIndex, type SnapshotSource } from "./diagnostic-snapshot-files";
 import { snapshotFileRequest } from "./diagnostic-snapshot-process";
 
 const snapshots = new Set<string>();
@@ -52,7 +52,7 @@ type OpenSnapshot = (file: string) => Db | undefined;
 interface DiagnosticSnapshotReader {
   open: OpenSnapshot;
   unchanged(file: string, db: Db): boolean;
-  memo<T>(inspect: (db: Db) => T): (file: string, read?: OpenSnapshot) => T | undefined;
+  memo<T>(inspect: (db: Db) => T): ((file: string, read?: OpenSnapshot) => T | undefined) & { remember(file: string, db: Db): void };
 }
 
 /** Track verified observations without extending any snapshot's lifetime. */
@@ -78,19 +78,25 @@ export function createDiagnosticSnapshotReader(): DiagnosticSnapshotReader {
       const key = keys.get(db);
       return key !== undefined && reuseKey(file) === key;
     },
-    memo<T>(inspect: (db: Db) => T): (file: string, read?: OpenSnapshot) => T | undefined {
+    memo<T>(inspect: (db: Db) => T) {
       const observations = new Map<string, { key: string; value: T }>();
-      return (file, read = open) => {
+      const remember = (file: string, db: Db, value: T) => {
+        const key = keys.get(db);
+        if (key && (observations.has(file) || observations.size < 4096)) observations.set(file, { key, value });
+      };
+      const readMemo = (file: string, read = open) => {
         const prior = observations.get(file);
         if (prior && reuseKey(file) === prior.key) return prior.value;
         const db = read(file);
         if (!db) return undefined;
         let value: T;
         try { value = inspect(db); } finally { db.close(); }
-        const key = keys.get(db);
-        if (key && (prior || observations.size < 4096)) observations.set(file, { key, value });
+        remember(file, db, value);
         return value;
       };
+      return Object.assign(readMemo, { remember(file: string, db: Db) {
+        if (keys.has(db)) remember(file, db, inspect(db));
+      } });
     },
   };
 }
@@ -113,7 +119,8 @@ export function openDiagnosticSnapshot(file: string, observedSource?: (source: S
       try {
         const pages = db.pragma("page_count"); // Force private WAL recovery.
         if (limit) {
-          const recovered = walIndex(Buffer.from(snapshotFileRequest({ kind: "index", file: `${copy}-shm` }), "hex"));
+          // Nobody else opens the private copy, so losing its locks here is harmless.
+          const recovered = walIndex(Buffer.from(performSnapshotFileRequest({ kind: "index", file: `${copy}-shm` }), "hex"));
           if (recovered.frames !== limit.frames || limit.frames !== 0 &&
               (pages !== limit.pages || recovered.first !== limit.first || recovered.second !== limit.second)) throw new Changed();
         }

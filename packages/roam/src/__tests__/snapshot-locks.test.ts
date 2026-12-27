@@ -53,6 +53,7 @@ async function report({ child, exited }: Child): Promise<Sidecar[]> {
 it.for([
   ["control", "keeps the writer's sidecars when a second process closes normally"],
   ["snapshot", "keeps the writer's sidecars when a second process closes after diagnostics"],
+  ["reuse", "keeps the reader's index lock when unchanged facts are reused"],
 ])("%s: %s", async ([role], { onTestFinished }) => {
   const root = mkdtempSync(join(paths.scratch("worktree", process.cwd()), "snapshot-locks-"));
   const children: Child[] = [];
@@ -71,7 +72,7 @@ it.for([
     { id: expect.any(String), links: 1 },
     { id: expect.any(String), links: 1 },
   ]);
-  const closer = launch(root, file, "closer");
+  const closer = launch(root, file, role === "reuse" ? "checkpoint" : "closer");
   children.push(closer);
   const exit = await closer.exited;
   expect(exit, "the second process must read the row and close normally").toMatchObject({ code: 0, signal: null });

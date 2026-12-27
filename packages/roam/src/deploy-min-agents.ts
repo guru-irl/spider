@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { performance } from 'node:perf_hooks';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createHcClient, getTerminalRecord, invokeCli, observeCoreIdentity } from '@spider/herdr/client/hc';
 import type { TerminalAddress } from '@spider/herdr';
@@ -45,6 +45,12 @@ export type RestartPorts = {
 };
 export type RestartFailure = { session: string; reason: string; causeCode?: IdLockCause };
 
+function loginShellProgram(argv: unknown): string | null {
+  const program = shellProgram(argv);
+  if (!program || !Array.isArray(argv)) return null;
+  return basename(argv[0]).startsWith('-') || argv.includes('-l') || argv.includes('--login') ? program : null;
+}
+
 type ShellCleanupPorts = {
   coreId: string;
   record(address: string): Promise<unknown>;
@@ -61,7 +67,7 @@ export async function closeCapturedShell(agent: Agent, ports: ShellCleanupPorts)
   const check = async () => {
     const row = await ports.record(agent.address) as { address?: unknown; state?: unknown; identity?: unknown; pid?: unknown; argv?: unknown; foreground?: { pid?: unknown } | null };
     if (!row || row.address !== agent.address || row.state !== 'live' || row.identity !== shell.terminalIdentity ||
-        row.pid !== shell.pid || shellProgram(row.argv) !== shell.program || row.foreground?.pid !== shell.pid ||
+        row.pid !== shell.pid || loginShellProgram(row.argv) !== shell.program || row.foreground?.pid !== shell.pid ||
         await ports.birth(shell.pid, shell.program) !== shell.birth) throw Error('old shell changed or is not in the foreground');
   };
   await check();
@@ -729,7 +735,7 @@ export function agents(root: string, dir: string, alias: string, controller: str
       if (raw.pid !== p.pid) {
         // Prove the recorded terminal really contained this Pi before keeping it as a cleanup candidate.
         try {
-          const program = shellProgram(raw.argv), terminalIdentity = raw.identity;
+          const program = loginShellProgram(raw.argv), terminalIdentity = raw.identity;
           if (program && Number.isSafeInteger(raw.pid) && raw.pid > 1 && typeof terminalIdentity === 'string' && terminalIdentity) {
             const birth = await localShellInspection.shell(raw.pid, program);
             const tree = birth && await localShellInspection.tree(raw.pid);

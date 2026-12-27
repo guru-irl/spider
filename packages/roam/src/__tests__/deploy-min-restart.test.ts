@@ -1,5 +1,5 @@
 import { expect, it, onTestFinished, vi } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import childProcess from 'node:child_process';
 import nodeFs from 'node:fs';
@@ -83,7 +83,7 @@ function restartFixture() {
   return { ports, launches, restored, messages };
 }
 
-it.each(['idle', 'child', 'late-child', 'pid', 'foreground', 'no-foreground', 'argv', 'identity', 'birth', 'lost-replacement', 'kill-error', 'failed', 'already-running'] as const)(
+it.each(['idle', 'login-prefix', 'child', 'late-child', 'pid', 'foreground', 'no-foreground', 'argv', 'interactive', 'identity', 'birth', 'lost-replacement', 'kill-error', 'failed', 'already-running'] as const)(
   'cleans up a captured shell only after a confirmed replay (%s)', async scenario => {
     const row = item('saved', 'deploy');
     const shell = { pid: 70, birth: 'shell-birth', program: 'zsh', terminalIdentity: 'terminal-birth', coreId: 'core' };
@@ -99,7 +99,7 @@ it.each(['idle', 'child', 'late-child', 'pid', 'foreground', 'no-foreground', 'a
       await closeCapturedShell(row.agent, {
         coreId: 'core',
         async record() { return { address: 'old', state: 'live', identity: scenario === 'identity' ? 'other' : 'terminal-birth',
-          pid: scenario === 'pid' ? 72 : 70, argv: scenario === 'argv' ? ['vim'] : ['/bin/zsh', '-l'],
+          pid: scenario === 'pid' ? 72 : 70, argv: scenario === 'argv' ? ['vim'] : scenario === 'interactive' ? ['/bin/zsh', '-i'] : scenario === 'login-prefix' ? ['-zsh'] : ['/bin/zsh', '-l'],
           ...(scenario === 'no-foreground' ? {} : { foreground: { pid: scenario === 'foreground' ? 73 : 70 } }) }; },
         birth: () => scenario === 'birth' ? 'other' : 'shell-birth',
         async children() { return scenario === 'child' || scenario === 'late-child' && ++childChecks > 1; },
@@ -108,7 +108,7 @@ it.each(['idle', 'child', 'late-child', 'pid', 'foreground', 'no-foreground', 'a
       });
     } });
     const failures = await restartSaved([row], ports);
-    expect(killed).toEqual(scenario === 'idle' ? ['old'] : []);
+    expect(killed).toEqual(scenario === 'idle' || scenario === 'login-prefix' ? ['old'] : []);
     if (scenario === 'failed') expect(failures).toMatchObject([{ session: 'saved' }]);
     else expect(failures).toEqual([]);
     if (scenario === 'failed' || scenario === 'already-running') {
@@ -117,7 +117,7 @@ it.each(['idle', 'child', 'late-child', 'pid', 'foreground', 'no-foreground', 'a
     } else {
       expect(events).toEqual(['cleanup']);
       expect(ports.now()).toBeGreaterThanOrEqual(35_000);
-      if (scenario !== 'idle') expect(messages.join(' ')).toMatch(/shell|terminal/i);
+      if (scenario !== 'idle' && scenario !== 'login-prefix') expect(messages.join(' ')).toMatch(/shell|terminal/i);
     }
   });
 
@@ -542,7 +542,7 @@ it.each(['custom', 'defaults', 'unset', 'agent-only', 'root-only', 'unrelated'] 
   vi.spyOn(local, 'probeLocalProcess').mockResolvedValue({ kind: 'live', pi: true, startIdentity: 'birth' });
   vi.spyOn(hc, 'observeCoreIdentity').mockResolvedValue({ coreId: 'fixture', socket: 'fixture', sessionNamespace: 'fixture' } as Awaited<ReturnType<typeof hc.observeCoreIdentity>>);
   vi.spyOn(hc, 'getTerminalRecord').mockResolvedValue({ pid: pid + 1, identity: 'terminal-birth', state: 'live', keep: false,
-    argv: ['/bin/zsh'], cwd: '/work', labels: { 'herdr.space': 'space-a', 'herdr.tab': 'tab-a' }, restart_env: {} });
+    argv: ['/bin/zsh', '-l'], cwd: '/work', labels: { 'herdr.space': 'space-a', 'herdr.tab': 'tab-a' }, restart_env: {} });
   vi.spyOn(localShellInspection, 'shell').mockResolvedValue('shell-birth');
   vi.spyOn(localShellInspection, 'tree').mockResolvedValue({ descendants: [{ pid: install === 'unrelated' ? pid + 2 : pid, startIdentity: 'birth', command: 'pi' }], groups: [] });
   vi.spyOn(console, 'warn').mockImplementation(() => {});
@@ -986,7 +986,7 @@ it('keeps the router timer as the sole launcher', async () => {
 });
 
 it('checks a live ID lock even without a presence file', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'deploy-lock-')), file = join(root, 'session.jsonl');
+  const root = mkdtempSync(join(realpathSync(tmpdir()), 'deploy-lock-')), file = join(root, 'session.jsonl');
   onTestFinished(() => rmSync(root, { recursive: true, force: true }));
   writeFileSync(file, 'fixture');
   const birth = 'fixture-start';

@@ -48,6 +48,7 @@ import { lowerBoxDeparturePriority } from "./box-departure-priority";
 import { checkMacSourceWriters, exactHome, localHerdrConnection } from "./local";
 import { createRelocateJournal, errorDiagnostic, parseCaptured, parseCheckpoint, parseContextPlan, pendingRelocateCheckpoints, preparedDeltaId } from "./journal";
 import { resolveVerifiedArtifact, stagingRoot } from "./transfer";
+import { scheduleOldMoveCopies } from "./move-copies";
 import { observeLinkManagerStartup, startManagedIntercomLinks, type ManagedIntercomLinks } from "./relay-service";
 import { createHomeSupervisor } from "./supervisor";
 import { serveV0Control, summarizeSync, type V0HubControlServices, type V0PlacementControlServices, type V0PresentationControl, type V0ProgressControl, type V0SessionControlServices, type V0SyncOutcome } from "./service";
@@ -722,10 +723,11 @@ async function startLockedV0Hub(root: string, overrides: V0RuntimeOverrides): Pr
       cancelConfigCheck = runtime.options.clock.later(1_000, checkConfig);
     };
     checkConfig();
+    const stopMoveCleanup = scheduleOldMoveCopies(root, runtime.options.config, runtime.options.clock);
     let stopping:Promise<void>|undefined;
     return { intercomLinks, stop(){return stopping ??= (async()=>{
       cancelConfigCheck?.(); runtime.sync.stop();
-      try { await Promise.all([intercomLinks?.stop(), socket.close()]); } finally { await runtime.close(); }
+      try { await Promise.all([intercomLinks?.stop(), socket.close(), stopMoveCleanup()]); } finally { await runtime.close(); }
     })();}};
   } catch(error) { await intercomLinks?.stop(); await runtime.close(); throw error; }
 }
@@ -736,7 +738,8 @@ export async function startV0Supervisor(root: string, overrides: V0RuntimeOverri
       pauseGeneration: () => readPauseGeneration(root) };
     const supervisor = createHomeSupervisor(ports);
     supervisor.start();
+    const stopMoveCleanup = scheduleOldMoveCopies(root, runtime.options.config, runtime.options.clock);
     let stopping:Promise<void>|undefined;
-    return {stop(){return stopping ??= (async()=>{try{await supervisor.stop();}finally{await runtime.close();}})();}};
+    return {stop(){return stopping ??= (async()=>{try{await supervisor.stop();}finally{try{await stopMoveCleanup();}finally{await runtime.close();}}})()}};
   } catch(error) {await runtime.close();throw error;}
 }

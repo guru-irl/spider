@@ -124,8 +124,9 @@ export type StopRelocateAdapters = RelocateAdapters & {
 };
 
 function transcriptTransferRefusal(message: string, reason: string) {
-  const detail = errorDiagnostic(new Error(reason)).message;
-  return refusal("transfer-failed", detail ? `${message} ${detail}` : message);
+  const detail = /\bENOENT\b/i.test(reason) ? "The staged artifact is unavailable." : errorDiagnostic(new Error(reason)).message;
+  return refusal("transfer-failed", detail ? `${message} ${detail}` : message,
+    /\bENOENT\b/i.test(reason) ? "Retry after restoring the artifact, or undo by relocating back to the source machine." : undefined);
 }
 
 export function createRelocateAdapters(options: RelocateAdapterOptions): StopRelocateAdapters {

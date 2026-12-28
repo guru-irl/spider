@@ -3,12 +3,13 @@ import { copyFileSync, cpSync, existsSync, lstatSync, readdirSync, readFileSync,
 import { setTimeout as delay } from 'node:timers/promises';
 import { processStartIdentity } from '@spider/herdr/jobs/handoff';
 import { privateDirectory } from '@spider/herdr/sessions/registry';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { createConnection } from 'node:net';
 // @ts-expect-error The shim is an executable JavaScript build helper.
 import { extensionShim } from '../../../scripts/extension-shim.mjs';
 import { gzipSync, gunzipSync } from 'node:zlib';
 import { agents } from './deploy-min-agents';
+import { cleanStagedPi, stagePi, switchPi } from './deploy-min-pi';
 import { backupStores, collectStores, convertStores, restoreStores } from './deploy-min-data';
 import { convertUsage, restoreUsage, stopUsageDashboard } from './deploy-min-usage';
 import { once, type Step } from './deploy-min';
@@ -22,7 +23,7 @@ import { parseSyncTiming, type PeerSyncTiming } from './sync-timing';
 
 export type Site = { machine: string; root: string; alias: string; agentDir: string; dir: string; pkg: string;
   trial: boolean; controller: string; run: string; committed?: boolean; hubSyncSuppressed?: boolean;
-  syncAfter?: number; syncPeers?: readonly string[]; startedAt?: number };
+  syncAfter?: number; syncPeers?: readonly string[]; startedAt?: number; pi?: { sha256: string } | { previous: string } };
 
 async function waitForSupervisors({ dir, pkg }: Site): Promise<void> {
   const entry = join(pkg, 'dist/herdr/subagent-supervisor.mjs'), end = performance.now() + 5000;
@@ -360,12 +361,13 @@ async function runStep(site: Site, step: Step): Promise<void> {
   const read = <T>(name: string): T => decode<T>(readFileSync(join(dir, name)));
   const output = (name: string, value: unknown) => writeFileSync(join(dir, name), encode(value));
   switch (step) {
+    case 'stage-pi': stagePi(site, process.env.SPIDER_ROAM_PI || join(dirname(process.execPath), 'pi')); return;
     case 'warm-sync': return warmSync(root);
-    case 'stop': await launch.stop(); await waitForSupervisors(site); return stopUsageDashboard(site);
+    case 'stop': await launch.stop(!!site.pi); await waitForSupervisors(site); return stopUsageDashboard(site);
     case 'sync': return syncDeploy(site);
     case 'quiet': return launch.quiet();
     case 'backup': writeFileSync(stores, JSON.stringify(backupStores(root, dir, trial))); return;
-    case 'install': return switchPackage(site, false);
+    case 'install': await switchPackage(site, false); if (site.pi) switchPi(site, false); return;
     case 'collect': output('part.gz', collectStores(root, dir, machine, readStores(), trial)); return;
     case 'convert': output('homes.gz', convertStores(read('parts.gz'), machine, run, null, readStores())); convertUsage(site); return;
     case 'repos': convertStores(read('parts.gz'), machine, run, read('all-homes.gz'), readStores()); return;
@@ -373,7 +375,25 @@ async function runStep(site: Site, step: Step): Promise<void> {
     case 'restart': return launch.restart(false, site.committed, site.hubSyncSuppressed, trial);
     case 'controller': return launch.restart(true, site.committed, site.hubSyncSuppressed, trial);
     case 'restore': restoreStores(readStores()); return restoreUsage(site);
-    case 'cleanup': if (trial) cleanTrial(dir); return;
-    case 'revert': return switchPackage(site, true);
+    case 'cleanup':
+      if (trial) {
+        cleanTrial(dir);
+        if (site.pi && 'sha256' in site.pi) {
+          try { cleanStagedPi(site); }
+          catch (error) { console.log(`${site.alias}: Pi cleanup warning: ${error}`); }
+          try { rmSync(join(dir, 'pi.tgz'), { force: true }); }
+          catch (error) { console.log(`${site.alias}: Pi cleanup warning: ${error}`); }
+        }
+      }
+      return;
+    case 'revert': {
+      if (!site.pi) return switchPackage(site, true);
+      const errors: unknown[] = [];
+      try { switchPi(site, true); } catch (error) { errors.push(error); }
+      try { await switchPackage(site, true); } catch (error) { errors.push(error); }
+      if (errors.length === 1) throw errors[0];
+      if (errors.length) throw new AggregateError(errors, `Revert failed: ${errors.join('; ')}`);
+      return;
+    }
   }
 }

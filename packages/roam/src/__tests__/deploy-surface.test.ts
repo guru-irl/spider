@@ -32,6 +32,18 @@ it.each([false, true])('submits the minimal release path (trial=%s)', async tria
   expect(launch).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('deploy-surface-unused'), '/fixture/release.tgz', trial);
   expect(f.out.join('')).toContain('/fixture/deploy.log');
 });
+it.each(['/fixture/pi.tgz', 'previous:11111111-1111-4111-8111-111111111111'])(
+  'submits an optional Pi source %s', async pi => {
+    isolatedRoot(); const f = io();
+    expect(await main(['roam', 'deploy', '--release', '/fixture/release.tgz', '--pi', pi, '--trial'], f.write)).toBe(0);
+    expect(launch).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('deploy-surface-unused'), '/fixture/release.tgz', true, pi);
+    for (const args of [['--pi'], ['--pi', '--trial'], ['--pi', 'previous:bad'], ['--pi', 'previous:'], ['--pi', '/fixture/pi', 'extra']]) {
+      launch.mockClear();
+      expect(await main(['roam', 'deploy', '--release', '/fixture/release.tgz', ...args], io().write)).toBe(2);
+      expect(launch).not.toHaveBeenCalled();
+    }
+  });
+
 it('rejects retired deploy status without launching', async () => {
   isolatedRoot(); const f = io();
   expect(await main(['roam', 'deploy', '--status', '00000000-0000-4000-8000-000000000001'], f.write)).toBe(2);

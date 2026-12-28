@@ -232,6 +232,15 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { l
         return 0;
       } catch (error) { io.err(`Cannot launch deploy: ${error}\n`); return 1; }
     }
+    const pi = argv[5], previous = /^previous:[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+    if (argv[2] === "--release" && argv[3] && !argv[3].startsWith("-") && argv[4] === "--pi" && pi && !pi.startsWith("-") &&
+        (!pi.startsWith("previous:") || previous.test(pi)) && (argv.length === 6 || argv.length === 7 && argv[6] === "--trial")) {
+      try {
+        const { launchMinimal } = await import("./deploy-min-owner");
+        io.out(`Submitted deploy. Log: ${launchMinimal(root, argv[3], argv.length === 7, pi)}\n`);
+        return 0;
+      } catch (error) { io.err(`Cannot launch deploy: ${error}\n`); return 1; }
+    }
     io.err("Use spider roam deploy --release <tarball> [--trial].\n"); return 2;
   }
   if (argv[0] === "roam" && argv[1] === "setup") {

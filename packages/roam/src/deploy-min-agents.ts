@@ -578,7 +578,7 @@ export async function drainChildren<T>(children: () => Promise<T[]>, now: () => 
 }
 
 export function agents(root: string, dir: string, alias: string, controller: string, machine: string): {
-  stop(): Promise<void>; quiet(): Promise<void>; services(committed?: boolean): Promise<void>;
+  stop(switchingPi?: boolean): Promise<void>; quiet(): Promise<void>; services(committed?: boolean): Promise<void>;
   restart(last: boolean, committed?: boolean, hubSyncSuppressed?: boolean, trial?: boolean): Promise<void>;
 } {
   const presence = createProcessPresence(join(root, 'herdr'));
@@ -658,7 +658,7 @@ export function agents(root: string, dir: string, alias: string, controller: str
     await waitForService(() => servicesActive() === true);
     if (units.length) reportTimers(await startTimers(units));
   }
-  async function stop() {
+  async function stop(switchingPi = false) {
     if (alias.toLowerCase() === 'gpn-hp') {
       const units = [...routerTimerUnits];
       if (!existsSync(timers)) writeFileSync(timers, JSON.stringify(units.filter(active)));
@@ -804,7 +804,9 @@ export function agents(root: string, dir: string, alias: string, controller: str
     try {
       for (const pi of await localPiInventory()) {
         if (known.some(p => p.pid === pi.pid && p.startIdentity === pi.birth)) continue;
-        const warning = `${clean(alias)}: PID ${pi.pid} ${pi.cwd ? clean(pi.cwd) : 'unknown folder'}: not registered, not updated; restart it yourself`;
+        const warning = `${clean(alias)}: PID ${pi.pid} ${pi.cwd ? clean(pi.cwd) : 'unknown folder'}: ${switchingPi
+          ? 'not registered; keeps running the old version and may fail on a late import; restart it by hand.'
+          : 'not registered, not updated; restart it yourself'}`;
         warnings.push(warning); console.warn(warning);
       }
     } catch { const warning = `${clean(alias)}: Pi process inventory unavailable`; warnings.push(warning); console.warn(warning); }

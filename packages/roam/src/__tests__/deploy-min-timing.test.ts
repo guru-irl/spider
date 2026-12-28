@@ -1,5 +1,6 @@
 import { expect, it, onTestFinished, vi } from 'vitest';
 import childProcess from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
@@ -16,7 +17,7 @@ import * as serviceManager from '../service-manager';
 import * as siteModule from '../deploy-min-site';
 import { agents } from '../deploy-min-agents';
 import { createDeployTimes, type Step } from '../deploy-min';
-import { ownMinimal } from '../deploy-min-owner';
+import { launchMinimal, ownMinimal } from '../deploy-min-owner';
 
 it('reports wall seconds per step, including both quiet phases and a conservative pause', () => {
   expect(typeof createDeployTimes).toBe('function');
@@ -60,11 +61,11 @@ it('logs the timing line after an owner preparation failure', async () => {
   expect(log.mock.calls.filter(call => String(call[0]).startsWith('Deploy timing '))).toHaveLength(1);
 });
 
-async function ownerFixture(mode: 'warnings' | 'stop-fails' | 'missing') {
+async function ownerFixture(mode: 'warnings' | 'stop-fails' | 'missing' | 'bad-hash' | 'missing-previous' | 'trace' | 'legacy' | 'restore-fails') {
   const root = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, 'owner-'));
   const peers = Array.from({ length: 7 }, (_, index) => ({ alias: `box${index}`, machineId: `box${index}.fixture.invalid`,
     node: '/fixture/node', pi: '/fixture/pi', cli: '/fixture/dist/cli', core: '/fixture/core', globalRoot: join(root, `box${index}`) }));
-  const records: string[] = [], output: string[] = [], removed: string[] = [];
+  const records: string[] = [], output: string[] = [], removed: string[] = [], chunks: number[] = [];
   const oldExit = process.exitCode, oldUmask = process.umask();
   let present = mode !== 'missing', now = 0;
   const module = join(root, 'noop.mjs');
@@ -75,15 +76,20 @@ async function ownerFixture(mode: 'warnings' | 'stop-fails' | 'missing') {
   const realRunSite = siteModule.runDeploySite;
   vi.spyOn(siteModule, 'runDeploySite').mockImplementation(async (site, step) => {
     records.push(`hub:${step}`);
-    if (step === 'warm-sync') return realRunSite(site, step);
+    if (step === 'stage-pi') writeFileSync(join(site.dir, 'pi.json'), JSON.stringify({ original: { version: '1.0.0' }, replacement: { version: '2.0.0' } }));
+    if (step === 'warm-sync') { output.push('warm-sync'); return realRunSite(site, step); }
     if (step === 'stop') {
       const message = 'hub: saved pane unavailable';
       console.warn(message);
       writeFileSync(join(site.dir, 'stop-warnings.json'), JSON.stringify([message]));
       writeFileSync(join(site.dir, 'stopped-children.json'), '[]');
     }
-    if (step === 'sync') throw Error('fixture sync stops the test after stop');
-    if (step === 'restart') await agents(site.root, site.dir, site.alias, '', site.machine).restart(false);
+    if (step === 'sync' && mode !== 'trace' && mode !== 'restore-fails') throw Error('fixture sync stops the test after stop');
+    if (mode === 'restore-fails' && step === 'repos') throw Error('repos interrupted');
+    if (mode === 'restore-fails' && step === 'restore') throw Error('database restore failed');
+    if ((mode === 'trace' || mode === 'restore-fails') && step === 'collect') writeFileSync(join(site.dir, 'part.gz'), siteModule.encode({ machine: site.machine, alreadyMigrated: [], skippedForeign: [] }));
+    if ((mode === 'trace' || mode === 'restore-fails') && step === 'convert') writeFileSync(join(site.dir, 'homes.gz'), siteModule.encode([]));
+    if (step === 'restart' && mode !== 'trace' && mode !== 'restore-fails') await agents(site.root, site.dir, site.alias, '', site.machine).restart(false);
   });
   vi.spyOn(service, 'requestV0Services').mockReturnValue({ sync: async () => {
     if (!present) throw Error('missing');
@@ -95,8 +101,13 @@ async function ownerFixture(mode: 'warnings' | 'stop-fails' | 'missing') {
   vi.spyOn(performance, 'now').mockImplementation(() => now);
   vi.spyOn(timers, 'setTimeout').mockImplementation(async ms => { now += Number(ms); });
   vi.spyOn(serviceManager, 'launchctlBinary').mockReturnValue('/fixture/launchctl');
-  const execFile = vi.spyOn(childProcess, 'execFileSync').mockImplementation((_bin, args) => {
+  const execFile = vi.spyOn(childProcess, 'execFileSync').mockImplementation((_bin, args, options) => {
     if (Array.isArray(args) && args[0] === 'remove') removed.push(String(args[1]));
+    if (Array.isArray(args) && args[0] === '-xzf') {
+      const dir = join(String((options as { cwd: string }).cwd), 'package/dist/roam');
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'cli-main.mjs'), mode === 'legacy' ? 'export function ownMinimal() {}' : 'export function ownMinimalWithPi() {}');
+    }
     return Buffer.alloc(0) as never;
   });
   syncBuiltinESMExports();
@@ -105,8 +116,9 @@ async function ownerFixture(mode: 'warnings' | 'stop-fails' | 'missing') {
   vi.spyOn(console, 'error').mockImplementation((...args) => { output.push(args.join(' ')); });
   vi.spyOn(process.stdout, 'write').mockImplementation(((text: string | Uint8Array) => { output.push(String(text)); return true; }) as typeof process.stdout.write);
   const signals = vi.spyOn(process, 'kill').mockImplementation(() => { throw Error('unexpected signal'); });
-  vi.spyOn(argvClient, 'createArgvClient').mockReturnValue({ exec: async (alias: string, argv: string[]) => {
+  vi.spyOn(argvClient, 'createArgvClient').mockReturnValue({ exec: async (alias: string, argv: string[], options: { stdin?: Buffer }) => {
     if (argv[0] === '/bin/dd') {
+      if (argv.some(arg => arg.endsWith('/pi.tgz') && arg.startsWith('of='))) chunks.push(options.stdin?.length ?? 0);
       const input = argv.find(arg => arg.startsWith('if='));
       if (input?.endsWith('/stop-warnings.json')) records.push(`${alias}:read-stop-warnings`);
       return input ? readFileSync(input.slice(3)) : Buffer.alloc(0);
@@ -115,6 +127,8 @@ async function ownerFixture(mode: 'warnings' | 'stop-fails' | 'missing') {
     if (pos < 0) return Buffer.alloc(0);
     const site = JSON.parse(argv[pos + 3]) as siteModule.Site, step = argv[pos + 4] as Step;
     records.push(`${alias}:${step}`);
+    if (step === 'stage-pi' && alias === 'box0' && (mode === 'bad-hash' || mode === 'missing-previous')) throw Error(mode);
+    if (step === 'stage-pi') writeFileSync(join(site.dir, 'pi.json'), JSON.stringify({ original: { version: '1.0.0' }, replacement: { version: '2.0.0' } }));
     if (step === 'stop') {
       const warnings = alias === 'box0' ? ['box0: PID 43 not registered, not updated; restart it yourself'] : [];
       writeFileSync(join(site.dir, 'stop-warnings.json'), JSON.stringify(warnings));
@@ -126,7 +140,9 @@ async function ownerFixture(mode: 'warnings' | 'stop-fails' | 'missing') {
       if (result.status !== 0) throw Error(result.stderr);
       return Buffer.from(result.stdout);
     }
-    if (step === 'restart') await agents(site.root, site.dir, alias, '', site.machine).restart(false);
+    if ((mode === 'trace' || mode === 'restore-fails') && step === 'collect') writeFileSync(join(site.dir, 'part.gz'), siteModule.encode({ machine: site.machine, alreadyMigrated: [], skippedForeign: [] }));
+    if ((mode === 'trace' || mode === 'restore-fails') && step === 'convert') writeFileSync(join(site.dir, 'homes.gz'), siteModule.encode([]));
+    if (step === 'restart' && mode !== 'trace' && mode !== 'restore-fails') await agents(site.root, site.dir, alias, '', site.machine).restart(false);
     return Buffer.alloc(0);
   } } as never);
   onTestFinished(() => {
@@ -140,7 +156,7 @@ async function ownerFixture(mode: 'warnings' | 'stop-fails' | 'missing') {
     return { root: join(root, 'hub'), dir, machine: 'hub.fixture.invalid', alias: 'hub', agentDir: root,
       pkg: root, trial: false, controller: '', run };
   }
-  return { root, peers, records, output, removed, signals, site, makePresent: () => { present = true; } };
+  return { root, peers, records, output, removed, signals, chunks, site, makePresent: () => { present = true; } };
 }
 
 it.each(['warnings', 'stop-fails'] as const)('logs hub and box stop warnings once, including when a stop fails (%s)', async mode => {
@@ -172,6 +188,85 @@ it('ends a missing-hub deploy cleanly before stops and permits a fresh submissio
   await expect(ownMinimal(fixture.site('next-run'))).rejects.toThrow('fixture sync stops the test after stop');
   expect(fixture.records).toContain('hub:stop');
   expect(fixture.removed).toContain('com.spider.deploy.next-run');
+});
+
+it('refuses an older release before submitting a Pi job but permits ordinary deploys', async () => {
+  const f = await ownerFixture('legacy'), site = f.site('legacy');
+  const submits = () => vi.mocked(childProcess.execFileSync).mock.calls.filter(call => Array.isArray(call[1]) && call[1][0] === 'submit');
+  expect(() => launchMinimal(site.root, join(site.dir, 'release.tgz'), false, 'previous:11111111-1111-4111-8111-111111111111'))
+    .toThrow('This release cannot switch Pi');
+  expect(submits()).toHaveLength(0);
+  launchMinimal(site.root, join(site.dir, 'release.tgz'), false);
+  expect(submits()).toHaveLength(1);
+});
+
+it('stages Pi on all sites before warm sync without changing the ordinary deploy trace', async () => {
+  const f = await ownerFixture('trace'), ordinary = f.site('ordinary');
+  await ownMinimal(ordinary);
+  const trace = [...f.records]; f.records.length = 0;
+  const withPi = { ...f.site('pi'), pi: { sha256: 'a'.repeat(64) } };
+  writeFileSync(join(withPi.dir, 'pi.tgz'), Buffer.alloc(4 * 1024 * 1024 + 1));
+  await ownMinimal(withPi);
+  expect(f.records.filter(row => row.endsWith(':stage-pi'))).toHaveLength(8);
+  expect(Math.max(...f.records.map((row, i) => row.endsWith(':stage-pi') ? i : -1)))
+    .toBeLessThan(f.records.indexOf('hub:warm-sync'));
+  expect(f.records.filter(row => !row.endsWith(':stage-pi'))).toEqual(trace);
+  expect(f.chunks.filter(size => size === 4 * 1024 * 1024)).toHaveLength(7);
+  expect(f.chunks.filter(size => size === 1)).toHaveLength(7);
+  launchMinimal(ordinary.root, join(ordinary.dir, 'release.tgz'), false, 'previous:11111111-1111-4111-8111-111111111111');
+  const submit = vi.mocked(childProcess.execFileSync).mock.calls.find(call => Array.isArray(call[1]) && call[1][0] === 'submit')![1] as string[];
+  const script = submit[submit.lastIndexOf('-e') + 1], old = join(f.root, 'old-release.mjs');
+  writeFileSync(old, "export async function ownMinimal() { console.log('STOP'); }\n");
+  const run = (code: string) => childProcess.spawnSync(process.execPath,
+    ['--input-type=module', '-e', code, pathToFileURL(old).href, '{}'], { encoding: 'utf8' });
+  const incompatible = run(script);
+  expect(incompatible.status).not.toBe(0);
+  expect(incompatible.stdout).not.toContain('STOP');
+  expect(run(script.replace('ownMinimalWithPi', 'ownMinimal')).stdout).toContain('STOP');
+  const source = join(f.root, 'source-archive.tgz'), payload = Buffer.from('trusted archive');
+  writeFileSync(source, payload);
+  vi.stubEnv('SPIDER_ROAM_PI', '/fixture/other/bin/pi');
+  const logPath = launchMinimal(ordinary.root, join(ordinary.dir, 'release.tgz'), false, source);
+  vi.unstubAllEnvs();
+  const calls = vi.mocked(childProcess.execFileSync).mock.calls.filter(call => Array.isArray(call[1]) && call[1][0] === 'submit');
+  const latest = calls.at(-1)![1] as string[], submitted = JSON.parse(latest.at(-1)!);
+  expect(readFileSync(join(logPath, '..', 'pi.tgz'))).toEqual(payload);
+  expect(latest).toContain('SPIDER_ROAM_PI=/fixture/other/bin/pi');
+  expect(submitted.pi).toEqual({ sha256: createHash('sha256').update(payload).digest('hex') });
+  expect(JSON.stringify(submitted)).not.toContain(source);
+});
+
+it('reverts a site with a failed restore only when Pi was requested', async () => {
+  const f = await ownerFixture('restore-fails');
+  for (const withPi of [false, true]) {
+    f.records.length = 0;
+    const site = { ...f.site(withPi ? 'broken-pi' : 'broken-plain'),
+      ...(withPi ? { pi: { previous: '11111111-1111-4111-8111-111111111111' } } : {}) };
+    await expect(ownMinimal(site)).rejects.toThrow(/database restore failed/);
+    expect(f.records.includes('hub:revert')).toBe(withPi);
+    expect(f.records).not.toContain('hub:restart');
+    expect(f.records).not.toContain('hub:controller');
+  }
+});
+
+it('logs each site’s staged Pi versions in the owner log before the stop', async () => {
+  const f = await ownerFixture('trace'), site = { ...f.site('pi-log'), pi: { previous: '11111111-1111-4111-8111-111111111111' } };
+  await ownMinimal(site);
+  for (const alias of ['hub', ...f.peers.map(peer => peer.alias)]) {
+    const line = `${alias}: Pi 1.0.0 -> 2.0.0 staged`;
+    expect(f.output.filter(row => row === line)).toHaveLength(1);
+    expect(f.output.indexOf(line)).toBeLessThan(f.output.indexOf('warm-sync'));
+  }
+  expect(Math.max(...f.records.map((row, i) => row.endsWith(':stage-pi') ? i : -1)))
+    .toBeLessThan(f.records.indexOf('hub:warm-sync'));
+});
+
+it.each(['bad-hash', 'missing-previous'] as const)('does not stop any site if Pi staging fails (%s)', async mode => {
+  const f = await ownerFixture(mode), site = { ...f.site(mode),
+    pi: mode === 'bad-hash' ? { sha256: 'a'.repeat(64) } : { previous: '11111111-1111-4111-8111-111111111111' } };
+  writeFileSync(join(site.dir, 'pi.tgz'), 'fixture');
+  await expect(ownMinimal(site)).rejects.toThrow(mode);
+  expect(f.records.filter(row => row.endsWith(':stop'))).toEqual([]);
 });
 
 it('does not claim the pause or target for an incomplete deploy', () => {

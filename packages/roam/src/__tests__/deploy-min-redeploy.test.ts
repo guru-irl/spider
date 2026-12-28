@@ -1,4 +1,6 @@
 import { createHash } from 'node:crypto';
+import nodeFs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -374,6 +376,11 @@ it('checks an archive hash before creating an extraction directory', async () =>
   await expect(stageFixturePi(f.site, f.bin)).rejects.toThrow(/hash/i);
   expect(readdirSync(join(f.target, '..'))).toEqual(before);
   expect(f.active()).toBe('old');
+  const full = archiveFixture(), disk = vi.spyOn(nodeFs, 'statfsSync').mockReturnValue({ bavail: 0, bsize: 4096 } as never);
+  syncBuiltinESMExports();
+  onTestFinished(() => { disk.mockRestore(); syncBuiltinESMExports(); });
+  await expect(stageFixturePi(full.site, full.bin)).rejects.toThrow(/room/i);
+  expect(full.active()).toBe('old');
 });
 
 it.each(['package', 'bin'] as const)('rejects a wrong Pi %s before switching', async wrong => {
@@ -409,6 +416,10 @@ it('restores each site’s own previous package and refuses to consume it twice'
   }
   expect(restored).toEqual(['first', 'second']);
   expect(sites.map(f => f.active())).toEqual(restored);
+  const missing = archiveFixture();
+  missing.site.pi = { previous: '44444444-4444-4444-8444-444444444444' };
+  await expect(stageFixturePi(missing.site, missing.bin)).rejects.toThrow(/previous/i);
+  expect(missing.active()).toBe('old');
 });
 
 async function collectAndConvert(site: Site) {

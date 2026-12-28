@@ -1,7 +1,7 @@
 import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { matchesKey, truncateToWidth, type OverlayHandle } from "@earendil-works/pi-tui";
 import { coverTranscript, FULLSCREEN_READER_OVERLAY, renderOpaquePill, type IconStyle, type StatusPullRequest } from "@spider/ui";
-import { fitReply, type Owner, type Page, readReport, readReportHistory } from "@spider/ledger";
+import { fitReply, pauseDueAt, type Owner, type Page, readReport, readReportHistory } from "@spider/ledger";
 import { briefingOrder, renderLedgerStatus, type StatusHint, type StatusItem, type StatusPage } from "../../../ui/src/screens/ledger-status";
 import { reportTableRow } from "../../../ui/src/screens/report-table";
 import { plain } from "../../../ui/src/screens/work-rows";
@@ -55,6 +55,14 @@ const latest = (): Frame => ({ location: { kind: "report" }, previous: [] });
 const workStates = new Map(briefingOrder.map(state => [state.toLowerCase(), state]));
 const SECTION_LIMIT = 60;
 const EXPIRED_PAGE = "Refresh the results and try again.";
+const reportSections = `FROM (SELECT saved.*, ${pauseDueAt("saved")} AS due_at FROM (
+  SELECT s.section_id AS id, s.position, s.payload, s.payload->>'kind' AS kind,
+    s.payload->>'state' AS state, s.payload->>'resumeWhen' AS resume_when
+  FROM ledger_publications p JOIN ledger_report_sections s USING(publication_id)
+  WHERE p.project=@project AND p.session_id=@session AND p.publication_id=@report
+) saved) sections`;
+const visibleSection = "state IS NOT 'abandoned' AND (kind IS NOT 'paused' OR due_at IS NOT NULL)";
+const groups = ["BLOCKED", "DUE NOW", "IN PROGRESS", "WAITING FOR A DATE", "NOT STARTED", "DELIVERED", "PAUSED"] as const;
 
 class DataReadError extends Error {}
 function dataRead<T>(read: () => T): T {
@@ -110,19 +118,19 @@ function optional(value: unknown): string | undefined {
   return typeof value === "string" && value ? value : undefined;
 }
 
-function section(id: string, reportId: string, text: string, view: View) {
+function section(id: string, reportId: string, text: string, dueAt: number | null, now: number, view: View) {
   const part = JSON.parse(text);
   if (id === "overview" && part.kind === "overview" && typeof part.text === "string") {
     view.overview = part.text;
     return;
   }
   if (part.id !== id || (part.kind !== "section" && part.kind !== "paused")) throw new Error("Invalid section");
-  // The publication keeps these IDs for coverage, but represents them as one count.
-  if (part.kind === "paused") return;
   const state = workStates.get(part.state);
   if (!state || typeof part.goal !== "string" || !Array.isArray(part.references)) throw new Error("Invalid work section");
-  view.items.push({ id, lines: optional(part.text) ? [part.text] : [], target: { kind: "work", reportId, workId: id }, work: {
-    state, goal: part.goal, links: part.references.length, blocker: state === "Paused" ? optional(part.reason)
+  const group = state === "Blocked" ? "BLOCKED" : state === "Ongoing" ? "IN PROGRESS" : state === "Next" ? "NOT STARTED"
+    : state === "Delivered" ? "DELIVERED" : dueAt == null ? "PAUSED" : dueAt <= now ? "DUE NOW" : "WAITING FOR A DATE";
+  view.items.push({ id, group, lines: optional(part.text) ? [part.text] : [], target: { kind: "work", reportId, workId: id }, work: {
+    state, goal: part.goal, dueAt: dueAt ?? undefined, links: part.references.length, blocker: state === "Paused" ? optional(part.reason)
       : stopText(plain(optional(part.blocker) ?? ""), "Waiting for", plain(optional(part.waitingFor) ?? "")) || undefined,
     next: optional(part.nextAction), resume: optional(part.resumeWhen), outcome: optional(part.outcome),
   } });
@@ -131,12 +139,11 @@ function section(id: string, reportId: string, text: string, view: View) {
 function anchorCursor({ db, reader }: Pick<StatusSelection, "db" | "reader">,
   page: Exclude<Page, { error: string }>, selected: string | undefined, reportId?: string): string | undefined {
   if (!selected) return;
-  const query = reportId === undefined
-    ? `SELECT version+1 AS anchor FROM ledger_publications WHERE project=? AND session_id=? AND publication_id=?`
-    : `SELECT s.position-1 AS anchor FROM ledger_publications p JOIN ledger_report_sections s USING(publication_id)
-       WHERE p.project=? AND p.session_id=? AND p.publication_id=? AND s.section_id=? AND s.payload->>'kind' IS NOT 'paused'`;
-  const keys = reportId === undefined ? [selected] : [reportId, selected];
-  const row = dataRead(() => db.prepare(query).get(reader.project, reader.sessionId, ...keys)) as { anchor: number } | undefined;
+  const row = dataRead(() => reportId === undefined
+    ? db.prepare(`SELECT version+1 AS anchor FROM ledger_publications WHERE project=? AND session_id=? AND publication_id=?`)
+      .get(reader.project, reader.sessionId, selected)
+    : db.prepare(`SELECT position-1 AS anchor ${reportSections} WHERE id=@id AND ${visibleSection}`)
+      .get({ project: reader.project, session: reader.sessionId, report: reportId, id: selected })) as { anchor: number } | undefined;
   if (row) return page.cursors.seal({ sortKey: String(row.anchor), id: selected, offset: 0 });
 }
 
@@ -179,47 +186,58 @@ function report(selection: StatusSelection, frame: Frame): View {
         view.warnings.push(`${info.unresolvedReviewCount} to review`);
       }
       const scope = { project: reader.project, session: reader.sessionId, report: reportId };
-      const publishedSections = `FROM ledger_publications p JOIN ledger_report_sections s USING(publication_id)
-        WHERE p.project=@project AND p.session_id=@session AND p.publication_id=@report`;
-      const { blocked, ongoing, next, delivered, pausedSections, pausedParts, closedItems } = dataRead(() => db.prepare(`SELECT
-        count(*) FILTER (WHERE s.payload->>'kind'='section' AND s.payload->>'state'='blocked') AS blocked,
-        count(*) FILTER (WHERE s.payload->>'kind'='section' AND s.payload->>'state'='ongoing') AS ongoing,
-        count(*) FILTER (WHERE s.payload->>'kind'='section' AND s.payload->>'state'='next') AS next,
-        count(*) FILTER (WHERE s.payload->>'kind'='section' AND s.payload->>'state'='delivered') AS delivered,
-        count(*) FILTER (WHERE s.payload->>'kind'='section' AND s.payload->>'state'='paused') AS pausedSections,
-        count(*) FILTER (WHERE s.payload->>'kind'='paused') AS pausedParts,
-        count(*) FILTER (WHERE s.payload->>'state'='abandoned') AS closedItems ${publishedSections}`).get(scope)) as
-        { blocked: number; ongoing: number; next: number; delivered: number; pausedSections: number; pausedParts: number; closedItems: number };
+      const { blocked, ongoing, next, delivered, pausedSections, pausedParts, folded, closedItems } = dataRead(() => db.prepare(`SELECT
+        count(*) FILTER (WHERE kind='section' AND state='blocked') AS blocked,
+        count(*) FILTER (WHERE kind='section' AND state='ongoing') AS ongoing,
+        count(*) FILTER (WHERE kind='section' AND state='next') AS next,
+        count(*) FILTER (WHERE kind='section' AND state='delivered') AS delivered,
+        count(*) FILTER (WHERE kind='section' AND state='paused') AS pausedSections,
+        count(*) FILTER (WHERE kind='paused') AS pausedParts,
+        count(*) FILTER (WHERE kind='paused' AND due_at IS NULL) AS folded,
+        count(*) FILTER (WHERE state='abandoned') AS closedItems ${reportSections}`).get(scope)) as
+        { blocked: number; ongoing: number; next: number; delivered: number; pausedSections: number; pausedParts: number; folded: number; closedItems: number };
       view.totals = { Blocked: blocked, Ongoing: ongoing, Next: next, Delivered: delivered };
       // The old pausedCount stored only unchanged parts; newer reports store the total.
       view.pausedTotal = pausedSections + pausedParts;
-      if (!frame.cursor) view.unchangedPauses = pausedParts;
+      if (!frame.cursor) view.unchangedPauses = folded;
       // The tool's fragment budget does not apply to this authorized local snapshot.
-      const rows = dataRead(() => db.prepare(`SELECT s.section_id AS id, s.position, s.payload AS text,
-        substr(s.payload->>'goal',1,121) AS workstream, substr(s.payload->>'state',1,16) AS state,
-        substr(CASE WHEN s.payload->>'state'='paused' THEN s.payload->>'resumeWhen'
-          ELSE s.payload->>'nextAction' END,1,121) AS action ${publishedSections}
-        AND s.position>=@start AND s.payload->>'state' IS NOT 'abandoned' AND s.payload->>'kind' IS NOT 'paused'
-        ORDER BY s.position LIMIT ${SECTION_LIMIT + 1}`).all({ ...scope, start: Number(first.rows[0].sortKey) })) as
-        { id: string; position: number; text: string; workstream: string | null; state: string | null; action: string | null }[];
+      const rows = dataRead(() => db.prepare(`SELECT id, position, payload AS text, due_at AS dueAt,
+        substr(payload->>'goal',1,121) AS workstream, substr(state,1,16) AS state,
+        substr(CASE WHEN state='paused' THEN resume_when ELSE payload->>'nextAction' END,1,121) AS action ${reportSections}
+        WHERE position>=@start AND ${visibleSection} ORDER BY position LIMIT ${SECTION_LIMIT + 1}`)
+        .all({ ...scope, start: Number(first.rows[0].sortKey) })) as
+        { id: string; position: number; text: string; dueAt: number | null; workstream: string | null; state: string | null; action: string | null }[];
       const clip = (value: string) => {
         const scalars = Array.from(value);
         return scalars.length > 120 ? scalars.slice(0, 120).join("") + "…" : value;
       };
+      const now = target ? view.at ?? Date.now() : Date.now();
       for (const row of rows.slice(0, SECTION_LIMIT)) {
         if (table && row.id !== "overview" && row.workstream && row.state) {
           const cells = reportTableRow({ workstream: clip(row.workstream), state: row.state, action: row.action && clip(row.action) });
           if (cells) (view.table ??= []).push(cells);
         }
-        section(row.id, reportId, row.text, view);
+        section(row.id, reportId, row.text, row.dueAt, now, view);
       }
       if (rows.length > SECTION_LIMIT) {
         const last = rows[SECTION_LIMIT - 1];
         view.next = first.cursors.seal({ id: last.id, sortKey: String(last.position), offset: 0 });
       }
       if (!view.next && closedItems) view.closedItems = closedItems;
-      const rank = (state: string) => briefingOrder.findIndex(value => value === state);
-      view.items.sort((a, b) => rank(a.work!.state) - rank(b.work!.state));
+      const ongoingItems = view.items.filter(item => item.work?.state === "Ongoing");
+      if (!target && ongoingItems.length) {
+        const progress = dataRead(() => db.prepare(`SELECT w.id,
+          (SELECT count(*) FROM ledger_steps s WHERE s.work_id=w.id AND s.disposition='completed') AS done,
+          (SELECT count(*) FROM ledger_steps s WHERE s.work_id=w.id AND s.disposition<>'removed') AS total,
+          (SELECT required_result FROM ledger_steps s WHERE s.work_id=w.id AND s.disposition='pending' ORDER BY position LIMIT 1) AS firstOpen
+          FROM ledger_work w WHERE w.project=@project AND w.session_id=@session AND w.state='ongoing'
+            AND w.id IN (SELECT value FROM json_each(@ids))`).all({ project: reader.project, session: reader.sessionId,
+          ids: JSON.stringify(ongoingItems.map(item => item.id)) })) as { id: string; done: number; total: number; firstOpen: string | null }[];
+        const byId = new Map(progress.map(({ id, done, total, firstOpen }) => [id, { done, total, firstOpen: firstOpen ?? undefined }]));
+        for (const item of ongoingItems) item.work!.progress = byId.get(item.id);
+      }
+      view.items.sort((a, b) => groups.indexOf(a.group as typeof groups[number]) - groups.indexOf(b.group as typeof groups[number]) ||
+        (a.work?.dueAt ?? 0) - (b.work?.dueAt ?? 0));
       return { first, view, reportId };
     }
     const { first, view, reportId } = collect();
@@ -426,6 +444,10 @@ export async function mountLedgerStatusScreen(ui: Pick<ExtensionUIContext, "cust
             candidate = { ...(candidate.location === frame.location ? frame : candidate), cursor: undefined, previous: [] };
           }
           if (selection.reader.incomplete) next.warnings.unshift("incomplete");
+          if (candidate.location.kind === "report" && view && candidate.selected &&
+              view.items.map(item => `${item.id}:${item.group}`).join("|") !== next.items.map(item => `${item.id}:${item.group}`).join("|")) {
+            candidate.offset = 0;
+          }
           const found = next.items.findIndex(item => item.id === candidate.selected);
           candidate.index = found < 0 ? Math.min(candidate.index ?? 0, Math.max(0, next.items.length - 1)) : found;
           candidate.selected = next.items[candidate.index]?.id;
@@ -486,7 +508,7 @@ export async function mountLedgerStatusScreen(ui: Pick<ExtensionUIContext, "cust
             : status?.kind === "current" ? "Already up to date" : undefined;
           const warnings = stamp || status?.kind === "failed" ? view.warnings.filter(value => value !== "Draft pending") : [...view.warnings];
           if (status?.kind === "failed") warnings.unshift("Couldn't write the report", status.reason);
-          const items = view.items.map(({ work, lines, at }) => ({ work, lines, at }));
+          const items = view.items.map(({ work, lines, at, group }) => ({ work, lines, at, group }));
           const result = renderLedgerStatus({ title, at, earlier, progress: stamp, warnings, overview, openDecisions, totals, pausedTotal,
             unchangedPauses, closedItems, table, items, hints }, index, frame.offset ?? 0, width, tui.terminal.rows, colors, Date.now(),
             label => typeof theme.style === "function" ? renderOpaquePill(theme, label, { fg: theme.colors.text, bg: theme.colors.selectedBg }) : colors.bold(label));

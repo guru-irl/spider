@@ -45,7 +45,7 @@ function fixture() {
   function publish(version: number, count = 1, label = "Proof", goal = "Ship", options: {
     overview?: string; unresolved?: number; pausedCount?: number; corrects?: string;
     lastReference?: { id: string; label: string; destination: string };
-    work?: Record<number, Record<string, string>>;
+    work?: Record<number, Record<string, unknown>>;
   } = {}) {
     const report = `report-${version}`;
     db.prepare(`INSERT INTO ledger_publications VALUES(?, 'example', 'parent', ?, ?, 1, ?, ?, ?, ?, ?)`)
@@ -63,7 +63,7 @@ function fixture() {
   return { db, selection, publish, id };
 }
 
-function panel(authorize: () => StatusSelection | undefined, theme = accentFixtureTheme(), onPublished?: () => void) {
+function panel(authorize: () => StatusSelection | undefined, theme = accentFixtureTheme(), onPublished?: () => void, iconStyle?: "text" | "nerd") {
   const controller = new AbortController();
   onTestFinished(() => controller.abort());
   let component!: Component;
@@ -77,7 +77,7 @@ function panel(authorize: () => StatusSelection | undefined, theme = accentFixtu
       component = factory(tui, theme, {} as never, value => { closed = true; resolve(value); }) as Component;
     }),
   };
-  const done = mountLedgerStatusScreen(ui, { authorize, onPublished, signal: controller.signal, subscribe(listener, repaint) {
+  const done = mountLedgerStatusScreen(ui, { authorize, onPublished, iconStyle, signal: controller.signal, subscribe(listener, repaint) {
     refresh = listener;
     minute = repaint;
     return () => { refresh = minute = undefined; };
@@ -97,6 +97,156 @@ function panel(authorize: () => StatusSelection | undefined, theme = accentFixtu
     expect(refresh).toBeUndefined();
   } };
 }
+
+it("groups work and expands only the selected report", async () => {
+  const { selection, publish } = fixture();
+  publish(1, 7, "Proof", "First ongoing", { work: {
+    2: { state: "paused", goal: "Future pause", resumeWhen: "2099-12-28" },
+    3: { state: "delivered", goal: "Done" },
+    4: { state: "blocked", goal: "Blocked" },
+    5: { state: "next", goal: "Not started" },
+    6: { goal: "Second ongoing", text: "Second detail", references: [
+      { id: "proof", label: "Proof", destination: "https://example.org" },
+    ] },
+    7: { state: "paused", goal: "Undated pause", reason: "Waiting for a reply" },
+  } });
+  const p = panel(() => selection);
+  p.terminal.rows = 60;
+  expect(p.text()).toMatch(/BLOCKED[\s\S]*IN PROGRESS[\s\S]*WAITING FOR A DATE[\s\S]*NOT STARTED[\s\S]*DELIVERED[\s\S]*PAUSED/);
+  expect(p.text()).not.toContain("Second detail");
+  expect(p.press(down, down)).toContain("Second detail");
+  await p.close();
+});
+
+it("counts only recorded live steps", async () => {
+  const { db, id, selection, publish } = fixture();
+  const updated = commitChange(db, owner, { op: "update", id, expectedRevision: 1, operationId: "add-steps",
+    reason: "Add checks", addSteps: ["Check build", "Ship build", "Remove old"] });
+  const started = commitChange(db, owner, { op: "record", id, expectedRevision: updated.revision,
+    operationId: "start-steps", checkpoint: "Started" });
+  const steps = db.prepare("SELECT id FROM ledger_steps WHERE work_id=? ORDER BY position").all(id) as { id: string }[];
+  publish(1, 2);
+  const p = panel(() => selection);
+  expect(p.text()).toContain("0 of 3");
+  expect(p.text()).toMatch(/Step +Check build/);
+  const collapsed = p.press(down);
+  expect(collapsed).toContain("Check build");
+  expect(collapsed).not.toMatch(/Step +Check build/);
+  const recorded = commitChange(db, owner, { op: "record", id, expectedRevision: started.revision, operationId: "record-steps", checkpoint: "Shipping checked",
+    dispositions: [{ stepId: steps[1].id, disposition: "completed", result: "Shipped" },
+      { stepId: steps[2].id, disposition: "removed", reason: "Not needed" }] });
+  p.refresh();
+  expect(p.text()).toContain("1 of 2");
+  expect(p.text()).toContain("Check build");
+  expect(p.press("h", "\r")).not.toMatch(/1 of 2|Check build/);
+  p.press(esc, esc);
+  commitChange(db, owner, { op: "block", id, expectedRevision: recorded.revision, operationId: "block-steps",
+    reason: "Waiting", waitingFor: "Approval", next: "Ask" });
+  p.refresh();
+  expect(p.text()).not.toContain("1 of 2");
+  await p.close();
+});
+
+it("shows zero and completed steps without inventing steps for other work", async () => {
+  const { db, id, selection, publish } = fixture();
+  const updated = commitChange(db, owner, { op: "update", id, expectedRevision: 1, operationId: "eight-steps",
+    reason: "Add checks", addSteps: Array.from({ length: 8 }, (_, i) => `Check ${i + 1}`) });
+  const started = commitChange(db, owner, { op: "record", id, expectedRevision: updated.revision,
+    operationId: "begin-eight", checkpoint: "Started" });
+  publish(1, 2);
+  const p = panel(() => selection);
+  expect(p.text()).toContain("0 of 8");
+  expect(p.press(down)).toContain("Check 1");
+  expect(p.text()).not.toContain("0 of 0");
+  const steps = db.prepare("SELECT id FROM ledger_steps WHERE work_id=? ORDER BY position").all(id) as { id: string }[];
+  commitChange(db, owner, { op: "record", id, expectedRevision: started.revision, operationId: "finish-eight", checkpoint: "Checked",
+    dispositions: steps.map(step => ({ stepId: step.id, disposition: "completed" as const, result: "Done" })) });
+  p.refresh();
+  expect(p.text()).toContain("8 of 8");
+  expect(p.text()).not.toContain("Check 1");
+  await p.close();
+});
+
+it("keeps metadata and whole words on narrow unselected rows", async () => {
+  const { db, id, selection, publish } = fixture();
+  const updated = commitChange(db, owner, { op: "update", id, expectedRevision: 1, operationId: "long-steps",
+    reason: "Add checks", addSteps: ["Check build"] });
+  commitChange(db, owner, { op: "record", id, expectedRevision: updated.revision, operationId: "start-long", checkpoint: "Started" });
+  publish(1, 3, "Proof", "SupercalifragilisticexpialidociousSupercalifragilisticexpialidocious", { work: {
+    2: { state: "blocked", goal: "Blocked first" }, 3: { state: "paused", goal: "Scheduled", resumeWhen: "2099-12-28" },
+  } });
+  const p = panel(() => selection);
+  p.terminal.rows = 44;
+  p.terminal.columns = 40;
+  const text = p.text();
+  expect(text).toContain("0 of 1");
+  expect(text).toContain("Dec 28");
+  expect(text).not.toContain("Supercalifragilistic");
+  expect(text).toContain("Esc close");
+  expect(p.press(down)).toContain("0 of 1");
+  await p.close();
+  for (const style of ["text", "nerd"] as const) {
+    const sized = panel(() => selection, accentFixtureTheme(), undefined, style);
+    for (const height of [12, 24, 44]) {
+      sized.terminal.rows = height;
+      for (const width of [40, 58, 78, 130]) {
+        sized.terminal.columns = width;
+        expect(sized.press(down)).toContain("0 of 1");
+        expect(sized.text()).toContain("Esc close");
+        expect(sized.press(down)).toContain("Dec 28");
+        expect(sized.text()).toContain("Esc close");
+        sized.press("\x1b[A", "\x1b[A");
+      }
+    }
+    await sized.close();
+  }
+});
+
+it("keeps selected work across groups", async () => {
+  const { id, selection, publish } = fixture();
+  publish(1, 3, "Proof", "Selected work", { work: { 3: { state: "blocked" } } });
+  const targets: StatusTarget[] = [];
+  selection.navigate = target => { targets.push(target); };
+  const p = panel(() => selection);
+  expect(p.press(down)).toContain("Selected work");
+  publish(2, 3, "Proof", "Selected work", { work: { 1: { state: "blocked" } } });
+  selection.reader.indexRevision++;
+  p.refresh();
+  p.press("\r");
+  expect(targets.at(-1)).toMatchObject({ workId: id, reportId: "report-2" });
+  await p.close();
+});
+
+it("unfolds dated pauses once", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  onTestFinished(() => vi.useRealTimers());
+  vi.setSystemTime(new Date("2026-02-01T00:00:00Z"));
+  const { selection, publish } = fixture();
+  publish(1, 64, "Proof", "Ship", { work: {
+    3: { kind: "paused", state: "paused" },
+    61: { kind: "paused", state: "paused", goal: "Date only", resumeWhen: "2026-03-01" },
+    62: { kind: "paused", state: "paused", goal: "Offset date", resumeWhen: "2026-02-02T00:00:00+05:00" },
+    63: { kind: "paused", state: "paused", goal: "Malformed", resumeWhen: "after March" },
+    64: { state: "paused", goal: "Undated changed", reason: "Waiting for a reply" },
+  } });
+  const p = panel(() => selection);
+  p.terminal.rows = 100;
+  expect(p.text()).toContain("2 unchanged pauses");
+  const later = p.press(right);
+  expect(later).toContain("WAITING FOR A DATE");
+  expect(later.match(/Date only/g)).toHaveLength(1);
+  expect(later).toContain("Offset date");
+  expect(later).toContain("Undated changed");
+  expect(later).not.toMatch(/Malformed|unchanged pause/);
+  vi.setSystemTime(new Date("2026-03-02T00:00:00Z"));
+  p.refresh();
+  expect(p.text()).toContain("DUE NOW");
+  p.press("h", "\r", right);
+  expect(p.text()).toContain("WAITING FOR A DATE");
+  expect(p.text()).not.toContain("DUE NOW");
+  p.press(esc, esc);
+  await p.close();
+});
 
 it("repaints the report age on the minute without a data read", async () => {
   vi.useFakeTimers({ toFake: ["Date"] });
@@ -239,7 +389,10 @@ it("opens the full latest report and retains the selected dated version after pu
   for (let i = 1; i <= 6; i++) publish(i, i === 6 ? 6 : 1);
   commitChange(db, owner, add("Later"));
   const p = panel(() => selection);
-  for (const label of ["Release 6", "Older report, facts have changed since", "3 to review", "Update 6.1", "Update 6.6"]) expect(p.text()).toContain(label);
+  for (const label of ["Release 6", "Older report, facts have changed since", "3 to review", "Update 6.1", "Task 6"]) expect(p.text()).toContain(label);
+  expect(p.text()).not.toContain("Update 6.6");
+  expect(p.press(...Array(5).fill(down))).toContain("Update 6.6");
+  p.press(...Array(5).fill("\x1b[A"));
   expect(p.text()).not.toMatch(/2026-01-06|Release 5|Proof|←→ page/);
   expect(p.press("h")).toContain("Jan 5");
   expect(p.text()).not.toContain("Release 1");
@@ -373,8 +526,10 @@ it("reads large historical pages once while keeping copied table rows and last e
   const first = p.press("\r");
   expect(reportReads).toBe(1);
   expect(first).toContain("Historical ship");
-  expect(first).toContain("Update 1.61");
+  expect(first).toContain("Task 61");
+  expect(first).not.toContain("Update 1.61");
   expect(first).not.toContain("Update 1.5\n");
+  expect(p.press(...Array(58).fill(down))).toContain("Update 1.61");
   reportReads = 0;
   const later = p.press(right);
   expect(reportReads).toBe(1);
@@ -626,7 +781,7 @@ it("blanks and requests paint when access disappears during a failed data read",
 });
 
 it("blanks immediately when the final snapshot assertion fails once", async () => {
-  const { db, selection, publish } = fixture();
+  const { selection, publish } = fixture();
   publish(1);
   const targets: StatusTarget[] = [];
   selection.navigate = target => { targets.push(target); };
@@ -634,12 +789,10 @@ it("blanks immediately when the final snapshot assertion fails once", async () =
   selection.assertCurrent = () => {
     if (fail) { fail = false; failed = true; throw new Error("access revoked"); }
   };
-  const prepare = db.prepare.bind(db);
-  const spy = vi.spyOn(db, "prepare").mockImplementation((sql: string) => {
-    if (armed && sql.includes("SELECT s.section_id AS id")) { armed = false; fail = true; }
-    return prepare(sql);
-  });
-  onTestFinished(() => spy.mockRestore());
+  Object.defineProperty(selection, "draftPending", { get() {
+    if (armed) { armed = false; fail = true; }
+    return false;
+  } });
   const p = panel(() => selection);
   expect(p.text()).toContain("Release 1");
   armed = true;
@@ -837,7 +990,7 @@ it("places the table between the saved overview and details without changing evi
   const p = panel(() => selection);
   expect(p.press("h")).not.toContain("Workstream");
   const wide = p.press(down, "\r");
-  expect(wide).toMatch(/Older report, facts have changed since[\s\S]*Release 1[\s\S]*Workstream +State +Next action\s+Ship 界面 +Ongoing +Verify[\s\S]*Task 6 +Ongoing +Verify\s+▌ ● Ship 界面/);
+  expect(wide).toMatch(/Older report, facts have changed since[\s\S]*Release 1[\s\S]*Workstream +State +Next action\s+Ship 界面 +Ongoing +Verify[\s\S]*Task 6 +Ongoing +Verify\s+IN PROGRESS +6\s+▌ ● Ship 界面/);
   expect(wide).not.toMatch(/Live goal|Live next|\u202e/);
   const [header, first, second] = wide.split("\n").filter(line => /Workstream|Ongoing/.test(line));
   for (const row of [first, second]) {
@@ -1039,16 +1192,17 @@ it("lays out the briefing with safe text, blocked work first, and only useful ac
   const rendered = rows.join("\n");
   expect(rendered.match(/Await editor/g)).toHaveLength(1);
   expect(rendered).toMatch(/Checked once\.\s+▌ +Blocked by +Await editor\.\s+▌ +Next +Verify/);
-  expect(rendered).toMatch(/Outcome +Finished cleanly/);
+  expect(rendered).not.toMatch(/Outcome +Finished cleanly/);
   expect(rendered).toContain("1 unchanged pause");
   expect(rendered).toContain("1 closed item");
   expect(rendered).not.toMatch(/After release|Update 1.2|Parent|River|unresolved|to review|Task 7|v links|p PRs|l earlier reports/);
   expect(rendered).toContain("Enter open in Ledger");
-  p.press(down, down);
+  expect(p.press(down, down, down)).toMatch(/Outcome +Finished cleanly/);
+  p.press("\x1b[A");
   expect(p.text()).toContain("v links");
   expect(p.text()).toContain("6 links");
   p.press(down, down);
-  expect(p.text()).toMatch(/■ Task 2\s+▌ +Resumes when +After release/);
+  expect(p.text()).toMatch(/■ Task 2\s+▌ +Update 1\.2\s+▌ +Resumes when +After release/);
   await p.close();
 });
 
@@ -1080,9 +1234,11 @@ it("shows why blocked work has stopped once and keeps the progress note of older
   const p = panel(() => selection);
   p.terminal.rows = 50;
   const text = p.text(130);
-  for (const fact of ["Key expired", "a new key", "Approval missing", "the editor", "Checked again"]) {
-    expect(text.split(fact)).toHaveLength(2);
-  }
+  for (const fact of ["Key expired", "a new key"]) expect(text.split(fact)).toHaveLength(2);
+  expect(text).not.toMatch(/Approval missing|the editor|Checked again/);
+  const second = p.press(down);
+  for (const fact of ["Approval missing", "the editor", "Checked again"]) expect(second.split(fact)).toHaveLength(2);
+  expect(second).not.toMatch(/Key expired|a new key/);
   await p.close();
 });
 
@@ -1195,7 +1351,7 @@ it("opens a small pane on the summary and returns to it from the first item", as
   expect(opened).toMatch(/ongoing[\s\S]*Ship/);
   expect(opened).not.toContain("Final detail");
   expect(p.press("\x1b[6~")).toContain("Final detail");
-  expect(p.press(down)).not.toMatch(/\d ongoing/);
+  expect(p.press(down)).toMatch(/▌ ● Task 2\s+▌ +Update 1\.2/);
   expect(p.press("\x1b[A")).toBe(opened);
   p.terminal.rows = 12;
   expect(p.text().split("\n")[0]).toContain("Status");

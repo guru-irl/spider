@@ -36,6 +36,7 @@ interface Summary {
   resume: string;
   outcome: string;
   latest: string;
+  checkpoint: string | null;
   due: number;
   priority: number;
   displayNumber: number;
@@ -48,7 +49,7 @@ interface Summary {
 
 const priority = "CASE w.state WHEN 'blocked' THEN 2 WHEN 'ongoing' THEN 1 ELSE 0 END";
 const projection = `SELECT w.id, owner_revision AS position, ${priority} AS priority, goal, state, next,
-  reason, resume_when AS resume, outcome, waiting_for AS waitingFor, done_when AS doneWhen,
+  reason, resume_when AS resume, outcome, waiting_for AS waitingFor, done_when AS doneWhen, checkpoint,
   display_number AS displayNumber, updated_at AS changedAt,
   (SELECT count(*) FROM ledger_steps s WHERE s.work_id=w.id AND s.disposition='completed') AS stepsDone,
   (SELECT count(*) FROM ledger_steps s WHERE s.work_id=w.id AND s.disposition<>'removed') AS stepsTotal,
@@ -134,7 +135,7 @@ function detail(db: Db, reader: LedgerSelection["reader"], row: Summary): Ledger
     ORDER BY a.assigned_at DESC,a.id LIMIT 5`).all(params)) as { name: string }[];
   const linkCount = data(() => db.prepare(`SELECT count(*) FROM ledger_references r JOIN ledger_work w ON w.id=r.work_id
     WHERE ${scoped} AND w.id=@id`).pluck().get(params)) as number;
-  return { work: work(row), completion: row.doneWhen, workers: workers.map(item => item.name),
+  return { work: work(row), completion: row.doneWhen, checkpoint: row.checkpoint ?? undefined, workers: workers.map(item => item.name),
     blockers: row.state === "blocked" ? [row.reason ?? "", row.waitingFor ?? ""] : [],
     linkCount, steps: steps.map(step => ({ text: step.text, done: !!step.done })) };
 }

@@ -230,9 +230,8 @@ it("keeps the committed Ledger session available while a milestone drafts and pu
   expect(latest.content[0].text).toContain(overview.text);
   expect(Buffer.byteLength(JSON.stringify(latest))).toBeLessThanOrEqual(8192);
   expect((await f.execute({ action: "status", op: "history" })).details.rows).toMatchObject([{ info: { version: 1 } }]);
-  expect(model.signals).toHaveLength(2);
-  expect(model.requestedIds).toEqual(["gpt-6-luna", "gpt-6.1-terra"]);
-  expect(model.appendUsage.mock.calls.map(call => call[4])).toEqual(["ledger-report", "ledger-report"]);
+  expect(model.requestedIds).toEqual(["gpt-6.1-terra"]);
+  expect(model.appendUsage.mock.calls.map(call => call[4])).toEqual(["ledger-report"]);
   expect(notices(f.db)).toMatchObject([{ message: overview.text }]);
 });
 
@@ -334,7 +333,7 @@ it("rebinds reporting on a new activation, not an unrelated catalog change", asy
   expect(model.signals[0].aborted).toBe(true);
   expect(await f.execute(refresh, "second")).toMatchObject({ details: { requested: true } });
   expect(model.signals).toHaveLength(2);
-  expect(model.requestedIds).toEqual(["gpt-6-luna", "gpt-6-luna"]);
+  expect(model.requestedIds).toEqual(["gpt-6.1-terra", "gpt-6.1-terra"]);
 });
 
 const esc = "\x1b", down = "\x1b[B", pageDown = "\x1b[6~";

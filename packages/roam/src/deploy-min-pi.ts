@@ -69,7 +69,10 @@ export function switchPi(site: Site, revert: boolean): void {
   let alreadyRestored = false;
   for (;;) {
     const [active, next, old] = [identity(target), identity(candidate), identity(before)];
-    if (revert && active !== null && old === null) { alreadyRestored = true; break; } // Nothing was moved.
+    if (revert && active !== null && active !== replacement.id && old === null) { // Nothing was moved.
+      if (active !== original.id) return; // Someone else replaced Pi after staging.
+      alreadyRestored = true; break;
+    }
     if (active === original.id && next === replacement.id && old === null) {
       renameSync(target, before);
     } else if (active === null && next === replacement.id && old === original.id) {

@@ -242,6 +242,8 @@ it('rechecks the active Pi when retrying an already restored exchange', async ()
 it('leaves an independently replaced Pi alone when the exchange never started', async () => {
   const f = piFixture(false);
   cpSync(f.target, `${f.target}.other`, { recursive: true });
+  writeFileSync(`${f.target}.other/package.json`, JSON.stringify({ ...JSON.parse(readFileSync(`${f.target}/package.json`, 'utf8')) as object, version: '9.9.9' }));
+  writeFileSync(`${f.target}.other/dist/cli.js`, "console.log('9.9.9')\n");
   renameSync(f.target, `${f.target}.displaced`);
   renameSync(`${f.target}.other`, f.target);
   const replaced = f.id(f.target);

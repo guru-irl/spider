@@ -115,6 +115,59 @@ it("opens only the selected live decision", async () => {
   await p.close();
 });
 
+it("brings decisions back within a minute after they could not be read", async () => {
+  const { selection, publish } = fixture();
+  publish(1);
+  let locked = true;
+  Object.assign(selection, { decisions: () => {
+    if (locked) throw new Error("database is locked");
+    return [{ id: "D1", title: "Choose build", revision: 1 }];
+  } });
+  const p = panel(() => selection);
+  expect(p.text()).toContain("Decisions can't be read right now");
+  expect(p.text()).toContain("Update 1.1");
+  locked = false;
+  p.minute();
+  expect(p.text()).toMatch(/NEEDS YOU +1[\s\S]*Choose build/);
+  expect(p.text()).not.toContain("can't be read");
+  await p.close();
+});
+
+it("moves a published pause to due now when its date arrives", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  onTestFinished(() => { vi.useRealTimers(); });
+  vi.setSystemTime(new Date("2026-02-01T00:00:00Z"));
+  const { selection, publish } = fixture();
+  // The live work is ongoing, so only the report knows this date.
+  publish(1, 1, "Proof", "Rescheduled work", { work: { 1: { state: "paused", resumeWhen: "2026-02-01T00:10:00Z" } } });
+  const p = panel(() => selection);
+  expect(p.text()).toMatch(/WAITING FOR A DATE +1[\s\S]*Rescheduled work/);
+  vi.setSystemTime(new Date("2026-02-01T00:09:00Z"));
+  p.minute();
+  expect(p.text()).toContain("WAITING FOR A DATE");
+  vi.setSystemTime(new Date("2026-02-01T00:10:00Z"));
+  p.minute();
+  expect(p.text()).toMatch(/DUE NOW +1[\s\S]*Rescheduled work/);
+  expect(p.text()).not.toContain("WAITING FOR A DATE");
+  await p.close();
+});
+
+it("returns from links and history to the same place in the report", async () => {
+  const { selection, publish } = fixture();
+  publish(1, 3, "Proof", "Ship", { work: { 1: { text: `First detail. ${"extra words ".repeat(120)}Final detail.` } } });
+  const p = panel(() => selection);
+  p.terminal.columns = 40;
+  p.terminal.rows = 24;
+  p.text();
+  const scrolled = p.press("\x1b[6~", "\x1b[6~");
+  expect(scrolled).not.toContain("First detail");
+  expect(p.press("v")).not.toBe(scrolled);
+  expect(p.press(esc)).toBe(scrolled);
+  expect(p.press("h")).not.toBe(scrolled);
+  expect(p.press(esc)).toBe(scrolled);
+  await p.close();
+});
+
 it("requires a fresh Enter after a decision changes or disappears", async () => {
   const { selection, publish } = fixture();
   publish(1);

@@ -52,7 +52,8 @@ type Location = { kind: "report"; reportId?: string } | { kind: "history" | "prs
 type Bookmark = { cursor?: string; selected?: string; index?: number; offset?: number };
 type Frame = Bookmark & { location: Location; previous: Bookmark[] };
 type Item = StatusItem & { id: string; target?: StatusTarget; reportId?: string; decisionId?: DecisionId; decisionRevision?: number };
-type View = Omit<StatusPage, "items" | "hints"> & { items: Item[]; next?: string };
+/** `recheckAt` is when this page must be read again even if nothing is written. */
+type View = Omit<StatusPage, "items" | "hints"> & { items: Item[]; next?: string; recheckAt?: number };
 const latest = (): Frame => ({ location: { kind: "report" }, previous: [] });
 const workStates = new Map(briefingOrder.map(state => [state.toLowerCase(), state]));
 const SECTION_LIMIT = 60;
@@ -226,6 +227,8 @@ function report(selection: StatusSelection, frame: Frame): View {
         view.next = first.cursors.seal({ id: last.id, sortKey: String(last.position), offset: 0 });
       }
       if (!view.next && closedItems) view.closedItems = closedItems;
+      const waiting = view.items.flatMap(item => item.work?.dueAt !== undefined && item.work.dueAt > now ? item.work.dueAt : []);
+      if (!target && waiting.length) view.recheckAt = Math.min(...waiting);
       const ongoingItems = view.items.filter(item => item.work?.state === "Ongoing");
       if (!target && ongoingItems.length) {
         const progress = dataRead(() => db.prepare(`SELECT w.id,
@@ -252,7 +255,10 @@ function report(selection: StatusSelection, frame: Frame): View {
         view.items.unshift(...selection.decisions().map(({ id, title, revision }) => ({
           id: `decision:${id}`, decisionId: id, decisionRevision: revision, decision: title, group: "NEEDS YOU", lines: [],
         })));
-      } catch { view.warnings.push("Decisions can't be read right now"); }
+      } catch {
+        view.warnings.push("Decisions can't be read right now");
+        view.recheckAt = 0;
+      }
     }
     return view;
   });
@@ -452,13 +458,14 @@ export async function mountLedgerStatusScreen(ui: Pick<ExtensionUIContext, "cust
             }
           }
           const cursor = candidate.cursor, kind = candidate.location.kind;
+          const samePage = candidate.location === frame.location && cursor === frame.cursor;
           const next = readView(selection, candidate);
           bound();
           if (cursor && !candidate.cursor && kind !== "report" && kind !== "history") {
             candidate = { ...(candidate.location === frame.location ? frame : candidate), cursor: undefined, previous: [] };
           }
           if (selection.reader.incomplete) next.warnings.unshift("incomplete");
-          if (candidate.location.kind === "report" && view && candidate.selected &&
+          if (samePage && candidate.location.kind === "report" && view && candidate.selected &&
               view.items.map(item => `${item.id}:${item.group}`).join("|") !== next.items.map(item => `${item.id}:${item.group}`).join("|")) {
             candidate.offset = 0;
           }
@@ -486,7 +493,10 @@ export async function mountLedgerStatusScreen(ui: Pick<ExtensionUIContext, "cust
         if (nativeUnavailable && !atLatest()) return;
         if (receipt?.result?.kind === "current") receipt = undefined;
         return update();
-      }, () => tui.requestRender());
+      }, () => {
+        if (view?.recheckAt !== undefined && view.recheckAt <= Date.now()) update();
+        else tui.requestRender();
+      });
       update();
       return coverTranscript(tui, {
         handleInput: update, invalidate() {},

@@ -107,7 +107,7 @@ it("opens only the selected live decision", async () => {
   ] });
   const openDecision = vi.fn();
   const p = panel(() => selection, accentFixtureTheme(), undefined, "text", { onHandle() {}, onDismiss() {}, openDecision } as StatusLifecycle);
-  expect(p.text()).toMatch(/NEEDS YOU +2[\s\S]*Choose build[\s\S]*Choose date/);
+  expect(p.text()).toMatch(/NEEDS YOU +2[\s\S]*◆ Choose build[\s\S]*◆ Choose date/);
   expect(p.text()).toContain("Enter decision");
   p.press(down, "\r");
   expect(openDecision).toHaveBeenCalledOnce();
@@ -181,6 +181,8 @@ it("groups work and expands only the selected report", async () => {
   p.terminal.rows = 60;
   expect(p.text()).toMatch(/BLOCKED[\s\S]*IN PROGRESS[\s\S]*WAITING FOR A DATE[\s\S]*NOT STARTED[\s\S]*DELIVERED[\s\S]*PAUSED/);
   expect(p.text()).not.toContain("Second detail");
+  // The headings count everything on this page, so no second row of counts.
+  expect(p.text()).not.toMatch(/\d (blocked|ongoing|next|delivered|paused)/);
   expect(p.press(down, down)).toContain("Second detail");
   await p.close();
 });
@@ -195,7 +197,7 @@ it("counts only recorded live steps", async () => {
   publish(1, 2);
   const p = panel(() => selection);
   expect(p.text()).toContain("0 of 3");
-  expect(p.text()).toMatch(/Step +Check build/);
+  expect(p.text()).toMatch(/Update 1\.1[\s\S]*Step +Check build[\s\S]*Next /);
   const collapsed = p.press(down);
   expect(collapsed).toContain("Check build");
   expect(collapsed).not.toMatch(/Step +Check build/);
@@ -1413,7 +1415,7 @@ it("opens a small pane on the summary and returns to it from the first item", as
   const title = lines.findIndex(line => line.includes("Status"));
   expect(title).toBe(1);
   expect(lines.slice(title + 1).find(line => line.trim())).toContain("Summary starts here.");
-  expect(opened).toMatch(/ongoing[\s\S]*Ship/);
+  expect(opened).toMatch(/IN PROGRESS[\s\S]*Ship/);
   expect(opened).not.toContain("Final detail");
   expect(p.press("\x1b[6~")).toContain("Final detail");
   expect(p.press(down)).toMatch(/▌ ● Task 2\s+▌ +Update 1\.2/);

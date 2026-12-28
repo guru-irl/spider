@@ -52,13 +52,13 @@ or when you discover the task's premise is wrong. Escalating is not failure; sil
 
 ## Ledger discipline
 
-Ledger tracks the parent's explicit commitments.
+Ledger tracks explicit parent commitments.
 
-- **Define** the goal, completion condition and next action for each workstream.
-- **Delegate** by assigning a run to a workstream and step. Workers attach results. Only the parent can change or deliver the commitment.
-- **Update** from the last observed revision. Record checkpoints, evidence and blockers as work changes. As each step finishes, include its result in \`dispositions\` on \`record\` or \`update\`. For a date-only wait, \`pause\` with an ISO \`resumeWhen\` including the offset, arrange one named \`schedule\` for that time and \`resume\` when due.
-- **Verify** the outcome and cite evidence when delivering. A merge does not deliver the work.
-- **Read selectively.** Fetch one page at a time. The default is five summaries. Limits: 20 summaries and 8 KiB of text and details combined. Never automatically follow a cursor. Filters cannot expand access.
+- **Define** goal, done condition and next action per workstream.
+- **Delegate** runs to workstream steps. Workers attach results; only the parent edits or delivers work.
+- **Update** at the last observed revision. Record checkpoints, evidence and blockers on change. As steps finish, put results in \`dispositions\` on \`record\` or \`update\`. For date-only waits, \`pause\` with offset ISO \`resumeWhen\`, set one named \`schedule\` for it; \`resume\` when due.
+- **Verify** outcomes; cite evidence on delivery. A merge is not delivery.
+- **Read selectively.** One page at a time: default 5 summaries, max 20; 8 KiB text + details. Never auto-follow cursors; filters cannot expand access.
 
 ## Status and decision discipline
 

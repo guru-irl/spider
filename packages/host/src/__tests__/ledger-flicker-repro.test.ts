@@ -17,7 +17,7 @@ const owner = { project: "example", sessionId: "parent" };
 const add = (goal: string) => ({ op: "add" as const, operationId: goal, goal, doneWhen: `Verified ${goal}`, next: "Check" });
 const esc = "\x1b", right = "\x1b[C", pageDown = "\x1b[6~";
 
-function fixture(rows = 12) {
+function fixture(rows = 12, compact = false) {
   vi.stubEnv("PI_SUBAGENT_CHILD", "0");
   vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
   vi.setSystemTime(new Date("2026-01-02T00:00:00Z"));
@@ -26,13 +26,14 @@ function fixture(rows = 12) {
   installLedgerDb(db, "local");
   db.prepare("UPDATE roam_meta SET store_key=?").run(owner.project);
   db.exec("INSERT INTO sessions(id,started_at,origin_machine) VALUES ('parent',1,'local'),('other',1,'local')");
-  const ids = Array.from({ length: 105 }, (_, i) => commitChange(db, owner, {
-    ...add(`Work ${i + 1}`), ...(i === 104 ? { steps: Array.from({ length: 35 }, (_, n) => `Step ${n + 1}: ${"long wrapping detail ".repeat(4)}`) } : {}),
+  const count = compact ? 1 : 105;
+  const ids = Array.from({ length: count }, (_, i) => commitChange(db, owner, {
+    ...add(`Work ${i + 1}`), ...(!compact && i === 104 ? { steps: Array.from({ length: 35 }, (_, n) => `Step ${n + 1}: ${"long wrapping detail ".repeat(4)}`) } : {}),
   }).id);
   db.prepare("INSERT INTO ledger_publications VALUES('pub', 'example', 'parent', 1, 'draft', 1, '2026-01-01T12:00:00Z', 'Report', 0, 0, NULL)").run();
   const insert = db.prepare("INSERT INTO ledger_report_sections VALUES('pub',?,?,?)");
   insert.run(0, "overview", JSON.stringify({ kind: "overview", text: "Report" }));
-  insert.run(1, ids[104], JSON.stringify({ kind: "section", id: ids[104], state: "ongoing", goal: "Work 105", text: "detail ".repeat(90), references: Array.from({ length: 7 }, (_, i) => ({ id: `ref-${i}`, label: `Proof ${i}`, destination: "https://example.org" })) }));
+  insert.run(1, ids[count - 1], JSON.stringify({ kind: "section", id: ids[count - 1], state: "ongoing", goal: `Work ${count}`, text: compact ? "detail" : "detail ".repeat(90), references: Array.from({ length: compact ? 0 : 7 }, (_, i) => ({ id: `ref-${i}`, label: `Proof ${i}`, destination: "https://example.org" })) }));
   const writer = openDb(db.raw.name);
   const ctx = { cwd: root, mode: "tui", hasUI: true, sessionManager: { getSessionId: () => owner.sessionId } } as ExtensionContext;
   const project = { dbPath: db.raw.name, projectKey: owner.project } as unknown as ProjectInfo;
@@ -214,7 +215,7 @@ test("a due boundary refreshes Ledger without a write", async () => {
 });
 
 test("refreshes a title at constant count", async () => {
-  const f = fixture(24);
+  const f = fixture(24, true);
   const external = openDecisionStore(f.writer, owner.sessionId);
   const decision = external.post({ title: "Original title", why: "The next step depends on the chosen direction.",
     question: "Which option?", options: [{ label: "First", effect: "This selects the first available path." },
@@ -234,8 +235,8 @@ test("refreshes a title at constant count", async () => {
 });
 
 test("a saved pause moves to due now without a write", async () => {
-  const f = fixture(24);
-  const id = f.ids[104], resumeWhen = "2026-01-02T00:00:02Z";
+  const f = fixture(24, true);
+  const id = f.ids[0], resumeWhen = "2026-01-02T00:00:02Z";
   commitChange(f.db, owner, { op: "pause", id, operationId: "pause-status", expectedRevision: 1, reason: "Waiting", resumeWhen });
   f.db.prepare("DELETE FROM ledger_report_sections WHERE publication_id='pub' AND position=1").run();
   f.db.prepare("INSERT INTO ledger_report_sections VALUES('pub',1,?,?)")
@@ -253,7 +254,7 @@ test("a saved pause moves to due now without a write", async () => {
 });
 
 test("removes stale titles when native reads fail and restores them on recovery", async () => {
-  const f = fixture(24);
+  const f = fixture(24, true);
   const external = openDecisionStore(f.writer, owner.sessionId);
   const decision = external.post({ title: "First title", why: "The next step depends on the chosen direction.",
     question: "Which option?", options: [{ label: "First", effect: "This selects the first available path." },
@@ -289,7 +290,7 @@ test("idle Status ticks do not resample native values", async () => {
 });
 
 test("native-only PR and decision title changes reach Status", async () => {
-  const f = fixture(24);
+  const f = fixture(24, true);
   const ref = parsePullRequest("https://github.com/example/repo/pull/42")!;
   f.store.editPullRequests([ref], []);
   const row = f.store.listPullRequests()[0];

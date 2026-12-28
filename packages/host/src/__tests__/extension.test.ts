@@ -127,8 +127,8 @@ it("tells parents when to complete steps", () => {
   expect(spider.description).toMatch(/As each step finishes.*dispositions.*record or update/);
   expect(spider.description).toMatch(/pause.*resumeWhen.*schedule/);
   const guidance = buildSpiderBlock();
-  expect(guidance).toMatch(/As each step finishes.*`dispositions`.*`record` or `update`/);
-  expect(guidance).toMatch(/date-only wait.*`pause`.*`resumeWhen`.*`schedule`.*`resume`/);
+  expect(guidance).toMatch(/As (?:each step finishes|steps finish).*`dispositions`.*`record` or `update`/);
+  expect(guidance).toMatch(/date-only wait.*`pause`.*offset.*`resumeWhen`.*one named `schedule`.*`resume` when due/);
 });
 
 const addPlan = { action: "ledger", op: "add", goal: "Write plan", doneWhen: "Plan approved", next: "Draft plan" } as const;

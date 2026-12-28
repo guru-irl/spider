@@ -49,8 +49,8 @@ function overviewPrompt(sections: OverviewEntry[]): string {
     if (fits(encode())) included.set(entry, details);
     else input.sections.pop();
   }
-  for (const [entry, details] of included) {
-    for (const field of ["workerResultSinceCheckpoint", "blocker", "pauseReason", "resumeWhen", "pauseDue", "checkpoint", "nextStep"] as const) {
+  for (const field of ["workerResultSinceCheckpoint", "blocker", "pauseReason", "resumeWhen", "pauseDue", "checkpoint", "nextStep"] as const) {
+    for (const [entry, details] of included) {
       if (details[field] === undefined) continue;
       Object.assign(entry, { [field]: details[field] });
       if (!fits(encode())) delete entry[field];

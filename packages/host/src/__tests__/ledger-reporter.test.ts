@@ -337,6 +337,32 @@ it("sends worker results and blockers after the latest parent checkpoint", async
   expect(await entry()).not.toHaveProperty("workerResultSinceCheckpoint");
 });
 
+it("keeps a blocked worker and a due pause when long checkpoints exceed 8 KiB", async () => {
+  const f = fixture();
+  const works = Array.from({ length: 11 }, (_, i) => commitChange(f.db, owner, { op: "add", operationId: `long-${i}`,
+    goal: `Work ${i + 10}`, doneWhen: "Verified", next: "Check", steps: ["Verify"] })).sort((a, b) => a.id < b.id ? -1 : 1);
+  for (const work of works) commitChange(f.db, owner, { op: "record", id: work.id, expectedRevision: 1,
+    operationId: `start-${work.id}`, checkpoint: "c".repeat(800) });
+  const last = readWork(f.db, owner, works.at(-1)!.id);
+  f.db.exec("INSERT INTO runs(id,session_id,agent,name,status,phase,origin_machine) VALUES ('worker','parent','worker','Scout','queued','custom','local')");
+  const assignment = bindAssignment(f.db, owner, { runId: "worker", stageId: "single",
+    target: { id: last.id, stepId: last.steps[0].id, expectedRevision: 2 } });
+  f.db.prepare("INSERT INTO run_events(uuid,run_id,session_id,ts,type,summary,payload) VALUES ('stop','worker','parent',1,'escalation','',?)")
+    .run(JSON.stringify({ severity: "blocked" }));
+  attachResult(f.db, { owner, assignment }, { uuid: "stop" });
+  const paused = f.add("Paused");
+  commitChange(f.db, owner, { op: "pause", id: paused.id, expectedRevision: 1, operationId: "pause", reason: "Later",
+    resumeWhen: "2020-01-01T00:00:00.000Z" });
+  let prompt = "";
+  const result = await f.run(async (_, p) => { prompt = p; return answer; });
+  if (result.status !== "staged") throw Error("Report did not stage");
+  expect(Buffer.byteLength(prompt)).toBeLessThanOrEqual(8192);
+  const { sections } = JSON.parse(prompt);
+  expect(sections).toHaveLength(12);
+  expect(sections.find((entry: { goal: string }) => entry.goal === last.goal)).toMatchObject({ workerResultSinceCheckpoint: "blocked" });
+  expect(sections.at(-1)).toMatchObject({ state: "paused", pauseReason: "Later", pauseDue: true });
+});
+
 it("identifies a due pause even when its revision has not changed", async () => {
   const f = fixture(), work = f.add("Paused task");
   commitChange(f.db, owner, { op: "pause", id: work.id, expectedRevision: 1, operationId: "pause-due",

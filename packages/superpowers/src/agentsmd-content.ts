@@ -56,8 +56,8 @@ Ledger tracks the parent's explicit commitments.
 
 - **Define** the goal, completion condition and next action for each workstream.
 - **Delegate** by assigning a run to a workstream and step. Workers attach results. Only the parent can change or deliver the commitment.
-- **Update** from the last observed revision. Record checkpoints, evidence, blockers and pauses as work changes.
-- **Verify** the outcome and record how each required step ended. Cite evidence when delivering. A merge does not deliver the work.
+- **Update** from the last observed revision. Record checkpoints, evidence and blockers as work changes. As each step finishes, include its result in \`dispositions\` on \`record\` or \`update\`. For a date-only wait, \`pause\` with an ISO \`resumeWhen\` including the offset, arrange one named \`schedule\` for that time and \`resume\` when due.
+- **Verify** the outcome and cite evidence when delivering. A merge does not deliver the work.
 - **Read selectively.** Fetch one page at a time. The default is five summaries. Limits: 20 summaries and 8 KiB of text and details combined. Never automatically follow a cursor. Filters cannot expand access.
 
 ## Status and decision discipline

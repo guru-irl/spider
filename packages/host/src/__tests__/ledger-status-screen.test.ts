@@ -286,7 +286,7 @@ it("keeps selected work across groups", async () => {
 
 it("unfolds dated pauses once", async () => {
   vi.useFakeTimers({ toFake: ["Date"] });
-  onTestFinished(() => vi.useRealTimers());
+  onTestFinished(() => { vi.useRealTimers(); });
   vi.setSystemTime(new Date("2026-02-01T00:00:00Z"));
   const { selection, publish } = fixture();
   publish(1, 64, "Proof", "Ship", { work: {

@@ -43,7 +43,7 @@ function fixture(mismatch = false) {
     runtimeHost: { session }, ui, editor, editorContainer, footerContainer, customFooter: footer, footer: { render: () => ["stock footer"], invalidate() {} }, footerDataProvider: provider,
     resetExtensionUI(this: any) { this.setExtensionFooter(undefined); },
     rebuildChatFromMessages() {},
-    keybindings: { reload() {} }, applyRuntimeSettings() {}, themeController: { applyFromSettings() {} }, setupAutocompleteProvider() {},
+    keybindings: { reload() {}, getLoadError: () => undefined }, applyRuntimeSettings() {}, themeController: { applyFromSettings() {} }, setupAutocompleteProvider() {},
     setupExtensionShortcuts() {}, showLoadedResources() {}, maybeSaveImplicitProjectTrustAfterReload: () => false, showStatus() {}, showError(e: unknown) { throw e; },
   });
   return { view, footer, before, complete: () => finish() };

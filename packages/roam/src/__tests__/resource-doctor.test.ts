@@ -1,4 +1,9 @@
-import { expect, it } from "vitest";
+import { expect, it, onTestFinished } from "vitest";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import manifest from "../../../../package.json";
 import { HerdrError } from "@spider/herdr/client/parse";
 import { DEFAULT_LIMITS } from "../contracts";
 import type { Journal, Peer, Transport } from "../contracts";
@@ -115,6 +120,28 @@ it.each([
   const report = await doctor!(bootstrapPeer, test.ports);
   expect(report.some(item => item.severity === "block" && reason.test(item.reason))).toBe(true);
   expect(test.adminRepairCalls).toEqual([]);
+});
+
+it("does not block a customized pi reporting the pinned version", async () => {
+  const root = mkdtempSync(join(tmpdir(), "doctor-pi-"));
+  onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+  const pin = manifest.devDependencies["@earendil-works/pi-coding-agent"];
+  const executable = join(root, "pi"), sentinel = join(root, "customized.js");
+  writeFileSync(executable, `#!/bin/sh\n# locally customized\nprintf '%s\\n' '${pin}'\n`, { mode: 0o700 });
+  writeFileSync(sentinel, "customized bytes\n");
+  const executableBefore = readFileSync(executable), before = readFileSync(sentinel);
+  const observed = spawnSync(executable, ["--version"], { encoding: "utf8" });
+  expect(observed.status).toBe(0);
+  const value = healthyInventory(); value.pi = executable; value.piVersion = observed.stdout.trim();
+  const test = fixture(value); test.ports.release.pi = pin;
+  test.ports.verifyPeer = async () => ({ corePin: "ready", piSignedIn: true, nativeSqlite: true, extensionLoaded: true, exactSession: true, privateModes: true,
+    bundledIntercom: true, intercomUnique: true, legacyDrained: true, intercomLink: true,
+    intercomEvidence: { settings: "settings-unique", legacy: "legacy-drained-private-agent", intercomLink: "intercom-link-v1", otherExtensions: [] } });
+  const report = await doctorModule.doctorPeer(bootstrapPeer, test.ports);
+  expect(report.filter(item => item.severity === "block")).toEqual([]);
+  expect(test.adminRepairCalls).toEqual([]);
+  expect(readFileSync(executable)).toEqual(executableBefore);
+  expect(readFileSync(sentinel)).toEqual(before);
 });
 
 it("reports the release's expected pi version when the box runs an older version", async () => {

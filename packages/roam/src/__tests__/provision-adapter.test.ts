@@ -23,6 +23,7 @@ import * as adapterModule from "../provision-adapter";
 import { UnsupportedProvisioningNodeError } from "../provision-remote-script";
 import { stageSqliteDependencies } from "../../../db-core/src/__tests__/fixtures/sqlite-test-package";
 import { switchPackage } from "../deploy-min-site";
+import manifest from "../../../../package.json";
 
 const roots: string[] = [];
 type Factory = (input: unknown) => {
@@ -594,6 +595,30 @@ it("upgrades an existing global pi without changing its path or reusing its old 
   expect(existsSync(f.peer.cli)).toBe(true);
   expect(reportedPi()).toBe("2.3.4");
 });
+
+it("preserves a customized pi at the pinned version during provisioning", async () => {
+  const pin = manifest.devDependencies["@earendil-works/pi-coding-agent"];
+  const f = fixture(), log = releaseNpm(f, false, undefined, pin);
+  const script = join(f.npmPrefix, "lib/node_modules/@earendil-works/pi-coding-agent/dist/cli.js");
+  mkdirSync(dirname(script), { recursive: true, mode: 0o700 });
+  mkdirSync(dirname(f.peer.pi), { mode: 0o700 });
+  symlinkSync(script, f.peer.pi);
+  const customized = `#!${process.execPath}\n// locally customized\nconsole.log(${JSON.stringify(pin)});\n`;
+  writeFileSync(script, customized, { mode: 0o700 });
+  const sentinel = join(dirname(script), "customized.js");
+  writeFileSync(sentinel, "customized bytes\n");
+  const before = readFileSync(sentinel), executableBefore = readFileSync(script);
+  writeFileSync(log, "");
+  const globalInstalls = () => readFileSync(log, "utf8").split("\n").filter(Boolean)
+    .map(line => JSON.parse(line).args as string[]).filter(args => args.includes("--global")).length;
+  const globalInstallsBefore = globalInstalls();
+  expect(globalInstallsBefore).toBe(0);
+
+  await expect(create!(f.options).installRelease(f.peer, { ...f.input, pi: pin })).resolves.toMatchObject({ pi: f.peer.pi });
+  expect(globalInstalls()).toBe(globalInstallsBefore);
+  expect(readFileSync(script)).toEqual(executableBefore);
+  expect(readFileSync(sentinel)).toEqual(before);
+}, 10_000);
 
 it("does not replace existing pi if the new Spider release fails to install", async () => {
   const f = fixture(), stderr = join(f.root, "npm-error"), log = releaseNpm(f, false, { stage: "release", file: stderr, fail: true });

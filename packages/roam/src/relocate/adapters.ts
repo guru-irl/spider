@@ -252,6 +252,8 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
         ...(reply.value.boxOrigin === 1 && { boxOrigin: 1 as const }) } };
     }catch{return refusal(source?"source-unreachable":"destination-unreachable",`The ${source?"source":"destination"} v0 agent is unreachable.`);}
   }
+  const destinationUpgradeRequired = (machine: MachineId) => refusal("destination-upgrade-required",
+    `${options.config.peers.find(p => p.machineId === machine)?.alias ?? machine} has to be updated first.`);
   const cannotMoveLegacy = () => refusal("legacy-record-unconverted", "The saved relocation must be settled or converted before moving context.",
     "Run spider roam doctor and finish or undo an old move using the old release.");
   const moveFailure = (error: unknown, fallback: ReturnType<typeof refusal>) => error instanceof MoveRefusal
@@ -370,30 +372,13 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
       if (request.destinationMachine === hubMachineId) {
         destination = nativeReturnPlacement(placement, options);
       } else {
-        if (placement.historyMachine !== source.machineId && destinationAvailable.value.boxOrigin !== 1) {
-          const name = options.config.peers.find(p => p.machineId === request.destinationMachine)?.alias ?? request.destinationMachine;
-          return refusal("destination-upgrade-required", `${name} has to be updated first.`);
-        }
-        if (!destinationAvailable.value.repoMemoryStartV1 && placement.stores.some(key => repoStartNeeded(options.globalDb, key))) {
-          const name = options.config.peers.find(p => p.machineId === request.destinationMachine)?.alias ?? request.destinationMachine;
-          return refusal("destination-upgrade-required", `${name} has to be updated first.`);
-        }
+        if (placement.historyMachine !== source.machineId && destinationAvailable.value.boxOrigin !== 1 ||
+            !destinationAvailable.value.repoMemoryStartV1 && placement.stores.some(key => repoStartNeeded(options.globalDb, key)))
+          return destinationUpgradeRequired(request.destinationMachine);
         await joinMissingStores(placement, request.destinationMachine, moveId);
         if (compareRows && source.machineId === hubMachineId) {
-          try {
-            const handle = destinationAvailable.value.peer;
-            if (!handle || !options.sync.syncGlobal || !options.sync.syncMoveCuts || !options.ledger) throw new Error("Destination synchronization is unavailable");
-            await options.sync.syncGlobal(handle);
-            const cuts = placement.stores.map(key => {
-              const link = verifyStoreLink(options.globalDb, key), db = options.ledger!.open(key);
-              const identity = readScopedStoreIdentity(db);
-              if (identity.store.machineId !== hubMachineId || identity.store.storeKey !== key || identity.store.stream !== link.streamId)
-                throw new Error("Source store identity changed");
-              const through = db.prepare("SELECT coalesce(max(seq),0) FROM roam_changes").pluck().get() as number;
-              return { key, sender: hubMachineId, streamId: link.streamId, through };
-            });
-            await options.sync.syncMoveCuts(handle, "push", cuts);
-          } catch { return refusal("home-unavailable", "The agent's first move could not synchronize its saved work."); }
+          const pushed = await pushSavedWork(destinationAvailable.value.peer, placement.stores);
+          if (!pushed.ok) return pushed;
         }
         const target: MoveTargetRequest = { moveId, sessionId: source.sessionId, sourceMachine: source.machineId,
           expectedEpoch: source.epoch, logicalPath: placement.logicalPath, stores: placement.stores, ...(verifiedHubProject && { verifiedHubProject }),
@@ -435,6 +420,22 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
         return refusal("sync-failed", "Row synchronization did not complete.");
       return { ok: true, value: undefined };
     } catch { return refusal("sync-failed", "The peer's global rows could not be synchronized."); }
+  }
+  async function pushSavedWork(handle: Peer | undefined, stores: readonly StoreKey[]): Promise<V0Result<void>> {
+    try {
+      if (!handle || !options.sync.syncGlobal || !options.sync.syncMoveCuts || !options.ledger) throw new Error("Destination synchronization is unavailable");
+      await options.sync.syncGlobal(handle);
+      const cuts = stores.map(key => {
+        const link = verifyStoreLink(options.globalDb, key), db = options.ledger!.open(key);
+        const identity = readScopedStoreIdentity(db), hubMachineId = options.config.hubMachineId;
+        if (identity.store.machineId !== hubMachineId || identity.store.storeKey !== key || identity.store.stream !== link.streamId)
+          throw new Error("Source store identity changed");
+        const through = db.prepare("SELECT coalesce(max(seq),0) FROM roam_changes").pluck().get() as number;
+        return { key, sender: hubMachineId, streamId: link.streamId, through };
+      });
+      await options.sync.syncMoveCuts(handle, "push", cuts);
+      return { ok: true, value: undefined };
+    } catch { return refusal("home-unavailable", "The destination's saved work could not be synchronized before the move."); }
   }
   /** Fetch everything the box has saved by now. A round that is already running may have listed its rows earlier. */
   async function pullSavedWork(machineId: string, stores: readonly StoreKey[], handle?: Peer): Promise<V0Result<void>> {
@@ -976,8 +977,8 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
     report(sessionId,refusal){writeLocal(options.globalDb,"relocate-supervisor-refusal",sessionId??"service",refusal);},
     clearRefusal(sessionId){writeLocal(options.globalDb,"relocate-supervisor-refusal",sessionId,undefined);},
   };
-  async function relayDestination(target: MachineId): Promise<V0Result<void>> {
-    const destination = await available(target, false, false, true);
+  async function relayDestination(target: MachineId, destination?: Awaited<ReturnType<typeof available>>): Promise<V0Result<void>> {
+    destination ??= await available(target, false, false, true);
     if (!destination.ok) return destination;
     return destination.value.relayMove === 1 ? { ok: true, value: undefined }
       : refusal("destination-upgrade-required", "The destination box does not support relay moves.", "Upgrade the destination box, then retry relocation.");
@@ -987,18 +988,22 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
       const source = await available(plan.source.machineId, true, false, true);
       if (!source.ok) return source;
       if (source.value.relayMove !== 1) return refusal("source-upgrade-required", "The source box does not support relay moves.", "Upgrade the source box, then retry relocation.");
-      const destination = await relayDestination(target);
+      const destination = await available(target, false, false, true);
       if (!destination.ok) return destination;
+      const relay = await relayDestination(target, destination);
+      if (!relay.ok) return relay;
       const stage = await options.homes.read(plan.source.sessionId) ? "enter" : "initialize";
       const gate = await shared.verifyLedger({ sessionId: plan.source.sessionId, destinationMachine: target }, plan.source, stage);
       if (!gate.ok) return gate;
       const placement = plan.destinationPlacement;
-      if (placement.historyMachine !== sourceMachine) {
-        const peer = await available(target, false, false, true);
-        if (!peer.ok) return peer;
-        if (peer.value.boxOrigin !== 1) return refusal("destination-upgrade-required", "The destination box has to be updated first.");
-      }
+      if (placement.historyMachine !== sourceMachine && destination.value.boxOrigin !== 1 ||
+          !destination.value.repoMemoryStartV1 && placement.stores.some(key => repoStartNeeded(options.globalDb, key)))
+        return destinationUpgradeRequired(target);
       await joinMissingStores(placement, target, plan.moveId);
+      if (plan.compareRows) {
+        const pushed = await pushSavedWork(destination.value.peer, placement.stores);
+        if (!pushed.ok) return pushed;
+      }
       const verifiedHubProject = verifiedHubProjectPath(contextStoreLinks(placement, options).project);
       const targetRequest: MoveTargetRequest = { moveId: `v0-${randomUUID()}` as RelocateId, sessionId: plan.source.sessionId,
         sourceMachine, expectedEpoch: plan.source.epoch + 2, logicalPath: placement.logicalPath!, stores: placement.stores,

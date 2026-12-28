@@ -25,7 +25,7 @@ import { openJournal } from "../journal";
 import { sealedThrough } from "../ledger-upgrade-sync";
 import { createStorePort } from "../stores";
 import { createSync } from "../sync";
-import { admitSession, joinUnplannedStore } from "../unplanned-join";
+import { admitSession, joinUnplannedStore, recordJoinedPair } from "../unplanned-join";
 import * as unplannedJoin from "../unplanned-join";
 import { loadPeerState } from "../peer-state";
 import { createV0SyncTransport } from "../relocate/remote";
@@ -143,7 +143,6 @@ it.each(["pair committed", "pending before staging", "partial artifact", "commit
     const pending = () => loadPeerState(f.hub.options.globalDb, OTHER, f.hub.options.config.limits.targetBatchBytes).pending[`push:${KEY}`];
     expect(cursor()).toBe(seal);
     expect(count()).toBe(0);
-    const disabled = process.env.LATE_DISABLE_FAULT === fault;
     let fired = false, acknowledged = 0;
     const transferFailures: unknown[] = [];
     const transferArtifact = artifacts.transferArtifact;
@@ -170,14 +169,14 @@ it.each(["pair committed", "pending before staging", "partial artifact", "commit
     });
     let stageSpy: ReturnType<typeof vi.spyOn> | undefined, wireSpy: ReturnType<typeof vi.spyOn> | undefined;
     let bulkSpy: ReturnType<typeof vi.spyOn> | undefined;
-    if (fault === "pending before staging" && !disabled) {
+    if (fault === "pending before staging") {
       const stage = artifacts.stageArtifact;
       stageSpy = vi.spyOn(artifacts, "stageArtifact").mockImplementation(async (...args) => {
         if (pending()?.batch?.file === args[0]) { fired = true; throw new Error("fixture stopped before staging"); }
         return stage(...args);
       });
     }
-    if (fault === "partial artifact" && !disabled) {
+    if (fault === "partial artifact") {
       const raw = f.hub.options.transport, exec = raw.exec.bind(raw);
       wireSpy = vi.spyOn(raw, "exec").mockImplementation(async (peer, argv, options) => {
         const frame = options.stdin && JSON.parse(options.stdin.toString());
@@ -189,7 +188,7 @@ it.each(["pair committed", "pending before staging", "partial artifact", "commit
         return exec(peer, argv, options);
       });
     }
-    if (fault === "bulk window" && !disabled) {
+    if (fault === "bulk window") {
       const apply = roamApply.applyBulkBatch;
       bulkSpy = vi.spyOn(roamApply, "applyBulkBatch").mockImplementation((db, artifact, raw, options) => {
         if (artifact.header.storeKey !== KEY || artifact.header.senderMachine !== HUB) return apply(db, artifact, raw, options);
@@ -200,7 +199,7 @@ it.each(["pair committed", "pending before staging", "partial artifact", "commit
         } });
       });
     }
-    if ((fault === "acknowledged batch" || fault === "writes during fill" || fault === "published before push") && !disabled)
+    if (fault === "acknowledged batch" || fault === "writes during fill" || fault === "published before push")
       f.onCall((kind, operation) => {
         if (kind !== "data" || operation?.args.storeKey !== KEY) return;
         if (fault === "published before push" && operation.kind === "inventory" &&
@@ -211,14 +210,13 @@ it.each(["pair committed", "pending before staging", "partial artifact", "commit
           fired = true; throw new Error("fixture stopped after acknowledged batch");
         }
       });
-    if (fault === "committed reply lost" && !disabled) f.onReply((kind, value) => {
+    if (fault === "committed reply lost") f.onReply((kind, value) => {
       const p = pending();
       if (kind !== "data" || !p || !value || typeof value !== "object" || !("value" in value)) return;
       const outcome = (value as { value: { outcome?: { code?: number; operationId?: string } } }).value.outcome;
       if (outcome?.operationId === `import-${p.id}` && outcome.code === 0) { fired = true; throw new Error("fixture lost committed reply"); }
     });
     if (fault === "pair committed") {
-      if (disabled) await f.hub.sync.sync(OTHER);
       expect(count()).toBe(0);
       expect(cursor()).toBe(seal);
       fired = true;
@@ -616,16 +614,16 @@ it("refuses an entirely new global store outside the conversion plan", async () 
   } finally { stores.close(); box.close(); hubDb.close(); vi.unstubAllEnvs(); }
 }, 60_000);
 
-it.each(["current", "filter-capable old", "dropped memory push", "saved old capture", "saved capture dropped"] as const)("first move with a %s peer handles pre-cut memory", async peerVersion => {
-  const f = await convertedFixture({ peerAliases: ["hub.fixture.invalid", "box.invalid"], async beforeConvert(input) {
-    const source = input.sources.find(site => site.machine === HUB)!.repos[0].path;
-    const target = input.sources.find(site => site.machine === BOX)!.additional.find(store => store.scope === "repo")!.path;
-    const script = join(input.control, "seed-old-repo.mjs");
-    writeFileSync(script, `
+const seedOldRepo: NonNullable<NonNullable<Parameters<typeof convertedFixture>[0]>["beforeConvert"]> = input => {
+  const source = input.sources.find(site => site.machine === HUB)!.repos[0].path;
+  const targets = input.sources.filter(site => site.machine !== HUB)
+    .flatMap(site => site.additional.filter(store => store.scope === "repo").map(store => store.path));
+  const script = join(input.control, "seed-old-repo.mjs");
+  writeFileSync(script, `
 import { registerHooks } from 'node:module';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-const [archive, root, sourceFile, targetFile] = process.argv.slice(2);
+const [archive, root, sourceFile, ...targetFiles] = process.argv.slice(2);
 registerHooks({ resolve(specifier, context, next) { try { return next(specifier, context); } catch (error) {
   if (error.code === 'ERR_MODULE_NOT_FOUND' && specifier.startsWith('.')) return next(specifier + '.ts', context); throw error;
 } } });
@@ -636,7 +634,7 @@ const { exportBatch } = await load('roam/export.ts');
 const { validateBatch } = await load('roam/codec.ts');
 const { applyBatch } = await load('roam/apply.ts');
 const { createReplicaEffects } = await load('roam/effects.ts');
-const source = openDb(sourceFile), target = openDb(targetFile);
+const source = openDb(sourceFile), targets = targetFiles.map(file => openDb(file)), target = targets[0];
 try {
   const insert = source.prepare("INSERT INTO memory(uuid,category,content,status,source,created_at) VALUES (?,'insight',?,?,'user',1)");
   for (const status of ['active','archived','staged','rejected']) insert.run('before-' + status, status + ' memory', status);
@@ -651,12 +649,66 @@ try {
     applyBatch(to, valid, { hubMachine: '${HUB}', now: Date.now(), effects: createReplicaEffects(() => {}), sessionHome: () => null });
   }
   await send(target, source, 'box-pre-cut', true);
-  await send(source, target, 'pre-cut', false);
-  await send(target, source, 'ack-pre-cut', true);
-} finally { source.close(); target.close(); }
+  for (const [i, receiver] of targets.entries()) {
+    await send(source, receiver, 'pre-cut-' + i, false);
+    await send(receiver, source, 'ack-pre-cut-' + i, true);
+  }
+} finally { source.close(); for (const receiver of targets) receiver.close(); }
 `);
-    execFileSync(process.execPath, [script, process.env.LEDGER_V14_SOURCE!, input.root, source, target], { stdio: "pipe" });
-  } });
+  execFileSync(process.execPath, [script, process.env.LEDGER_V14_SOURCE!, input.root, source, ...targets], { stdio: "pipe" });
+};
+
+it("refuses an affected relay to an old planned box before stopping", async () => {
+  const f = await convertedFixture({ liveHub: true, threeHolders: true, beforeConvert: seedOldRepo });
+  const global = f.hub.options.globalDb, repo = f.hub.options.ledger!.open(KEY);
+  expect(await f.hub.services.relocate({ sessionId: OLD, destinationMachine: BOX })).toMatchObject({ ok: true });
+  const stream = repo.prepare("SELECT stream_id FROM roam_meta").pluck().get() as string;
+  recordJoinedPair(global, "44444444-4444-4444-8444-444444444444", KEY, stream, sealedThrough(repo));
+  const home = await f.hub.homes.read(OLD), stops = [...f.stops];
+  f.onReply((kind, reply) => {
+    if (kind === "hello" && f.calls.at(-1) === OTHER && reply && typeof reply === "object" && "value" in reply)
+      delete (reply as { value: Record<string, unknown> }).value.repoMemoryStartV1;
+  });
+  process.env.HOME = join(f.f.root, HUB); process.env.PI_CODING_AGENT_DIR = f.f.root;
+  const result = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: OTHER });
+  expect(result).toMatchObject({ ok: false, refusal: { code: "destination-upgrade-required", message: "box2.invalid has to be updated first." } });
+  expect(f.stops).toEqual(stops);
+  expect(await f.hub.homes.read(OLD)).toEqual(home);
+  expect(f.owners.get(OLD)?.map(owner => owner.machine)).toEqual([BOX]);
+}, 120_000);
+
+it("refuses a relay when repository memory delivery fails, then retries", async () => {
+  const f = await convertedFixture({ liveHub: true, beforeConvert: seedOldRepo });
+  const repo = f.hub.options.ledger!.open(KEY);
+  expect(await f.hub.services.relocate({ sessionId: OLD, destinationMachine: BOX })).toMatchObject({ ok: true });
+  const head = repo.prepare("SELECT max(seq) FROM roam_changes").pluck().get() as number;
+  repo.prepare("INSERT INTO memory(uuid,category,content,status,source,created_at) VALUES ('post','insight','new','active','user',5)").run();
+  const home = await f.hub.homes.read(OLD), stops = [...f.stops];
+  let dropped = false;
+  f.onCall((kind, operation) => {
+    const header = operation?.args.header as { through?: number } | undefined;
+    if (kind === "data" && operation?.kind === "import" && operation.args.storeKey === KEY && (header?.through ?? 0) > head) {
+      dropped = true; throw new Error("fixture memory push dropped");
+    }
+  });
+  process.env.HOME = join(f.f.root, HUB); process.env.PI_CODING_AGENT_DIR = f.f.root;
+  const result = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: OTHER });
+  expect(dropped).toBe(true);
+  expect(result).toMatchObject({ ok: false });
+  expect(f.stops).toEqual(stops);
+  expect(await f.hub.homes.read(OLD)).toEqual(home);
+  expect(f.owners.get(OLD)?.map(owner => owner.machine)).toEqual([BOX]);
+  f.onCall(() => {});
+  const retry = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: OTHER });
+  expect(retry, JSON.stringify(retry)).toMatchObject({ ok: true, value: { home: { machineId: OTHER, state: "running" } } });
+  expect(f.owners.get(OLD)?.map(owner => owner.machine)).toEqual([OTHER]);
+  const receiver = f.runtimes.get(OTHER)!.options.ledger!.open(KEY);
+  expect(receiver.prepare("SELECT uuid,content,status FROM memory ORDER BY uuid").all())
+    .toEqual(repo.prepare("SELECT uuid,content,status FROM memory ORDER BY uuid").all());
+}, 120_000);
+
+it.each(["current", "filter-capable old", "dropped memory push", "saved old capture", "saved capture dropped"] as const)("first move with a %s peer handles pre-cut memory", async peerVersion => {
+  const f = await convertedFixture({ peerAliases: ["hub.fixture.invalid", "box.invalid"], beforeConvert: seedOldRepo });
   const source = f.hub.options.ledger!.open(KEY);
   expect(readUpgrade(source).kind).toBe("upgrade");
   expect(sealedThrough(source)).toBeGreaterThan(0);

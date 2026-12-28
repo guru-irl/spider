@@ -1,6 +1,7 @@
 import { expect, it, onTestFinished } from "vitest";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import manifest from "../../../../package.json";
 import { HerdrError } from "@spider/herdr/client/parse";
@@ -122,9 +123,7 @@ it.each([
 });
 
 it("does not block a customized pi reporting the pinned version", async () => {
-  const scratch = join(process.cwd(), ".spider/scratch");
-  mkdirSync(scratch, { recursive: true });
-  const root = mkdtempSync(join(scratch, "doctor-pi-"));
+  const root = mkdtempSync(join(tmpdir(), "doctor-pi-"));
   onTestFinished(() => rmSync(root, { recursive: true, force: true }));
   const pin = manifest.devDependencies["@earendil-works/pi-coding-agent"];
   const executable = join(root, "pi"), sentinel = join(root, "customized.js");

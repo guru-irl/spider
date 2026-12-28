@@ -71,7 +71,7 @@ it("retains converted hub and joined receiver identities and continues syncing",
     const transport = {
       async resolve(p: Peer) { return p; },
       async exec(_p: Peer, argv: readonly string[], options: { stdin?: Buffer }) {
-        if (argv[2] === "--v0") return Buffer.from(JSON.stringify({ ok: true, value: { version: 1, machineId: BOX, pi: true, spider: true, sessionFilterV1: 1 } }));
+        if (argv[2] === "--v0") return Buffer.from(JSON.stringify({ ok: true, value: { version: 1, machineId: BOX, pi: true, spider: true, sessionFilterV1: 1, repoMemoryStartV1: true } }));
         operation = JSON.parse(argv[2]) as Operation;
         return Buffer.from(JSON.stringify(await handleAgentOperation(operation, ports)));
       },

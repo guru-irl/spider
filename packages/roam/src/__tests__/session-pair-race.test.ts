@@ -1,3 +1,4 @@
+import { OTHER, PARENT, convertedFixture, sessionData } from "./relocate-converted-fixture";
 import { lstatSync } from "node:fs";
 import { expect, it } from "vitest";
 import { writeSessionStart } from "@spider/db-core/roam/session-start";
@@ -7,7 +8,6 @@ import { linkVerifiedStore, readStoreLink } from "@spider/db-core/roam/store-lin
 import { HUB, WORK_KEY } from "../../../db-core/src/__tests__/fixtures/upgrade-plan";
 import { createV0SyncTransport } from "../relocate/remote";
 import { admitSession, admittedSessions, joinUnplannedStore, startReusable } from "../unplanned-join";
-import { OTHER, PARENT, convertedFixture, sessionData } from "./relocate-converted-fixture";
 
 it.each(["old", "new"] as const)("writes another start when a %s pair push finishes before admission", async kind => {
   const f = await convertedFixture({ liveHub: true });

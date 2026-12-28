@@ -31,7 +31,6 @@ export function stagePi(site: Site, bin: string): void {
   const target = realpathSync(packagePath);
   let entry: string;
   try { entry = relative(target, realpathSync(bin)); } catch { throw Error('Unreadable Pi bin target'); }
-  if (!inside(target, resolve(target, entry))) throw Error('Wrong Pi bin target');
   const original = { id: identity(target)!, version: version(target, entry) };
   let candidate: string;
   if ('previous' in site.pi) {
@@ -57,9 +56,8 @@ export function stagePi(site: Site, bin: string): void {
     execFileSync('/usr/bin/tar', ['-xzpf', archive, '-C', staging, '--no-same-owner']);
     candidate = join(staging, 'pi-coding-agent');
   }
-  const replacement = { id: identity(candidate), version: version(candidate, entry) };
-  if (!replacement.id) throw Error('Missing Pi package');
-  const receipt: PiRecord = { target, candidate, bin, entry, source: site.pi, original, replacement: { ...replacement, id: replacement.id } };
+  const replacement = { id: identity(candidate)!, version: version(candidate, entry) };
+  const receipt: PiRecord = { target, candidate, bin, entry, source: site.pi, original, replacement };
   const temporary = join(site.dir, 'pi.json.tmp');
   writeFileSync(temporary, JSON.stringify(receipt), { flag: 'wx', mode: 0o600 });
   renameSync(temporary, join(site.dir, 'pi.json'));

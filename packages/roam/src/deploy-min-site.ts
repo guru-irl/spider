@@ -363,7 +363,7 @@ async function runStep(site: Site, step: Step): Promise<void> {
   switch (step) {
     case 'stage-pi': stagePi(site, process.env.SPIDER_ROAM_PI || join(dirname(process.execPath), 'pi')); return;
     case 'warm-sync': return warmSync(root);
-    case 'stop': if (site.pi) await launch.stop(true); else await launch.stop(); await waitForSupervisors(site); return stopUsageDashboard(site);
+    case 'stop': await launch.stop(!!site.pi); await waitForSupervisors(site); return stopUsageDashboard(site);
     case 'sync': return syncDeploy(site);
     case 'quiet': return launch.quiet();
     case 'backup': writeFileSync(stores, JSON.stringify(backupStores(root, dir, trial))); return;

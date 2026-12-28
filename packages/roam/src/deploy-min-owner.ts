@@ -52,7 +52,6 @@ export function launchMinimal(root: string, archive: string, trial: boolean, pi?
   let piSource: Site['pi'];
   if (pi?.startsWith('previous:')) {
     const previous = pi.slice('previous:'.length);
-    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(previous)) throw Error('Invalid previous Pi run');
     piSource = { previous };
   } else if (pi) {
     const copy = join(dir, 'pi.tgz'); copyFileSync(resolve(pi), copy);

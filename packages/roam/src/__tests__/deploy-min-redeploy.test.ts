@@ -265,6 +265,7 @@ it.each(['trial', 'repos failure', 'apply', 'restart failure'] as const)(
     const wanted = mode === 'trial' || mode === 'repos failure' ? 'old' : 'new';
     expect(starts).toEqual([wanted, wanted, wanted]);
     expect(f.active()).toBe(wanted);
+    expect(readFileSync(join(f.site.pkg, 'node_modules/dep/sentinel'), 'utf8')).toBe('old spider dependency');
     expect(rows(f.work)).toEqual(before);
     if (wanted === 'old') {
       expect(readFileSync(join(f.site.pkg, 'version'), 'utf8')).toBe('old');

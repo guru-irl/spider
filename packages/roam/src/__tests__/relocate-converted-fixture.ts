@@ -32,6 +32,7 @@ import type { RelocateId, SessionId } from "../relocate/types";
 import * as handoff from "@spider/herdr/jobs/handoff";
 import * as idLock from "@spider/herdr/sessions/id-lock";
 import * as local from "../relocate/local";
+import * as localProcesses from "../relocate/local-process";
 import * as processIdentity from "../../../subagents/src/process-identity";
 import * as broker from "@spider/intercom/broker/roam-link-client";
 import * as brokerSpawn from "@spider/intercom/broker/spawn";
@@ -109,7 +110,8 @@ type Fixture = {
 let archivedSeed: readonly ArchiveFile[] | undefined, archiveRoot: string | undefined;
 afterAll(() => { if (archiveRoot) rmSync(archiveRoot, { recursive: true, force: true }); });
 
-async function convertedFixture(options: { orphanBeforeCut?: true | "deleted"; liveHub?: boolean; parentRunBeforeCut?: boolean; threeHolders?: boolean; nativeReportsOnly?: boolean } = {}): Promise<Fixture> {
+async function convertedFixture(options: { orphanBeforeCut?: true | "deleted"; liveHub?: boolean; parentRunBeforeCut?: boolean; threeHolders?: boolean; nativeReportsOnly?: boolean;
+  peerAliases?: readonly string[]; beforeConvert?: (input: ReturnType<typeof roamingInput>) => void | Promise<void> } = {}): Promise<Fixture> {
   if (!archivedSeed) {
     archiveRoot = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, "v14-seed-"));
     archivedSeed = archivedGlobalOnlySeed(archiveRoot);
@@ -268,7 +270,7 @@ ${options.orphanBeforeCut || options.parentRunBeforeCut ? `{
     ...f.sources.map(source => join(source.globalRoot, "spider.db"))], { stdio: "pipe" });
 
   const peers: Peer[] = f.sources.slice(1).map(({ machine, globalRoot }, i) => ({ machineId: machine,
-    alias: `box${i + 1}.invalid`, globalRoot, node: "/fixture/node", cli: "/fixture/cli", pi: "/fixture/pi", core: "/fixture/core" }));
+    alias: options.peerAliases?.[i] ?? `box${i + 1}.invalid`, globalRoot, node: "/fixture/node", cli: "/fixture/cli", pi: "/fixture/pi", core: "/fixture/core" }));
   for (const source of f.sources) {
     const { machine, globalRoot } = source;
     chmodSync(join(globalRoot, "roam"), 0o700);
@@ -320,6 +322,7 @@ ${options.orphanBeforeCut || options.parentRunBeforeCut ? `{
     } finally { global.close(); }
     for (const extra of source.additional) openDb(extra.path, { fileMustExist: true }).close();
   }
+  await options.beforeConvert?.(f);
   // Run the same stopped-store conversion used by deployment, not hand-written v15 proofs.
   const stores = f.sources.map(source => {
     const dir = join(f.control, source.machine); mkdirSync(dir);
@@ -388,6 +391,9 @@ ${options.orphanBeforeCut || options.parentRunBeforeCut ? `{
     [LOCAL, [{ machine: HUB, pid: 83003, cwd: nativeHub.project, epoch: 1, file: nativeHub.transcript }]],
     [REMOTE, [{ machine: BOX, pid: 83004, cwd: nativeBox.project, epoch: 1, file: nativeBox.transcript }]],
   ]);
+  // The fixture owns its process inventory; unrelated host processes are not fixture writers.
+  vi.spyOn(localProcesses, "locklessPiInCheckout").mockImplementation(async (checkout, scope) =>
+    (owners.get(scope.sessionId) ?? []).filter(owner => owner.cwd === checkout).map(owner => `PID ${owner.pid} (pi; this session)`));
   const stops: { id: string; machine: string }[] = [], launches: { id: string; machine: string }[] = [];
   let onStop: ((id: string) => void) | undefined, onInstall: (() => void) | undefined;
   let onCall: Fixture["onCall"] extends (hook: infer H) => void ? H | undefined : never;

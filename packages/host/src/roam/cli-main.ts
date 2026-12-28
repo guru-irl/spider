@@ -19,5 +19,5 @@ export async function main(argv: readonly string[], io: Parameters<typeof roamMa
   }, moveFactory: options?.moveFactory ?? createHostMoveBindings, placementFactory: options?.placementFactory ?? createHostRoamPlacement });
 }
 
-export { ownMinimal } from "@spider/roam/deploy-min-owner";
+export { ownMinimal, ownMinimal as ownMinimalWithPi } from "@spider/roam/deploy-min-owner";
 export { runDeploySite } from "@spider/roam/deploy-min-site";

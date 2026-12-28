@@ -297,7 +297,7 @@ export async function dispatchRelocateAgent(r: RelocateAgentRequest, options: Re
       // The hello bulk cap is diagnostic. Sync negotiates from the store inventory and cursor.
       case "check-hello":return checkHello(options.config);
       case "check-source":case "check-origin":case "check-policy":case "check-destination":return await handleReadOnlyAgent(r, options);
-      case "hello":return {ok:true,value:{version:1,machineId:options.config.machineId,pi:!!resolveParticipantPi(),spider:true,sessionStopVersion:1,contextOnlyMove:1,relayMove:1,projectConfigCheck:2,startupRows:1,startupRowPages:1,bulkStoreV1:options.limits.bulkMaxBytes,preparedTail:1,sessionFilterV1:1,boxOrigin:1,
+      case "hello":return {ok:true,value:{version:1,machineId:options.config.machineId,pi:!!resolveParticipantPi(),spider:true,sessionStopVersion:1,contextOnlyMove:1,relayMove:1,projectConfigCheck:2,startupRows:1,startupRowPages:1,bulkStoreV1:options.limits.bulkMaxBytes,preparedTail:1,sessionFilterV1:1,repoMemoryStartV1:true,boxOrigin:1,
         ...(options.config.role === "box" && options.config.enabled && { conversationFeedV1: 1 })}};
       case "conversation-feed":
         if (options.config.role !== "box" || !enrolledSender(r.sourceMachine) || boxReplicationDisabled())
@@ -346,7 +346,7 @@ export async function dispatchRelocateAgent(r: RelocateAgentRequest, options: Re
         switch (r.kind) {
           case "authorize": {
             const links = await authorizeContextDestination(r.plan, options);
-            return wrap({ ok: true, value: { links, ...(r.cuts && { startupPins: readStartupPins(r.plan, r.cuts, options), memoryReplayV1: true }) } });
+            return wrap({ ok: true, value: { links, ...(r.cuts && { startupPins: readStartupPins(r.plan, r.cuts, options), memoryReplayV1: true, repoMemoryStartV1: true }) } });
           }
           case "stop":return wrap(await stopContextSource(r.plan, options, undefined, stopTime));
           case "capture": {

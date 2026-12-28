@@ -376,6 +376,93 @@ const memoryStatus = (db: Db) => db.prepare("SELECT status FROM memory WHERE uui
 const memoryExport = (root: ReplicaFixture, after: number) => exportBatch(root.db,
   { after, targetBytes: 16_384, batchId: `memory-${after}` }, { encode: (_entity, body) => body });
 
+it("ties only proved repo starts", async () => {
+  const start = { ...replayOriginal, changeId: "memory-replay-v1:repo-cut-v1:put-replayed" };
+  for (const [first, second] of [[replayOriginal, start], [replayAlias, start], [start, replayOriginal], [start, replayAlias]]) {
+    for (const historical of first === start ? [false] : [false, true]) {
+      const root = replica("repo", B);
+      await legacy(root, [first]);
+      if (historical) root.db.prepare("UPDATE roam_changes SET schema_version=14 WHERE change_id=?").run(first.changeId);
+      const before = root.db.prepare("SELECT * FROM roam_versions WHERE entity='memory'").all();
+      await legacy(root, [second], 1);
+      expect(memoryStatus(root.db)).toBe("active");
+      expect(root.db.prepare("SELECT * FROM roam_versions WHERE entity='memory'").all()).toEqual(before);
+      expect(ledgerIds(root.db)).toEqual([first.changeId, second.changeId]);
+      const frame = exchange(intentFor(root, "outward-repo"), [record(3, second)]);
+      const admission = admit(root.db);
+      applyScopedExchange(root.db, frame, admission);
+      expect(() => assertScopedReadBack(root.db, frame, admission)).not.toThrow();
+    }
+  }
+  for (const [first, second] of [
+    [replayOriginal, { ...start, body: { ...start.body, content: "different" } }],
+    [replayOriginal, { ...start, changeId: "memory-replay-v1:repo-cut-v1:other" }],
+    [{ ...replayOriginal, changeId: "repo-cut-v1:put-replayed" }, start],
+    [replayOriginal, { ...start, changeId: "memory-replay-v1:repo-cut-v1:memory-replay-v1:put-replayed" }],
+    [replayAlias, { ...start, changeId: "memory-replay-v1:repo-cut-v1:memory-replay-v1:put-replayed" }],
+    [{ ...replayOriginal, changeId: "repo-cut-v1:put-replayed" },
+      { ...start, changeId: "memory-replay-v1:repo-cut-v1:repo-cut-v1:put-replayed" }],
+    [replayOriginal, { ...start, changeId: "memory-replay-v1:repo-cut-v1:" }],
+  ] as const) {
+    const root = replica("repo", C);
+    await legacy(root, [first]);
+    const incoming = await batch(root, [second], { after: 1, id: "near-miss" });
+    expect(() => applyBatch(root.db, incoming, options)).toThrow(/Equal roaming clocks conflict/);
+    expect(ledgerIds(root.db)).toEqual([first.changeId]);
+  }
+  const hub = replica("repo", A);
+  const peerStart = { ...start, clock: clock(1000, 0, B, SB) };
+  const forged = await batch(hub, [peerStart], { sender: B, stream: SB });
+  expect(() => applyBatch(hub.db, forged, options)).toThrow(/repo|start|publication/i);
+  expect(ledgerIds(hub.db)).toEqual([]);
+  await legacy(hub, [peerStart]);
+  expect(() => applyBatch(hub.db, forged, options)).not.toThrow();
+  expect(ledgerIds(hub.db)).toEqual([peerStart.changeId]);
+  const wrongOrigin = await batch(hub, [{ ...peerStart, clock: clock(1000, 0, B, SA) }], { sender: B, stream: SB, after: 1, id: "wrong-origin" });
+  expect(() => applyBatch(hub.db, wrongOrigin, options)).toThrow(/repository memory start/);
+
+  const global = replica("global", B);
+  const { session_id: _session, ...globalBody } = replayOriginal.body!;
+  const globalOriginal: Change = { ...replayOriginal, entity: "global_memory", changeId: "put-replayed",
+    body: { ...globalBody, scope: "global" } };
+  await legacy(global, [globalOriginal]);
+  const wrongEntity = await batch(global, [{ ...globalOriginal, changeId: start.changeId }], { after: 1, id: "wrong-entity" });
+  expect(() => applyBatch(global.db, wrongEntity, options)).toThrow(/Equal roaming clocks conflict/);
+
+  const target = replica("repo", B);
+  for (const id of ["active", "archived", "staged", "rejected", "removed"]) {
+    target.db.prepare("INSERT INTO vector_map(owner_kind,owner_id,model,dim) VALUES ('memory',?,'fixture',1)").run(id);
+    target.db.prepare("INSERT INTO memory_fts(uuid,content) VALUES (?,'stale')").run(id);
+    target.db.prepare("INSERT INTO embed_queue(owner_kind,owner_id,text,enqueued_at,tries) VALUES ('memory',?,'stale',1,0)").run(id);
+  }
+  const statusRows = ["active", "archived", "staged", "rejected"].map(status => {
+    const row = memory(status, `${status} content`, clock(1000, 0, A, SA));
+    return { ...row, changeId: `memory-replay-v1:repo-cut-v1:put-${status}`,
+      body: { ...row.body, status, link: "https://example.invalid" } };
+  });
+  const old = memory("removed", "stale", clock(999, 0, A, SA));
+  const tombstone = { ...deleted(old, clock(1000, 0, A, SA), "delete-removed"),
+    changeId: "memory-replay-v1:repo-cut-v1:delete-removed" };
+  await legacy(target, [...statusRows, tombstone]);
+  expect(target.db.prepare("SELECT uuid,status,link FROM memory ORDER BY uuid").all()).toEqual([
+    { uuid: "active", status: "active", link: "https://example.invalid" },
+    { uuid: "archived", status: "archived", link: "https://example.invalid" },
+    { uuid: "rejected", status: "rejected", link: "https://example.invalid" },
+    { uuid: "staged", status: "staged", link: "https://example.invalid" },
+  ]);
+  expect(target.db.prepare("SELECT uuid FROM memory_fts ORDER BY uuid").pluck().all()).toEqual(["active"]);
+  expect(target.db.prepare("SELECT owner_id FROM embed_queue WHERE owner_kind='memory' ORDER BY owner_id").pluck().all()).toEqual(["active", "staged"]);
+  expect(target.db.prepare("SELECT owner_id FROM vector_map").all()).toEqual([]);
+  const queue = target.db.prepare("SELECT * FROM embed_queue ORDER BY owner_id").all();
+  const active = { ...statusRows[0], changeId: "put-active" };
+  await legacy(target, [active], 5);
+  expect(target.db.prepare("SELECT * FROM embed_queue ORDER BY owner_id").all()).toEqual(queue);
+  expect(target.db.prepare("SELECT uuid FROM memory_fts ORDER BY uuid").pluck().all()).toEqual(["active"]);
+  await legacy(target, [old], 6);
+  expect(target.db.prepare("SELECT uuid FROM memory WHERE uuid='removed'").get()).toBeUndefined();
+  expect(target.db.prepare("SELECT deleted FROM roam_versions WHERE entity='memory' AND row_key='removed'").pluck().get()).toBe(1);
+});
+
 it.each(["exact", "older", "historical"])("receipts the %s replay without republishing it from the hub", async kind => {
   const root = replica("repo", A);
   await legacy(root, [replayOriginal]);

@@ -176,7 +176,7 @@ function inventory(ports: AgentPorts, key: StoreKey): JsonObject {
   const cap = bulkStagingCap(ports.config.limits);
   return { protocol: 1, schema: SCHEMA_VERSION, machineId: meta.machine_id, storeKey: key, stream: meta.stream_id,
     through, captureEnabled: meta.capture_enabled === 1, roamable: meta.roamable === 1, ...(cap > 0 && { bulkStoreV1: cap }),
-    ...(ports.config.role === "box" && { ledgerProofV1: true, ledgerProofBytes: ports.config.limits.replyBytes, sealedThrough: sealedThrough(db), relayRefsV1: true, ...(storeScope(key) !== "worktree" && { memoryReplayV1: true }) }),
+    ...(ports.config.role === "box" && { ledgerProofV1: true, repoMemoryStartV1: true, ledgerProofBytes: ports.config.limits.replyBytes, sealedThrough: sealedThrough(db), relayRefsV1: true, ...(storeScope(key) !== "worktree" && { memoryReplayV1: true }) }),
     ...(key.startsWith("worktree:") ? { sessions: (db.prepare("SELECT id FROM sessions ORDER BY id").all() as { id: string }[]).map(row => row.id) } : {}) };
 }
 function receiptRow(db: Store["db"], machine: string, batchId: string): ReceiptRow | undefined {
@@ -717,7 +717,8 @@ async function dispatchParsedOperation(operation: Operation, request: Request, p
       const global = openStore(ports, "global", true).db;
       const stores = listStoreKeys(global, { onUngathered: store => { ungathered.push({ ...store }); },
         onProblem: entry => { problems.push({ entry, reason: "Unsafe or unreadable store skipped" }); } });
-      value = { protocol: 1, schema: SCHEMA_VERSION, machineId: ports.config.machineId, stores, problems, ungathered };
+      value = { protocol: 1, schema: SCHEMA_VERSION, machineId: ports.config.machineId, stores, problems, ungathered,
+        ...(ports.config.role === "box" && { repoMemoryStartV1: true }) };
       if (request.links) {
         const linked: JsonObject = {};
         for (const { key } of listStoreLinks(global)) {
@@ -760,7 +761,8 @@ async function dispatchParsedOperation(operation: Operation, request: Request, p
       if (row && (!Number.isSafeInteger(row.last_seq) || row.last_seq < 0)) throw new Error("Invalid stored cursor");
       const cap = bulkStagingCap(ports.config.limits);
       value = { lastSeq: row?.last_seq ?? 0, ...(cap > 0 && { bulkStoreV1: cap }),
-        ...(ports.config.role === "box" && storeScope(request.key) !== "worktree" && { memoryReplayV1: true }) };
+        ...(ports.config.role === "box" && storeScope(request.key) !== "worktree" && { memoryReplayV1: true }),
+        ...(ports.config.role === "box" && { repoMemoryStartV1: true }) };
     } else {
       const row = receiptRow(openStore(ports, request.key).db, request.sourceMachine, request.batchId);
       if (!row) return outcome(3, "Receipt is pending", id);

@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { beginPhase, SyncTimings, type PeerSyncTiming, type SyncTiming } from "./sync-timing";
 import { isPlanned, readUpgrade } from "@spider/db-core/roam/upgrade-state";
 import { assertDispatch, dispatchPeers } from "./peer-policy";
-import { admittedSessions, convertLegacyPair, isJoinedPair, notePairCursor, sessionFilterIdentity } from "./unplanned-join";
+import { admittedSessions, convertLegacyPair, isJoinedPair, notePairCursor, repoStartNeeded, sessionFilterIdentity } from "./unplanned-join";
 import { assertPeerAdmitted, checkHub, checkReply, checkStep, checkDelivery, checkPrefixReady, checkRecordedDelivery, GlobalProofFailures, HistoryRequired, proofFrameBytes, proveStore, sealedThrough, upgradePlan } from "./ledger-upgrade-sync";
 import type { Pin, Plan } from "@spider/db-core/roam/upgrade-contracts";
 import type { ExchangeSeed } from "./ledger-upgrade-contracts";
@@ -16,6 +16,7 @@ import { performance } from "node:perf_hooks";
 import { SCHEMA_VERSION, type Db } from "@spider/db-core";
 import { CursorMismatchError, MissingRelayProofError } from "@spider/db-core/roam/apply";
 import { InvalidBulkPayload } from "@spider/db-core/roam/bulk-codec";
+import { enqueueRepoMemoryStart } from "@spider/db-core/roam/export";
 import { localEntries, readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { assertBatchHeader, isRoamUuid, parseRoamJson, storeScope } from "@spider/db-core/roam/codec";
 import type { ApplyReceipt, Home, JsonObject, StoreBarrier, StoreKey } from "@spider/db-core/roam/types";
@@ -306,11 +307,20 @@ export function createSync(ports: SyncPorts): SyncAdapter {
     const cap = bulkOffer(capability);
     return cap === undefined ? undefined : bulkOffer(Math.min(cap, bulkStagingCap(config.limits)));
   }
+  function needsRepoStart(key: StoreKey): boolean {
+    return config.role === "hub" && repoStartNeeded(globalDb, key);
+  }
+  function requireRepoStart(peer: Peer, key: StoreKey, value: JsonObject): void {
+    if (value.repoMemoryStartV1 !== true && needsRepoStart(key))
+      throw new SyncFailure(1, `${peer.alias} has to be updated first`);
+  }
   async function remoteCursor(peer: Peer, key: StoreKey, stream: string, remaining?: Remaining, move?: MoveTransportScope) {
     const value = await remote(peer, "cursor", { storeKey: key, sourceMachine: config.machineId, stream }, undefined, remaining, move);
+    requireRepoStart(peer, key, value);
     if (typeof value.lastSeq !== "number" || !Number.isSafeInteger(value.lastSeq) || value.lastSeq < 0) throw new SyncFailure(1, "Invalid peer cursor");
     notePairCursor(globalDb, peer.machineId, key, stream, value.lastSeq);
-    return { lastSeq: value.lastSeq, bulkBytes: bulkBytes(value.bulkStoreV1), memoryReplay: value.memoryReplayV1 === true };
+    return { lastSeq: value.lastSeq, bulkBytes: bulkBytes(value.bulkStoreV1), memoryReplay: value.memoryReplayV1 === true,
+      repoMemoryStartV1: value.repoMemoryStartV1 === true };
   }
   async function manifest(peer: Peer, value: JsonObject, pending: PendingBatch, bulk: BulkEncoding | undefined, remaining?: Remaining, move?: MoveTransportScope) {
     const descriptor = value.artifact, kind = storeArtifactKind(bulk);
@@ -416,6 +426,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
     const remaining = exchange?.remaining;
     const move = exchange?.move && { ...exchange.move.fence, storeKey: key };
     let info = await remote(peer, "inventory", { storeKey: key }, undefined, remaining, move); handshake(info, peer);
+    requireRepoStart(peer, key, info);
     if (exchange && (info.storeKey !== key || !isRoamUuid(info.stream) || info.stream !== exchange.cut.streamId))
       throw new SyncFailure(1, "Move source stream changed");
     if (info.captureEnabled === false && storeScope(key) !== "worktree") {
@@ -528,7 +539,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
           record(receiptId, "staged", { file });
         }
         remaining?.(); assertNotRevoked(peer);
-        const beforeAccept = bulk ? () => { remaining?.(); assertNotRevoked(peer); exchange?.move?.beforeAccept?.(); } : exchange?.move?.beforeAccept;
+        const beforeAccept = () => { requireRepoStart(peer, key, info); remaining?.(); assertNotRevoked(peer); exchange?.move?.beforeAccept?.(); };
         try {
           const incoming = { header, file, sha256: artifact.sha256, byteLength: artifact.byteLength, ...(bulk && { bulk }) };
           receipt = await timePhase("apply", () => stores.accept(key, incoming, beforeAccept, movePriority));
@@ -576,13 +587,13 @@ export function createSync(ports: SyncPorts): SyncAdapter {
     remaining?.();
     // The retained prefix may be historical. Discover the stream without exporting it.
     const { stream, through } = stores.head(key);
-    const prefix = holder ? sealedThrough((stores as StoreAdapter).openStore(key).db) : 0;
+    const prefix = holder || needsRepoStart(key) ? sealedThrough((stores as StoreAdapter).openStore(key).db) : 0;
     if (exchange && stream !== exchange.cut.streamId)
       throw new SyncFailure(1, "Move source stream changed");
     let checkBulk = true;
     for (;;) {
       remaining?.();
-      const { lastSeq: cursor, bulkBytes: offer, memoryReplay } = await remoteCursor(peer, key, stream, remaining, move);
+      const { lastSeq: cursor, bulkBytes: offer, memoryReplay, repoMemoryStartV1 } = await remoteCursor(peer, key, stream, remaining, move);
       checkPrefixReady(cursor, prefix);
       observe(key, stream, cursor);
       const filterIdentity = config.role === "hub" ? sessionFilterIdentity(globalDb, peer.machineId, key, stream) : undefined;
@@ -607,6 +618,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
         : pending.bulkBytes === undefined ? stores.export(key, pending.after, pending.targetBytes, pending.id)
         : stores.export(key, pending.after, pending.targetBytes, pending.id, pending.bulkBytes));
       if (!batch.bulk && pending.bulkBytes !== undefined) checkBulk = false;
+      requireRepoStart(peer, key, { repoMemoryStartV1 });
       if (batch.header.senderMachine !== config.machineId || batch.header.storeKey !== key || batch.header.senderStream !== (pending.batch?.header.senderStream ?? stream) ||
           exchange && (batch.header.senderStream !== stream || batch.header.after !== pending.after || batch.header.batchId !== pending.id)) throw new SyncFailure(1, "Local store identity does not match");
       const chosen = checkpoint(peer, "push", pending, current => current.batch ??= batch);
@@ -875,6 +887,11 @@ export function createSync(ports: SyncPorts): SyncAdapter {
             assertNotRevoked(peer);
             const problem = [...localUngathered, ...remoteUngathered].find(store => store.key === key);
             if (problem) throw new SyncFailure(1, `store-${problem.code}`);
+            if (key.startsWith("repo:")) {
+              requireRepoStart(peer, key, discovery);
+              const db = (stores as StoreAdapter).openStore(key).db, cut = sealedThrough(db);
+              if (cut > 0) enqueueRepoMemoryStart(db, config.hubMachineId, key, streamId, cut);
+            }
             const remoteHead = discovery.linked[key], local = stores.head(key);
             // Honor pending cleanup even when both streams have reached their heads.
             if (Array.isArray(remoteHead) && isRoamUuid(remoteHead[0]) && remoteHead[1] === stores.cursor(key, peer.machineId, remoteHead[0]) &&
@@ -972,6 +989,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
           !inventory.stores.includes(holder.key) || parseUngathered(inventory.ungathered).some(s => s.key === holder.key) ||
           localUngathered.some(s => s.key === holder.key) || holder.key !== "global" && !ready.has(holder.machine))
         throw new SyncFailure(1, holderUnavailable);
+      requireRepoStart(peer, holder.key, inventory);
       return peer;
     }
     async function transfer(holder: Pin, direction: "pull" | "push", pushed?: Set<Pin>) {

@@ -125,13 +125,12 @@ export function registerHumanLedger(pi: Pick<ExtensionAPI, "registerCommand">,
       let nextNative = nativeState;
       if (value?.grant && native) {
         try {
-          nextNative = sample(value.grant, () => {
-            const nativeStamp = native.store.needsStamp();
-            if (nativeState && nativeState.stamp.source === nativeStamp.source && nativeState.stamp.dataVersion === nativeStamp.dataVersion && nativeState.stamp.changes === nativeStamp.changes) return nativeState;
-            return { stamp: nativeStamp, value: JSON.stringify([decisionTitles(native),
+          const nativeStamp = native.store.needsStamp();
+          if (!nativeState || nativeState.stamp.source !== nativeStamp.source || nativeState.stamp.dataVersion !== nativeStamp.dataVersion || nativeState.stamp.changes !== nativeStamp.changes) {
+            nextNative = { stamp: nativeStamp, value: JSON.stringify([decisionTitles(native),
               native.store.listPullRequests().map(pullRequestView), native.store.retainedStatuses?.().map(report => report.version)]) };
-          });
-        } catch { value = undefined; }
+          }
+        } catch { nextNative = undefined; }
         if (!nativeAdmitted()) value = undefined;
       }
       let nextDue = due;
@@ -178,12 +177,7 @@ export function registerHumanLedger(pi: Pick<ExtensionAPI, "registerCommand">,
         if (!live || signal.aborted || live.session !== initial?.session) return;
         const { grant, session } = live;
         const { owner, db, reader } = grant;
-        return { db, owner, table, decisions() {
-          if (active() !== session || !session.admitted()) throw new Error("Decision session unavailable");
-          const titles = decisionTitles(session);
-          if (active() !== session || !session.admitted()) throw new Error("Decision session unavailable");
-          return titles;
-        },
+        return { db, owner, table, decisions: () => decisionTitles(session),
           get draftPending() { return !!readOwned(db, owner, () => db.prepare("SELECT 1 FROM ledger_pending WHERE project=? AND session_id=?")
             .get(owner.project, owner.sessionId), grant.assertCanWrite); }, assertCurrent: grant.assertCanWrite,
           refresh: reportRefresh?.(grant),

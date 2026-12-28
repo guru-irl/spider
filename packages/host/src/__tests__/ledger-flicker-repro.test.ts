@@ -282,10 +282,13 @@ test("idle Status ticks do not resample native values", async () => {
   const done = f.human.status.open(f.ctx, f.controller.signal, { onHandle() {}, onDismiss() {} });
   expect(f.frame()).toContain("Work 105");
   needs.mockClear(); prs.mockClear(); reports.mockClear();
+  const transaction = vi.spyOn(f.db.raw, "transaction");
   f.advance(); f.advance();
   expect(needs).not.toHaveBeenCalled();
   expect(prs).not.toHaveBeenCalled();
   expect(reports).not.toHaveBeenCalled();
+  expect(transaction).toHaveBeenCalledTimes(4); // access and revision, once per tick each
+  transaction.mockRestore();
   f.controller.abort(); await done;
 });
 

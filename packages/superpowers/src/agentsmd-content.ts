@@ -55,7 +55,7 @@ or when you discover the task's premise is wrong. Escalating is not failure; sil
 Ledger tracks explicit parent commitments.
 
 - **Define** goal, done condition and next action per workstream.
-- **Delegate** runs to workstream steps. Workers attach results; only the parent edits or delivers work.
+- **Delegate** runs to workstream steps. Workers attach results; only the parent changes or delivers it.
 - **Update** at the last observed revision. Record checkpoints, evidence and blockers on change. As steps finish, put results in \`dispositions\` on \`record\` or \`update\`. For date-only waits, \`pause\` with offset ISO \`resumeWhen\`, set one named \`schedule\` for it; \`resume\` when due.
 - **Verify** outcomes; cite evidence on delivery. A merge is not delivery.
 - **Read selectively.** One page at a time: default 5 summaries, max 20; 8 KiB text + details. Never auto-follow cursors; filters cannot expand access.

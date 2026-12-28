@@ -70,7 +70,7 @@ You have **superpowers** with \`spider\`. For non-trivial work, load and follow 
     const instructions = buildSpiderBlock().replace(/\s+/g, " ");
     expect(instructions).toMatch(/ledger.*explicit.*(commitment|workstream)/i);
     expect(instructions).toMatch(/assign.*(run|worker).*(step|workstream)/i);
-    expect(instructions).toMatch(/only the parent (?:edits|changes) or delivers work/i);
+    expect(instructions).toMatch(/only the parent changes or delivers it/i);
     expect(instructions).toMatch(/record.*(evidence|checkpoint)/i);
     expect(instructions).toMatch(/parent.*verif.*deliver/i);
     expect(instructions).toMatch(/merge.*(not|never|does not).*deliver/i);

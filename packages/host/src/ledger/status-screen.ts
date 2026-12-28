@@ -252,7 +252,7 @@ function report(selection: StatusSelection, frame: Frame): View {
         view.items.unshift(...selection.decisions().map(({ id, title, revision }) => ({
           id: `decision:${id}`, decisionId: id, decisionRevision: revision, decision: title, group: "NEEDS YOU", lines: [],
         })));
-      } catch { /* Native storage is independent of the published report. */ }
+      } catch { view.warnings.push("Decisions can't be read right now"); }
     }
     return view;
   });

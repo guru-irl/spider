@@ -236,7 +236,7 @@ it("shows zero and completed steps without inventing steps for other work", asyn
   await p.close();
 });
 
-it("keeps metadata and whole words on narrow unselected rows", async () => {
+it("keeps metadata and part of a long word on narrow unselected rows", async () => {
   const { db, id, selection, publish } = fixture();
   const updated = commitChange(db, owner, { op: "update", id, expectedRevision: 1, operationId: "long-steps",
     reason: "Add checks", addSteps: ["Check build"] });
@@ -250,7 +250,7 @@ it("keeps metadata and whole words on narrow unselected rows", async () => {
   const text = p.text();
   expect(text).toContain("0 of 1");
   expect(text).toContain("Dec 28");
-  expect(text).not.toContain("Supercalifragilistic");
+  expect(text).toMatch(/Supercalifragilistic\S*… +0 of 1/);
   expect(text).toContain("Esc close");
   expect(p.press(down)).toContain("0 of 1");
   await p.close();

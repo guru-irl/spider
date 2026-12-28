@@ -45,7 +45,6 @@ const date = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric" }
 const utcDate = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
 const time = new Intl.DateTimeFormat("en-US", { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
 const countLabel = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : "s"}`;
-const cutStatus = (text: string, width: number) => visibleWidth(text.split(" ", 1)[0]) > width ? "…" : cutWords(text, width);
 
 function splitSentences(text: string): string[] {
   const parts: string[] = [];
@@ -60,7 +59,6 @@ function splitSentences(text: string): string[] {
 function localTime(at: number) {
   return `${date.format(at)}, ${time.format(at)}`;
 }
-
 
 function pack(parts: readonly string[], width: number): string[] {
   const lines: string[] = [];
@@ -156,7 +154,7 @@ export function renderLedgerStatus(page: StatusPage, index: number, offset: numb
       const mark = theme.fg("warning", "◆") + " ";
       const titleWidth = Math.max(1, inner - 2 - 1 - visibleWidth("decision"));
       const title = plain(decision);
-      const headings = selected ? wrap(title, titleWidth) : [cutStatus(title, titleWidth)];
+      const headings = selected ? wrap(title, titleWidth) : [cutWords(title, titleWidth)];
       for (const [n, heading] of headings.entries()) {
         body.push(row((n ? indent : mark) + theme.bold(heading), n ? "" : theme.fg("muted", "decision"), selected));
       }
@@ -168,14 +166,14 @@ export function renderLedgerStatus(page: StatusPage, index: number, offset: numb
       const mark = stateMark(work.state, theme);
       const titleWidth = Math.max(1, inner - visibleWidth(mark) - (right ? visibleWidth(right) + 1 : 0));
       const title = plain(work.goal);
-      const headings = selected ? wrap(title, titleWidth) : [cutStatus(title, titleWidth)];
+      const headings = selected ? wrap(title, titleWidth) : [cutWords(title, titleWidth)];
       for (const [n, heading] of headings.entries()) {
         body.push(row((n ? indent : mark) + theme.bold(heading), n || !right ? "" : theme.fg("muted", right), selected));
       }
       const step = plain(work.progress?.firstOpen ?? "");
-      if (step && !selected) body.push(row(indent + theme.fg("muted", cutStatus(step, inner - 2))));
+      if (step && !selected) body.push(row(indent + theme.fg("muted", cutWords(step, inner - 2))));
       if (work.state === "Paused") {
-        if (selected || (!group && /^\d{4}-\d\d-\d\d/u.test(work.resume ?? "") && Date.parse(work.resume!) <= now)) {
+        if (selected) {
           if (selected && lines.length && plain(lines.join(" ")) !== plain(work.blocker ?? "")) {
             body.push(...wrap(lines.join(" "), inner - 2).map(line => row(indent + line, "", selected)));
           }

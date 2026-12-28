@@ -399,6 +399,9 @@ it("ties only proved repo starts", async () => {
     [replayOriginal, { ...start, changeId: "memory-replay-v1:repo-cut-v1:other" }],
     [{ ...replayOriginal, changeId: "repo-cut-v1:put-replayed" }, start],
     [replayOriginal, { ...start, changeId: "memory-replay-v1:repo-cut-v1:memory-replay-v1:put-replayed" }],
+    [replayAlias, { ...start, changeId: "memory-replay-v1:repo-cut-v1:memory-replay-v1:put-replayed" }],
+    [{ ...replayOriginal, changeId: "repo-cut-v1:put-replayed" },
+      { ...start, changeId: "memory-replay-v1:repo-cut-v1:repo-cut-v1:put-replayed" }],
     [replayOriginal, { ...start, changeId: "memory-replay-v1:repo-cut-v1:" }],
   ] as const) {
     const root = replica("repo", C);
@@ -420,7 +423,7 @@ it("ties only proved repo starts", async () => {
 
   const global = replica("global", B);
   const { session_id: _session, ...globalBody } = replayOriginal.body!;
-  const globalOriginal: Change = { ...replayOriginal, entity: "global_memory", changeId: "repo-cut-v1:put-replayed",
+  const globalOriginal: Change = { ...replayOriginal, entity: "global_memory", changeId: "put-replayed",
     body: { ...globalBody, scope: "global" } };
   await legacy(global, [globalOriginal]);
   const wrongEntity = await batch(global, [{ ...globalOriginal, changeId: start.changeId }], { after: 1, id: "wrong-entity" });

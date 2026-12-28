@@ -237,7 +237,7 @@ it("retries a failed first report when another progress note arrives", async () 
   expect(f.notices()).toHaveLength(1);
 });
 
-it("notifies when an imported blocker joins a quiet progress report", async () => {
+it.each([true, false])("notifies when an imported blocker joins a quiet progress report, more progress: %s", async (more) => {
   vi.useFakeTimers({ toFake: ["Date"] });
   onTestFinished(() => { vi.useRealTimers(); });
   vi.setSystemTime(new Date("2026-01-01T12:00:00Z"));
@@ -253,7 +253,7 @@ it("notifies when an imported blocker joins a quiet progress report", async () =
   // Importing a worker's blocker marks the waiting report urgent without telling the flow.
   f.db.prepare("UPDATE ledger_pending SET urgent=1").run();
   f.model.resolve = () => models(async () => summary("The worker is blocked"));
-  commitChange(f.db, f.grant.owner, { op: "record", id: work.id, expectedRevision: 3,
+  if (more) commitChange(f.db, f.grant.owner, { op: "record", id: work.id, expectedRevision: 3,
     operationId: "later-progress", checkpoint: "More progress" });
   await Promise.all(f.jobs);
   expect(f.notices().map(notice => notice.message)).toContain("The worker is blocked");

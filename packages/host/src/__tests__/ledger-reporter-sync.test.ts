@@ -25,7 +25,7 @@ it.each([false, true])("exports literal sections and preserves notice acknowledg
     if (i === 1) commitChange(db, owner, { op: "record", operationId: "controls", id: work.id,
       expectedRevision: work.revision, checkpoint: "\u001b[31m\u001b[0m" });
   }
-  const request = requestReport(db, owner, { eventId: "report", ready: true });
+  const request = requestReport(db, owner, { eventId: "report", ready: !silent });
   const result = await runReporter({ db, owner, request, runId: "run", ports: { previous, previousRow, unresolved, isCurrentRun: () => true },
     skills: { "status-report": "a", unslop: "c", bro: "d" },
     model: { overview: async () => JSON.stringify({ text: "Current work" }) },

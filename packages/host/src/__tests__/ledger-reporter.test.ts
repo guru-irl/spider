@@ -363,6 +363,43 @@ it("keeps a blocked worker and a due pause when long checkpoints exceed 8 KiB", 
   expect(sections.at(-1)).toMatchObject({ state: "paused", pauseReason: "Later", pauseDue: true });
 });
 
+it("ignores a late blocker from a replaced worker", async () => {
+  const f = fixture();
+  const added = commitChange(f.db, owner, { op: "add", operationId: "replace", goal: "Export", doneWhen: "Verified", next: "Check", steps: ["Verify"] });
+  const stepId = readWork(f.db, owner, added.id).steps[0].id;
+  const [first, second] = ["first", "second"].map((runId, i) => {
+    f.db.prepare("INSERT INTO runs(id,session_id,agent,name,status,phase,origin_machine) VALUES (?,'parent','worker','Scout','queued','custom','local')").run(runId);
+    return bindAssignment(f.db, owner, { runId, stageId: "single", target: { id: added.id, stepId, expectedRevision: i + 1 } });
+  });
+  for (const [assignment, type, payload] of [[second, "status", { status: "done" }], [first, "escalation", { severity: "blocked" }]] as const) {
+    if (type === "status") f.db.prepare("UPDATE runs SET status='done' WHERE id=?").run(assignment.runId);
+    f.db.prepare("INSERT INTO run_events(uuid,run_id,session_id,ts,type,summary,payload) VALUES (?,?,'parent',1,?,'',?)")
+      .run(type, assignment.runId, type, JSON.stringify(payload));
+    attachResult(f.db, { owner, assignment }, { uuid: type });
+  }
+  let prompt = "";
+  await f.run(async (_, p) => { prompt = p; return answer; });
+  expect(JSON.parse(prompt).sections).toEqual([expect.objectContaining({ workerResultSinceCheckpoint: "done" })]);
+});
+
+it("keeps every blocker reason when long goals exceed 8 KiB", async () => {
+  const f = fixture();
+  for (let i = 0; i < 5; i++) f.add(`Open ${i} ${"o".repeat(1800)}`);
+  for (const name of ["Key", "Disk"]) {
+    const work = f.add(`${name} work`);
+    commitChange(f.db, owner, { op: "record", id: work.id, expectedRevision: 1, operationId: `start-${name}`, checkpoint: "Started" });
+    commitChange(f.db, owner, { op: "block", id: work.id, expectedRevision: 2, operationId: `block-${name}`, reason: `${name} missing. ${"r".repeat(600)}`,
+      waitingFor: `A new ${name}`, next: "Continue" });
+  }
+  let prompt = "";
+  await f.run(async (_, p) => { prompt = p; return answer; });
+  expect(Buffer.byteLength(prompt)).toBeLessThanOrEqual(8192);
+  const blockers = JSON.parse(prompt).sections.filter((entry: { state: string }) => entry.state === "blocked")
+    .map((entry: { blocker?: string }) => entry.blocker);
+  expect(blockers).toHaveLength(2);
+  for (const name of ["Key", "Disk"]) expect(blockers).toContainEqual(expect.stringContaining(`Waiting for A new ${name}`));
+});
+
 it("identifies a due pause even when its revision has not changed", async () => {
   const f = fixture(), work = f.add("Paused task");
   commitChange(f.db, owner, { op: "pause", id: work.id, expectedRevision: 1, operationId: "pause-due",

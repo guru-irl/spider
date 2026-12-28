@@ -276,7 +276,7 @@ export function readSnapshotWorks(snapshot: Snapshot): {
     const rows = db.prepare(`${reportScope} SELECT w.id, s.source_revision AS sourceRevision, w.state, w.goal,
       s.changed_at>@since AS changed, s.fold_pause AS folded, w.checkpoint, w.outcome, w.done_when AS doneWhen,
       w.reason, w.waiting_for AS waitingFor, w.next, w.resume_when AS resumeWhen, ${pauseIsDue("w")} AS pauseDue,
-      (SELECT e.result FROM ledger_events e WHERE e.work_id=w.id AND e.phase IN ('result','blocker')
+      (SELECT e.result FROM ledger_events e WHERE e.work_id=w.id AND e.late=0 AND e.phase IN ('result','blocker')
         AND e.owner_revision > coalesce((SELECT max(p.owner_revision) FROM ledger_events p
           WHERE p.work_id=w.id AND p.phase IN ('record','resume','reopen','deliver')), 0)
         ORDER BY e.owner_revision DESC LIMIT 1) AS workerResultSinceCheckpoint

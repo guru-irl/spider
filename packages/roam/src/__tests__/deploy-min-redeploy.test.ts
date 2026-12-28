@@ -13,6 +13,7 @@ import { createReplica } from '../../../db-core/src/__tests__/roam-v14-replica';
 import { commitChange, readWork } from '../../../ledger/src/store';
 import { createLedgerAuthority } from '../../../host/src/ledger/authority';
 import { deployFleet } from '../deploy-min';
+import { stagePi, switchPi } from '../deploy-min-pi';
 import { backupStores, collectStores, convertStores, restoreStores } from '../deploy-min-data';
 import type { MigratedStore } from '../deploy-min-facts';
 import { proveStore, upgradePlan } from '../ledger-upgrade-sync';
@@ -177,9 +178,7 @@ function piFixture(trial = true) {
 }
 
 async function switchFixturePi(site: Site, revert: boolean) {
-  const path = '../deploy-min-pi';
-  const pi = await import(path);
-  pi.switchPi(site, revert);
+  switchPi(site, revert);
 }
 
 it.each(['untouched', 'between renames', 'switched'] as const)(
@@ -204,6 +203,7 @@ it.each(['untouched', 'between renames', 'switched'] as const)(
       const interrupted = spawnSync(process.execPath, ['--input-type=module', '-e',
         "import {renameSync} from 'node:fs'; renameSync(process.argv[1],process.argv[2]); process.kill(process.pid,'SIGKILL')", f.target, f.before]);
       expect(interrupted.signal).toBe('SIGKILL');
+      // The fresh process must load the actual module after the fixture process dies.
       const entry = pathToFileURL(join(process.cwd(), 'packages/roam/src/deploy-min-pi.ts')).href;
       for (let attempt = 0; attempt < 2; attempt++) {
         const recovered = spawnSync(process.execPath, ['--input-type=module', '-e',
@@ -217,13 +217,13 @@ it.each(['untouched', 'between renames', 'switched'] as const)(
 
 it('switches Pi even when Node is not available on PATH', async () => {
   const f = piFixture();
-  const path = process.env.PATH; process.env.PATH = '';
-  try {
-    await switchFixturePi(f.site, false);
-    expect(f.active()).toBe('new');
-    await switchFixturePi(f.site, true);
-    expect(f.active()).toBe('old');
-  } finally { if (path === undefined) delete process.env.PATH; else process.env.PATH = path; }
+  const path = process.env.PATH;
+  onTestFinished(() => { if (path === undefined) delete process.env.PATH; else process.env.PATH = path; });
+  process.env.PATH = '';
+  await switchFixturePi(f.site, false);
+  expect(f.active()).toBe('new');
+  await switchFixturePi(f.site, true);
+  expect(f.active()).toBe('old');
 });
 
 it('rechecks the active Pi when retrying an already restored exchange', async () => {
@@ -331,9 +331,7 @@ function archiveFixture(oldByte = 'old') {
 }
 
 async function stageFixturePi(site: Site, bin: string) {
-  const path = '../deploy-min-pi';
-  const pi = await import(path);
-  pi.stagePi(site, bin);
+  stagePi(site, bin);
 }
 
 it('stages an archive with executable modes and relative links before switching it', async () => {

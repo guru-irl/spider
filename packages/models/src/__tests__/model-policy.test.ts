@@ -165,7 +165,7 @@ describe("real pi built-in provider fallbacks", () => {
     expect(models.length).toBeGreaterThanOrEqual(500);
     const excluded = models.filter(model => isExcludedRawId(model.id));
     expect(excluded.length).toBeGreaterThanOrEqual(200);
-    expect(excluded.map(model => `${model.provider}/${model.id}`)).toContain("openrouter/openai/gpt-5:batch");
+    expect(excluded.map(model => `${model.provider}/${model.id}`)).toContain("openrouter/openai/gpt-5.1:batch");
     for (const model of excluded) {
       for (const tier of ["light", "standard", "heavy"] as const) {
         expect(() => pick([model], { tier }), `${model.provider}/${model.id} at ${tier}`).toThrow(/no eligible models/);
@@ -207,7 +207,23 @@ describe("real pi built-in provider fallbacks", () => {
   it.each(providerCases)("resolves shipped roles from the %s-only catalog", (provider, worker, basic, reviewer) => {
     const models = builtinCatalog(provider);
     const defaults = resolveRoleDefaults(models);
-    const reviewModel = provider === "openai" && models.some(m => m.id === "gpt-6.2-astra") ? "gpt-6.2-astra" : reviewer;
+    let reviewModel: string = reviewer;
+    if (provider === "openai") {
+      const selected = /^openai\/(gpt-(6(?:\.\d+)*)-astra):medium$/.exec(defaults.oracle);
+      expect(selected).not.toBeNull();
+      const selectedVersion = selected![2].split(".").map(Number);
+      const candidates = models.flatMap(m => {
+        const match = /^gpt-(6(?:\.\d+)*)-astra$/.exec(m.id);
+        return match ? [{ id: m.id, version: match[1].split(".").map(Number) }] : [];
+      });
+      expect(candidates.length).toBeGreaterThan(0);
+      for (const candidate of candidates) {
+        const different = candidate.version.findIndex((part, i) => part !== (selectedVersion[i] ?? 0));
+        if (different >= 0) expect(candidate.version[different], candidate.id).toBeLessThan(selectedVersion[different] ?? 0);
+        else expect(candidate.version.length, candidate.id).toBeLessThanOrEqual(selectedVersion.length);
+      }
+      reviewModel = selected![1];
+    }
     const wanted = { worker, planner: worker, researcher: worker, oracle: reviewModel, reviewer: reviewModel, scout: basic, digest: basic, self_name: basic, upstream_watch: basic };
     for (const [role, modelId] of Object.entries(wanted)) {
       const thinking = role === "oracle" ? "medium" : ["scout", "digest", "self_name", "upstream_watch"].includes(role) ? "low" : "high";

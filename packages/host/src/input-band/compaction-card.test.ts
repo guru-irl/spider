@@ -1,5 +1,5 @@
 import {
-  CompactionSummaryMessageComponent, CustomEditor, InteractiveMode, Theme, getMarkdownTheme, initTheme, type ExtensionUIContext,
+  CompactionSummaryMessageComponent, CustomEditor, InteractiveMode, Theme, VERSION, getMarkdownTheme, initTheme, type ExtensionUIContext,
 } from "@earendil-works/pi-coding-agent";
 import {
   Box, Container, KeybindingsManager, Markdown, Spacer, Text, getKeybindings, setKeybindings,
@@ -78,7 +78,9 @@ function transcript(showNotices = true) {
     addCompactionCostNotice: (notice: Notice) => void; toggleToolOutputExpansion: () => void };
   const chat = new Container();
   const mode = Object.assign(Object.create(InteractiveMode.prototype) as Mode, {
-    runtimeHost: { session: { settingsManager: { getShowCacheMissNotices: () => showNotices } } },
+    runtimeHost: { session: { settingsManager: VERSION === "1.6.0"
+      ? { getShowCacheMissNotices: () => showNotices }
+      : { getNotices: () => ({ compactionCosts: showNotices, cacheWarming: true, cacheMisses: true, reasoningDrops: true }) } } },
     chatContainer: chat, loadedResourcesContainer: new Container(), pendingMessagesContainer: new Container(),
     outputPad: 1, toolOutputExpanded: false, showStatus() {},
     getMarkdownThemeWithSettings: getMarkdownTheme,

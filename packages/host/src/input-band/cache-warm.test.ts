@@ -1,4 +1,4 @@
-import { CustomEditor, InteractiveMode, Theme, UserMessageComponent, getMarkdownTheme, initTheme } from "@earendil-works/pi-coding-agent";
+import { CustomEditor, InteractiveMode, Theme, UserMessageComponent, VERSION, getMarkdownTheme, initTheme } from "@earendil-works/pi-coding-agent";
 import { Container, Spacer, Text, stripTerminalSequences } from "@earendil-works/pi-tui";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import glass from "../../../herdr/assets/themes/dracula-plus-glass.json" with { type: "json" };
@@ -33,10 +33,12 @@ function activate(Interactive = InteractiveMode) {
   handlers.get("session_start")?.({ reason: "startup" }, ctx);
   stop = () => handlers.get("session_shutdown")?.({ reason: "reload" }, ctx);
 }
-function transcript(show = true, Interactive = InteractiveMode) {
+function transcript(show = true, Interactive = InteractiveMode, legacy = VERSION === "1.6.0") {
   const chat = new Container();
+  const settingsManager = legacy ? { getShowCacheMissNotices: () => show }
+    : { getNotices: () => ({ cacheWarming: show, cacheMisses: show, compactionCosts: show, reasoningDrops: show }) };
   const mode = Object.assign(Object.create(Interactive.prototype) as Mode, {
-    runtimeHost: { session: { settingsManager: { getShowCacheMissNotices: () => show },
+    runtimeHost: { session: { settingsManager,
       sessionManager: { getEntries: () => [] }, modelRuntime: {},
       extensionRunner: { getMessageRenderer: () => () => new Text("Subagent finished", 0, 0) } } },
     chatContainer: chat, pendingTools: new Map(), ui: { requestRender() {} }, outputPad: 1,
@@ -44,9 +46,7 @@ function transcript(show = true, Interactive = InteractiveMode) {
   });
   return { chat, mode };
 }
-function modernTranscript(Interactive: typeof InteractiveMode, settings: { getNotices(): { cacheWarming: boolean; cacheMisses: boolean;
-  compactionCosts: boolean; reasoningDrops: boolean; cacheWarmingExtra?: boolean };
-  getShowCacheMissNotices(): boolean; getShowCacheMissNoticesExtra?(): boolean }) {
+function modernTranscript(Interactive: typeof InteractiveMode, settings: object) {
   const chat = new Container();
   const mode = Object.assign(Object.create(Interactive.prototype) as Mode, {
     runtimeHost: { session: { settingsManager: settings } }, chatContainer: chat,
@@ -141,7 +141,7 @@ it("groups warms when warming is on and cache misses are off", () => {
   const Interactive = noticeMode();
   activate(Interactive);
   const { chat, mode } = modernTranscript(Interactive, {
-    getNotices: () => ({ cacheWarming: true, cacheMisses: false, compactionCosts: false, reasoningDrops: false }), getShowCacheMissNotices: () => false,
+    getNotices: () => ({ cacheWarming: true, cacheMisses: false, compactionCosts: false, reasoningDrops: false }),
   });
   mode.addCacheWarmingUsage(warm("one")); mode.addCacheWarmingUsage(warm("two"));
   expect(notices(chat)).toEqual(["Cache warmed ×2 · ~3.5 AIC"]);
@@ -152,7 +152,7 @@ it("does not count warms while warming is off, even when cache misses are on", (
   activate(Interactive);
   let warming = false;
   const { chat, mode } = modernTranscript(Interactive, {
-    getNotices: () => ({ cacheWarming: warming, cacheMisses: true, compactionCosts: false, reasoningDrops: false }), getShowCacheMissNotices: () => true,
+    getNotices: () => ({ cacheWarming: warming, cacheMisses: true, compactionCosts: false, reasoningDrops: false }),
   });
   mode.addCacheWarmingUsage(warm("hidden"));
   expect(notices(chat)).toEqual([]);
@@ -167,8 +167,8 @@ it.each(["getNotices().cacheWarming", "getShowCacheMissNotices()"])("groups warm
   const Interactive = noticeMode(getter, true);
   activate(Interactive);
   const { chat, mode } = getter.startsWith("getNotices") ? modernTranscript(Interactive, {
-    getNotices: () => ({ cacheWarming: true, cacheMisses: false, compactionCosts: false, reasoningDrops: false }), getShowCacheMissNotices: () => false,
-  }) : transcript(true, Interactive);
+    getNotices: () => ({ cacheWarming: true, cacheMisses: false, compactionCosts: false, reasoningDrops: false }),
+  }) : transcript(true, Interactive, true);
   mode.addCacheWarmingUsage(warm("one")); mode.addCacheWarmingUsage(warm("two"));
   expect(notices(chat)).toEqual(["Cache warmed ×2 · ~3.5 AIC"]);
 });
@@ -177,10 +177,10 @@ it.each(["getNotices().cacheWarmingExtra", "getShowCacheMissNoticesExtra()"])("f
   const Interactive = noticeMode(getter);
   const native = Reflect.get(Interactive.prototype, "addCacheWarmingUsage");
   activate(Interactive);
-  const { chat, mode } = modernTranscript(Interactive, {
-    getNotices: () => ({ cacheWarming: false, cacheWarmingExtra: true, cacheMisses: false, compactionCosts: false, reasoningDrops: false }),
-    getShowCacheMissNotices: () => false, getShowCacheMissNoticesExtra: () => true,
-  });
+  const settings = getter.startsWith("getNotices")
+    ? { getNotices: () => ({ cacheWarming: false, cacheWarmingExtra: true, cacheMisses: false, compactionCosts: false, reasoningDrops: false }) }
+    : { getShowCacheMissNoticesExtra: () => true };
+  const { chat, mode } = modernTranscript(Interactive, settings);
   mode.addCacheWarmingUsage(warm("one")); mode.addCacheWarmingUsage(warm("two"));
   expect(Reflect.get(Interactive.prototype, "addCacheWarmingUsage")).toBe(native);
   expect(notices(chat)).toEqual(["Cache warmed: $0.200"]);

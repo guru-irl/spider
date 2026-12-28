@@ -1,4 +1,4 @@
-import { CustomEditor, InteractiveMode, Theme, initTheme } from "@earendil-works/pi-coding-agent";
+import { CustomEditor, InteractiveMode, Theme, VERSION, initTheme } from "@earendil-works/pi-coding-agent";
 import { Container, Spacer, Text, stripTerminalSequences } from "@earendil-works/pi-tui";
 import { expect, it, vi } from "vitest";
 import glass from "../../../herdr/assets/themes/dracula-plus-glass.json" with { type: "json" };
@@ -30,7 +30,7 @@ it("restores Pi's modern warming method once after reload", async () => {
       const chat = new Container();
       const mode = Object.assign(Object.create(prototype), {
         chatContainer: chat, runtimeHost: { session: { settingsManager: {
-          getNotices: () => ({ cacheWarming: true, cacheMisses: false, compactionCosts: false, reasoningDrops: false }), getShowCacheMissNotices: () => false,
+          getNotices: () => ({ cacheWarming: true, cacheMisses: false, compactionCosts: false, reasoningDrops: false }),
         } } },
       });
       mode.addCacheWarmingUsage(warm); mode.addCacheWarmingUsage(warm);
@@ -60,7 +60,9 @@ it("uses the new warming renderer when other wrappers survive reload", async () 
     try {
       const chat = new Container();
       const mode = Object.assign(Object.create(prototype), {
-        chatContainer: chat, runtimeHost: { session: { settingsManager: { getShowCacheMissNotices: () => true } } },
+        chatContainer: chat, runtimeHost: { session: { settingsManager: VERSION === "1.6.0"
+          ? { getShowCacheMissNotices: () => true }
+          : { getNotices: () => ({ cacheWarming: true, cacheMisses: true, compactionCosts: true, reasoningDrops: true }) } } },
       });
       mode.addCacheWarmingUsage(warm);
       expect(stripTerminalSequences(chat.render(100).join("\n"))).toContain("Cache warmed · ~NEW AIC");

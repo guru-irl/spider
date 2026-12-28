@@ -122,7 +122,7 @@ it('pi reload preserves a real unsent editor draft while replacing Herdr IPC', a
       await f.emit('session_shutdown', { reason: 'reload' }); beforeSessionStart(); await f.emit('session_start', { reason: 'reload' });
     }, resourceLoader: { getThemes: () => ({ themes: [] }) }, modelRuntime: { getError: () => undefined } },
     footerDataProvider: { clearExtensionStatuses: noop }, footer: { invalidate: noop },
-    settingsManager: { getHideThinkingBlock: () => false, getOutputPad: () => 0 }, keybindings: { reload: noop }, themeController: { applyFromSettings: noop },
+    settingsManager: { getHideThinkingBlock: () => false, getOutputPad: () => 0 }, keybindings: { reload: noop, getLoadError: () => undefined }, themeController: { applyFromSettings: noop },
     clearExtensionTerminalInputListeners: noop, setExtensionFooter: noop, setExtensionHeader: noop, clearExtensionWidgets: noop,
     setupAutocompleteProvider: noop, updateTerminalTitle: noop, setWorkingIndicator: noop, setHiddenThinkingLabel: noop, disposeActiveSelector: noop,
     rebuildChatFromMessages: noop, applyRuntimeSettings: noop, setupExtensionShortcuts: noop, showLoadedResources: noop,

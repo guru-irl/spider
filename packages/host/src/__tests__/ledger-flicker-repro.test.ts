@@ -320,6 +320,21 @@ test("native-only PR and decision title changes reach Status", async () => {
   f.controller.abort(); await done;
 });
 
+test("PR changes reach Status while decisions cannot be read", async () => {
+  const f = fixture(24, true);
+  f.store.editPullRequests([parsePullRequest("https://github.com/example/repo/pull/42")!], []);
+  f.store.savePullRequestResult(f.store.listPullRequests()[0], { kind: "open", title: "First title" }, 1);
+  const done = f.human.status.open(f.ctx, f.controller.signal, { onHandle() {}, onDismiss() {} });
+  expect(f.key("p")).toContain("First title");
+  vi.spyOn(f.store, "list").mockImplementation(() => { throw new Error("Unreadable decision"); });
+  const external = openDecisionStore(f.writer, owner.sessionId);
+  external.savePullRequestResult(external.listPullRequests()[0], { kind: "open", title: "Updated title" }, 2);
+  f.advance();
+  expect(f.frame()).toContain("Updated title");
+  expect(f.key(esc)).toContain("Decisions can't be read right now");
+  f.controller.abort(); await done;
+});
+
 test("a retained native report refreshes Status once", async () => {
   const f = fixture();
   const insert = f.writer.prepare("INSERT INTO status_reports(session_id,version,report_json,created_at) VALUES(?,?,?,?)");

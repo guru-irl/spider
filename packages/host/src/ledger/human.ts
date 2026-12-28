@@ -127,7 +127,9 @@ export function registerHumanLedger(pi: Pick<ExtensionAPI, "registerCommand">,
         try {
           const nativeStamp = native.store.needsStamp();
           if (!nativeState || nativeState.stamp.source !== nativeStamp.source || nativeState.stamp.dataVersion !== nativeStamp.dataVersion || nativeState.stamp.changes !== nativeStamp.changes) {
-            nextNative = { stamp: nativeStamp, value: JSON.stringify([decisionTitles(native),
+            let titles;
+            try { titles = decisionTitles(native); } catch { /* Pull requests and earlier reports still refresh. */ }
+            nextNative = { stamp: nativeStamp, value: JSON.stringify([titles,
               native.store.listPullRequests().map(pullRequestView), native.store.retainedStatuses?.().map(report => report.version)]) };
           }
         } catch { nextNative = undefined; }

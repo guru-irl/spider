@@ -1,18 +1,19 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { accessSync, constants, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, statfsSync, writeFileSync } from 'node:fs';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, join, posix, relative, resolve } from 'node:path';
 import type { Site } from './deploy-min-site';
 
 type PiRecord = { target: string; candidate: string; bin: string; entry: string; source: NonNullable<Site['pi']>;
   original: { id: string; version: string }; replacement: { id: string; version: string } };
 
+const piPackage = posix.join('@earendil-works', 'pi-coding-agent');
 const identity = (path: string) => { const s = lstatSync(path, { bigint: true, throwIfNoEntry: false }); return s ? `${s.dev}:${s.ino}` : null; };
 const inside = (root: string, path: string) => { const rel = relative(root, path); return !!rel && !rel.startsWith('..') && !isAbsolute(rel); };
 
 function version(root: string, entry: string): string {
   const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')) as { name?: string; version?: string };
-  if (pkg.name !== '@earendil-works/pi-coding-agent' || !pkg.version) throw Error('Wrong Pi package');
+  if (pkg.name !== piPackage || !pkg.version) throw Error('Wrong Pi package');
   for (const cli of new Set([entry, 'dist/cli.js', 'dist/bundle/cli.js'])) {
     const path = realpathSync(join(root, cli));
     if (!inside(root, path)) throw Error('Wrong Pi bin target');
@@ -25,7 +26,7 @@ function version(root: string, entry: string): string {
 
 export function stagePi(site: Site, bin: string): void {
   if (!site.pi) return;
-  const packagePath = resolve(dirname(bin), '../lib/node_modules/@earendil-works/pi-coding-agent');
+  const packagePath = resolve(dirname(bin), '..', 'lib', 'node_modules', '@earendil-works', 'pi-coding-agent');
   if (!lstatSync(packagePath).isDirectory()) throw Error('Unreadable Pi package target');
   const target = realpathSync(packagePath);
   let entry: string;
@@ -82,7 +83,7 @@ export function switchPi(site: Site, revert: boolean): void {
   }
   const expected = revert ? original : replacement;
   const pkg = JSON.parse(readFileSync(join(target, 'package.json'), 'utf8')) as { name?: string };
-  if (pkg.name !== '@earendil-works/pi-coding-agent' || realpathSync(bin) !== realpathSync(join(target, entry)))
+  if (pkg.name !== piPackage || realpathSync(bin) !== realpathSync(join(target, entry)))
     throw Error('Pi exchange has an unexpected package or bin target');
   const version = execFileSync(process.execPath, [bin, '--version'], { encoding: 'utf8', timeout: 10_000 }).trim();
   if (version !== expected.version) throw Error(`Pi exchange version mismatch: ${version}`);

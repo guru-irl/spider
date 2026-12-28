@@ -61,7 +61,7 @@ it('logs the timing line after an owner preparation failure', async () => {
   expect(log.mock.calls.filter(call => String(call[0]).startsWith('Deploy timing '))).toHaveLength(1);
 });
 
-async function ownerFixture(mode: 'warnings' | 'stop-fails' | 'missing' | 'bad-hash' | 'missing-previous' | 'trace' | 'legacy') {
+async function ownerFixture(mode: 'warnings' | 'stop-fails' | 'missing' | 'bad-hash' | 'missing-previous' | 'trace' | 'legacy' | 'restore-fails') {
   const root = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, 'owner-'));
   const peers = Array.from({ length: 7 }, (_, index) => ({ alias: `box${index}`, machineId: `box${index}.fixture.invalid`,
     node: '/fixture/node', pi: '/fixture/pi', cli: '/fixture/dist/cli', core: '/fixture/core', globalRoot: join(root, `box${index}`) }));
@@ -84,10 +84,12 @@ async function ownerFixture(mode: 'warnings' | 'stop-fails' | 'missing' | 'bad-h
       writeFileSync(join(site.dir, 'stop-warnings.json'), JSON.stringify([message]));
       writeFileSync(join(site.dir, 'stopped-children.json'), '[]');
     }
-    if (step === 'sync' && mode !== 'trace') throw Error('fixture sync stops the test after stop');
-    if (mode === 'trace' && step === 'collect') writeFileSync(join(site.dir, 'part.gz'), siteModule.encode({ machine: site.machine, alreadyMigrated: [], skippedForeign: [] }));
-    if (mode === 'trace' && step === 'convert') writeFileSync(join(site.dir, 'homes.gz'), siteModule.encode([]));
-    if (step === 'restart' && mode !== 'trace') await agents(site.root, site.dir, site.alias, '', site.machine).restart(false);
+    if (step === 'sync' && mode !== 'trace' && mode !== 'restore-fails') throw Error('fixture sync stops the test after stop');
+    if (mode === 'restore-fails' && step === 'repos') throw Error('repos interrupted');
+    if (mode === 'restore-fails' && step === 'restore') throw Error('database restore failed');
+    if ((mode === 'trace' || mode === 'restore-fails') && step === 'collect') writeFileSync(join(site.dir, 'part.gz'), siteModule.encode({ machine: site.machine, alreadyMigrated: [], skippedForeign: [] }));
+    if ((mode === 'trace' || mode === 'restore-fails') && step === 'convert') writeFileSync(join(site.dir, 'homes.gz'), siteModule.encode([]));
+    if (step === 'restart' && mode !== 'trace' && mode !== 'restore-fails') await agents(site.root, site.dir, site.alias, '', site.machine).restart(false);
   });
   vi.spyOn(service, 'requestV0Services').mockReturnValue({ sync: async () => {
     if (!present) throw Error('missing');
@@ -138,9 +140,9 @@ async function ownerFixture(mode: 'warnings' | 'stop-fails' | 'missing' | 'bad-h
       if (result.status !== 0) throw Error(result.stderr);
       return Buffer.from(result.stdout);
     }
-    if (mode === 'trace' && step === 'collect') writeFileSync(join(site.dir, 'part.gz'), siteModule.encode({ machine: site.machine, alreadyMigrated: [], skippedForeign: [] }));
-    if (mode === 'trace' && step === 'convert') writeFileSync(join(site.dir, 'homes.gz'), siteModule.encode([]));
-    if (step === 'restart' && mode !== 'trace') await agents(site.root, site.dir, alias, '', site.machine).restart(false);
+    if ((mode === 'trace' || mode === 'restore-fails') && step === 'collect') writeFileSync(join(site.dir, 'part.gz'), siteModule.encode({ machine: site.machine, alreadyMigrated: [], skippedForeign: [] }));
+    if ((mode === 'trace' || mode === 'restore-fails') && step === 'convert') writeFileSync(join(site.dir, 'homes.gz'), siteModule.encode([]));
+    if (step === 'restart' && mode !== 'trace' && mode !== 'restore-fails') await agents(site.root, site.dir, alias, '', site.machine).restart(false);
     return Buffer.alloc(0);
   } } as never);
   onTestFinished(() => {
@@ -229,6 +231,19 @@ it('stages Pi on all sites before warm sync without changing the ordinary deploy
   expect(readFileSync(join(logPath, '..', 'pi.tgz'))).toEqual(payload);
   expect(submitted.pi).toEqual({ sha256: createHash('sha256').update(payload).digest('hex') });
   expect(JSON.stringify(submitted)).not.toContain(source);
+});
+
+it('reverts a site with a failed restore only when Pi was requested', async () => {
+  const f = await ownerFixture('restore-fails');
+  for (const withPi of [false, true]) {
+    f.records.length = 0;
+    const site = { ...f.site(withPi ? 'broken-pi' : 'broken-plain'),
+      ...(withPi ? { pi: { previous: '11111111-1111-4111-8111-111111111111' } } : {}) };
+    await expect(ownMinimal(site)).rejects.toThrow(/database restore failed/);
+    expect(f.records.includes('hub:revert')).toBe(withPi);
+    expect(f.records).not.toContain('hub:restart');
+    expect(f.records).not.toContain('hub:controller');
+  }
 });
 
 it('logs each site’s staged Pi versions in the owner log before the stop', async () => {

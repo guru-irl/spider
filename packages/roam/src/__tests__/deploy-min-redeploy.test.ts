@@ -16,6 +16,8 @@ import { createReplica } from '../../../db-core/src/__tests__/roam-v14-replica';
 import { commitChange, readWork } from '../../../ledger/src/store';
 import { createLedgerAuthority } from '../../../host/src/ledger/authority';
 import { deployFleet } from '../deploy-min';
+import * as agentModule from '../deploy-min-agents';
+import * as usageModule from '../deploy-min-usage';
 import { stagePi, switchPi } from '../deploy-min-pi';
 import { backupStores, collectStores, convertStores, restoreStores } from '../deploy-min-data';
 import type { MigratedStore } from '../deploy-min-facts';
@@ -383,6 +385,29 @@ it('stages an archive with executable modes and relative links before switching 
   expect(log.mock.calls).toEqual([['site: Pi 1.0.0 -> 2.0.0'], ['site: Pi 2.0.0 -> 1.0.0']]);
 });
 
+it('passes the Pi switch flag to site stop only when Pi was requested', async () => {
+  const f = archiveFixture(), flags: boolean[] = [];
+  vi.spyOn(agentModule, 'agents').mockReturnValue({
+    async stop(switchingPi?: boolean) { flags.push(!!switchingPi); },
+    async quiet() {}, async services() {}, async restart() {},
+  });
+  vi.spyOn(usageModule, 'stopUsageDashboard').mockResolvedValue();
+  vi.spyOn(nodeChildProcess, 'spawnSync').mockReturnValue({ status: 0, stdout: '', stderr: '' } as never);
+  syncBuiltinESMExports();
+  onTestFinished(() => { vi.restoreAllMocks(); syncBuiltinESMExports(); });
+  await runDeploySite({ ...f.site, pi: undefined }, 'stop');
+  await runDeploySite(f.site, 'stop');
+  expect(flags).toEqual([false, true]);
+});
+
+it('rejects a Pi CLI whose version differs from its package', async () => {
+  const f = archiveFixture();
+  writeFileSync(join(f.source, 'dist/bundle/cli.js'), "#!/usr/bin/env node\nconsole.log('9.9.9')\n", { mode: 0o755 });
+  f.pack(); f.site.pi = { sha256: f.hash() };
+  await expect(stageFixturePi(f.site, f.bin)).rejects.toThrow(/version/i);
+  expect(f.active()).toBe('old');
+});
+
 it('rejects a package whose active entry is not executable before stopping', async () => {
   const f = archiveFixture();
   chmodSync(join(f.source, 'dist/bundle/cli.js'), 0o644);
@@ -476,6 +501,20 @@ it('accepts a previous package when device numbers changed since the apply', asy
   await stageFixturePi(back, f.bin);
   await switchFixturePi(back, false);
   expect(f.active()).toBe('old');
+});
+
+it.each(['target', 'original', 'replacement'] as const)('rejects a previous receipt with a mismatched %s', async field => {
+  const f = archiveFixture();
+  await stageFixturePi(f.site, f.bin);
+  await switchFixturePi(f.site, false);
+  const file = join(f.site.dir, 'pi.json'), receipt = JSON.parse(readFileSync(file, 'utf8'));
+  if (field === 'target') receipt.target += '-other';
+  else receipt[field].id = '1:0';
+  writeFileSync(file, JSON.stringify(receipt));
+  const run = '22222222-2222-4222-8222-222222222222', dir = join(f.root, 'roam/deploy', run);
+  mkdirSync(dir, { recursive: true });
+  await expect(stageFixturePi({ ...f.site, run, dir, pi: { previous: f.site.run } }, f.bin)).rejects.toThrow(/previous/i);
+  expect(f.active()).toBe('new');
 });
 
 it('restores each site’s own previous package and refuses to consume it twice', async () => {

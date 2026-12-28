@@ -96,8 +96,11 @@ describe("pstack skills: shipped set", () => {
     expect(text).toMatch(/at most three short sentences/i);
     expect(text).toMatch(/never more than 440/i);
     expect(text).toMatch(/name what is waiting for whom and why/i);
-    expect(text).toMatch(/what is paused, with the reason/i);
-    expect(text).toMatch(/leave out hashes, run IDs and script names/i);
+    expect(text).toMatch(/what is paused\. Name exactly the part that is paused, give the reason/i);
+    expect(text).toMatch(/leave out hashes, run IDs and script names unless the reader needs them/i);
+    expect(text).toMatch(/do not all fit, name those that need the reader first and count the rest/i);
+    expect(text).toMatch(/`workerResultSinceCheckpoint` is `blocked` is a blocker/i);
+    expect(text).toMatch(/say when a pause is due/i);
   });
 
   it("limits the decision audit to this Pi session, even within a shared workspace", () => {

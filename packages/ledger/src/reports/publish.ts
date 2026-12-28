@@ -130,7 +130,7 @@ function copySections(db: Db, publicationId: string, leaseId: string): void {
       'publishedAt',published_at,'coveredRevision',covered_revision,'unresolvedReviewCount',unresolved,
       'pausedCount',paused_count,'corrects',corrects) FROM ledger_publications WHERE publication_id=?`).run(publicationId);
   db.prepare(`INSERT INTO ledger_report_sections(publication_id,position,section_id,payload)
-    SELECT ?,row_number() OVER (ORDER BY w.display_number),w.id,
+    SELECT ?,row_number() OVER (ORDER BY w.state<>'blocked',w.display_number),w.id,
       json_object('kind',d.part_json->>'kind','id',w.id,'sourceRevision',w.revision,'text',d.part_json->>'text',
         'goal',w.goal,'state',w.state,'nextAction',w.next,'blocker',CASE WHEN w.state='blocked' THEN w.reason END,
         'reason',w.reason,'waitingFor',w.waiting_for,'resumeWhen',w.resume_when,'outcome',w.outcome,

@@ -2,15 +2,19 @@ import { visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import type { ThemeAdapter } from "../agents/types.js";
 import { longAge } from "./age.js";
 import { renderReportTable, type ReportTableRow } from "./report-table.js";
-import { cutWords, fieldRows, keyRows, plain, stateMark, stateToken, workRow, type WorkState } from "./work-rows.js";
+import { cutWords, fieldRows, keyRows, plain, stateMark, stateToken, workRow, type StepProgress, type WorkState } from "./work-rows.js";
 
 export const briefingOrder = ["Blocked", "Ongoing", "Next", "Delivered", "Paused"] as const;
 export type StatusHint = readonly [key: string, label: string];
 export interface StatusItem {
   lines: string[];
   at?: number;
+  group?: string;
+  decision?: string;
   work?: {
     state: WorkState;
+    dueAt?: number;
+    progress?: StepProgress & { firstOpen?: string };
     goal: string;
     links?: number;
     blocker?: string;
@@ -27,7 +31,6 @@ export interface StatusPage {
   progress?: string;
   warnings: string[];
   overview?: string;
-  openDecisions?: number;
   totals?: Partial<Record<WorkState, number>>;
   pausedTotal?: number;
   unchangedPauses?: number;
@@ -39,6 +42,7 @@ export interface StatusPage {
 
 const sentences = new Intl.Segmenter("en", { granularity: "sentence" });
 const date = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric" });
+const utcDate = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
 const time = new Intl.DateTimeFormat("en-US", { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
 const countLabel = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : "s"}`;
 
@@ -55,7 +59,6 @@ function splitSentences(text: string): string[] {
 function localTime(at: number) {
   return `${date.format(at)}, ${time.format(at)}`;
 }
-
 
 function pack(parts: readonly string[], width: number): string[] {
   const lines: string[] = [];
@@ -92,7 +95,7 @@ function footer(hints: readonly StatusHint[], width: number, theme: ThemeAdapter
 
 /** No destinations, cursors or authorization data in the render model. */
 export function renderLedgerStatus(page: StatusPage, index: number, offset: number, width: number, height: number,
-  theme: ThemeAdapter, now: number, decisionPill: (label: string) => string): {
+  theme: ThemeAdapter, now: number): {
   lines: string[]; minOffset: number; maxOffset: number; pageSize: number;
 } {
   if (width < 16 || height < 4) return { lines: width > 0 && height > 0 ? [cutWords(plain(page.title), width)] : [], minOffset: 0, maxOffset: 0, pageSize: 1 };
@@ -112,12 +115,13 @@ export function renderLedgerStatus(page: StatusPage, index: number, offset: numb
   if (stamp && !stampFits) header.push(...wrap(stamp).map(text => row(theme.fg("muted", text))));
   header.push(...pack(page.warnings.map(value => theme.fg("warning", cutWords(plain(value), inner))), inner).map(text => row(text)));
 
-  const body: string[] = [row()];
+  const compact = height < 25;
+  const body: string[] = compact ? [] : [row()];
   if (page.overview !== undefined) {
     const [lead, ...rest] = splitSentences(reportText(page.overview));
     if (lead) body.push(...wrap(lead).map(line => row(theme.bold(line))));
     if (rest.length) body.push(...wrap(rest.join(" ")).map(line => row(line)));
-    body.push(row());
+    if (!compact) body.push(row());
   }
   const counts = new Map<WorkState, number>();
   for (const { work } of page.items) if (work) counts.set(work.state, (counts.get(work.state) ?? 0) + 1);
@@ -127,37 +131,59 @@ export function renderLedgerStatus(page: StatusPage, index: number, offset: numb
     const count = counts.get(state);
     return count ? [stateMark(state, theme) + theme.fg(stateToken(state), `${count} ${state.toLowerCase()}`)] : [];
   });
-  if (page.openDecisions) {
-    const label = `${countLabel(page.openDecisions, "decision")} waiting for you`;
-    status.push(decisionPill(` ${cutWords(label, inner - 2)} `));
+  // Group headings already count what this page shows.
+  const shown = page.items.filter(item => item.work && item.group).length;
+  if ([...counts.values()].reduce((sum, count) => sum + count, 0) > shown) {
+    body.push(...pack(status, inner).map(line => row(line)));
+    if (!compact) body.push(row());
   }
-  if (status.length) body.push(...pack(status, inner).map(line => row(line)), row());
-  body.push(row(theme.fg("borderMuted", "─".repeat(inner))), row());
+  body.push(row(theme.fg("borderMuted", "─".repeat(inner))));
+  if (!compact) body.push(row());
   if (page.table?.length) body.push(...renderReportTable(page.table, inner, text => theme.fg("muted", text)).map(line => row(line)), row());
 
   let start = 0, end = 0;
   for (const [i, item] of page.items.entries()) {
     const selected = i === index;
+    const { work, lines, at, group, decision } = item;
+    if (group && group !== page.items[i - 1]?.group) {
+      if (i) body.push(row());
+      body.push(row(theme.bold(theme.fg("muted", group)), theme.fg("muted", String(page.items.filter(item => item.group === group).length))));
+    }
     if (selected) start = body.length;
-    const { work, lines, at } = item;
-    if (work) {
+    if (decision !== undefined) {
+      const mark = theme.fg("warning", "◆") + " ";
+      const titleWidth = Math.max(1, inner - 2 - 1 - visibleWidth("decision"));
+      const title = plain(decision);
+      const headings = selected ? wrap(title, titleWidth) : [cutWords(title, titleWidth)];
+      for (const [n, heading] of headings.entries()) {
+        body.push(row((n ? indent : mark) + theme.bold(heading), n ? "" : theme.fg("muted", "decision"), selected));
+      }
+    } else if (work) {
       const links = work.links ? countLabel(work.links, "link") : "";
+      const when = work.dueAt === undefined ? "" : (/^\d{4}-\d\d-\d\d$/u.test(work.resume ?? "") ? utcDate : date).format(work.dueAt);
+      const steps = work.progress?.total ? `${work.progress.done} of ${work.progress.total}` : "";
+      const right = group ? when || steps || (selected ? links : "") : links;
       const mark = stateMark(work.state, theme);
-      const titleWidth = inner - visibleWidth(mark) - (links ? visibleWidth(links) + 1 : 0);
+      const titleWidth = Math.max(1, inner - visibleWidth(mark) - (right ? visibleWidth(right) + 1 : 0));
       const title = plain(work.goal);
       const headings = selected ? wrap(title, titleWidth) : [cutWords(title, titleWidth)];
       for (const [n, heading] of headings.entries()) {
-        body.push(row((n ? indent : mark) + theme.bold(heading), n || !links ? "" : theme.fg("muted", links), selected));
+        body.push(row((n ? indent : mark) + theme.bold(heading), n || !right ? "" : theme.fg("muted", right), selected));
       }
+      const step = plain(work.progress?.firstOpen ?? "");
+      if (step && !selected) body.push(row(indent + theme.fg("muted", cutWords(step, inner - 2))));
       if (work.state === "Paused") {
-        if (selected || (/^\d{4}-\d\d-\d\d/u.test(work.resume ?? "") && Date.parse(work.resume!) <= now)) {
+        if (selected) {
+          if (selected && lines.length && plain(lines.join(" ")) !== plain(work.blocker ?? "")) {
+            body.push(...wrap(lines.join(" "), inner - 2).map(line => row(indent + line, "", selected)));
+          }
           for (const [label, value] of [["Reason", work.blocker], ["Resumes when", work.resume]] as const) {
             body.push(...fieldRows(label, plain(value ?? ""), inner - 2, 14, theme).map(line => row(indent + line, "", selected)));
           }
         }
-      } else {
+      } else if (selected || !group) {
         const fields = [
-          ["Blocked by", plain(work.blocker ?? ""), "warning"], ["Next", plain(work.next ?? ""), "text"],
+          ["Blocked by", plain(work.blocker ?? ""), "warning"], ["Step", selected ? step : "", "text"], ["Next", plain(work.next ?? ""), "text"],
           ["Outcome", plain(work.outcome ?? ""), "text"], ["Resumes when", plain(work.resume ?? ""), "text"],
         ] as const;
         const compare = (text: string) => text.replace(/[.!?]+$/u, "");
@@ -173,6 +199,7 @@ export function renderLedgerStatus(page: StatusPage, index: number, offset: numb
             .map(line => row(indent + line, "", selected)));
         }
       }
+      if (selected && (when || steps) && links) body.push(row(indent + theme.fg("muted", links), "", selected));
     } else {
       if (at !== undefined) body.push(row(theme.fg("muted", localTime(at)), "", selected));
       for (const [j, value] of lines.entries()) {
@@ -181,7 +208,7 @@ export function renderLedgerStatus(page: StatusPage, index: number, offset: numb
       }
     }
     if (selected) end = body.length;
-    if (work?.state !== "Paused") body.push(row());
+    if (!group && work?.state !== "Paused") body.push(row());
   }
   if (page.unchangedPauses) body.push(row(stateMark("Paused", theme) + theme.fg("muted", countLabel(page.unchangedPauses, "unchanged pause"))));
   if (page.closedItems) body.push(row(theme.fg("muted", countLabel(page.closedItems, "closed item"))));

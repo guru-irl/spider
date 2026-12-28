@@ -120,6 +120,9 @@ export function registerDecisionScreens(
         void options.status!.open(overlay.ctx, controller.signal, {
           onHandle(handle) { overlay.handle = handle; },
           onDismiss: close,
+          openDecision(id) {
+            if (activation === state && ready() && state.overlay === overlay && session.admitted()) open({ kind: "decisions", initialId: id });
+          },
         }).then(close, failed);
         return;
       }

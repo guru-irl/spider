@@ -3,7 +3,7 @@ export type ReportEvent =
   | {
       eventId: string;
       kind:
-        | "started" | "progress" | "blocked" | "decision" | "paused"
+        | "started" | "progress" | "ordinary-progress" | "blocked" | "decision" | "paused"
         | "resumed" | "finished" | "status-request"
         | "session-start" | "parent-resume" | "task-switch" | "compaction"
         | "reporter-finished" | "status-view" | "observation" | "redraft";
@@ -13,6 +13,7 @@ export type ReportEvent =
 export interface ReportRequestContext {
   /** True when this exact source event has already been requested or published. */
   alreadyRequested: boolean;
+  lastPublishedAt?: string;
   /** Only the parent's unpublished group belongs here, never a published group. */
   pending?: { urgency: "normal" | "immediate" };
 }
@@ -39,6 +40,9 @@ export function decideReportRequest(
     case "started": case "progress": case "blocked": case "decision":
     case "paused": case "resumed": case "finished": case "status-request":
       qualifies = true;
+      break;
+    case "ordinary-progress":
+      qualifies = !!context.pending || (context.lastPublishedAt !== undefined && Date.now() - Date.parse(context.lastPublishedAt) >= 30 * 60_000);
       break;
     case "check": case "merge":
       qualifies = event.material;

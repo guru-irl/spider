@@ -20,9 +20,8 @@ vi.mock("@spider/roam/relocate/home", () => ({ readExactHome: () => ({ kind: "ab
 vi.mock("../notifications/action.js", () => ({ cleanNotificationText: (text: string) => text }));
 
 const overview = { kind: "overview", text: "Waiting for review", unresolvedReviewCount: 0 } as const;
-const models = (text?: string): ReporterModels => ({
-  section: async () => JSON.stringify({ text }),
-  overview: async () => JSON.stringify({ text: overview.text, unresolvedReviewCount: 0 }),
+const models = (): ReporterModels => ({
+  overview: async () => JSON.stringify({ text: overview.text }),
 });
 
 function fixture() {
@@ -57,7 +56,7 @@ function fixture() {
   const model: { resolve(): ReporterModels | undefined } = { resolve: () => undefined };
   const flow = createReportFlow(grant, {
     historyDbPath: dbPath, noticeAuthor: () => "Quill", signal: lifetime.signal, maxTurns: 12, timeoutMs: 30_000,
-    skills: { "status-report": "Report", "show-me-your-work": "Evidence", unslop: "Edit", bro: "Plain" },
+    skills: { "status-report": "Report", unslop: "Edit", bro: "Plain" },
     resolveModel: () => model.resolve(), track: job => jobs.push(job),
   });
   const handle = makeStatusAction(grant, current, flow);
@@ -82,7 +81,7 @@ function fixture() {
 it("reads only published reports and records an explicit refresh once, not a publication receipt", async () => {
   const { call, add, jobs, model, notices, db } = fixture();
   const { section } = add();
-  model.resolve = () => models(section.text);
+  model.resolve = () => models();
   for (const op of ["view", "history"]) {
     expect(call({ op }).text).toMatch(/no .*report/i);
   }
@@ -216,7 +215,7 @@ it("skips fresh refresh calls for covered facts but still publishes a linked cor
   expect(await jobs[0]).toMatchObject({ status: "published" });
   const original = call({ op: "view" });
   const corrects = call({ op: "history" }).details.rows[0].id;
-  model.resolve = vi.fn(() => models(section.text));
+  model.resolve = vi.fn(() => models());
   for (const id of ["again", "once-more"]) {
     const { requested } = call({ op: "refresh" }, id).details;
     const pending = db.prepare("SELECT group_id FROM ledger_pending").get();

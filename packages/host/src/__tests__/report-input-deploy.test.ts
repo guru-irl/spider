@@ -4,8 +4,7 @@ import { expect, it, onTestFinished } from 'vitest';
 import { installLedgerSchema, installLedgerSnapshotSchema, openDb, WORKTREE_SCHEMA } from '@spider/db-core';
 import { addRoamSchema } from '@spider/db-core/roam/schema';
 import { scratchDbPath } from '@spider/db-core/testutil';
-import { commitChange, leaseSnapshot, requestReport, stageLedgerDigest, type Owner, type SnapshotPorts } from '@spider/ledger';
-import { collectInputs } from '../ledger/report-input';
+import { commitChange, leaseSnapshot, requestReport, readSnapshotWorks, stageLedgerDigest, type Owner, type SnapshotPorts } from '@spider/ledger';
 
 it.each(['individual', 'bulk'])('uses the outcome when delivered work has no checkpoint in the %s digest', mode => {
   const root = mkdtempSync(join(dirname(scratchDbPath('ledger')), 'report-outcome-'));
@@ -28,7 +27,7 @@ it.each(['individual', 'bulk'])('uses the outcome when delivered work has no che
   const ports: SnapshotPorts = { isCurrentRun: () => true, unresolved: () => 0, previous: () => null, previousRow: () => null };
   const snapshot = leaseSnapshot(db, owner, request, 'run', ports);
   if (mode === 'individual') {
-    expect(collectInputs(snapshot, () => {})).toMatchObject([{ id: work.id, checkpoint: 'The result was verified' }]);
+    expect(readSnapshotWorks(snapshot)).toMatchObject([{ id: work.id, checkpoint: null, outcome: 'The result was verified' }]);
   } else {
     stageLedgerDigest(snapshot, text => text);
     const sections = db.prepare('SELECT part_json FROM ledger_draft_parts').all().map(row => JSON.parse((row as { part_json: string }).part_json));

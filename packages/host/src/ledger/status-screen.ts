@@ -4,11 +4,13 @@ import { coverTranscript, FULLSCREEN_READER_OVERLAY, renderOpaquePill, type Icon
 import { fitReply, type Owner, type Page, readReport, readReportHistory } from "@spider/ledger";
 import { briefingOrder, renderLedgerStatus, type StatusHint, type StatusItem, type StatusPage } from "../../../ui/src/screens/ledger-status";
 import { reportTableRow } from "../../../ui/src/screens/report-table";
+import { plain } from "../../../ui/src/screens/work-rows";
 import { piTheme } from "../agents/theme-adapter";
 import type { LedgerSelection } from "./screen-read";
 import { readOwned } from "./owner-read";
 import type { RefreshReceipt, StatusRefresh } from "./report-runtime";
 import type { ReportProgress } from "./report-flow";
+import { stopText } from "./reporter";
 
 export type StatusTarget = { reportId: string; workId: string } & (
   | { kind: "work" }
@@ -120,8 +122,9 @@ function section(id: string, reportId: string, text: string, view: View) {
   const state = workStates.get(part.state);
   if (!state || typeof part.goal !== "string" || !Array.isArray(part.references)) throw new Error("Invalid work section");
   view.items.push({ id, lines: optional(part.text) ? [part.text] : [], target: { kind: "work", reportId, workId: id }, work: {
-    state, goal: part.goal, links: part.references.length, blocker: optional(part.blocker), next: optional(part.nextAction),
-    resume: optional(part.resumeWhen), outcome: optional(part.outcome),
+    state, goal: part.goal, links: part.references.length, blocker: state === "Paused" ? optional(part.reason)
+      : stopText(plain(optional(part.blocker) ?? ""), "Waiting for", plain(optional(part.waitingFor) ?? "")) || undefined,
+    next: optional(part.nextAction), resume: optional(part.resumeWhen), outcome: optional(part.outcome),
   } });
 }
 
@@ -170,7 +173,7 @@ function report(selection: StatusSelection, frame: Frame): View {
         return { first, view, reportId };
       }
       view.at = timestamp(info.publishedAt);
-      if (info.newerFacts) view.warnings.push("facts changed since");
+      if (info.newerFacts) view.warnings.push("Older report, facts have changed since");
       if (info.corrects) view.warnings.push("corrected");
       if (typeof info.unresolvedReviewCount === "number" && info.unresolvedReviewCount > 0) {
         view.warnings.push(`${info.unresolvedReviewCount} to review`);

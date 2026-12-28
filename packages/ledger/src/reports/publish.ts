@@ -10,6 +10,7 @@ import { assertSnapshotCurrent, type DraftPart, type Snapshot } from "./snapshot
 export interface Draft {
   snapshot: Snapshot;
   corrects?: string;
+  silent?: boolean;
 }
 
 export interface Publication {
@@ -143,7 +144,7 @@ function copySections(db: Db, publicationId: string, leaseId: string): void {
 }
 
 /** Both direct and delegated drafts use a host-issued snapshot. No callbacks until commit. */
-export function publishReport(db: Db, owner: Owner, { snapshot, corrects }: Draft): Publication {
+export function publishReport(db: Db, owner: Owner, { snapshot, corrects, silent }: Draft): Publication {
   return db.transaction(() => {
     assertSnapshotCurrent(db, owner, snapshot);
     const { project, sessionId } = owner;
@@ -159,10 +160,12 @@ export function publishReport(db: Db, owner: Owner, { snapshot, corrects }: Draf
         published_at,headline,unresolved,paused_count,corrects) VALUES (?,?,?,?,?,?,?,?,?,?,?)`)
       .run(publicationId, project, sessionId, version, request, revision, publishedAt, headline, count, pausedCount, corrects ?? null);
     copySections(db, publicationId, leaseId);
-    db.prepare("INSERT INTO ledger_notice_intents(publication_id) VALUES (?)").run(publicationId);
     const consumed = db.prepare(`DELETE FROM ledger_pending WHERE project=? AND session_id=? AND group_id=?
-      AND lease_id=? AND requested_revision=?`).run(project, sessionId, request, leaseId, revision);
-    if (consumed.changes !== 1) throw new Error("Report request changed");
+      AND lease_id=? AND requested_revision=? RETURNING urgent`).get(project, sessionId, request, leaseId, revision) as { urgent: number } | undefined;
+    if (!consumed) throw new Error("Report request changed");
+    // An imported blocker can make a quiet request urgent without telling its flow.
+    db.prepare("INSERT INTO ledger_notice_intents(publication_id,acknowledged_at) VALUES (?,?)")
+      .run(publicationId, silent && !consumed.urgent ? publishedAt : null);
     return { publicationId, version, coveredRevision: revision, publishedAt };
   }, "immediate")();
 }

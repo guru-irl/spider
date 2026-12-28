@@ -4,7 +4,7 @@ Spider adapts 33 skills from Lauren Tan's [official pstack plugin](https://githu
 
 ## The skills
 
-The package includes Spider’s own `status-report` skill alongside the 33 upstream skills. It drafts a report from a bounded Ledger snapshot. Spider checks the draft before publication.
+The package includes Spider’s own `status-report` skill alongside the 33 upstream skills. It drafts an overview from a bounded Ledger snapshot. Spider checks the report before publication.
 
 Nine upstream working skills:
 

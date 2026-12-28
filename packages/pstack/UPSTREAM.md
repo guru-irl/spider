@@ -45,4 +45,4 @@ Use the official plugin for every update, including `show-me-your-work` and `uns
 | `technical-writing/SKILL.md` | changed | Use the Pi command and refer to run logs. |
 | `unslop/SKILL.md` | changed | Pi discovery metadata only. |
 | `why/SKILL.md` | changed | Pi discovery metadata only. |
-| `status-report/SKILL.md` | original | Draft a status report from the parent's Ledger snapshot. |
+| `status-report/SKILL.md` | original | Draft an overview from the parent's Ledger snapshot. |

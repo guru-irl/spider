@@ -18,8 +18,8 @@ const refresh = { kind: "status-request", eventId: "refresh:1" } as const;
 const overview: DraftPart = { kind: "overview", text: "Waiting for review", unresolvedReviewCount: 0 };
 const section = (work: Receipt): DraftPart => ({ kind: "section", id: work.id, sourceRevision: work.revision,
   text: "Review remains open", referenceIds: "all" });
-const summary = (text = overview.text) => JSON.stringify({ text, unresolvedReviewCount: 0 });
-const models = (editor: ReporterModel): ReporterModels => ({ section: async () => "{}", overview: editor });
+const summary = (text = overview.text) => JSON.stringify({ text });
+const models = (editor: ReporterModel): ReporterModels => ({ overview: editor });
 
 function reportDiagnostics() {
   const file = join(paths.globalRoot, "logs", "ledger", "host.log");
@@ -60,7 +60,7 @@ function fixture(timeoutMs = 30_000, maxTurns = 12) {
   const model: { resolve(): ReporterModels | undefined } = { resolve: () => undefined };
   const flow = createReportFlow(grant, {
     historyDbPath: dbPath, noticeAuthor: () => "Quill", signal: lifetime.signal, maxTurns, timeoutMs,
-    skills: { "status-report": "Report", "show-me-your-work": "Evidence", unslop: "Edit", bro: "Plain" },
+    skills: { "status-report": "Report", unslop: "Edit", bro: "Plain" },
     resolveModel: () => model.resolve(), track: job => jobs.push(job),
   });
   const add = () => commitChange(db, grant.owner, { op: "add", operationId: "add", goal: "Ship", doneWhen: "Verified", next: "Review" });
@@ -76,7 +76,6 @@ it("groups committed causes on the store request and delivers just one local occ
     add();
     const id = db.prepare("SELECT group_id FROM ledger_pending").pluck().get();
     model.resolve = () => ({
-      section: async () => { calls.push(db.raw.inTransaction); return JSON.stringify({ text: "Review open" }); },
       overview: async () => { calls.push(db.raw.inTransaction); return summary(); },
     });
     flow.request({ kind: "started", eventId: "parent:add" });
@@ -88,7 +87,7 @@ it("groups committed causes on the store request and delivers just one local occ
   })();
   await Promise.all(jobs);
   expect(jobs).toHaveLength(1);
-  expect(calls).toEqual([false, false]);
+  expect(calls).toEqual([false]);
   const row = db.prepare(`SELECT publication_id,group_id,version,acknowledged_at FROM ledger_publications
     JOIN ledger_notice_intents USING(publication_id)`).get() as { publication_id: string };
   expect(row).toMatchObject({ group_id: group, version: 1, acknowledged_at: expect.stringMatching(/Z$/) });
@@ -97,6 +96,221 @@ it("groups committed causes on the store request and delivers just one local occ
   expect(flow.request(refresh)).toBe(false);
   expect(flow.request({ kind: "started", eventId: "parent:add" })).toBe(false);
   expect(pending()).toBeUndefined();
+});
+
+it("starts one new report for ordinary progress once the last report is 30 minutes old", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  onTestFinished(() => { vi.useRealTimers(); });
+  vi.setSystemTime(new Date("2026-01-01T12:00:00Z"));
+  const f = fixture();
+  const work = f.add();
+  const started = commitChange(f.db, f.grant.owner, { op: "record", id: work.id, expectedRevision: 1,
+    operationId: "start", checkpoint: "Work started" });
+  f.flow.request(refresh, { revision: started.ownerRevision, parts: [overview, section(started)] });
+  expect(await f.jobs[0]).toMatchObject({ status: "published" });
+  const unbind = bindReportMilestones(f.db, f.grant.owner, f.flow.request);
+  onTestFinished(unbind);
+  f.model.resolve = () => ({ overview: async () => summary() });
+  vi.setSystemTime(new Date("2026-01-01T12:29:59.999Z"));
+  commitChange(f.db, f.grant.owner, { op: "record", id: work.id, expectedRevision: 2,
+    operationId: "recent", checkpoint: "First result" });
+  expect(f.jobs).toHaveLength(1);
+  vi.setSystemTime(new Date("2026-01-01T12:30:00Z"));
+  f.db.transaction(() => {
+    for (let revision = 3; revision < 7; revision++) commitChange(f.db, f.grant.owner, {
+      op: "record", id: work.id, expectedRevision: revision, operationId: `more-${revision}`, checkpoint: `Result ${revision}`,
+    });
+  })();
+  expect(f.jobs).toHaveLength(2);
+  expect(await f.jobs[1]).toMatchObject({ status: "published", publication: { version: 2, coveredRevision: 7 } });
+  expect(f.db.prepare("SELECT count(*) FROM ledger_publications").pluck().get()).toBe(2);
+  expect(f.notices()).toHaveLength(1);
+  expect(await f.flow.reconcile()).toEqual({ pending: 0 });
+  vi.setSystemTime(new Date("2026-01-01T12:31:00Z"));
+  commitChange(f.db, f.grant.owner, { op: "record", id: work.id, expectedRevision: 7,
+    operationId: "after-second-report", checkpoint: "Another result" });
+  expect(f.jobs).toHaveLength(2);
+});
+
+it("publishes only the latest report when progress arrives during a draft", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  onTestFinished(() => { vi.useRealTimers(); });
+  vi.setSystemTime(new Date("2026-01-01T12:00:00Z"));
+  const f = fixture();
+  const work = f.add();
+  const started = commitChange(f.db, f.grant.owner, { op: "record", id: work.id, expectedRevision: 1,
+    operationId: "start", checkpoint: "Work started" });
+  f.flow.request(refresh, { revision: started.ownerRevision, parts: [overview, section(started)] });
+  expect(await f.jobs[0]).toMatchObject({ status: "published" });
+  const unbind = bindReportMilestones(f.db, f.grant.owner, f.flow.request);
+  onTestFinished(unbind);
+  let notify!: () => void, release!: (text: string) => void;
+  const entered = new Promise<void>(resolve => { notify = resolve; });
+  const delayed = new Promise<string>(resolve => { release = resolve; });
+  onTestFinished(() => release(JSON.stringify({ text: "Old result" })));
+  let first = true;
+  f.model.resolve = () => ({ overview: async () => {
+    if (first) { first = false; notify(); return delayed; }
+    return summary();
+  } });
+  vi.setSystemTime(new Date("2026-01-01T12:01:00Z"));
+  commitChange(f.db, f.grant.owner, { op: "record", id: work.id, expectedRevision: 2,
+    operationId: "first", checkpoint: "First result", milestone: true });
+  await entered;
+  f.db.transaction(() => {
+    for (let revision = 3; revision < 6; revision++) commitChange(f.db, f.grant.owner, {
+      op: "record", id: work.id, expectedRevision: revision, operationId: `more-${revision}`, checkpoint: `Result ${revision}`,
+    });
+  })();
+  release(JSON.stringify({ text: "Old result" }));
+  const outcomes = await Promise.all(f.jobs);
+  expect(outcomes).toMatchObject([{ status: "published" }, { status: "pending" },
+    { status: "published", publication: { version: 2, coveredRevision: 6 } }]);
+  expect(f.db.prepare("SELECT count(*) FROM ledger_publications").pluck().get()).toBe(2);
+  expect(f.notices()).toHaveLength(2);
+});
+
+it("keeps a milestone notification when a routine update joins its draft", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  onTestFinished(() => { vi.useRealTimers(); });
+  vi.setSystemTime(new Date("2026-01-01T12:00:00Z"));
+  const f = fixture(), work = f.add();
+  const started = commitChange(f.db, f.grant.owner, { op: "record", id: work.id, expectedRevision: 1,
+    operationId: "start-mixed", checkpoint: "Started" });
+  f.flow.request(refresh, { revision: started.ownerRevision, parts: [overview, section(started)] });
+  await f.jobs[0];
+  const unbind = bindReportMilestones(f.db, f.grant.owner, f.flow.request);
+  onTestFinished(unbind);
+  f.model.resolve = () => models(async () => summary("Mixed update"));
+  vi.setSystemTime(new Date("2026-01-01T12:30:00Z"));
+  f.db.transaction(() => {
+    commitChange(f.db, f.grant.owner, { op: "record", id: work.id, expectedRevision: 2,
+      operationId: "routine-mixed", checkpoint: "Progress" });
+    commitChange(f.db, f.grant.owner, { op: "record", id: work.id, expectedRevision: 3,
+      operationId: "milestone-mixed", checkpoint: "Milestone", milestone: true });
+  })();
+  expect(await f.jobs[1]).toMatchObject({ status: "published" });
+  expect(f.notices().map(notice => notice.message)).toEqual(["Mixed update", "Waiting for review"]);
+});
+
+it("notifies when a blocker replaces an already-running routine draft", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  onTestFinished(() => { vi.useRealTimers(); });
+  vi.setSystemTime(new Date("2026-01-01T12:00:00Z"));
+  const f = fixture(), work = f.add();
+  const started = commitChange(f.db, f.grant.owner, { op: "record", id: work.id, expectedRevision: 1,
+    operationId: "start-active", checkpoint: "Started" });
+  f.flow.request(refresh, { revision: started.ownerRevision, parts: [overview, section(started)] });
+  await f.jobs[0];
+  const unbind = bindReportMilestones(f.db, f.grant.owner, f.flow.request);
+  onTestFinished(unbind);
+  let notify!: () => void, release!: (text: string) => void;
+  const entered = new Promise<void>(resolve => { notify = resolve; });
+  const delayed = new Promise<string>(resolve => { release = resolve; });
+  onTestFinished(() => release(summary()));
+  let first = true;
+  f.model.resolve = () => models(async () => { if (first) { first = false; notify(); return delayed; } return summary("Blocked"); });
+  vi.setSystemTime(new Date("2026-01-01T12:30:00Z"));
+  commitChange(f.db, f.grant.owner, { op: "record", id: work.id, expectedRevision: 2,
+    operationId: "routine-active", checkpoint: "Progress" });
+  await entered;
+  commitChange(f.db, f.grant.owner, { op: "block", id: work.id, expectedRevision: 3,
+    operationId: "block-active", reason: "Access needed", waitingFor: "Access", next: "Request access" });
+  release(summary("Obsolete"));
+  expect(await Promise.all(f.jobs)).toMatchObject([{ status: "published" }, { status: "pending" }, { status: "published" }]);
+  expect(f.notices().map(notice => notice.message)).toEqual(expect.arrayContaining(["Blocked", "Waiting for review"]));
+  expect(f.notices()).toHaveLength(2);
+});
+
+it("retries a failed first report when another progress note arrives", async () => {
+  const f = fixture(), work = f.add();
+  const unbind = bindReportMilestones(f.db, f.grant.owner, f.flow.request);
+  onTestFinished(unbind);
+  f.model.resolve = () => models(async () => "not json");
+  commitChange(f.db, f.grant.owner, { op: "record", id: work.id, expectedRevision: 1,
+    operationId: "first-start", checkpoint: "Started" });
+  expect(await f.jobs[0]).toEqual({ status: "pending" });
+  f.model.resolve = () => models(async () => summary("Retried"));
+  commitChange(f.db, f.grant.owner, { op: "record", id: work.id, expectedRevision: 2,
+    operationId: "retry-progress", checkpoint: "Finished the first check" });
+  expect(await f.jobs[1]).toMatchObject({ status: "published", publication: { version: 1, coveredRevision: 3 } });
+  expect(f.notices()).toHaveLength(1);
+});
+
+it.each([true, false])("notifies when an imported blocker joins a quiet progress report, more progress: %s", async (more) => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  onTestFinished(() => { vi.useRealTimers(); });
+  vi.setSystemTime(new Date("2026-01-01T12:00:00Z"));
+  const f = fixture(), work = f.add();
+  const started = commitChange(f.db, f.grant.owner, { op: "record", id: work.id, expectedRevision: 1,
+    operationId: "start-import", checkpoint: "Started" });
+  f.flow.request(refresh, { revision: started.ownerRevision, parts: [overview, section(started)] });
+  await f.jobs[0];
+  onTestFinished(bindReportMilestones(f.db, f.grant.owner, f.flow.request));
+  vi.setSystemTime(new Date("2026-01-01T12:31:00Z"));
+  commitChange(f.db, f.grant.owner, { op: "record", id: work.id, expectedRevision: 2,
+    operationId: "quiet-progress", checkpoint: "Progress" });
+  // Importing a worker's blocker marks the waiting report urgent without telling the flow.
+  f.db.prepare("UPDATE ledger_pending SET urgent=1").run();
+  f.model.resolve = () => models(async () => summary("The worker is blocked"));
+  if (more) commitChange(f.db, f.grant.owner, { op: "record", id: work.id, expectedRevision: 3,
+    operationId: "later-progress", checkpoint: "More progress" });
+  await Promise.all(f.jobs);
+  expect(f.notices().map(notice => notice.message)).toContain("The worker is blocked");
+});
+
+it("notifies conservatively when a pending report outlives its activation", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  onTestFinished(() => { vi.useRealTimers(); });
+  vi.setSystemTime(new Date("2026-01-01T12:00:00Z"));
+  const f = fixture(), work = f.add();
+  const started = commitChange(f.db, f.grant.owner, { op: "record", id: work.id, expectedRevision: 1,
+    operationId: "start-restart", checkpoint: "Started" });
+  f.flow.request(refresh, { revision: started.ownerRevision, parts: [overview, section(started)] });
+  await f.jobs[0];
+  const unbind = bindReportMilestones(f.db, f.grant.owner, f.flow.request);
+  onTestFinished(unbind);
+  vi.setSystemTime(new Date("2026-01-01T12:30:00Z"));
+  commitChange(f.db, f.grant.owner, { op: "record", id: work.id, expectedRevision: 2,
+    operationId: "failed-routine", checkpoint: "Progress" });
+  expect(await f.jobs[1]).toEqual({ status: "pending" });
+  unbind();
+  const jobs: Promise<ReportOutcome>[] = [];
+  const replacement = createReportFlow(f.grant, { historyDbPath: f.db.raw.name, noticeAuthor: () => "Quill",
+    signal: f.lifetime.signal, maxTurns: 12, timeoutMs: 30_000,
+    skills: { "status-report": "Report", unslop: "Edit", bro: "Plain" },
+    resolveModel: () => models(async () => summary("Recovered")), track: job => jobs.push(job) });
+  const stop = bindReportMilestones(f.db, f.grant.owner, replacement.request);
+  onTestFinished(stop);
+  commitChange(f.db, f.grant.owner, { op: "record", id: work.id, expectedRevision: 3,
+    operationId: "after-restart", checkpoint: "More progress" });
+  expect(await jobs[0]).toMatchObject({ status: "published", delivery: "acknowledged" });
+  expect(f.notices().map(notice => notice.message)).toEqual(expect.arrayContaining(["Recovered", "Waiting for review"]));
+});
+
+it.each(["blocked", "status-request"] as const)("keeps a %s notice when it joins a routine report", async kind => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  onTestFinished(() => { vi.useRealTimers(); });
+  vi.setSystemTime(new Date("2026-01-01T12:00:00Z"));
+  const f = fixture(), work = f.add();
+  const started = commitChange(f.db, f.grant.owner, { op: "record", id: work.id, expectedRevision: 1,
+    operationId: "start-urgent", checkpoint: "Started" });
+  f.flow.request(refresh, { revision: started.ownerRevision, parts: [overview, section(started)] });
+  await f.jobs[0];
+  const unbind = bindReportMilestones(f.db, f.grant.owner, f.flow.request);
+  onTestFinished(unbind);
+  f.model.resolve = () => models(async () => summary("Urgent update"));
+  vi.setSystemTime(new Date("2026-01-01T12:30:00Z"));
+  f.db.transaction(() => {
+    commitChange(f.db, f.grant.owner, { op: "record", id: work.id, expectedRevision: 2,
+      operationId: "routine-urgent", checkpoint: "Progress" });
+    if (kind === "blocked") commitChange(f.db, f.grant.owner, { op: "block", id: work.id, expectedRevision: 3,
+      operationId: "block-urgent", reason: "Access needed", waitingFor: "Access", next: "Request access" });
+    else f.flow.request({ kind, eventId: "requested-urgent" });
+  })();
+  expect(await f.jobs[1]).toMatchObject({ status: "published" });
+  expect(f.notices().map(notice => notice.message)).toEqual(expect.arrayContaining(["Urgent update", "Waiting for review"]));
+  expect(f.notices()).toHaveLength(2);
 });
 
 function addBacklog({ db, grant }: ReturnType<typeof fixture>): Receipt[] {
@@ -158,12 +372,10 @@ it("publishes a dormant bulk closure on the first new request", async () => {
   expect(db.prepare("SELECT count(*) FROM ledger_report_causes WHERE group_id=(SELECT group_id FROM ledger_pending)").pluck().get()).toBe(131);
   expect(db.prepare("SELECT count(*) FROM ledger_publications").pluck().get()).toBe(0);
 
-  const sectionModel = vi.fn(async () => JSON.stringify({ text: "Checked the result" }));
   const overviewModel = vi.fn(async () => summary("Work is ready to check"));
-  model.resolve = () => ({ section: sectionModel, overview: overviewModel });
+  model.resolve = () => ({ overview: overviewModel });
   expect(flow.request(refresh)).toBe(true);
   expect(await jobs[1]).toMatchObject({ status: "published", publication: { version: 1, coveredRevision: 274 } });
-  expect(sectionModel).toHaveBeenCalledTimes(22);
   expect(overviewModel).toHaveBeenCalledOnce();
   expect(db.prepare("SELECT group_id FROM ledger_publications").get()).toMatchObject({ group_id: pending.group_id });
   expect(db.prepare("SELECT section_id FROM ledger_report_sections WHERE position>0 ORDER BY section_id").pluck().all()).toEqual(requiredIds);
@@ -171,16 +383,16 @@ it("publishes a dormant bulk closure on the first new request", async () => {
   expect(f.pending()).toBeUndefined();
 });
 
-it("publishes every live item in a large backlog without model calls", async () => {
+it("publishes every live item in a large backlog with one overview call", async () => {
   const f = fixture(120_000, 64);
   const works = addBacklog(f);
   const complete = vi.fn(async () => summary());
-  f.model.resolve = () => ({ section: complete, overview: complete });
+  f.model.resolve = () => ({ overview: complete });
   expect(f.flow.request(refresh)).toBe(true);
   expect(await f.jobs[0]).toMatchObject({ status: "published", publication: { version: 1, coveredRevision: 98 } });
   expect(f.db.prepare("SELECT section_id FROM ledger_report_sections WHERE position>0 ORDER BY section_id").pluck().all())
     .toEqual(works.map(work => work.id).sort());
-  expect(complete).not.toHaveBeenCalled();
+  expect(complete).toHaveBeenCalledOnce();
   expect(f.pending()).toBeUndefined();
 });
 
@@ -207,64 +419,58 @@ it("writes current work after a legacy publication full of closed sections", asy
     db.prepare("DELETE FROM ledger_pending WHERE project=? AND session_id=?").run(project, sessionId);
   })();
   const work = add();
-  const sectionModel = vi.fn(async () => JSON.stringify({ text: "Checked" }));
-  model.resolve = () => ({ section: sectionModel, overview: async () => summary() });
+  const overviewModel = vi.fn(async () => summary());
+  model.resolve = () => ({ overview: overviewModel });
   expect(flow.request(refresh)).toBe(true);
   const outcome = await jobs[0];
   expect(outcome).toMatchObject({ status: "published", publication: { version: 2, coveredRevision: work.ownerRevision } });
   if (outcome.status !== "published") return;
-  expect(sectionModel).toHaveBeenCalledOnce();
+  expect(overviewModel).toHaveBeenCalledOnce();
   expect(db.prepare("SELECT section_id FROM ledger_report_sections WHERE publication_id=? ORDER BY position").pluck()
     .all(outcome.publication.publicationId)).toEqual(["overview", work.id]);
 });
 
 it("captures one note per draft and bypasses guidance for direct drafts", async () => {
   const f = fixture();
-  const work = f.add();
+  const added = f.add();
+  const work = commitChange(f.db, f.grant.owner, { op: "record", id: added.id, expectedRevision: added.revision,
+    operationId: "started", checkpoint: "Work started" });
   let preference = "Use short sentences about the launch", reads = 0, resolutions = 0;
   const calls: { role: string; system: string; prompt: string }[] = [];
   let first = true;
   const model: ReporterModels = {
-    section: async (system, prompt) => {
-      calls.push({ role: "section", system, prompt });
-      if (first) { preference = "Put open checks before outcomes"; first = false; }
-      return JSON.stringify({ text: "Review remains open" });
-    },
     overview: async (system, prompt) => {
       calls.push({ role: "overview", system, prompt });
+      if (first) { preference = "Put open checks before outcomes"; first = false; }
       return summary("Published update");
     },
   };
   const jobs: Promise<ReportOutcome>[] = [];
   const flow = createReportFlow(f.grant, {
     historyDbPath: f.db.raw.name, noticeAuthor: () => "Quill", signal: f.lifetime.signal, maxTurns: 12, timeoutMs: 30_000,
-    skills: { "status-report": "Report", "show-me-your-work": "Evidence", unslop: "Edit", bro: "Plain" },
+    skills: { "status-report": "Report", unslop: "Edit", bro: "Plain" },
     resolveModel: () => { resolutions++; return model; }, track: job => jobs.push(job),
     writingInstructions: () => { reads++; return preference; },
   });
   flow.request({ kind: "started", eventId: "milestone" });
   expect(await jobs[0]).toMatchObject({ status: "published" });
   expect(reads).toBe(1);
-  expect(calls.map(call => call.role)).toEqual(["section", "overview"]);
-  expect(calls.map(call => JSON.parse(call.prompt).writingInstructions)).toEqual([
-    "Use short sentences about the launch", "Use short sentences about the launch",
-  ]);
+  expect(calls.map(call => call.role)).toEqual(["overview"]);
+  expect(calls.map(call => JSON.parse(call.prompt).writingInstructions)).toEqual(["Use short sentences about the launch"]);
   expect(calls.every(call => !call.system.includes("Use short sentences about the launch"))).toBe(true);
 
   flow.request({ ...refresh, eventId: "refresh:next" });
   expect(await jobs[1]).toMatchObject({ status: "published" });
   expect(reads).toBe(2);
-  expect(calls.slice(2).map(call => call.role)).toEqual(["section", "overview"]);
-  expect(calls.slice(2).map(call => JSON.parse(call.prompt).writingInstructions)).toEqual([
-    "Put open checks before outcomes", "Put open checks before outcomes",
-  ]);
+  expect(calls.slice(1).map(call => call.role)).toEqual(["overview"]);
+  expect(calls.slice(1).map(call => JSON.parse(call.prompt).writingInstructions)).toEqual(["Put open checks before outcomes"]);
 
   const directOverview: DraftPart = { kind: "overview", text: "Parent wording", unresolvedReviewCount: 0 };
   flow.request({ ...refresh, eventId: "refresh:direct" }, { revision: work.ownerRevision, parts: [section(work), directOverview] });
   expect(await jobs[2]).toMatchObject({ status: "published" });
   expect(reads).toBe(2);
   expect(resolutions).toBe(2);
-  expect(calls).toHaveLength(4);
+  expect(calls).toHaveLength(2);
   function row(version: number, position: number) {
     let text = "";
     for (;;) {
@@ -275,7 +481,7 @@ it("captures one note per draft and bypasses guidance for direct drafts", async 
   }
   for (const version of [1, 2]) {
     expect(row(version, 0).text).toBe("Published update");
-    expect(row(version, 1).text).toBe("Review remains open");
+    expect(row(version, 1).text).toBe("Work started");
   }
   expect(row(3, 0).text).toBe("Parent wording");
   expect(row(3, 1).text).toBe("Review remains open");
@@ -284,17 +490,18 @@ it("captures one note per draft and bypasses guidance for direct drafts", async 
 });
 
 it.each(["open", "closed"])("publishes complete facts after an omitted-note warning with the UI %s", async ui => {
-  async function draft(doneWhen: string, note: string) {
+  async function draft(goal: string, note: string) {
     const f = fixture();
-    commitChange(f.db, f.grant.owner, { op: "add", operationId: "large", goal: "Verify", next: "Check", doneWhen });
+    const work = commitChange(f.db, f.grant.owner, { op: "add", operationId: "large", goal, next: "Check", doneWhen: "Verified" });
+    commitChange(f.db, f.grant.owner, { op: "record", id: work.id, expectedRevision: work.revision,
+      operationId: "started", checkpoint: "Work started" });
     const calls: { role: string; system: string; prompt: string }[] = [];
     const warn = vi.fn(() => { if (ui === "closed") throw Error("UI closed"); });
     const jobs: Promise<ReportOutcome>[] = [];
     const flow = createReportFlow(f.grant, {
       historyDbPath: f.db.raw.name, noticeAuthor: () => "Quill", signal: f.lifetime.signal, maxTurns: 12, timeoutMs: 30_000,
-      skills: { "status-report": "Report", "show-me-your-work": "Evidence", unslop: "Edit", bro: "Plain" },
+      skills: { "status-report": "Report", unslop: "Edit", bro: "Plain" },
       resolveModel: () => ({
-        section: async (system, prompt) => { calls.push({ role: "section", system, prompt }); return JSON.stringify({ text: "Checked" }); },
         overview: async (system, prompt) => { calls.push({ role: "overview", system, prompt }); return summary("Checked"); },
       }),
       track: job => jobs.push(job),
@@ -310,13 +517,12 @@ it.each(["open", "closed"])("publishes complete facts after an omitted-note warn
   const note = "n".repeat(512);
   const result = await draft(full, note);
   expect(result.outcome).toMatchObject({ status: "published" });
-  expect(result.calls.map(call => call.role)).toEqual(["section", "overview"]);
+  expect(result.calls.map(call => call.role)).toEqual(["overview"]);
   expect(Buffer.byteLength(result.calls[0].prompt)).toBe(7900);
-  expect(JSON.parse(result.calls[0].prompt).work.doneWhen).toBe(full);
+  expect(JSON.parse(result.calls[0].prompt).sections[0].goal).toBe(full);
   expect(JSON.parse(result.calls[0].prompt)).not.toHaveProperty("writingInstructions");
   expect(result.warn).toHaveBeenCalledOnce();
   expect(result.warn).toHaveBeenCalledWith();
-  expect(JSON.parse(result.calls[1].prompt).writingInstructions).toBe(note);
 });
 
 it("does not wake dormant work on lifecycle, reads, immaterial checks or rollback", () => {
@@ -362,9 +568,11 @@ it("logs an unavailable model once and accepts a later explicit refresh", async 
 });
 
 it("requires complete coverage and current revisions from both the parent and the reporter", async () => {
-  const { flow, model, jobs, add, pending, notices } = fixture();
-  const work = add();
-  model.resolve = () => models(async () => summary());
+  const { flow, model, jobs, add, pending, notices, db, grant } = fixture();
+  const added = add();
+  const work = commitChange(db, grant.owner, { op: "record", id: added.id, expectedRevision: added.revision,
+    operationId: "started", checkpoint: "Work started" });
+  model.resolve = () => models(async () => "{}");
   flow.request(refresh);
   expect(await jobs[0]).toEqual({ status: "pending" });
   const parts = [section(work), overview];
@@ -469,67 +677,46 @@ it("preserves the last publication and the new work when the leased revision cha
   expect(notices()).toHaveLength(1);
 });
 
-it("drains on one invalid entry even when three siblings ignore cancellation", async () => {
-  const { flow, model, jobs, db, grant, pending, notices } = fixture();
-  for (let i = 0; i < 6; i++) commitChange(db, grant.owner, { op: "add", operationId: `add-${i}`,
-    goal: `Check ${i}`, doneWhen: "Verified", next: "Review" });
-  const signals: AbortSignal[] = [];
-  let finish!: (value: string) => void;
-  const held = new Promise<string>(resolve => { finish = resolve; });
-  onTestFinished(() => finish("{}"));
-  const editor = vi.fn(async () => summary());
+it("redacts an invalid overview and accepts a later refresh", async () => {
+  const { flow, model, jobs, add, pending, notices, db } = fixture();
+  add();
   const diagnostics = reportDiagnostics();
   const privateText = "private model response, never log this";
-  const invalidSection = vi.fn<ReporterModel>(async (_, __, signal) => {
-    signals.push(signal);
-    return signals.length === 2 ? privateText : held;
-  });
-  model.resolve = () => ({ section: invalidSection, overview: editor });
+  const invalid = vi.fn(async () => privateText);
+  model.resolve = () => ({ overview: invalid });
   flow.request(refresh);
   expect(await jobs[0]).toEqual({ status: "pending" });
   expect(diagnostics()).toEqual([expect.objectContaining({ area: "status", type: "SyntaxError", frames: expect.arrayContaining([
     expect.stringMatching(/^reporter\.ts:\d+:\d+$/),
   ]) })]);
   expect(JSON.stringify(diagnostics())).not.toContain(privateText);
-  for (let i = 0; i < 3; i++) {
-    expect(flow.request({ kind: "observation", eventId: `observation-${i}` })).toBe(false);
-    expect(flow.request({ kind: "status-view", eventId: `view-${i}` })).toBe(false);
-    expect(flow.request(refresh)).toBe(false);
-    await Promise.all(jobs);
-  }
-  expect(jobs).toHaveLength(1);
-  expect(invalidSection).toHaveBeenCalledTimes(4);
-  expect(diagnostics()).toHaveLength(1);
-  expect(signals).toHaveLength(4);
-  expect(signals.every(signal => signal.aborted)).toBe(true);
+  expect(invalid).toHaveBeenCalledOnce();
   expect(pending()).toMatchObject({ lease_id: null });
   expect(notices()).toEqual([]);
   expect(db.prepare("SELECT * FROM ledger_publications").all()).toEqual([]);
-  model.resolve = () => ({ section: async () => JSON.stringify({ text: "Ready" }), overview: editor });
+  model.resolve = () => models(async () => summary());
   flow.request({ ...refresh, eventId: "again" });
   expect(await jobs[1]).toMatchObject({ status: "published" });
-  finish(JSON.stringify({ text: "Late" }));
-  await held;
-  expect(editor).toHaveBeenCalledTimes(1);
   expect(notices()).toHaveLength(1);
   expect(db.prepare("SELECT headline FROM ledger_publications").pluck().all()).toEqual([overview.text]);
 });
 
-it.each([30_000, 180_000])("shares a capped deadline across both roles (host %i)", async budget => {
-  const { flow, model, jobs, add, pending, notices } = fixture(budget);
-  add();
+it.each([30_000, 180_000])("caps the overview deadline (host %i)", async budget => {
+  const { flow, model, jobs, add, pending, notices, db, grant } = fixture(budget);
+  const work = add();
+  commitChange(db, grant.owner, { op: "record", id: work.id, expectedRevision: work.revision,
+    operationId: "started", checkpoint: "Work started" });
   const deadline = new AbortController();
   const timer = vi.spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
   onTestFinished(() => { timer.mockRestore(); });
   const signals: AbortSignal[] = [];
   model.resolve = () => ({
-    section: async (_, __, signal) => { signals.push(signal); return JSON.stringify({ text: "Check" }); },
     overview: async (_, __, signal) => { signals.push(signal); deadline.abort(); return summary(); },
   });
   flow.request(refresh);
   expect(await jobs[0]).toEqual({ status: "pending" });
   expect(timer.mock.calls).toEqual([[Math.min(120_000, budget)]]);
-  expect(signals).toHaveLength(2);
+  expect(signals).toHaveLength(1);
   expect(signals.every(signal => signal.aborted)).toBe(true);
   expect(pending()).toMatchObject({ lease_id: null });
   expect(notices()).toEqual([]);

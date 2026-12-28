@@ -58,7 +58,7 @@ function fixture(label = "Proof", sessionId = "parent") {
   const resolveModel = vi.fn(() => undefined);
   const flow = createReportFlow(grant, {
     historyDbPath: dbPath, noticeAuthor: () => "Quill", signal: lifetime.signal, maxTurns: 12, timeoutMs: 30_000,
-    skills: { "status-report": "Report", "show-me-your-work": "Evidence", unslop: "Edit", bro: "Plain" },
+    skills: { "status-report": "Report", unslop: "Edit", bro: "Plain" },
     resolveModel, track: job => jobs.push(job),
   });
   const handle = makeStatusAction(grant, current, flow);

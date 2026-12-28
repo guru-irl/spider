@@ -65,7 +65,8 @@ export function createReportFlow(grant: LedgerGrant, host: ReportHost): ReportFl
     return true;
   }
   const notices = reportNotices(db, owner, checkParent, host);
-  let queued: { group: RequestId; direct?: ParentDraft } | undefined;
+  let queued: { group: RequestId; direct?: ParentDraft; silent: boolean } | undefined;
+  let notice: { group: RequestId; silent: boolean } | undefined;
   let active: AbortController | undefined;
   let progress: ReportProgress = { kind: "idle" };
   const listeners = new Set<() => void>();
@@ -80,7 +81,7 @@ export function createReportFlow(grant: LedgerGrant, host: ReportHost): ReportFl
     });
   }
 
-  async function draft(request: RequestId, controller: AbortController, direct?: ParentDraft): Promise<ReportOutcome> {
+  async function draft(request: RequestId, controller: AbortController, direct?: ParentDraft, silent = false): Promise<ReportOutcome> {
     let snapshot: Snapshot | undefined;
     let deadline = Infinity;
     const fail = (reason: string, error: unknown = new Error(reason)): ReportOutcome => {
@@ -120,7 +121,7 @@ export function createReportFlow(grant: LedgerGrant, host: ReportHost): ReportFl
         snapshot = result.snapshot;
       }
       // publishReport checks the original run and grant again inside its transaction.
-      const publication = publishReport(db, owner, { snapshot, corrects: direct?.corrects });
+      const publication = publishReport(db, owner, { snapshot, corrects: direct?.corrects, silent });
       update(controller, { kind: "published" });
       const delivery = await notices.deliverNotice(publication.publicationId).catch(() => "pending" as const);
       return { status: "published", publication, delivery };
@@ -141,18 +142,23 @@ export function createReportFlow(grant: LedgerGrant, host: ReportHost): ReportFl
         .get(project, sessionId, event.eventId);
       const pending = db.prepare(`SELECT urgent FROM ledger_pending WHERE project=? AND session_id=?`)
         .get(project, sessionId) as { urgent: number } | undefined;
-      const decision = decideReportRequest(event, { alreadyRequested: !!cause,
+      const lastPublishedAt = event.kind === "ordinary-progress" ? db.prepare(`SELECT published_at FROM ledger_publications
+        WHERE project=? AND session_id=? ORDER BY version DESC LIMIT 1`).pluck().get(project, sessionId) as string | undefined : undefined;
+      const decision = decideReportRequest(event, { alreadyRequested: !!cause, lastPublishedAt,
         pending: pending && { urgency: pending.urgent ? "immediate" : "normal" } });
       if (decision.action === "ignore") return false;
       const group = requestReport(db, owner, { eventId: event.eventId, ready: decision.urgency === "immediate" });
       db.afterCommit(() => {
+        const silent = event.kind === "ordinary-progress" && (notice?.group === group ? notice.silent : !pending);
+        notice = { group, silent };
         // Fold committed causes into one job before leasing. Once leased, a
         // new cause invalidates the run. Never wait for a stalled provider.
         if (queued?.group === group) {
           queued.direct = direct;
+          queued.silent = silent;
           return;
         }
-        const batch = { group, direct };
+        const batch = { group, direct, silent };
         queued = batch;
         const prior = active;
         const controller = new AbortController();
@@ -161,7 +167,7 @@ export function createReportFlow(grant: LedgerGrant, host: ReportHost): ReportFl
         update(controller, { kind: "requested" });
         host.track(Promise.resolve().then(() => {
           if (queued === batch) queued = undefined;
-          return draft(group, controller, batch.direct);
+          return draft(group, controller, batch.direct, batch.silent);
         }));
       });
       return true;

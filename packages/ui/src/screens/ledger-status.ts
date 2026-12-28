@@ -1,5 +1,6 @@
 import { visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import type { ThemeAdapter } from "../agents/types.js";
+import { icon } from "../icons.js";
 import { longAge } from "./age.js";
 import { renderReportTable, type ReportTableRow } from "./report-table.js";
 import { cutWords, fieldRows, keyRows, plain, stateMark, stateToken, workRow, type StepProgress, type WorkState } from "./work-rows.js";
@@ -10,6 +11,7 @@ export interface StatusItem {
   lines: string[];
   at?: number;
   group?: string;
+  decision?: string;
   work?: {
     state: WorkState;
     dueAt?: number;
@@ -30,7 +32,6 @@ export interface StatusPage {
   progress?: string;
   warnings: string[];
   overview?: string;
-  openDecisions?: number;
   totals?: Partial<Record<WorkState, number>>;
   pausedTotal?: number;
   unchangedPauses?: number;
@@ -97,7 +98,7 @@ function footer(hints: readonly StatusHint[], width: number, theme: ThemeAdapter
 
 /** No destinations, cursors or authorization data in the render model. */
 export function renderLedgerStatus(page: StatusPage, index: number, offset: number, width: number, height: number,
-  theme: ThemeAdapter, now: number, decisionPill: (label: string) => string): {
+  theme: ThemeAdapter, now: number): {
   lines: string[]; minOffset: number; maxOffset: number; pageSize: number;
 } {
   if (width < 16 || height < 4) return { lines: width > 0 && height > 0 ? [cutWords(plain(page.title), width)] : [], minOffset: 0, maxOffset: 0, pageSize: 1 };
@@ -133,10 +134,6 @@ export function renderLedgerStatus(page: StatusPage, index: number, offset: numb
     const count = counts.get(state);
     return count ? [stateMark(state, theme) + theme.fg(stateToken(state), `${count} ${state.toLowerCase()}`)] : [];
   });
-  if (page.openDecisions) {
-    const label = `${countLabel(page.openDecisions, "decision")} waiting for you`;
-    status.push(decisionPill(` ${cutWords(label, inner - 2)} `));
-  }
   if (status.length) {
     body.push(...pack(status, inner).map(line => row(line)));
     if (!compact) body.push(row());
@@ -148,13 +145,22 @@ export function renderLedgerStatus(page: StatusPage, index: number, offset: numb
   let start = 0, end = 0;
   for (const [i, item] of page.items.entries()) {
     const selected = i === index;
-    const { work, lines, at, group } = item;
+    const { work, lines, at, group, decision } = item;
     if (group && group !== page.items[i - 1]?.group) {
       if (i) body.push(row());
       body.push(row(theme.bold(theme.fg("muted", group)), theme.fg("muted", String(page.items.filter(item => item.group === group).length))));
     }
     if (selected) start = body.length;
-    if (work) {
+    if (decision !== undefined) {
+      const glyph = icon(theme.iconStyle, "decision");
+      const mark = theme.fg("warning", glyph) + " ".repeat(Math.max(0, 2 - visibleWidth(glyph)));
+      const titleWidth = Math.max(1, inner - 2 - 1 - visibleWidth("decision"));
+      const title = plain(decision);
+      const headings = selected ? wrap(title, titleWidth) : [cutStatus(title, titleWidth)];
+      for (const [n, heading] of headings.entries()) {
+        body.push(row((n ? indent : mark) + theme.bold(heading), n ? "" : theme.fg("muted", "decision"), selected));
+      }
+    } else if (work) {
       const links = work.links ? countLabel(work.links, "link") : "";
       const when = work.dueAt === undefined ? "" : (/^\d{4}-\d\d-\d\d$/u.test(work.resume ?? "") ? utcDate : date).format(work.dueAt);
       const steps = work.progress?.total ? `${work.progress.done} of ${work.progress.total}` : "";

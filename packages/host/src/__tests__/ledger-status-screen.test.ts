@@ -17,7 +17,7 @@ import {
 import { expect, it, onTestFinished, vi } from "vitest";
 import { commitChange } from "@spider/ledger";
 import { accentFixtureTheme } from "./fixtures/accent-theme";
-import { mountLedgerStatusScreen, type StatusSelection, type StatusTarget } from "../ledger/status-screen";
+import { mountLedgerStatusScreen, type StatusLifecycle, type StatusSelection, type StatusTarget } from "../ledger/status-screen";
 import type { ReportProgress } from "../ledger/report-flow";
 
 const owner = { project: "example", sessionId: "parent" } as const;
@@ -63,7 +63,8 @@ function fixture() {
   return { db, selection, publish, id };
 }
 
-function panel(authorize: () => StatusSelection | undefined, theme = accentFixtureTheme(), onPublished?: () => void, iconStyle?: "text" | "nerd") {
+function panel(authorize: () => StatusSelection | undefined, theme = accentFixtureTheme(), onPublished?: () => void,
+  iconStyle?: "text" | "nerd", lifecycle?: StatusLifecycle) {
   const controller = new AbortController();
   onTestFinished(() => controller.abort());
   let component!: Component;
@@ -77,7 +78,7 @@ function panel(authorize: () => StatusSelection | undefined, theme = accentFixtu
       component = factory(tui, theme, {} as never, value => { closed = true; resolve(value); }) as Component;
     }),
   };
-  const done = mountLedgerStatusScreen(ui, { authorize, onPublished, iconStyle, signal: controller.signal, subscribe(listener, repaint) {
+  const done = mountLedgerStatusScreen(ui, { authorize, onPublished, iconStyle, lifecycle, signal: controller.signal, subscribe(listener, repaint) {
     refresh = listener;
     minute = repaint;
     return () => { refresh = minute = undefined; };
@@ -97,6 +98,72 @@ function panel(authorize: () => StatusSelection | undefined, theme = accentFixtu
     expect(refresh).toBeUndefined();
   } };
 }
+
+it("opens only the selected live decision", async () => {
+  const { selection, publish } = fixture();
+  publish(1);
+  Object.assign(selection, { decisions: () => [
+    { id: "D1", title: "Choose build", revision: 1 }, { id: "D2", title: "Choose date", revision: 1 },
+  ] });
+  const openDecision = vi.fn();
+  const p = panel(() => selection, accentFixtureTheme(), undefined, "text", { onHandle() {}, onDismiss() {}, openDecision } as StatusLifecycle);
+  expect(p.text()).toMatch(/NEEDS YOU +2[\s\S]*Choose build[\s\S]*Choose date/);
+  expect(p.text()).toContain("Enter decision");
+  p.press(down, "\r");
+  expect(openDecision).toHaveBeenCalledOnce();
+  expect(openDecision).toHaveBeenCalledWith("D2");
+  await p.close();
+});
+
+it("requires a fresh Enter after a decision changes or disappears", async () => {
+  const { selection, publish } = fixture();
+  publish(1);
+  let decisions = [{ id: "D1" as const, title: "First title", revision: 1 }, { id: "D2" as const, title: "Second title", revision: 1 }];
+  Object.assign(selection, { decisions: () => decisions });
+  const openDecision = vi.fn();
+  const p = panel(() => selection, accentFixtureTheme(), undefined, "text", { onHandle() {}, onDismiss() {}, openDecision });
+  expect(p.text()).toContain("First title");
+  decisions = [{ ...decisions[0], title: "Changed title", revision: 2 }, decisions[1]];
+  expect(p.press("\r")).toContain("Changed title");
+  expect(openDecision).not.toHaveBeenCalled();
+  p.press("\r");
+  expect(openDecision).toHaveBeenCalledWith("D1");
+  openDecision.mockClear();
+  decisions = decisions.slice(1);
+  p.press("\r");
+  expect(openDecision).not.toHaveBeenCalled();
+  expect(p.text()).not.toContain("Changed title");
+  await p.close();
+});
+
+it("does not open a decision after access is retired", async () => {
+  const { selection, publish } = fixture();
+  publish(1);
+  Object.assign(selection, { decisions: () => [{ id: "D1", title: "Private title", revision: 1 }] });
+  const openDecision = vi.fn();
+  let allowed = true;
+  const p = panel(() => allowed ? selection : undefined, accentFixtureTheme(), undefined, "text", { onHandle() {}, onDismiss() {}, openDecision });
+  expect(p.text()).toContain("Private title");
+  allowed = false;
+  expect(p.press("\r")).toContain("Status unavailable");
+  expect(openDecision).not.toHaveBeenCalled();
+  await p.close();
+});
+
+it("shows decisions without a report but never in history", async () => {
+  const { selection, publish } = fixture();
+  Object.assign(selection, { decisions: () => [{ id: "D1", title: "Choose first", revision: 1 }] });
+  const p = panel(() => selection);
+  expect(p.text()).toContain("Choose first");
+  expect(p.text()).toContain("No published report");
+  expect(p.text()).toContain("No current blockers");
+  publish(1);
+  p.refresh();
+  expect(p.press("h")).not.toContain("Choose first");
+  expect(p.press("\r")).not.toContain("Choose first");
+  p.press(esc, esc);
+  await p.close();
+});
 
 it("groups work and expands only the selected report", async () => {
   const { selection, publish } = fixture();
@@ -1178,7 +1245,6 @@ it("lays out the briefing with safe text, blocked work first, and only useful ac
   onTestFinished(() => { vi.useRealTimers(); });
   vi.setSystemTime(new Date("2026-01-01T12:44:00Z"));
   selection.navigate = () => {};
-  selection.openDecisions = 1;
   const theme = accentFixtureTheme();
   const p = panel(() => selection, theme);
   const rows = p.text(130).split("\n");
@@ -1186,7 +1252,6 @@ it("lays out the briefing with safe text, blocked work first, and only useful ac
   expect(p.render(130).join("\n")).toContain(theme.bold("We tested 6.1, e.g. Release notes in index.ts were checked."));
   expect(rows).toContainEqual(expect.stringMatching(/^  Keep the extra note\. *$/));
   expect(rows).toContainEqual(expect.stringMatching(/▲ 1 blocked +● 1 ongoing +○ 1 next.*■ 2 paused/));
-  expect(rows.join("\n")).toContain("1 decision waiting for you");
   const glyphs = rows.filter(line => /(?:Task [23456]|Ship)/.test(line));
   expect(glyphs.map(line => line.trim().split(/ {2,}/)[0])).toEqual(["▌ ▲ Task 5", "● Task 3", "○ Ship", "✓ Task 4", "■ Task 2"]);
   const rendered = rows.join("\n");

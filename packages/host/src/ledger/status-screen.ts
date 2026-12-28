@@ -1,6 +1,6 @@
 import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { matchesKey, truncateToWidth, type OverlayHandle } from "@earendil-works/pi-tui";
-import { coverTranscript, FULLSCREEN_READER_OVERLAY, renderOpaquePill, type IconStyle, type StatusPullRequest } from "@spider/ui";
+import { coverTranscript, FULLSCREEN_READER_OVERLAY, type IconStyle, type StatusPullRequest } from "@spider/ui";
 import { fitReply, pauseDueAt, type Owner, type Page, readReport, readReportHistory } from "@spider/ledger";
 import { briefingOrder, renderLedgerStatus, type StatusHint, type StatusItem, type StatusPage } from "../../../ui/src/screens/ledger-status";
 import { reportTableRow } from "../../../ui/src/screens/report-table";
@@ -11,6 +11,7 @@ import { readOwned } from "./owner-read";
 import type { RefreshReceipt, StatusRefresh } from "./report-runtime";
 import type { ReportProgress } from "./report-flow";
 import { stopText } from "./reporter";
+import type { DecisionId } from "../decisions/types";
 
 export type StatusTarget = { reportId: string; workId: string } & (
   | { kind: "work" }
@@ -21,7 +22,7 @@ export interface StatusSelection extends Pick<LedgerSelection, "db" | "reader"> 
   owner: Owner;
   assertCurrent?(): void;
   table?: boolean;
-  openDecisions?: number;
+  decisions?(): readonly { id: DecisionId; title: string; revision: number }[];
   draftPending?: boolean;
   refresh?: StatusRefresh;
   /** Recheck access to the exact work or copied reference before opening. Never resolve via current PRs. */
@@ -34,11 +35,12 @@ export interface StatusSelection extends Pick<LedgerSelection, "db" | "reader"> 
 export interface StatusLifecycle {
   onHandle(handle: OverlayHandle): void;
   onDismiss(): void;
+  openDecision?(id: DecisionId): void;
 }
 interface StatusScreenPorts {
   lifecycle?: StatusLifecycle;
   authorize(): StatusSelection | undefined;
-  subscribe(refresh: () => false | void, repaint: () => void): () => void;
+  subscribe(refresh: (nativeUnavailable?: boolean) => false | void, repaint: () => void): () => void;
   onPublished?(): void;
   iconStyle?: IconStyle;
   signal?: AbortSignal;
@@ -49,8 +51,8 @@ type Location = { kind: "report"; reportId?: string } | { kind: "history" | "prs
   | { kind: "evidence"; reportId: string; workId: string };
 type Bookmark = { cursor?: string; selected?: string; index?: number; offset?: number };
 type Frame = Bookmark & { location: Location; previous: Bookmark[] };
-type Item = StatusItem & { id: string; target?: StatusTarget; reportId?: string };
-type View = Omit<StatusPage, "items" | "hints" | "openDecisions"> & { items: Item[]; next?: string };
+type Item = StatusItem & { id: string; target?: StatusTarget; reportId?: string; decisionId?: DecisionId; decisionRevision?: number };
+type View = Omit<StatusPage, "items" | "hints"> & { items: Item[]; next?: string };
 const latest = (): Frame => ({ location: { kind: "report" }, previous: [] });
 const workStates = new Map(briefingOrder.map(state => [state.toLowerCase(), state]));
 const SECTION_LIMIT = 60;
@@ -240,10 +242,17 @@ function report(selection: StatusSelection, frame: Frame): View {
         (a.work?.dueAt ?? 0) - (b.work?.dueAt ?? 0));
       return { first, view, reportId };
     }
-    const { first, view, reportId } = collect();
-    if (frame.selected && view.next && reportId && !view.items.some(item => item.id === frame.selected)) {
+    let { first, view, reportId } = collect();
+    if (frame.selected && view.next && reportId && !frame.selected.startsWith("decision:") && !view.items.some(item => item.id === frame.selected)) {
       const cursor = anchorCursor({ db, reader }, first, frame.selected, reportId);
-      if (cursor) { frame.cursor = cursor; return collect().view; }
+      if (cursor) { frame.cursor = cursor; view = collect().view; }
+    }
+    if (!target && !frame.cursor && selection.decisions) {
+      try {
+        view.items.unshift(...selection.decisions().map(({ id, title, revision }) => ({
+          id: `decision:${id}`, decisionId: id, decisionRevision: revision, decision: title, group: "NEEDS YOU", lines: [],
+        })));
+      } catch { /* Native storage is independent of the published report. */ }
     }
     return view;
   });
@@ -299,7 +308,7 @@ function readView(selection: StatusSelection, frame: Frame): View {
       const view = report(selection, frame);
       if (location.kind === "report" && !location.reportId && !cursor) {
         const draftPending = snapshot(selection, () => dataRead(() => selection.draftPending));
-        if (draftPending || view.items[0]?.id === "empty") {
+        if (draftPending || view.items.some(item => item.id === "empty")) {
           const current = blockers(selection);
           if (draftPending) view.warnings.unshift("Draft pending");
           const first = current.items[0];
@@ -382,11 +391,13 @@ export async function mountLedgerStatusScreen(ui: Pick<ExtensionUIContext, "cust
             data = undefined;
           }
           const item = view?.items[frame.index ?? 0];
-          if (data && item && ((matchesKey(data, "enter") && (item.reportId || (item.target?.kind === "work" ? selection.navigate : item.target && (selection.reference || selection.navigate)))) ||
+          if (data && item && ((matchesKey(data, "enter") && (item.decisionId && ports.lifecycle?.openDecision || item.reportId || (item.target?.kind === "work" ? selection.navigate : item.target && (selection.reference || selection.navigate)))) ||
               (matchesKey(data, "v") && item.work?.links && item.target))) {
             if (update(undefined, true) === false) return false;
             if (!view) return;
-            if (selection.db !== boundDb || identity(selection) !== scope || view.items[frame.index ?? 0]?.id !== item.id) {
+            const refreshed = view.items[frame.index ?? 0];
+            if (selection.db !== boundDb || identity(selection) !== scope || refreshed?.id !== item.id ||
+                refreshed.decisionRevision !== item.decisionRevision) {
               tui.requestRender();
               return;
             }
@@ -429,6 +440,9 @@ export async function mountLedgerStatusScreen(ui: Pick<ExtensionUIContext, "cust
               else if (matchesKey(data, "b") && !parents.length) location = { kind: "blockers" };
               else if (matchesKey(data, "v") && item?.work?.links && item.target) {
                 location = { kind: "evidence", reportId: item.target.reportId, workId: item.target.workId };
+              } else if (matchesKey(data, "enter") && item?.decisionId && ports.lifecycle?.openDecision) {
+                bound();
+                return ports.lifecycle.openDecision(item.decisionId);
               } else if (matchesKey(data, "enter") && item?.reportId) location = { kind: "report", reportId: item.reportId };
               else if (matchesKey(data, "enter") && item?.target?.kind === "reference" && selection.reference) location = item.target;
               else if (matchesKey(data, "enter") && item?.target) return bound().navigate?.(item.target);
@@ -468,7 +482,8 @@ export async function mountLedgerStatusScreen(ui: Pick<ExtensionUIContext, "cust
       if (ports.signal?.aborted) close();
       ports.signal?.addEventListener("abort", close, { once: true });
       detach = () => { watchRefresh(undefined); ports.signal?.removeEventListener("abort", close); };
-      unsubscribe = ports.subscribe(() => {
+      unsubscribe = ports.subscribe(nativeUnavailable => {
+        if (nativeUnavailable && !atLatest()) return;
         if (receipt?.result?.kind === "current") receipt = undefined;
         return update();
       }, () => tui.requestRender());
@@ -485,7 +500,8 @@ export async function mountLedgerStatusScreen(ui: Pick<ExtensionUIContext, "cust
           const item = view.items[index];
           const hints: StatusHint[] = [];
           if (view.items.length > 1) hints.push(["↑↓", "move"]);
-          if (item?.reportId) hints.push(["Enter", "open report"]);
+          if (item?.decisionId && ports.lifecycle?.openDecision) hints.push(["Enter", "decision"]);
+          else if (item?.reportId) hints.push(["Enter", "open report"]);
           else if (item?.target?.kind === "work" && selection.navigate) hints.push(["Enter", "open in Ledger"]);
           else if (item?.target?.kind === "reference" && (selection.reference || selection.navigate)) hints.push(["Enter", "open link"]);
           if (item?.work?.links) hints.push(["v", "links"]);
@@ -498,7 +514,6 @@ export async function mountLedgerStatusScreen(ui: Pick<ExtensionUIContext, "cust
           if (view.next || frame.previous.length) hints.push([view.next && frame.previous.length ? "←→" : view.next ? "→" : "←", "page"]);
           hints.push(["Esc", back.length ? "back" : "close"]);
           const { title, at, earlier, overview, totals, pausedTotal, unchangedPauses, closedItems, table } = view;
-          const openDecisions = atLatest() ? selection.openDecisions : undefined;
           let status = receipt?.result && receipt.progress === progress ? receipt.result : progress;
           if (status?.kind === "failed" && status === progress && progress?.kind === "failed" &&
               (at === undefined ? !progress.attempt || progress.attempt !== receipt?.attempt : progress.at <= at)) {
@@ -508,10 +523,9 @@ export async function mountLedgerStatusScreen(ui: Pick<ExtensionUIContext, "cust
             : status?.kind === "current" ? "Already up to date" : undefined;
           const warnings = stamp || status?.kind === "failed" ? view.warnings.filter(value => value !== "Draft pending") : [...view.warnings];
           if (status?.kind === "failed") warnings.unshift("Couldn't write the report", status.reason);
-          const items = view.items.map(({ work, lines, at, group }) => ({ work, lines, at, group }));
-          const result = renderLedgerStatus({ title, at, earlier, progress: stamp, warnings, overview, openDecisions, totals, pausedTotal,
-            unchangedPauses, closedItems, table, items, hints }, index, frame.offset ?? 0, width, tui.terminal.rows, colors, Date.now(),
-            label => typeof theme.style === "function" ? renderOpaquePill(theme, label, { fg: theme.colors.text, bg: theme.colors.selectedBg }) : colors.bold(label));
+          const items = view.items.map(({ work, lines, at, group, decision }) => ({ work, lines, at, group, decision }));
+          const result = renderLedgerStatus({ title, at, earlier, progress: stamp, warnings, overview, totals, pausedTotal,
+            unchangedPauses, closedItems, table, items, hints }, index, frame.offset ?? 0, width, tui.terminal.rows, colors, Date.now());
           ({ maxOffset, minOffset, pageSize } = result);
           frame.offset = Math.max(minOffset, Math.min(frame.offset ?? 0, maxOffset));
           return result.lines;

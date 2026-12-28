@@ -213,9 +213,69 @@ test("a due boundary refreshes Ledger without a write", async () => {
   f.key(esc); await done;
 });
 
+test("refreshes a title at constant count", async () => {
+  const f = fixture(24);
+  const external = openDecisionStore(f.writer, owner.sessionId);
+  const decision = external.post({ title: "Original title", why: "The next step depends on the chosen direction.",
+    question: "Which option?", options: [{ label: "First", effect: "This selects the first available path." },
+      { label: "Second", effect: "This selects the second available path." }], multiSelect: false, waiting: false });
+  const done = f.human.status.open(f.ctx, f.controller.signal, { onHandle() {}, onDismiss() {} });
+  expect(f.frame()).toContain("Original title");
+  expect(f.frame()).not.toContain("Which option?");
+  external.update(decision.id, { title: "Revised title" });
+  f.advance();
+  expect(f.frame()).toContain("Revised title");
+  expect(f.frame()).not.toContain("Original title");
+  const after = f.counters();
+  f.advance();
+  expect(f.counters()).toEqual(after);
+  expect(f.store.list()[0].seenRevision).toBe(0);
+  f.controller.abort(); await done;
+});
+
+test("a saved pause moves to due now without a write", async () => {
+  const f = fixture(24);
+  const id = f.ids[104], resumeWhen = "2026-01-02T00:00:02Z";
+  commitChange(f.db, owner, { op: "pause", id, operationId: "pause-status", expectedRevision: 1, reason: "Waiting", resumeWhen });
+  f.db.prepare("DELETE FROM ledger_report_sections WHERE publication_id='pub' AND position=1").run();
+  f.db.prepare("INSERT INTO ledger_report_sections VALUES('pub',1,?,?)")
+    .run(id, JSON.stringify({ kind: "paused", id, state: "paused", goal: "Scheduled task", reason: "Waiting", resumeWhen, references: [] }));
+  const done = f.human.status.open(f.ctx, f.controller.signal, { onHandle() {}, onDismiss() {} });
+  expect(f.frame()).toContain("WAITING FOR A DATE");
+  f.advance();
+  expect(f.frame()).not.toContain("DUE NOW");
+  f.advance();
+  expect(f.frame()).toContain("DUE NOW");
+  const after = f.counters();
+  f.advance();
+  expect(f.counters()).toEqual(after);
+  f.controller.abort(); await done;
+});
+
+test("removes stale titles when native reads fail and restores them on recovery", async () => {
+  const f = fixture(24);
+  const external = openDecisionStore(f.writer, owner.sessionId);
+  const decision = external.post({ title: "First title", why: "The next step depends on the chosen direction.",
+    question: "Which option?", options: [{ label: "First", effect: "This selects the first available path." },
+      { label: "Second", effect: "This selects the second available path." }], multiSelect: false, waiting: false });
+  const done = f.human.status.open(f.ctx, f.controller.signal, { onHandle() {}, onDismiss() {} });
+  expect(f.frame()).toContain("First title");
+  external.update(decision.id, { title: "Recovered title" });
+  const failing = vi.spyOn(f.store, "list").mockImplementation(() => { throw new Error("Native unavailable"); });
+  const failingStamp = vi.spyOn(f.store, "needsStamp").mockImplementation(() => { throw new Error("Native unavailable"); });
+  f.advance();
+  expect(f.frame()).not.toMatch(/First title|Recovered title/);
+  expect(f.frame()).toContain("Report");
+  failing.mockRestore();
+  failingStamp.mockRestore();
+  f.advance();
+  expect(f.frame()).toContain("Recovered title");
+  f.controller.abort(); await done;
+});
+
 test("idle Status ticks do not resample native values", async () => {
   const f = fixture();
-  const needs = vi.spyOn(f.store, "readNeeds");
+  const needs = vi.spyOn(f.store, "list");
   const prs = vi.spyOn(f.store, "listPullRequests");
   const reports = vi.spyOn(f.store, "retainedStatuses");
   const done = f.human.status.open(f.ctx, f.controller.signal, { onHandle() {}, onDismiss() {} });
@@ -228,7 +288,7 @@ test("idle Status ticks do not resample native values", async () => {
   f.controller.abort(); await done;
 });
 
-test("native-only PR title and decision count changes reach Status", async () => {
+test("native-only PR and decision title changes reach Status", async () => {
   const f = fixture(24);
   const ref = parsePullRequest("https://github.com/example/repo/pull/42")!;
   f.store.editPullRequests([ref], []);
@@ -249,7 +309,7 @@ test("native-only PR title and decision count changes reach Status", async () =>
       { label: "Second", effect: "This selects the second available path." }], multiSelect: false, waiting: false });
   f.advance();
   expect(f.counters().requests).toBe(before + 1);
-  expect(f.frame()).toContain("1 decision waiting for you");
+  expect(f.frame()).toContain("Pick a path");
   const after = f.counters();
   f.advance();
   expect(f.counters()).toEqual(after);

@@ -11,6 +11,9 @@ import { nextPauseDue } from "./summary";
 import { readOwned } from "./owner-read";
 import { mountLedgerStatusScreen, type StatusLifecycle, type StatusSelection, type StatusTarget } from "./status-screen";
 
+const decisionTitles = (session: DecisionSession) => session.store.list().filter(row => row.state === "open")
+  .map(({ id, title, revision }) => ({ id, title, revision }));
+
 function publishedWork({ db, owner, assertCanWrite }: LedgerGrant, target: StatusTarget) {
   return readOwned(db, owner, () => db.prepare(`SELECT 1 FROM ledger_publications p JOIN ledger_report_sections s USING(publication_id)
     JOIN ledger_work w ON w.project=p.project AND w.session_id=p.session_id AND w.id=s.section_id
@@ -106,7 +109,7 @@ export function registerHumanLedger(pi: Pick<ExtensionAPI, "registerCommand">,
 
   // Each listener acknowledges only a successful read. Intro has its own due
   // timer; the screen clock also wakes when a pause becomes due.
-  function subscribeView(refresh: () => false | void, resolve: () => LedgerGrant | undefined,
+  function subscribeView(refresh: (nativeUnavailable?: boolean) => false | void, resolve: () => LedgerGrant | undefined,
     screen: boolean, native?: DecisionSession, repaint?: () => void) {
     let minute = Math.floor(Date.now() / 60_000);
     let stamp: string | undefined = "", due = Infinity; // A failed initial sample is not a known absence.
@@ -122,16 +125,18 @@ export function registerHumanLedger(pi: Pick<ExtensionAPI, "registerCommand">,
       let nextNative = nativeState;
       if (value?.grant && native) {
         try {
-          const nativeStamp = native.store.needsStamp();
-          if (!nativeState || nativeState.stamp.source !== nativeStamp.source || nativeState.stamp.dataVersion !== nativeStamp.dataVersion || nativeState.stamp.changes !== nativeStamp.changes) {
-            nextNative = { stamp: nativeStamp, value: JSON.stringify([native.store.readNeeds()?.openDecisions,
+          nextNative = sample(value.grant, () => {
+            const nativeStamp = native.store.needsStamp();
+            if (nativeState && nativeState.stamp.source === nativeStamp.source && nativeState.stamp.dataVersion === nativeStamp.dataVersion && nativeState.stamp.changes === nativeStamp.changes) return nativeState;
+            return { stamp: nativeStamp, value: JSON.stringify([decisionTitles(native),
               native.store.listPullRequests().map(pullRequestView), native.store.retainedStatuses?.().map(report => report.version)]) };
-          }
-        } catch { /* Native storage cannot hide a Ledger change or access loss. */ }
+          });
+        } catch { value = undefined; }
         if (!nativeAdmitted()) value = undefined;
       }
       let nextDue = due;
-      const changed = value?.stamp !== stamp || nextNative?.value !== nativeState?.value || Date.now() >= due;
+      const ledgerChanged = value?.stamp !== stamp || Date.now() >= due;
+      const changed = ledgerChanged || nextNative?.value !== nativeState?.value;
       if (screen && changed && value?.grant) {
         try {
           const { db, owner } = value.grant;
@@ -141,12 +146,12 @@ export function registerHumanLedger(pi: Pick<ExtensionAPI, "registerCommand">,
         } catch { value = undefined; }
       }
       if (value && !value.grant) return;
-      if (!initial && changed && refresh() === false) return;
+      if (!initial && changed && refresh(!ledgerChanged && !!nativeState && !nextNative) === false) return;
       stamp = value?.stamp; due = value ? nextDue : Infinity;
       if (value) nativeState = nextNative;
     }
     check(true);
-    const off = native?.subscribe(change => { if (change.kind === "pull-requests" || change.kind === "status" || change.kind === "answered") check(); });
+    const off = native?.subscribe(() => check());
     return listen(check, refresh, off);
   }
   const command = registerLedgerCommand(pi, { current: humanCurrent,
@@ -173,10 +178,12 @@ export function registerHumanLedger(pi: Pick<ExtensionAPI, "registerCommand">,
         if (!live || signal.aborted || live.session !== initial?.session) return;
         const { grant, session } = live;
         const { owner, db, reader } = grant;
-        let openDecisions: number | undefined;
-        try { openDecisions = session.store.readNeeds()?.openDecisions; }
-        catch { /* Decision storage is independent of the Ledger. */ }
-        return { db, owner, table, openDecisions,
+        return { db, owner, table, decisions() {
+          if (active() !== session || !session.admitted()) throw new Error("Decision session unavailable");
+          const titles = decisionTitles(session);
+          if (active() !== session || !session.admitted()) throw new Error("Decision session unavailable");
+          return titles;
+        },
           get draftPending() { return !!readOwned(db, owner, () => db.prepare("SELECT 1 FROM ledger_pending WHERE project=? AND session_id=?")
             .get(owner.project, owner.sessionId), grant.assertCanWrite); }, assertCurrent: grant.assertCanWrite,
           refresh: reportRefresh?.(grant),

@@ -229,7 +229,7 @@ function humanPanel(s: ReturnType<typeof setup>) {
   const outcome = done.then(() => undefined, error => error);
   const text = () => stripTerminalSequences(component.render(120).join("\n"));
   const press = (...keys: string[]) => { for (const key of keys) component.handleInput?.(key); return text(); };
-  return { press, text, armRead(kind: "link" | "work") { retireDuring = kind; }, armWork() { armedWork = true; },
+  return { press, text, reconcile: human.reconcile, armRead(kind: "link" | "work") { retireDuring = kind; }, armWork() { armedWork = true; },
     retiredDuring: () => retiredDuring, outcome: () => outcome, async close() {
     controller.abort();
     await done;
@@ -290,7 +290,7 @@ it("does not discover result assignments from a grant whose activation is retire
 });
 
 
-it("counts open decisions from the admitted session's native decision store", async () => {
+it("shows only open decisions from the admitted session's native decision store", async () => {
   const s = setup();
   const decision = s.f.store.post({ title: "Choose a time", why: "The next release needs a date so testing can start.",
     question: "Which day works?", waiting: false, multiSelect: false, options: [
@@ -298,9 +298,10 @@ it("counts open decisions from the admitted session's native decision store", as
       { label: "Friday", effect: "Start testing at the end of the week." },
     ] });
   const panel = humanPanel(s);
-  expect(panel.text()).toContain("1 decision waiting for you");
-  expect(panel.text()).not.toContain("Choose a time");
+  expect(panel.text()).toContain("Choose a time");
+  expect(panel.text()).not.toContain("Which day works?");
   s.f.store.withdraw(decision.id, "The release has been scheduled.");
-  expect(panel.press("\u001b[B")).not.toContain("decision waiting for you");
+  panel.reconcile();
+  expect(panel.text()).not.toContain("Choose a time");
   await panel.close();
 });

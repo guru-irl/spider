@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { copyFileSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -41,19 +41,32 @@ export function committedSiteFailures(alias: string, step: Step, error: unknown,
   return failures;
 }
 
-export function launchMinimal(root: string, archive: string, trial: boolean): string {
+export function launchMinimal(root: string, archive: string, trial: boolean, pi?: string): string {
   const startedAt = Date.now(), run = randomUUID(), dir = runDirectory(root, run);
   const pkg = join(homedir(), '.local/share/spider');
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   copyFileSync(resolve(archive), join(dir, 'release.tgz'));
   execFileSync('/usr/bin/tar', ['-xzf', 'release.tgz'], { cwd: dir });
   symlinkSync(join(pkg, 'node_modules'), join(dir, 'node_modules'));
+  let piSource: Site['pi'];
+  if (pi?.startsWith('previous:')) {
+    const previous = pi.slice('previous:'.length);
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(previous)) throw Error('Invalid previous Pi run');
+    piSource = { previous };
+  } else if (pi) {
+    const copy = join(dir, 'pi.tgz'); copyFileSync(resolve(pi), copy);
+    piSource = { sha256: createHash('sha256').update(readFileSync(copy)).digest('hex') };
+  }
   const hub: Site = { run, dir, root, trial, pkg, alias: 'gpn-2', machine: config(root).machineId,
-    agentDir: process.env.PI_CODING_AGENT_DIR || join(homedir(), '.pi/agent'), controller: process.env.SPIDER_DEPLOY_CONTROLLER ?? process.env.HC_TERMINAL_ID ?? '', startedAt };
+    agentDir: process.env.PI_CODING_AGENT_DIR || join(homedir(), '.pi/agent'), controller: process.env.SPIDER_DEPLOY_CONTROLLER ?? process.env.HC_TERMINAL_ID ?? '', startedAt,
+    ...(piSource ? { pi: piSource } : {}) };
   const log = join(dir, 'deploy.log');
-  const script = `const mod = await import(process.argv[1]); await mod.ownMinimal(JSON.parse(process.argv[2]))`;
+  const script = piSource
+    ? `const mod = await import(process.argv[1]); await mod.ownMinimalWithPi(JSON.parse(process.argv[2]))`
+    : `const mod = await import(process.argv[1]); await mod.ownMinimal(JSON.parse(process.argv[2]))`;
   const { env } = localHerdrConnection(root);
   const vars = ['PATH', 'HC_SOCKET', 'HC_SESSION'].map(key => `${key}=${env[key]}`);
+  if (piSource) vars.push(`SPIDER_ROAM_PI=${join(dirname(process.execPath), 'pi')}`);
   // launchd, rather than a child of the controller's terminal/process group,
   // owns the runner and both log descriptors after this command returns.
   execFileSync(launchctlBinary(), ['submit', '-l', `com.spider.deploy.${run}`, '-o', log, '-e', log, '--',
@@ -149,6 +162,17 @@ async function ownOnce(hub: Site, times: ReturnType<typeof createDeployTimes>): 
     },
     get: async (name: string, _retry?: boolean) => readFileSync(join(hub.dir, name)),
     put: async (name: string, bytes: Buffer) => writeFileSync(join(hub.dir, name), bytes) }, ...remote];
+  if (hub.pi) {
+    const done = times.start('stage');
+    try {
+      const bytes = 'sha256' in hub.pi ? readFileSync(join(hub.dir, 'pi.tgz')) : undefined;
+      if ('sha256' in hub.pi) console.log(`Pi archive SHA-256 ${hub.pi.sha256}`);
+      await Promise.all(sites.map(async (site, index) => {
+        if (index && bytes) await site.put('pi.tgz', bytes);
+        await site.run('stage-pi', false);
+      }));
+    } finally { done(); }
+  }
   async function gather(name: string, flatten: boolean) {
     const values = await Promise.all(sites.map(async s => decode(await s.get(name))));
     return encode(flatten ? values.flat() : values);
@@ -206,6 +230,6 @@ async function ownOnce(hub: Site, times: ReturnType<typeof createDeployTimes>): 
       }
       stepDone();
     }
-  }, site => site.alias, keepHerdrNames(hub.dir, () => localHerdrConnection(hub.root), join(homedir(), '.local/bin/herdr-app'))); succeeded = true;
+  }, site => site.alias, keepHerdrNames(hub.dir, () => localHerdrConnection(hub.root), join(homedir(), '.local/bin/herdr-app')), !!hub.pi); succeeded = true;
   } finally { completeDeploy(hub.run, stopped, usage, succeeded); }
 }

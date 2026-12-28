@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { afterAll, beforeAll, expect, it, onTestFinished, vi } from 'vitest';
 import { migrate, openDb, openDbAt, openDbReadOnly, resolveProjectReadOnlyIn } from '@spider/db-core';
 import { assertStartupUpgradeSafe, readPlan, readUpgrade } from '@spider/db-core/roam/upgrade-state';
@@ -198,7 +199,40 @@ it.each(['untouched', 'between renames', 'switched'] as const)(
         expect(f.active()).toBe('old');
       }
     }
+    if (state === 'between renames') {
+      const f = piFixture();
+      const interrupted = spawnSync(process.execPath, ['--input-type=module', '-e',
+        "import {renameSync} from 'node:fs'; renameSync(process.argv[1],process.argv[2]); process.kill(process.pid,'SIGKILL')", f.target, f.before]);
+      expect(interrupted.signal).toBe('SIGKILL');
+      const entry = pathToFileURL(join(process.cwd(), 'packages/roam/src/deploy-min-pi.ts')).href;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const recovered = spawnSync(process.execPath, ['--input-type=module', '-e',
+          'const pi = await import(process.argv[1]); pi.switchPi(JSON.parse(process.argv[2]), true)', entry, JSON.stringify(f.site)], { encoding: 'utf8' });
+        expect(recovered.status, recovered.stderr).toBe(0);
+        expect(f.id(f.target)).toBe(f.original);
+        expect(f.active()).toBe('old');
+      }
+    }
   });
+
+it('switches Pi even when Node is not available on PATH', async () => {
+  const f = piFixture();
+  const path = process.env.PATH; process.env.PATH = '';
+  try {
+    await switchFixturePi(f.site, false);
+    expect(f.active()).toBe('new');
+    await switchFixturePi(f.site, true);
+    expect(f.active()).toBe('old');
+  } finally { if (path === undefined) delete process.env.PATH; else process.env.PATH = path; }
+});
+
+it('rechecks the active Pi when retrying an already restored exchange', async () => {
+  const f = piFixture();
+  writeFileSync(join(f.target, 'dist/cli.js'), "#!/usr/bin/env node\nconsole.log('wrong')\n");
+  await expect(switchFixturePi(f.site, true)).rejects.toThrow(/version/i);
+  expect(f.id(f.target)).toBe(f.original);
+  expect(f.active()).toBe('old');
+});
 
 it('leaves a foreign occupied exchange path untouched', async () => {
   const f = piFixture();
@@ -257,6 +291,126 @@ it('tries Pi and Spider rollback even when database restoration fails, reporting
   await expect(runDeploySite(other.site, 'revert')).rejects.toThrow();
   expect(other.active()).toBe('old');
   expect(other.id(other.target)).toBe(other.original);
+
+  const both = piFixture();
+  await runDeploySite(both.site, 'install');
+  mkdirSync(both.candidate);
+  unlinkSync(join(both.site.dir, 'spider.ts'));
+  await expect(runDeploySite(both.site, 'revert')).rejects.toThrow(/Pi.*ENOENT/s);
+});
+
+function archiveFixture(oldByte = 'old') {
+  const { root } = nativeInput(false), run = '11111111-1111-4111-8111-111111111111';
+  const dir = join(root, 'roam/deploy', run), prefix = join(root, 'runtime');
+  const target = join(prefix, 'lib/node_modules/@earendil-works/pi-coding-agent'), bin = join(prefix, 'bin/pi');
+  const source = join(root, 'input/pi-coding-agent');
+  const packageTree = (path: string, version: string, sentinel: string) => {
+    mkdirSync(join(path, 'dist/bundle'), { recursive: true });
+    mkdirSync(join(path, 'node_modules/dependency'), { recursive: true });
+    writeFileSync(join(path, 'package.json'), JSON.stringify({ name: '@earendil-works/pi-coding-agent', version }));
+    for (const entry of ['dist/cli.js', 'dist/bundle/cli.js']) {
+      const file = join(path, entry);
+      writeFileSync(file, `#!/usr/bin/env node\nconsole.log('${version}')\n`);
+      chmodSync(file, 0o755);
+    }
+    writeFileSync(join(path, 'node_modules/dependency/sentinel'), sentinel);
+    symlinkSync('dependency', join(path, 'node_modules/link'));
+  };
+  packageTree(target, '1.0.0', oldByte); packageTree(source, '2.0.0', 'new');
+  mkdirSync(join(prefix, 'bin'), { recursive: true });
+  symlinkSync('../lib/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js', bin);
+  mkdirSync(dir, { recursive: true });
+  const archive = join(dir, 'pi.tgz');
+  const pack = () => execFileSync('/usr/bin/tar', ['-czf', archive, '-C', join(root, 'input'), 'pi-coding-agent']);
+  const hash = () => createHash('sha256').update(readFileSync(archive)).digest('hex');
+  pack();
+  const site: Site = { root, dir, run, pkg: join(root, 'spider'), agentDir: join(root, 'agent'),
+    controller: '', alias: 'site', machine: HUB, trial: false, pi: { sha256: hash() } };
+  const active = () => readFileSync(join(target, 'node_modules/dependency/sentinel'), 'utf8');
+  return { root, site, target, bin, source, pack, hash, active };
+}
+
+async function stageFixturePi(site: Site, bin: string) {
+  const path = '../deploy-min-pi';
+  const pi = await import(path);
+  pi.stagePi(site, bin);
+}
+
+it('stages an archive with executable modes and relative links before switching it', async () => {
+  const f = archiveFixture(), log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  onTestFinished(() => log.mockRestore());
+  await stageFixturePi(f.site, f.bin);
+  const receipt = JSON.parse(readFileSync(join(f.site.dir, 'pi.json'), 'utf8'));
+  expect(receipt.source).toEqual({ sha256: f.hash() });
+  expect(statSync(join(receipt.candidate, 'dist/bundle/cli.js')).mode & 0o777).toBe(0o755);
+  expect(readlinkSync(join(receipt.candidate, 'node_modules/link'))).toBe('dependency');
+  expect(f.active()).toBe('old');
+  await switchFixturePi(f.site, false);
+  expect(f.active()).toBe('new');
+  await switchFixturePi(f.site, true);
+  expect(f.active()).toBe('old');
+  expect(log.mock.calls).toEqual([['site: Pi 1.0.0 -> 2.0.0'], ['site: Pi 2.0.0 -> 1.0.0']]);
+});
+
+it('rejects a package whose active entry is not executable before stopping', async () => {
+  const f = archiveFixture();
+  chmodSync(join(f.source, 'dist/bundle/cli.js'), 0o644);
+  f.pack(); f.site.pi = { sha256: f.hash() };
+  await expect(stageFixturePi(f.site, f.bin)).rejects.toThrow(/executable/i);
+  expect(f.active()).toBe('old');
+});
+
+it('rejects an archive that contains more than the Pi package tree', async () => {
+  const f = archiveFixture();
+  writeFileSync(join(f.root, 'input/extra'), 'unexpected');
+  execFileSync('/usr/bin/tar', ['-czf', join(f.site.dir, 'pi.tgz'), '-C', join(f.root, 'input'), 'pi-coding-agent', 'extra']);
+  f.site.pi = { sha256: f.hash() };
+  await expect(stageFixturePi(f.site, f.bin)).rejects.toThrow(/package/i);
+  expect(f.active()).toBe('old');
+});
+
+it('checks an archive hash before creating an extraction directory', async () => {
+  const f = archiveFixture();
+  f.site.pi = { sha256: '0'.repeat(64) };
+  const before = readdirSync(join(f.target, '..'));
+  await expect(stageFixturePi(f.site, f.bin)).rejects.toThrow(/hash/i);
+  expect(readdirSync(join(f.target, '..'))).toEqual(before);
+  expect(f.active()).toBe('old');
+});
+
+it.each(['package', 'bin'] as const)('rejects a wrong Pi %s before switching', async wrong => {
+  const f = archiveFixture();
+  if (wrong === 'package') {
+    writeFileSync(join(f.source, 'package.json'), JSON.stringify({ name: 'wrong-package', version: '2.0.0' }));
+    f.pack(); f.site.pi = { sha256: f.hash() };
+  } else {
+    unlinkSync(f.bin); symlinkSync('../other', f.bin);
+  }
+  await expect(stageFixturePi(f.site, f.bin)).rejects.toThrow(new RegExp(wrong, 'i'));
+  expect(f.active()).toBe('old');
+});
+
+it('restores each site’s own previous package and refuses to consume it twice', async () => {
+  const sites = [archiveFixture('first'), archiveFixture('second')];
+  const restored: string[] = [];
+  for (const f of sites) {
+    await stageFixturePi(f.site, f.bin);
+    await switchFixturePi(f.site, false);
+    const run = '22222222-2222-4222-8222-222222222222', dir = join(f.root, 'roam/deploy', run);
+    mkdirSync(dir, { recursive: true });
+    const back: Site = { ...f.site, run, dir, pi: { previous: f.site.run } };
+    await stageFixturePi(back, f.bin);
+    expect(JSON.parse(readFileSync(join(back.dir, 'pi.json'), 'utf8')).source).toEqual({ previous: f.site.run });
+    await switchFixturePi(back, false);
+    restored.push(f.active());
+    await switchFixturePi(back, false);
+    const again: Site = { ...back, run: '33333333-3333-4333-8333-333333333333',
+      dir: join(f.root, 'roam/deploy/33333333-3333-4333-8333-333333333333') };
+    mkdirSync(again.dir, { recursive: true });
+    await expect(stageFixturePi(again, f.bin)).rejects.toThrow(/previous/i);
+  }
+  expect(restored).toEqual(['first', 'second']);
+  expect(sites.map(f => f.active())).toEqual(restored);
 });
 
 async function collectAndConvert(site: Site) {

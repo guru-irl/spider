@@ -1,19 +1,76 @@
 import { execFileSync } from 'node:child_process';
-import { lstatSync, readFileSync, realpathSync, renameSync } from 'node:fs';
-import { join } from 'node:path';
+import { createHash } from 'node:crypto';
+import { accessSync, constants, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, statfsSync, writeFileSync } from 'node:fs';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import type { Site } from './deploy-min-site';
 
-type PiRecord = { target: string; candidate: string; bin: string; entry: string;
+type PiRecord = { target: string; candidate: string; bin: string; entry: string; source: NonNullable<Site['pi']>;
   original: { id: string; version: string }; replacement: { id: string; version: string } };
+
+const identity = (path: string) => { const s = lstatSync(path, { bigint: true, throwIfNoEntry: false }); return s ? `${s.dev}:${s.ino}` : null; };
+const inside = (root: string, path: string) => { const rel = relative(root, path); return !!rel && !rel.startsWith('..') && !isAbsolute(rel); };
+
+function version(root: string, entry: string): string {
+  const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')) as { name?: string; version?: string };
+  if (pkg.name !== '@earendil-works/pi-coding-agent' || !pkg.version) throw Error('Wrong Pi package');
+  for (const cli of new Set([entry, 'dist/cli.js', 'dist/bundle/cli.js'])) {
+    const path = realpathSync(join(root, cli));
+    if (!inside(root, path)) throw Error('Wrong Pi bin target');
+    if (cli === entry) try { accessSync(path, constants.X_OK); } catch { throw Error('Pi bin is not executable'); }
+    const out = execFileSync(process.execPath, [path, '--version'], { encoding: 'utf8', timeout: 10_000, env: { ...process.env, PI_OFFLINE: '1' } }).trim();
+    if (out !== pkg.version) throw Error('Wrong Pi package version');
+  }
+  return pkg.version;
+}
+
+export function stagePi(site: Site, bin: string): void {
+  if (!site.pi) return;
+  const packagePath = resolve(dirname(bin), '../lib/node_modules/@earendil-works/pi-coding-agent');
+  if (!lstatSync(packagePath).isDirectory()) throw Error('Unreadable Pi package target');
+  const target = realpathSync(packagePath);
+  let entry: string;
+  try { entry = relative(target, realpathSync(bin)); } catch { throw Error('Unreadable Pi bin target'); }
+  if (!inside(target, resolve(target, entry))) throw Error('Wrong Pi bin target');
+  const original = { id: identity(target)!, version: version(target, entry) };
+  let candidate: string;
+  if ('previous' in site.pi) {
+    const previous = site.pi.previous;
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(previous)) throw Error('Invalid previous Pi run');
+    candidate = `${target}.before-${previous}`;
+    let receipt: PiRecord;
+    try { receipt = JSON.parse(readFileSync(join(site.root, 'roam/deploy', previous, 'pi.json'), 'utf8')) as PiRecord; }
+    catch { throw Error('Missing previous Pi receipt'); }
+    if (receipt.target !== target || receipt.original.id !== identity(candidate) || receipt.replacement.id !== original.id)
+      throw Error('Missing or consumed previous Pi package');
+  } else {
+    const archive = join(site.dir, 'pi.tgz'), bytes = readFileSync(archive);
+    if (createHash('sha256').update(bytes).digest('hex') !== site.pi.sha256) throw Error('Pi archive hash mismatch');
+    const names = execFileSync('/usr/bin/tar', ['-tzf', archive], { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 }).split('\n').filter(Boolean);
+    if (!names.length || names.some(name => !/^pi-coding-agent(?:\/|$)/.test(name) || name.split('/').includes('..')))
+      throw Error('Wrong Pi package archive');
+    const space = statfsSync(dirname(target)), size = bytes.readUInt32LE(bytes.length - 4);
+    if (Number(space.bavail) * Number(space.bsize) < size + names.length * Number(space.bsize)) throw Error('Not enough room for Pi package');
+    const staging = `${target}.stage-${site.run}`;
+    mkdirSync(staging, { mode: 0o700 });
+    execFileSync('/usr/bin/tar', ['-xzpf', archive, '-C', staging, '--no-same-owner']);
+    candidate = join(staging, 'pi-coding-agent');
+  }
+  const replacement = { id: identity(candidate), version: version(candidate, entry) };
+  if (!replacement.id) throw Error('Missing Pi package');
+  const receipt: PiRecord = { target, candidate, bin, entry, source: site.pi, original, replacement: { ...replacement, id: replacement.id } };
+  const temporary = join(site.dir, 'pi.json.tmp');
+  writeFileSync(temporary, JSON.stringify(receipt), { flag: 'wx', mode: 0o600 });
+  renameSync(temporary, join(site.dir, 'pi.json'));
+}
 
 export function switchPi(site: Site, revert: boolean): void {
   const { target, candidate, bin, entry, original, replacement } = JSON.parse(readFileSync(join(site.dir, 'pi.json'), 'utf8')) as PiRecord;
   const before = `${target}.before-${site.run}`;
-  const id = (path: string) => { const s = lstatSync(path, { bigint: true, throwIfNoEntry: false }); return s ? `${s.dev}:${s.ino}` : null; };
+  let alreadyRestored = false;
   for (;;) {
-    const [active, next, old] = [id(target), id(candidate), id(before)];
+    const [active, next, old] = [identity(target), identity(candidate), identity(before)];
     if (active === original.id && next === replacement.id && old === null) {
-      if (revert) return;
+      if (revert) { alreadyRestored = true; break; }
       renameSync(target, before);
     } else if (active === null && next === replacement.id && old === original.id) {
       renameSync(revert ? before : candidate, target);
@@ -27,7 +84,7 @@ export function switchPi(site: Site, revert: boolean): void {
   const pkg = JSON.parse(readFileSync(join(target, 'package.json'), 'utf8')) as { name?: string };
   if (pkg.name !== '@earendil-works/pi-coding-agent' || realpathSync(bin) !== realpathSync(join(target, entry)))
     throw Error('Pi exchange has an unexpected package or bin target');
-  const version = execFileSync(bin, ['--version'], { encoding: 'utf8', timeout: 10_000 }).trim();
+  const version = execFileSync(process.execPath, [bin, '--version'], { encoding: 'utf8', timeout: 10_000 }).trim();
   if (version !== expected.version) throw Error(`Pi exchange version mismatch: ${version}`);
-  console.log(`Pi ${revert ? replacement.version : original.version} -> ${version}`);
+  if (!alreadyRestored) console.log(`${site.alias}: Pi ${revert ? replacement.version : original.version} -> ${version}`);
 }

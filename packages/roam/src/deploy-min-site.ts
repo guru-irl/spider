@@ -3,13 +3,13 @@ import { copyFileSync, cpSync, existsSync, lstatSync, readdirSync, readFileSync,
 import { setTimeout as delay } from 'node:timers/promises';
 import { processStartIdentity } from '@spider/herdr/jobs/handoff';
 import { privateDirectory } from '@spider/herdr/sessions/registry';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { createConnection } from 'node:net';
 // @ts-expect-error The shim is an executable JavaScript build helper.
 import { extensionShim } from '../../../scripts/extension-shim.mjs';
 import { gzipSync, gunzipSync } from 'node:zlib';
 import { agents } from './deploy-min-agents';
-import { switchPi } from './deploy-min-pi';
+import { stagePi, switchPi } from './deploy-min-pi';
 import { backupStores, collectStores, convertStores, restoreStores } from './deploy-min-data';
 import { convertUsage, restoreUsage, stopUsageDashboard } from './deploy-min-usage';
 import { once, type Step } from './deploy-min';
@@ -361,6 +361,7 @@ async function runStep(site: Site, step: Step): Promise<void> {
   const read = <T>(name: string): T => decode<T>(readFileSync(join(dir, name)));
   const output = (name: string, value: unknown) => writeFileSync(join(dir, name), encode(value));
   switch (step) {
+    case 'stage-pi': stagePi(site, process.env.SPIDER_ROAM_PI || join(dirname(process.execPath), 'pi')); return;
     case 'warm-sync': return warmSync(root);
     case 'stop': if (site.pi) await launch.stop(true); else await launch.stop(); await waitForSupervisors(site); return stopUsageDashboard(site);
     case 'sync': return syncDeploy(site);

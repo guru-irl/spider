@@ -49,6 +49,26 @@ After every site completes the repository pass, the runner commits the migration
 
 On apply and rollback, each site stops its verified pane service after the package swap and before starting agents. The next pane request starts the installed version. Deploy continues if shutdown cannot be confirmed within 10 seconds, with a warning in the deploy log for the hub or the user service journal for a peer. Trials leave the pane service alone.
 
+## Switch Pi with a release
+
+To switch Pi in the same deployment, use a release that supports `--pi` and a trusted archive containing a single `pi-coding-agent/` directory with its dependencies:
+
+```sh
+node dist/roam/cli.mjs roam deploy --release "$archive" --pi /absolute/path/to/pi.tgz --trial
+```
+
+Remove `--trial` to apply. The runner copies the archive into the private run directory, logs its SHA-256, transfers and checks it on every site, and extracts it beside each active Pi package before stopping anyone. Compare the logged hash with an independently obtained value. The archive is trusted input: its code runs on every site. Modes and relative links are retained. The runner uses each site's configured Pi path, not a `pi` found on `PATH`.
+
+Each site logs `Pi <old> -> <new>` after an exchange. A trial switches back before starting sessions, so it does not prove that restarted sessions run the new Pi. Unregistered Pi processes are not stopped; they may fail on a later import and their owners must restart them by hand. Check running processes separately after an apply. Keep provisioning and repair on hold until their version pin matches the installed Pi.
+
+The original package stays beside each active package as `<pi-package>.before-<run-id>`, with its own local dependencies. Keep it and the private run receipts until recovery is no longer needed. To return to that package, use a matching Spider release and a fresh full deploy:
+
+```sh
+node dist/roam/cli.mjs roam deploy --release /absolute/path/to/older-spider.tgz --pi previous:<apply-run-id>
+```
+
+This selects each site's own original package, not the most recent folder, and does not rewind settings or conversations. Check that the older Pi can read the current conversations before returning. Do not start a second deployment while one is running or recovery is incomplete. If an exchange is interrupted between renames, keep the affected site stopped and inspect the run receipt and commit state before attempting recovery; do not guess which directory to move.
+
 ## If the job fails
 
 Before live migration, the runner reverts the installation and restarts the original sessions. If live migration fails before every site has finished the repository pass, no session has restarted, so the runner restores eligible legacy database copies, including WAL and shared memory, and reverts the installation. It does not restore schema-15 or newer backups, unversioned backups, or older backups that already contain Ledger migration tables. A site whose restore or revert fails stays stopped, and the restore refuses to run while an earlier step on that site is still running. After the repository pass completes everywhere, the runner never restores or reverts over newer writes. If a session exits with a known transient refusal while the service is active, the runner retries a deploy-launched session once or waits for its supervisor or timer to retry. It reports each remaining failure as `committed; restart incomplete for <site>/<session>: <reason>` after attempting the other sites and the controller. If the router service fails, the report names the stopped timers. Start those timers after repairing the service. A failed recovery is reported separately. Do not start a second deployment over an incomplete recovery.

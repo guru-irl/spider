@@ -1,4 +1,4 @@
-export type Step = 'warm-sync' | 'stop' | 'sync' | 'quiet' | 'backup' | 'install' | 'collect' | 'convert' | 'repos' |
+export type Step = 'stage-pi' | 'warm-sync' | 'stop' | 'sync' | 'quiet' | 'backup' | 'install' | 'collect' | 'convert' | 'repos' |
   'services' | 'restart' | 'controller' | 'restore' | 'revert' | 'cleanup';
 
 /** Site calls overlap. Merge their intervals so a step reports wall time, not peer-seconds. */

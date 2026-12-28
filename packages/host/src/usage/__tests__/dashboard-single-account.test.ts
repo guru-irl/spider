@@ -52,6 +52,7 @@ it.each(["auto", "off"] as const)("shows the sole account the same counter evide
 it("stops correcting either account when a second login appears", () => {
   const f = createDashboardFixture(false); closers.push(f.close);
   const scenario = correctionCases[0]!; seedCorrectionCase(f, scenario);
+  f.db.exec("UPDATE calls SET actor='aux',aux_purpose='ledger-report' WHERE id IN ('one','two')");
   const reader = openDashboardReader(f.file, { instanceId: "fixture", serverBuild: "fixture", now: () => scenario.now,
     calibrationMode: () => "auto" })!;
   closers.push(() => reader.close());
@@ -65,6 +66,12 @@ it("stops correcting either account when a second login appears", () => {
   expect(overview().total.credits).toBe(1200);
   expect(overview(first).total.credits).toBe(900);
   expect(overview(second).total.credits).toBe(300);
+  expect(overview().background?.find(row => row.purpose === "status")?.value).toMatchObject({ calls: 2, credits: 600 });
+  expect(overview(first).background?.find(row => row.purpose === "status")?.value).toMatchObject({ calls: 1, credits: 300 });
+  expect(overview(second).background?.find(row => row.purpose === "status")?.value).toMatchObject({ calls: 1, credits: 300 });
+  f.db.exec("DELETE FROM account_assignments WHERE occurrence=(SELECT occurrence FROM call_occurrences WHERE call_id='two')");
+  expect(overview(second).background).toBeUndefined();
+  expect(overview().background?.find(row => row.purpose === "status")?.value.calls).toBe(2);
 });
 
 it("counts normalized login spellings once, then disables correction for an active peer", () => {

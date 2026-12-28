@@ -31,6 +31,8 @@ import * as human from "../ledger/human";
 import { trackReloadActivity } from "../reload-activity";
 import { registerDecisionScreens } from "./screens";
 import { openDecisionStore } from "./store";
+import type { PullRequestFetcher } from "./pull-request-fetch";
+import type { PullRequestResult } from "./pull-requests";
 
 const identity = (text: string) => text;
 const post = {
@@ -99,7 +101,7 @@ function screenLedger(cwd: string, sessionId: string) {
   return { db, registration, publish, reconcile: () => reconcile(), store: openDecisionStore(db, sessionId) };
 }
 
-type Tool = { name: string; description: string; execute(id: string, args: Record<string, unknown>, signal: undefined, update: undefined, ctx: unknown): Promise<{ details: unknown; isError: boolean }> };
+type Tool = { name: string; description: string; execute(id: string, args: Record<string, unknown>, signal: undefined, update: undefined, ctx: unknown): Promise<{ content: { text: string }[]; details: unknown; isError: boolean }> };
 async function mount(
   options: { mode?: "rpc" | "tui"; showFooter?: boolean; shortcut?: string; statusKey?: string; images?: "kitty" | null } = {},
   previous?: { cwd: string; session: SessionManager },
@@ -180,7 +182,7 @@ async function mount(
   fixture.pi.registerShortcut = ((key: KeyId, def: { handler(ctx: unknown): unknown }) => { keys.set(key, () => def.handler(ctx)); }) as typeof fixture.pi.registerShortcut;
   fixture.pi.registerCommand = ((name: string, def: { handler(args: string, ctx: unknown): unknown }) => { commands.set(name, () => def.handler("", ctx)); }) as typeof fixture.pi.registerCommand;
   const ledger = withLedger ? screenLedger(cwd, session.getSessionId()) : undefined;
-  const fetchPullRequest = vi.fn(async () => ({ kind: "unavailable" } as const));
+  const fetchPullRequest = vi.fn<PullRequestFetcher>(async () => ({ kind: "unavailable" }));
   const startupCwd = vi.spyOn(process, "cwd").mockReturnValue(cwd);
   try {
     spiderExtension(fixture.pi as never, { ...hostUnitPorts, decisions: { fetchPullRequest },
@@ -564,14 +566,131 @@ it.each(["stock", "windowed", "unreadable"])("reads published status without con
   expect(manager.getEntries().map(row => row.id)).toEqual(before);
 });
 
-it("keeps current PRs and retained reports separate without writes, notices or external refresh", async () => {
+const stockPr = "https://github.com/example/stock/pull/123";
+const nextStockPr = "https://github.com/example/stock/pull/124";
+
+function saveStalePr(app: Awaited<ReturnType<typeof mountStatus>>) {
+  const [row] = app.store.editPullRequests([parsePullRequest(stockPr)!], []);
+  app.store.savePullRequestResult(row!, { kind: "open", title: "Cached stock change" }, Date.now() - 600_000);
+}
+
+function fetchGate() {
+  let resolve!: (result: PullRequestResult) => void;
+  const promise = new Promise<PullRequestResult>(done => { resolve = done; });
+  cleanups.push(() => resolve({ kind: "unavailable" }));
+  return { promise, resolve };
+}
+
+it("refreshes a merged PR on Status opening and updates the open screen", async () => {
+  const app = await mountStatus();
+  app.publish();
+  saveStalePr(app);
+  const gate = fetchGate();
+  app.fetchPullRequest.mockImplementation(() => gate.promise);
+  void app.commands.get("status")!();
+  await setImmediate();
+  app.send("p");
+  expect(app.screen().join("\n")).toContain("#123 Cached stock change");
+  expect(app.fetchPullRequest).toHaveBeenCalledTimes(1);
+  app.ledger!.reconcile();
+  app.screen();
+  app.screen();
+  expect(app.fetchPullRequest).toHaveBeenCalledTimes(1);
+  gate.resolve({ kind: "closed" });
+  await setImmediate();
+  expect(app.screen().join("\n")).not.toContain("#123");
+  expect(app.store.listPullRequests()).toEqual([]);
+});
+
+it("refreshes a merged PR on status pr but returns the cached receipt first", async () => {
+  const app = await mountStatus();
+  saveStalePr(app);
+  const gate = fetchGate();
+  app.fetchPullRequest.mockImplementation(() => gate.promise);
+  const receipt = await app.run({ action: "status", op: "pr" });
+  expect(receipt.content[0]!.text).toContain("#123 Cached stock change (open)");
+  expect(app.fetchPullRequest).toHaveBeenCalledTimes(1);
+  gate.resolve({ kind: "closed" });
+  await setImmediate();
+  expect((await app.run({ action: "status", op: "pr" })).content[0]!.text).toContain("No pull requests.");
+});
+
+it("refreshes stale PRs as well as a newly added PR", async () => {
+  const app = await mountStatus();
+  saveStalePr(app);
+  app.fetchPullRequest.mockImplementation(async ref => ref.number === 123 ? { kind: "closed" } : { kind: "unavailable" });
+  const receipt = await app.run({ action: "status", op: "pr", add: [nextStockPr] });
+  expect(receipt.content[0]!.text).toContain("#123 Cached stock change (open)");
+  await setImmediate();
+  expect(app.fetchPullRequest.mock.calls.map(([ref]) => ref.number)).toEqual([123, 124]);
+  expect(app.store.listPullRequests().map(row => row.ref.number)).toEqual([124]);
+});
+
+it("keeps an unavailable PR and does not request it again on repaint or a second look", async () => {
+  const app = await mountStatus();
+  app.publish();
+  const now = Date.now();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+  saveStalePr(app);
+  app.store.editPullRequests([parsePullRequest(nextStockPr)!], []);
+  await app.run({ action: "status", op: "pr", remove: [nextStockPr] });
+  await setImmediate();
+  expect(app.fetchPullRequest).not.toHaveBeenCalled();
+  void app.commands.get("status")!();
+  await setImmediate();
+  app.send("p");
+  expect(app.screen().join("\n")).toContain("#123 Cached stock change");
+  expect(app.fetchPullRequest).toHaveBeenCalledTimes(1);
+  app.ledger!.reconcile();
+  app.screen(); app.screen();
+  app.send("\x1b"); app.send("\x1b");
+  void app.commands.get("status")!();
+  await setImmediate();
+  app.send("p");
+  expect(app.screen().join("\n")).toContain("#123 Cached stock change");
+  expect((await app.run({ action: "status", op: "pr" })).content[0]!.text).toContain("#123 Cached stock change (open)");
+  await setImmediate();
+  expect(app.fetchPullRequest).toHaveBeenCalledTimes(1);
+  clock.mockReturnValue(now + 600_000);
+  app.ledger!.reconcile();
+  app.screen(); app.screen();
+  await setImmediate();
+  expect(app.fetchPullRequest).toHaveBeenCalledTimes(1);
+  app.send("\x1b"); app.send("\x1b");
+  void app.commands.get("status")!();
+  await setImmediate();
+  expect(app.fetchPullRequest).toHaveBeenCalledTimes(2);
+});
+
+it("never requests PRs for a refused session or subagent", async () => {
+  const app = await mountStatus();
+  app.publish();
+  saveStalePr(app);
+  const sessionId = vi.spyOn(app.manager, "getSessionId").mockReturnValue("another-session");
+  void app.commands.get("status")!();
+  await setImmediate();
+  expect(app.fetchPullRequest).not.toHaveBeenCalled();
+  sessionId.mockRestore();
+  vi.stubEnv("PI_SUBAGENT_CHILD", "1");
+  void app.commands.get("status")!();
+  await app.run({ action: "status", op: "pr" });
+  await setImmediate();
+  expect(app.fetchPullRequest).not.toHaveBeenCalled();
+  vi.stubEnv("PI_SUBAGENT_CHILD", "");
+  void app.commands.get("status")!();
+  await setImmediate();
+  expect(app.fetchPullRequest).toHaveBeenCalledTimes(1);
+});
+
+it("keeps fresh PRs and retained reports separate without writes, notices or external refresh", async () => {
   const app = await mountStatus();
   app.publish();
   // Retained rows predate Ledger and must never become current publications.
   const old = app.db.prepare("INSERT INTO status_reports(session_id,version,report_json,created_at) VALUES(?,?,?,?)");
   old.run(app.session.getSessionId(), 7, JSON.stringify({ ...report, headline: "Retained release" }), 3600000);
   old.run("peer", 8, JSON.stringify({ ...report, headline: "Foreign release" }), 3600000);
-  app.store.editPullRequests([parsePullRequest("https://github.com/example/stock/pull/123")!], []);
+  const [fresh] = app.store.editPullRequests([parsePullRequest("https://github.com/example/stock/pull/123")!], []);
+  app.store.savePullRequestResult(fresh!, { kind: "unavailable" }, Date.now());
   // Count writes by the Ledger handle and commits by other connections, including Decisions.
   const writes = () => [app.db.prepare("SELECT total_changes()").pluck().get(), app.db.pragma("data_version")];
   const before = writes();

@@ -101,8 +101,8 @@ it("keeps Ledger field paragraphs inside the card and reveals the rest on expans
   const render = (expanded: boolean) => plain(renderSpiderResult({ details }, { expanded }, theme, { args }).render(80));
   const collapsed = render(false);
   expect(collapsed.join(" ")).toContain("Check the manifest");
-  expect(collapsed.join(" ")).toContain("… more in expanded view");
-  expect(collapsed.join(" ")).not.toContain("Then read the logs");
+  expect(collapsed.join(" ")).toContain("Then read the logs");
+  expect(collapsed.length).toBeLessThanOrEqual(4);
   const expanded = render(true);
   expect(expanded.join(" ")).toContain("Check the manifest");
   expect(expanded.join(" ")).toContain("Then read the logs");

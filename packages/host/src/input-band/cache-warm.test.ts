@@ -3,6 +3,7 @@ import { Container, Spacer, Text, stripTerminalSequences } from "@earendil-works
 import { afterEach, beforeEach, expect, it } from "vitest";
 import glass from "../../../herdr/assets/themes/dracula-plus-glass.json" with { type: "json" };
 import { registerInputBand } from "./index.js";
+import { noticeMode } from "./__tests__/cache-warm-mode.js";
 
 const colors = Object.fromEntries(Object.entries(glass.colors).map(([role, value]) => [role, glass.vars[value as keyof typeof glass.vars] ?? value]));
 const theme = new Theme(colors as ConstructorParameters<typeof Theme>[0], colors as ConstructorParameters<typeof Theme>[1], "truecolor");
@@ -32,14 +33,23 @@ function activate(Interactive = InteractiveMode) {
   handlers.get("session_start")?.({ reason: "startup" }, ctx);
   stop = () => handlers.get("session_shutdown")?.({ reason: "reload" }, ctx);
 }
-function transcript(show = true) {
+function transcript(show = true, Interactive = InteractiveMode) {
   const chat = new Container();
-  const mode = Object.assign(Object.create(InteractiveMode.prototype) as Mode, {
+  const mode = Object.assign(Object.create(Interactive.prototype) as Mode, {
     runtimeHost: { session: { settingsManager: { getShowCacheMissNotices: () => show },
       sessionManager: { getEntries: () => [] }, modelRuntime: {},
       extensionRunner: { getMessageRenderer: () => () => new Text("Subagent finished", 0, 0) } } },
     chatContainer: chat, pendingTools: new Map(), ui: { requestRender() {} }, outputPad: 1,
     getMarkdownThemeWithSettings: getMarkdownTheme, getMarkdownTransformers: () => [],
+  });
+  return { chat, mode };
+}
+function modernTranscript(Interactive: typeof InteractiveMode, settings: { getNotices(): { cacheWarming: boolean; cacheMisses: boolean;
+  compactionCosts: boolean; reasoningDrops: boolean; cacheWarmingExtra?: boolean };
+  getShowCacheMissNotices(): boolean; getShowCacheMissNoticesExtra?(): boolean }) {
+  const chat = new Container();
+  const mode = Object.assign(Object.create(Interactive.prototype) as Mode, {
+    runtimeHost: { session: { settingsManager: settings } }, chatContainer: chat,
   });
   return { chat, mode };
 }
@@ -125,6 +135,55 @@ it("honors Pi's disabled notice setting", () => {
   activate(); const { chat, mode } = transcript(false);
   mode.addCacheWarmingUsage(warm("one")); mode.addCacheWarmingUsage(warm("two"));
   expect(notices(chat)).toEqual([]);
+});
+
+it("groups warms when warming is on and cache misses are off", () => {
+  const Interactive = noticeMode();
+  activate(Interactive);
+  const { chat, mode } = modernTranscript(Interactive, {
+    getNotices: () => ({ cacheWarming: true, cacheMisses: false, compactionCosts: false, reasoningDrops: false }), getShowCacheMissNotices: () => false,
+  });
+  mode.addCacheWarmingUsage(warm("one")); mode.addCacheWarmingUsage(warm("two"));
+  expect(notices(chat)).toEqual(["Cache warmed ×2 · ~3.5 AIC"]);
+});
+
+it("does not count warms while warming is off, even when cache misses are on", () => {
+  const Interactive = noticeMode();
+  activate(Interactive);
+  let warming = false;
+  const { chat, mode } = modernTranscript(Interactive, {
+    getNotices: () => ({ cacheWarming: warming, cacheMisses: true, compactionCosts: false, reasoningDrops: false }), getShowCacheMissNotices: () => true,
+  });
+  mode.addCacheWarmingUsage(warm("hidden"));
+  expect(notices(chat)).toEqual([]);
+  warming = true; mode.addCacheWarmingUsage(warm("one"));
+  warming = false; mode.addCacheWarmingUsage(warm("also hidden"));
+  expect(notices(chat)).toEqual(["Cache warmed · ~1.8 AIC"]);
+  warming = true; mode.addCacheWarmingUsage(warm("two"));
+  expect(notices(chat)).toEqual(["Cache warmed ×2 · ~3.5 AIC"]);
+});
+
+it.each(["getNotices().cacheWarming", "getShowCacheMissNotices()"])("groups warms in Pi's minified bundle with %s", getter => {
+  const Interactive = noticeMode(getter, true);
+  activate(Interactive);
+  const { chat, mode } = getter.startsWith("getNotices") ? modernTranscript(Interactive, {
+    getNotices: () => ({ cacheWarming: true, cacheMisses: false, compactionCosts: false, reasoningDrops: false }), getShowCacheMissNotices: () => false,
+  }) : transcript(true, Interactive);
+  mode.addCacheWarmingUsage(warm("one")); mode.addCacheWarmingUsage(warm("two"));
+  expect(notices(chat)).toEqual(["Cache warmed ×2 · ~3.5 AIC"]);
+});
+
+it.each(["getNotices().cacheWarmingExtra", "getShowCacheMissNoticesExtra()"])("falls back to Pi for unknown getter %s", getter => {
+  const Interactive = noticeMode(getter);
+  const native = Reflect.get(Interactive.prototype, "addCacheWarmingUsage");
+  activate(Interactive);
+  const { chat, mode } = modernTranscript(Interactive, {
+    getNotices: () => ({ cacheWarming: false, cacheWarmingExtra: true, cacheMisses: false, compactionCosts: false, reasoningDrops: false }),
+    getShowCacheMissNotices: () => false, getShowCacheMissNoticesExtra: () => true,
+  });
+  mode.addCacheWarmingUsage(warm("one")); mode.addCacheWarmingUsage(warm("two"));
+  expect(Reflect.get(Interactive.prototype, "addCacheWarmingUsage")).toBe(native);
+  expect(notices(chat)).toEqual(["Cache warmed: $0.200"]);
 });
 
 it("leaves an unknown Pi implementation untouched", () => {

@@ -510,7 +510,7 @@ it.each(["pull", "push"] as const)("keeps the move retryable when its %s transcr
   expect(exit).toBe(1);
   const receipt = JSON.parse(out.join(""));
   expect(receipt).toMatchObject({ ok: false, step: direction === "pull" ? "pull-source" : "push-destination",
-    home: { state: "moving" }, refusal: { code: "transfer-failed", nextStep: "Retry spider roam relocate with the same session and target." } });
+    home: { state: "moving" }, refusal: { code: "transfer-failed", nextStep: "Retry with the same session and target. To undo the move instead, relocate the session back to its source machine." } });
   const operation = lease.operation();
   if (!operation) throw new Error("The fixture never reached the transcript transfer");
   expect(f.runtime.options.journal.lookupOperation?.(operation.id)).toMatchObject({ state: "pending" });

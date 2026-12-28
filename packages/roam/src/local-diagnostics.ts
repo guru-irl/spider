@@ -741,7 +741,7 @@ export async function runLocalDoctor(input: { root: string; bundleUrl?: URL; cur
     } catch { inventory.push({ severity, reason: `${RUNNING_INTENT_SOURCE_UNAVAILABLE}: Participant intent cannot be read.`, repairCommand: null }); }
   }
   const origins = new WeakMap<Db, string>(), seen = new Set<string>(), problems = new Set<string>();
-  const snapshots = createDiagnosticSnapshotReader();
+  const snapshots = createDiagnosticSnapshotReader(), discovery = snapshots.memo(readStoreDiscoveryFacts);
   let locations: CataloguedPaths | undefined;
   const open = (file: string, snapshot = openDiagnosticSnapshot): Db | undefined => {
     const source = resolve(file), db = openOwned(source, snapshot);
@@ -778,7 +778,7 @@ export async function runLocalDoctor(input: { root: string; bundleUrl?: URL; cur
     if (seen.has(source)) return;
     let db: Db | undefined;
     try {
-      db = open(source);
+      db = open(source, snapshots.open);
       if (!db) return;
       let key = label;
       if (Number(db.pragma("user_version")) === SCHEMA_VERSION) {
@@ -787,6 +787,7 @@ export async function runLocalDoctor(input: { root: string; bundleUrl?: URL; cur
       }
       seen.add(source);
       inspect({ key, scope, db, registrationOnly: hasOnlyRegistration(locations, source) });
+      try { discovery.remember(source, db); } catch { /* Discovery reports its own read errors. */ }
     } catch (error) { inventory.push({ severity: scope === "global" ? severity : "warning", reason: `${label}: cannot inspect the registered store ${file.replace(/[\u0000-\u001f\u007f]/g, "?").slice(0, 512)}.${snapshotProblem(error)}`, repairCommand: null }); }
     finally { db?.close(); }
   };
@@ -833,7 +834,7 @@ export async function runLocalDoctor(input: { root: string; bundleUrl?: URL; cur
       const diagnostic = storeInventoryDiagnostic(entry, error, "warning");
       inventory.push({ ...diagnostic, reason: diagnostic.reason + snapshotProblem(error) });
     } };
-    const keys = listStoreKeys(catalogData, { ...readOptions, readDiscoveryFacts: snapshots.memo(readStoreDiscoveryFacts), open(file) {
+    const keys = listStoreKeys(catalogData, { ...readOptions, readDiscoveryFacts: discovery, open(file) {
       const db = open(file, snapshots.open), source = resolve(file), key = locations?.files.get(source);
       // Inventory verifies roaming identity with current-schema queries. Report
       // the old schema before those queries can reject a linked or mapped DB.

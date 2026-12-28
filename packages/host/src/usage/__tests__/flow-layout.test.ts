@@ -99,11 +99,11 @@ it.each(["credits", "tokens"] as const)("%s shows only positive roles, including
   expect(elements(root, "tbody")[0]!.children).toHaveLength(4);
 });
 
-it.each(["credits", "tokens"] as const)("%s keeps the empty state when no role has a positive value", unit => {
+it.each(["credits", "tokens"] as const)("%s says nothing can be charted when no role has a positive value", unit => {
   const flow = overviewFixture().flow;
   flow.edges = flow.edges.map(e => ({ ...e, value: { ...e.value, credits: 0, tokens: { ...e.value.tokens, total: 0 } }, share: 0 }));
   const root = renderFlow(new PlainDocument().asDocument(), flow, unit, `empty-${unit}`);
-  expect(root.textContent).toContain("No calls in this selection.");
+  expect(root.textContent).toContain(`No measurable ${unit} to chart in this selection.`);
   expect(elements(root, "svg")).toHaveLength(0);
 });
 

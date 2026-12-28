@@ -5,7 +5,7 @@ import type { CounterSnapshot } from "./ledger.js";
 import { billingPeriod, computePace } from "./billing-pace.js";
 import { latestPaceCounter, projectAccountPace, readAccountBalances, readPaceHistoryFromDb } from "./pace-history.js";
 import { DAY_MS, invalidQuery, safeTimestamp, validateParams } from "./dashboard-selection.js";
-import { flowFromCube, modelRows, readCorrectedTotal, readUsageCube, sessionRows, type UsageCube } from "./query-redesign-shared.js";
+import { backgroundRows, flowFromCube, modelRows, readCorrectedTotal, readUsageCube, sessionRows, type UsageCube } from "./query-redesign-shared.js";
 import { sourcesFor } from "./account-scope.js";
 import { selectedPredicate, selectionCtes, storedSelection } from "./schema.js";
 import { resolveRange, timeBuckets } from "./time-buckets.js";
@@ -129,7 +129,7 @@ function overview(ctx: DashboardQueryContext, query: RangeQuery, now: number, sn
   const month: RangeQuery = { range: "custom", from: billing.start, to: now, tz: "UTC", unit: "credits", buckets: [] };
   const window = { ...month, from: Math.max(billing.start, now - 7 * DAY_MS) };
   const matches = (period: RangeQuery) => query.from === period.from && query.to === period.to;
-  const cube = readUsageCube(ctx, query), models = modelsWithNotes(cube, query);
+  const cube = readUsageCube(ctx, query, undefined, true), models = modelsWithNotes(cube, query), background = backgroundRows(cube);
   // Published prices are independent of display buckets or time zone.
   const reusable = ctx.counterOnlyPace ? cube.total.credits : undefined;
   const total = (period: RangeQuery) => ctx.counterOnlyPace ? readCorrectedTotal(ctx, { start: period.from, end: period.to })
@@ -145,7 +145,8 @@ function overview(ctx: DashboardQueryContext, query: RangeQuery, now: number, sn
     showBudgetHint: !ctx.sources || !!ctx.singleLocal || ctx.scope?.kind === "account", ...(balances ? { balances } : {}),
     ...(ctx.scope?.kind === "account" && pace.counterAvailable && cube.total.calls === 0 ? { showUnknownAccountHint: true } : {}), buckets: cube.buckets,
     selectedTotal: cube.selectedTotal, models, unpriced: unpricedReasons(ctx, cube, query),
-    sessions: pageSessions(cube, { sort: "credits", offset: 0, limit: 10 }), flow: { ...flowFromCube(cube), models } };
+    sessions: pageSessions(cube, { sort: "credits", offset: 0, limit: 10 }), flow: { ...flowFromCube(cube), models },
+    ...(background.length ? { background } : {}) };
 }
 
 export function queryOverviewV4(ctx: DashboardQueryContext, query: RangeQuery): OverviewDataV4 {

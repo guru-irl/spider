@@ -1,6 +1,6 @@
 import { sanitizeQuery, type Db } from "@spider/db-core";
 import { createCursors, type Position } from "./cursor.js";
-import { pageLimit, type Page, type PageRow } from "./pages.js";
+import { pageLimit, type Page, type PageRow, type PageWork } from "./pages.js";
 import { searchSql, type SearchQuery } from "./search.js";
 import { assertOwner } from "./store.js";
 import type { Owner, Work } from "./types.js";
@@ -66,6 +66,10 @@ function searchTime(value: unknown): string | undefined {
   if (Number.isFinite(time) && new Date(time).toISOString() === canonical) return canonical;
 }
 
+function bounded(column: string, length: number): string {
+  return `CASE WHEN length(${column})>${length} THEN substr(${column},1,${length})||'…' ELSE ${column} END`;
+}
+
 function projection(request: ReadRequest): Projection | undefined {
   if (request.op === "search") {
     if (request.kind !== undefined && request.kind !== "ledger" && request.kind !== "status") return;
@@ -87,24 +91,27 @@ function projection(request: ReadRequest): Projection | undefined {
     case "view": {
       const state = request.op !== "list" || request.state === "all" ? "" : request.state === undefined
         ? " AND w.state IN ('next','ongoing','blocked')" : " AND w.state=@state";
-      const details = request.op === "view" ? `, substr(w.done_when,1,128) AS doneWhen, substr(w.checkpoint,1,96) AS checkpoint,
-        substr(w.reason,1,96) AS reason, substr(w.waiting_for,1,96) AS waitingFor, substr(w.warning,1,96) AS warning` : "";
+      const details = request.op === "view" ? `, w.done_when AS doneWhen, w.checkpoint AS checkpoint, w.outcome AS outcome,
+        w.reason AS reason, w.waiting_for AS waitingFor, w.resume_when AS resumeWhen, w.warning AS warning` : "";
       return { descending: true, sql: `SELECT w.id, w.updated_at AS sortKey, ${chunk("w.id", "w.goal")},
-        w.display_number AS displayNumber, w.state, w.revision, substr(w.next,1,96) AS next${details}
+        w.display_number AS displayNumber, w.state, w.revision, ${request.op === "list" ? "CASE WHEN length(w.next)>96 THEN substr(w.next,1,96)||'…' ELSE w.next END" : "w.next"} AS next${details}
         ${from()}${state} AND (@since IS NULL OR w.updated_at>=@since) AND (@until IS NULL OR w.updated_at<@until)` };
     }
     case "history":
       return { descending: true, numeric: true, sql: `SELECT e.id, e.owner_revision AS sortKey, ${chunk("e.id", "e.decision")},
         e.time, substr(e.phase,1,48) AS phase, e.late, e.revision, e.step_id AS stepId,
-        substr(e.reason,1,96) AS reason, substr(e.result,1,96) AS result
+        ${bounded("e.reason", 96)} AS reason, ${bounded("e.result", 96)} AS result,
+        (coalesce(length(e.reason)>96,0) OR coalesce(length(e.result)>96,0)) AS cutValues
         ${from(events)} AND (@since IS NULL OR e.time>=@since) AND (@until IS NULL OR e.time<@until)` };
     case "steps":
       return { numeric: true, sql: `SELECT s.id, s.position AS sortKey, ${chunk("s.id", "s.required_result")},
-        s.disposition, substr(s.result,1,96) AS result, substr(s.reason,1,96) AS reason ${from(steps)}` };
+        s.disposition, ${bounded("s.result", 96)} AS result, ${bounded("s.reason", 96)} AS reason,
+        (coalesce(length(s.result)>96,0) OR coalesce(length(s.reason)>96,0)) AS cutValues ${from(steps)}` };
     case "evidence":
       return { child: request.eventId, sql: `SELECT r.id, r.event_id AS sortKey, ${chunk("r.id", "r.label")},
-        r.event_id AS eventId, substr(r.role,1,32) AS role, substr(r.kind,1,48) AS kind,
-        substr(r.state,1,48) AS state, CASE WHEN length(r.destination)<=160 THEN r.destination END AS destination
+        r.event_id AS eventId, substr(r.role,1,32) AS role, ${bounded("r.kind", 48)} AS kind,
+        ${bounded("r.state", 48)} AS state, CASE WHEN length(r.destination)<=160 THEN r.destination END AS destination,
+        (length(r.destination)>160) AS destinationCut
         ${from(refs)} AND (@child IS NULL OR r.event_id=@child)` };
     case "field": {
       const { field } = request;
@@ -156,6 +163,25 @@ function rows(db: Db, scope: { project: string; session: string }, request: Read
   });
 }
 
+function workContext(db: Db, scope: { project: string; session: string }, request: ReadRequest): PageWork | undefined {
+  if (request.op === "list" || request.op === "search") return;
+  const number = /^L[1-9]\d*$/.test(request.id) ? request.id.slice(1) : null;
+  const work = db.prepare(`SELECT id, display_number AS displayNumber, goal, state FROM ledger_work
+    WHERE project=? AND session_id=? AND (id=? OR display_number=?)`).get(scope.project, scope.session, request.id, number) as
+      { id: string; displayNumber: number; goal: string; state: string } | undefined;
+  if (!work) return;
+  const { removed, ...progress } = db.prepare(`SELECT coalesce(sum(disposition<>'removed'),0) AS total,
+    coalesce(sum(disposition='completed'),0) AS done, coalesce(sum(disposition='removed'),0) AS removed
+    FROM ledger_steps WHERE work_id=?`).get(work.id) as { total: number; done: number; removed: number };
+  const context: PageWork = { displayNumber: work.displayNumber, goal: work.goal, state: work.state, ...progress,
+    ...(request.op === "view" ? { removed } : {}) };
+  if (request.op === "view") {
+    context.steps = db.prepare(`SELECT id, required_result AS text, disposition FROM ledger_steps
+      WHERE work_id=? ORDER BY position LIMIT 100`).all(work.id) as PageWork["steps"];
+  }
+  return context;
+}
+
 /** Call fitReply exactly once at the response boundary. Never return the raw page. */
 export function readPage(db: Db, reader: Reader, request: ReadRequest, onError?: (error: unknown) => void): Page {
   if (reader.kind !== "parent" && reader.kind !== "human") return denied;
@@ -192,10 +218,13 @@ export function readPage(db: Db, reader: Reader, request: ReadRequest, onError?:
       revision: snapshot?.revision ?? 0,
     });
     const position = cursor === undefined ? undefined : cursors.open(cursor);
-    if (position && "error" in position) return position;
+    if (position && "error" in position) return request.op === "search" ? position
+      : { error: `Ledger ${request.op} has an invalid cursor. ${position.error}` };
     const selected = request.sessionId === undefined || request.sessionId === sessionId;
-    return { cursors, limit, incomplete: reader.incomplete, unverified: reader.unverified,
-      rows: selected ? rows(db, { project, session: sessionId }, request, plan, limit, position) : [] };
+    const scope = { project, session: sessionId };
+    return { op: request.op, cursors, limit, incomplete: reader.incomplete, unverified: reader.unverified,
+      work: selected ? workContext(db, scope, request) : undefined,
+      rows: selected ? rows(db, scope, request, plan, limit, position) : [] };
   };
   // openDbReadOnly disables the writer wrapper. SQLite still supports a
   // deferred read transaction so the revision and rows share one snapshot.

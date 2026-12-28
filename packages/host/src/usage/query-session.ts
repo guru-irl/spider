@@ -8,13 +8,13 @@ import { runRoleGroup, fourRoleGroup } from "./run-role.js";
 import { shortSessionName } from "./session-name.js";
 import { dashboardLabel, supportedDetailId } from "./dashboard-identities.js";
 import { DAY_MS, invalidQuery, safeTimestamp, validateParams } from "./dashboard-selection.js";
-import { localAll, flowFromCube, modelRows, readSessionCorrectedComponents, chargeFactors, splitCharges, readSessionUsageCube, sessionCandidatesSql, sessionModelStyles, sessionOwnerResolver, sumValues, UNATTRIBUTED_SESSION_ID, type SessionUsageScope } from "./query-redesign-shared.js";
+import { backgroundRows, localAll, flowFromCube, modelRows, readSessionCorrectedComponents, chargeFactors, splitCharges, readSessionUsageCube, sessionCandidatesSql, sessionModelStyles, sessionOwnerResolver, sumValues, UNATTRIBUTED_SESSION_ID, type SessionUsageScope } from "./query-redesign-shared.js";
 
 type Session = { id: string; name: string; project: string | null };
 type Run = { id: string; sessionId: string | null; parentRunId: string | null; name: string | null; role: string | null; agent: string | null; model: string | null; thinking: string | null; start: number | null; end: number | null; status: string | null };
 type Identity = { sessionId: string | null; runId: string | null };
 type Scope = { ownerId: string | null; session: Session; runs: Run[]; bindings: { sessions: string; runs: string; from?: number; to?: number }; owns(row: Identity): boolean; sql: string };
-const candidateColumns = ["id", "ts", "session_id", "run_id", "actor", "model", "role", "agent", "run_name", "thinking", "aic", "price_status", "input", "cache_read", "cache_write", "output", "cache_write_1h", "reasoning", "is_report", "selection_shadowed", "fingerprint", "copied", "source_file", "entry_id"].map(column => `c.${column}`).join(",");
+const candidateColumns = ["id", "ts", "session_id", "run_id", "actor", "model", "role", "agent", "run_name", "thinking", "aic", "price_status", "input", "cache_read", "cache_write", "output", "cache_write_1h", "reasoning", "is_report", "selection_shadowed", "fingerprint", "copied", "source_file", "entry_id", "aux_purpose"].map(column => `c.${column}`).join(",");
 
 /** Discover identities from the small durable dictionary and metadata, not an
  * all-history raw-call pass. The shared resolver fails closed on ambiguous evidence. */
@@ -255,6 +255,7 @@ export function querySession(ctx: DashboardQueryContext, id: string, tz: string,
   const empty = sumValues([]);
   const cube = span === null ? null : readSessionUsageCube(ctx, selected, scope);
   const total = cube?.total ?? empty, flow = cube ? flowFromCube(cube) : { total, edges: [], models: [] };
+  const background = cube ? backgroundRows(cube) : [];
   // Default bounds use local days; correction endpoints and scoped grouping stay UTC.
   const components = span ? readSessionCorrectedComponents(ctx, selected, gaps.map(gap => gap.next)) : new Map();
   const includeMetadata = localAll(sourcesFor(ctx)) && period !== null && range.from <= period.start && range.to >= period.end;
@@ -263,7 +264,7 @@ export function querySession(ctx: DashboardQueryContext, id: string, tz: string,
     stats: { runs: runs.length, ownCalls: own.length, compaction: compaction.reduce((n, event) => n + event.value.calls, 0), idleGaps: gaps.length }, runs,
     ownCallBins: span ? ownBins(ctx, selected, own, activePeriods) : [], compaction,
     idleGaps: gaps.map(gap => ({ start: gap.start, end: gap.end, cacheWriteCredits: components.get(gap.next)?.cacheWriteCredits ?? null })),
-    activePeriods, models: cube ? modelRows(cube) : [], flow, detailsBinned: false });
+    activePeriods, models: cube ? modelRows(cube) : [], flow, detailsBinned: false, ...(background.length ? { background } : {}) });
 }
 
 export function sessionRoute(id: string): DashboardRoute {

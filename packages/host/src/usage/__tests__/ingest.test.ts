@@ -7,6 +7,7 @@ import { openUsageLedger, type RunMeta, type UsageLedger } from "../ledger.js";
 import * as pricing from "../price.js";
 import type { Discovery as SourceDiscovery, RunEvent, SourceInfo } from "../discovery.js";
 import { summarizeRunEvents } from "../run-events.js";
+import { knownAuxPurpose } from "../background-purpose.js";
 import type { IngestOptions } from "../ingest.js";
 type Discovery = Omit<SourceDiscovery, "runEvents"> & { runEvents?: readonly RunEvent[] };
 
@@ -120,6 +121,32 @@ it("selects reports or retained own-transcript detail and direct DB aux", async 
   rmSync(c.path); await scan({ ...d, sources: [p, c] }); expect(selected()).toHaveLength(3);
   ledger.close(); ledger = openUsageLedger(join(root, "fresh.db")); await scan({ ...d, ledgerFile: join(root, "fresh.db") }); expect(ledger.health().aggregateCalls).toBe(1);
 });
+it("assigns each known child purpose to its background category", () => {
+  expect(["ledger-report", "worker-routing", "learner", "skill-review", "skill-curate", "memory-review", "ledger-review", "todo-review"].map(knownAuxPurpose))
+    .toEqual(["status", "choice", "learning", "learning", "learning", "memory", "ledger", "ledger"]);
+});
+
+it("imports all known child purposes once across a rescan", async () => {
+  const r = run("child"), p = source("parent"), c = source("child", r);
+  write(p, [header("owner"), report("report", r.id, { ...usage, input: 9000 })]);
+  write(c, [header("child-session"), message("detail")]);
+  const recent = event(9, r, "memory-review");
+  const d = discovery([p, c], [r], { runEvents: [recent] });
+  await scan(d);
+  const purposes = ["ledger-report", "worker-routing", "ledger-review", "todo-review", "learner", "skill-review", "skill-curate"];
+  const all = { ...d, runEvents: [...purposes.map((purpose, i) => event(i + 1, r, purpose)), recent] };
+  await scan(all);
+  const aux = rows("SELECT DISTINCT aux_purpose FROM calls WHERE source_kind='run-db-aux'");
+  expect(aux).toHaveLength(8);
+  expect(rows("SELECT * FROM calls WHERE source_kind='run-db-aux'")).toHaveLength(8);
+  expect(selected().map(row => row.entry_id)).toContain("detail");
+  expect(selected().map(row => row.entry_id)).not.toContain("report");
+  expect(selected().reduce((n, row) => n + row.input, 0)).toBe(9000);
+  await scan(all);
+  expect(rows("SELECT * FROM calls WHERE source_kind='run-db-aux'")).toHaveLength(8);
+  expect(selected().reduce((n, row) => n + row.input, 0)).toBe(9000);
+});
+
 it("does not let inherited detail displace a fork run report", async () => {
   const r = run("fork"), p = source("parent"), c = source("fork", r); write(p, [header(), report("r", r.id)]); write(c, [header("fork", { parentSession: "missing" }), message("copy", {}, at - 2000)]);
   await scan(discovery([p, c], [r])); expect(ledger.health().aggregateCalls).toBe(1); expect(rows().find(r => r.entry_id === "copy").copied).toBe(1);
@@ -302,6 +329,28 @@ it("diagnoses unknown aux purposes by name without importing them", async () => 
   const r = run("r"); await scan(discovery([], [r], { runEvents: [event(1, r, "future-purpose"), event(2, r, "future-purpose")] }));
   expect(rows()).toHaveLength(0); expect(rows("SELECT source_error_code FROM import_state").map(r => r.source_error_code)).toContain("unknown-aux-purpose:future-purpose:2");
 });
+it("clears recovered purpose errors only after a successful shared scan", async () => {
+  const r = run("r"), other = run("other", { dbPath: join(root, "other.db") });
+  const old = (dbPath: string) => ({ path: `${dbPath}#unknown-aux:todo-review`, code: "unknown-aux-purpose:todo-review:2" });
+  ledger.apply({ calls: [], runs: [], states: [], resetSources: [], detailedRunIds: [], restoreAggregateRunIds: [], at, sourceErrors: [old(r.dbPath), old(other.dbPath)] });
+  const d = discovery([], [r], { runDbs: [r.dbPath], runEvents: [event(1, r, "todo-review"), event(2, r, "future-purpose")] });
+  await ingest(ledger, d, at + 1, new AbortController().signal, { skipShared: true });
+  expect(ledger.getSourceErrors()).toContainEqual(old(r.dbPath));
+  await scan({ ...d, runEvents: [], errors: [{ path: r.dbPath, code: "unreadable" }] });
+  expect(ledger.getSourceErrors()).toContainEqual(old(r.dbPath));
+  await ingest(ledger, d, at + 1, new AbortController().signal, { commitGuard: () => false });
+  expect(ledger.getSourceErrors()).toContainEqual(old(r.dbPath));
+  expect(rows()).toHaveLength(0);
+  await scan(d);
+  expect(ledger.getSourceErrors()).not.toContainEqual(old(r.dbPath));
+  expect(ledger.getSourceErrors()).toContainEqual(old(other.dbPath));
+  expect(ledger.getSourceErrors()).toContainEqual({ path: `${r.dbPath}#unknown-aux:future-purpose`, code: "unknown-aux-purpose:future-purpose:1" });
+  expect(ledger.health().sourceErrors).toBe(3);
+  expect(rows("SELECT aux_purpose FROM calls WHERE source_kind='run-db-aux'")).toEqual([{ aux_purpose: "todo-review" }]);
+  await scan(d);
+  expect(rows("SELECT aux_purpose FROM calls WHERE source_kind='run-db-aux'")).toEqual([{ aux_purpose: "todo-review" }]);
+});
+
 it("retains immutable aux facts when a runs DB is recreated at the same path", async () => {
   const r = run("r"); const d = discovery([], [r], { runDbs: [r.dbPath], runEvents: [event(1, r, "memory-review"), event(2, r, "learner")] }); await scan(d);
   await scan({ ...d, runEvents: [event(1, r, "skill-review")] });

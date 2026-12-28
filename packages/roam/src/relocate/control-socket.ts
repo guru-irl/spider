@@ -21,7 +21,7 @@ export class V0ReadInvalidArguments extends Error {
   constructor(kind: string) { super(`V0 ${kind} request refused invalid arguments`); }
 }
 
-const MAX_READ_FRAME = 128 * 1024;
+export const MAX_READ_FRAME: number = 128 * 1024;
 export async function requestV0Read(root: string, kind: string, request: object, signal?: AbortSignal,
   limits: { timeoutMs: number; replyBytes: number; onSend?(): void } = { timeoutMs: 1_000, replyBytes: MAX_READ_FRAME }): Promise<unknown> {
   const path = v0SocketPath(root);

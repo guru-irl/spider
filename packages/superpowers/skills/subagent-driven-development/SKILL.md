@@ -5,7 +5,7 @@ description: Use when executing implementation plans with independent tasks in t
 
 # Subagent-Driven Development
 
-Implement each task with a fresh `spider run` worker, review that task for both spec compliance and code quality with a fresh read-only reviewer, then review the whole branch. The controller owns the plan workspace and `progress.md`; children receive brief, report and diff **paths**, not the entire plan or conversation. The Spider Ledger separately tracks the parent's promised outcomes.
+Implement each task with a fresh `spider run` worker, review that task for both spec compliance and code quality with a fresh read-only reviewer, then review the whole branch. The parent records all progress in the Spider Ledger. Children receive brief, report and diff paths, not the entire plan or conversation.
 
 **Continuous execution:** Do not ask whether to continue between tasks. Work
 sequentially on a shared branch; do not run concurrent implementers there.
@@ -21,37 +21,11 @@ by yourself. Questions from a headless child are handled by dispatching a
 
 ## Choosing an Execution Method
 
-Choose this skill for a plan with mostly independent tasks when per-task review is wanted. If the user chose **Inline**, follow [executing-plans](../executing-plans/SKILL.md) instead. Both methods share one plan-scoped `.superpowers/sdd/` workspace and progress file. The SDD ledger below means that `progress.md`, not the Spider Ledger workstream. Verify or create an isolated worktree with using-git-worktrees before starting; never implement on main without explicit consent.
+Choose this skill for a plan with mostly independent tasks when per-task review is wanted. If the user chose **Inline**, follow [executing-plans](../executing-plans/SKILL.md) instead. Verify or create an isolated worktree with using-git-worktrees before starting; never implement on main without explicit consent.
 
-## Setup and Recovery
+## Setup and recovery
 
-Read the saved plan and relevant spec, then use the plan to identify the next task before workspace setup. Recover the existing plan ledger rather than recreating the plan.
-
-Before the first edit, check `git branch --show-current` in the execution worktree. Approval to implement is not permission to commit on the default branch. Use the agreed feature branch unless the user explicitly chose the default branch. Run helpers by absolute path from the execution worktree, even when the saved plan is in another checkout. Use numeric `Task N:` headings. Stop on a failed extraction rather than reusing an old brief.
-
-1. Run `bash scripts/sdd-workspace PLAN_FILE` via `spider exec`. The script
-   returns an absolute workspace under `<repo>/.superpowers/sdd/`, creates
-   a default `.gitignore` only if absent, and records the canonical plan path in
-   `plan-path`. Same-basename plans get different workspaces. Use that
-   returned path for briefs, reports, logs and review packages, not a
-   guessed slug. The first line of a **new** `<workspace>/progress.md` is
-   `# SDD ledger — plan: <canonical plan-path value>`. Append progress below
-   it. Do not overwrite an existing ledger.
-2. Read the ledger **before dispatching**. A first-line plan ID must match the selected plan. If it names another plan, stop; do not reset, reuse or delete it. Tasks marked `Task N: complete` are done; do not re-run them. A last line naming a fix round resumes at the next round after verifying its commits. After compaction, check `progress.md` and `git log` for plan recovery, then read the current workstream for outstanding delivery.
-3. **Legacy rule:** Check the task titles and commit ranges against this plan
-   before trusting any old ledger. An existing owned scoped workspace takes
-   precedence over a flat ledger. For an old flat `.superpowers/sdd/progress.md`,
-   `sdd-workspace` compares a `Plan:` or identity header against this plan.
-   A foreign plan is refused; move its ledger aside, never silently adopt it.
-   If the header contains no plan reference and no matching `plan-path`, the
-   script refuses unless invoked with `--adopt-legacy` after explicit user
-   confirmation (`ESCALATION[question]`). An adopted flat workspace retains
-   its progress unchanged and is never removed by cleanup. To release it,
-   get approval, create `.superpowers/sdd/legacy-<name>/`, then move the flat
-   `progress.md`, `plan-path` and related task/review artifacts into it, not
-   the entire `.superpowers/sdd/` directory. A markerless scoped ledger is
-   readable but cannot be deleted by cleanup.
-4. Read the plan, spec (if supplied), Global Constraints and Review Focus. With Spider, create one Ledger workstream per independently deliverable outcome, with `goal`, `doneWhen`, `next`, and the plan's required tasks as scoped steps. Record each stable work ID in `progress.md`. On resume, read the existing workstream for its current revision and next action rather than adding a replacement. If the ID is missing, search for existing work before deciding whether to add it. Use [pi-tools.md](../using-superpowers/references/pi-tools.md) for the add, revisions, dispositions, and non-Spider fallback. Scan shared files and producer/consumer interfaces for contradictions, plus each task's internal test/code consistency. Record a row in `progress.md` for each task and each pair sharing files or interfaces. Name what you checked, what each side expects, any disagreement and the local reversible ruling. If the plan has no reachable spec, note that there; rulings without a spec are provisional. Escalate outcome-changing conflicts before Task 1. If the workspace is lost to `git clean -fdx`, reconstruct from `git log`, not memory.
+Follow the [Ledger plan execution protocol](../using-superpowers/references/pi-tools.md#plan-execution).
 
 ## Model Routing and Runtime
 
@@ -70,8 +44,7 @@ For phases fully specifiable up front, `spider run` supports
 `pipeline:[worker, reviewer], handoff:"intercom"`. Each stage is a **new**
 child with its own role and fresh context.
 The controller supplies BASE and the absolute plan path to the worker stage;
-the worker generates `review-package` from BASE..HEAD, checks that the report
-and package exist, and hands their absolute paths and HEAD to the reviewer.
+the worker runs `bash /absolute/skills/subagent-driven-development/scripts/review-package PLAN_FILE BASE HEAD OUTFILE`, checks that the report and package exist, and hands their absolute paths and HEAD to the reviewer. The parent supplies the absolute destination. Do not advance a Ledger step based on a pipeline handoff.
 Do not launch a pipeline when the worker cannot perform that handoff. Do not pipeline an unexamined finding into an automatic fix:
 the controller must read the report and decide scope first.
 
@@ -79,23 +52,19 @@ the controller must read the report and decide scope first.
 
 ### 1. Prepare and implement
 
-Before dispatch, record exact `BASE=$(git rev-parse HEAD)` in the ledger, not
-`HEAD~1`. Run `bash scripts/task-brief PLAN_FILE N` through `spider exec` and
-use the plan-scoped path it prints. Name a sibling `task-N-report.md` and
-supply **absolute** brief and report paths, scene-setting context, relevant
-interfaces, Global Constraints, and the [implementer template](implementer-prompt.md).
-Never paste the whole plan or past conversation. A genuinely small batch of
-independent same-shape edits may share one brief and review, but name every
-file explicitly. Implementers must not dispatch nested workers or reviewers.
+Before dispatch, record `BASE=$(git rev-parse --verify HEAD)` in the Ledger, not `HEAD~1`. `$D` is the evidence directory from the shared protocol. Run `bash /absolute/skills/subagent-driven-development/scripts/task-brief PLAN_FILE N "$D/task-N-brief.md"` via `spider exec`, substituting the installed script path, saved plan path and task number. Stop on extraction failure rather than reusing an old brief. Supply the absolute brief and `"$D/task-N-report.md"` paths, scene-setting context, relevant interfaces, Global Constraints and the [implementer template](implementer-prompt.md). Never paste the whole plan or past conversation. A genuinely small batch of independent same-shape edits may share one brief and review; name every file explicitly. Workers must not dispatch nested workers or reviewers.
 
-Dispatch `spider run` with `agent:"worker"`, `context:"fresh"` and a concrete task. For a required step, bind `ledger:{id,stepId,expectedRevision}` using the stable work ID, current revision, and step ID. The host appends the result or blocker and a run-event reference to history. The worker reports additional evidence for the parent to review and attach; it cannot change the promise or deliver it. Ask for TDD RED/GREEN evidence, covering tests, self-review and report status. No two workers edit this branch at once. After dispatch, continue local work; process its terminal message when it arrives.
+After recording BASE, refresh the workstream and check the step and any existing assignment before binding. Dispatch a single worker:
+
+```json
+{"action":"run","agent":"worker","context":"fresh","task":"Implement Task 1 from <absolute brief>; report to <absolute report>","ledger":{"id":"<work ID>","stepId":"<step ID>","expectedRevision":2}}
+```
+
+Use actual IDs and the latest revision. Run-event facts are evidence only. Wait for the completion notice, refresh the workstream and reconcile status before redispatching or completing a step. No two workers edit this branch at once.
 
 ### 2. Handle the report
 
-- **DONE:** Verify a real report and test evidence exist. Generate
-  `bash scripts/review-package PLAN_FILE BASE HEAD` with `spider exec`; the
-  script rejects empty and non-descendant ranges. Dispatch the task reviewer
-  with its printed package path.
+- **DONE:** Verify the report, covering test evidence and commits. Run `review-package` with the task BASE via `spider exec`; it replaces only a package for the same BASE..HEAD and rejects empty and non-descendant ranges. Dispatch the task reviewer with its printed package path.
 - **DONE_WITH_CONCERNS:** Read concerns. Correctness or scope concerns must
   be resolved before the review; observational concerns can be ledgered.
 - **NEEDS_CONTEXT:** Supply context to a **fresh** worker, starting from the
@@ -121,27 +90,24 @@ Never skip the task review; implementer self-review does not replace it.
 Never fix findings yourself in the controller session: controller fixes skip
 review and pollute the coordination context. Do not ignore escalations or
 retry the same model without changing the brief, context or capability.
-Record Minor findings as `Task N: minor (deferred): <one-liner>` so the final
-review can triage them. Park only at the breaker, with the format
-`Task N: parked — <finding> — Ruling: <why code stands> — <cost if wrong>`.
+Record each deferred Minor with location and reason and each parked finding as a `Ruling:` in its own checkpoint.
 
 One fix round is **one fresh worker** plus **one scoped re-review**, at most
 five rounds per task. Send the open findings verbatim, the original brief,
 report and diff paths, and the partial-tree state to the new worker. Name the
 covering tests, require it to append its fix command/output to the report,
-and capture `FIX_BASE` (the HEAD the previous reviewer saw) before the fix.
+and capture `FIX_BASE` (the HEAD the previous reviewer saw) before the fix. Record `Task N: fix round R/5; FIX_BASE <full SHA>; open findings <list>` before dispatch. On resume, use history and git to reconcile an interrupted round before any new binding; missing files or a late worker result do not reset the cap.
 Rounds 4 and 5 may deliberately use the complex worker profile. Do not assume the original worker can be resumed, even
 in rounds 1 through 3. Check fix test evidence before review. Generate
-`bash scripts/review-package PLAN_FILE FIX_BASE HEAD`, then run a **fresh**
+`review-package` with FIX_BASE, then run a **fresh**
 read-only reviewer with [re-review-prompt.md](re-review-prompt.md). It marks
 each finding ADDRESSED or NOT ADDRESSED and checks the fix diff for new
 breakage only. Out-of-scope observations become deferred minors, not new loop
-work. Append `Task N: fix round R/5 (X addressed, Y open; commits A..B)` to
-the ledger after each round. Do not repeat a broad review for every fix.
+work. Record the fix range, addressed and still-open findings, and next review in the Ledger after each round. Do not repeat a broad review for every fix.
 
-Adjudicate only at the cap. Doing so early to end a loop pre-judges findings. At round five, stop dispatching and adjudicate **each** remaining finding. Only local reversible non-load-bearing choices can be parked with a ledgered `Ruling:` including cost if wrong. Escalate outcome-changing or load-bearing ambiguity, blocked work and irreversible actions using the severity above; do not mark an unresolved load-bearing task complete. For an approved task, append `Task N: complete (commits BASE..HEAD, review clean)` (or the number parked after the breaker) to `progress.md`. Record the verified result and, when applicable, the completed step in the workstream using its current revision. Never advance with open unruled Critical/Important findings.
+Adjudicate only at the cap. Doing so early to end a loop pre-judges findings. At round five, stop dispatching and adjudicate **each** remaining finding. Only local reversible non-load-bearing choices can be parked with a ledgered `Ruling:` including cost if wrong. Escalate outcome-changing or load-bearing ambiguity, blocked work and irreversible actions using the severity above; do not mark an unresolved load-bearing task complete. For an approved task, record the verified range, covering test results and review verdict (including any parked findings), then complete its step at the current revision. Never advance with open unruled Critical/Important findings.
 
-Task completion does not mean delivery. Keep the workstream active through review, merge, rollout, and any remaining checks required by `doneWhen`. The parent alone verifies the promised outcome and records delivery with a verification reference and dispositions for every required step.
+Task completion is not delivery; follow the shared protocol.
 
 ## Common Rationalizations
 
@@ -162,24 +128,15 @@ Task completion does not mean delivery. Keep the workstream active through revie
 
 Read the plan again for closing sections outside the task briefs. Run the checks they name and compare each result with its expected outcome before preparing the final diff. Do not repeat plan authoring or handoff instructions.
 
-After all tasks, run `bash scripts/review-package PLAN_FILE MERGE_BASE HEAD`
-using the recorded branch merge base (not the last task BASE). Run a **fresh**
+After all tasks, run `review-package` with the recorded branch merge base (not the last task BASE) and `$D/final-BASE..HEAD.diff` as OUTFILE, replacing BASE and HEAD with actual SHAs. Run a **fresh**
 read-only `spider run` reviewer with `context:"fresh"`, the
 [whole-branch review template](../requesting-code-review/code-reviewer.md),
-and absolute package/plan/spec/ledger paths. Give it deferred minors and
-rulings to triage. Await the `spider.subagent_done` event, not a poll.
+and absolute package, plan and spec paths. Retrieve all rulings and deferred Minors using the shared protocol, and pass them to the reviewer directly. Await the `spider.subagent_done` event, not a poll.
 
-If findings remain, dispatch **one fresh fix worker** for the complete list,
+If findings remain, record `Final fix wave; FIX_BASE <full SHA>; findings <list>` with the current HEAD and findings before dispatch. Dispatch **one fresh fix worker** for the complete list,
 with covering tests and report, then **one** scoped read-only re-review of
-that fix wave using `FIX_BASE..HEAD`. No second final fix wave. Ledger each
+that fix wave using `review-package` with FIX_BASE. No second final fix wave. Ledger each
 residual finding and escalate unresolved load-bearing issues; do not declare
 a dirty final review clean.
 
-Before cleanup, copy **every** ledger `Ruling:` line to the final response
-under "Rulings I made" with the cost if wrong, and list deferred minors.
-Only after a **clean final review**, and only for a **plan-scoped workspace**,
-consider running `bash scripts/sdd-cleanup PLAN_FILE` via `spider exec`.
-Deletion is destructive: emit `ESCALATION[warning]` before doing it and follow
-the user's approval requirements. The script refuses legacy and sibling ledgers;
-never manually remove the flat workspace or siblings. Then use
-finishing-a-development-branch.
+Add any later rulings and deferred Minors to those facts. Report them under "Rulings I made" (with the cost if wrong) and "Deferred minors". Keep the evidence files. Then use finishing-a-development-branch.

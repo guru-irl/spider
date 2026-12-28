@@ -125,7 +125,9 @@ export type StopRelocateAdapters = RelocateAdapters & {
 
 function transcriptTransferRefusal(message: string, reason: string) {
   const detail = errorDiagnostic(new Error(reason)).message;
-  return refusal("transfer-failed", detail ? `${message} ${detail}` : message);
+  // The copy may be gone after a week, and a remote failure does not say why. Always name the way back.
+  return refusal("transfer-failed", detail ? `${message} ${detail}` : message,
+    "Retry with the same session and target. To undo the move instead, relocate the session back to its source machine.");
 }
 
 export function createRelocateAdapters(options: RelocateAdapterOptions): StopRelocateAdapters {

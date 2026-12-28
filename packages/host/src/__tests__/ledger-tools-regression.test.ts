@@ -4,6 +4,7 @@ import { commitChange } from "@spider/ledger";
 import { convertNative } from "./fixtures/ledger-upgrade";
 import { add, fixture, machine, sessionId } from "./ledger-parent-fixture";
 import { renderLedgerResult } from "../ledger/render";
+import { renderSpiderCall } from "../render-result";
 
 async function host(converted: boolean, count = 1) {
   const f = converted ? fixture(14, false, false, true) : fixture();
@@ -26,8 +27,17 @@ it.each([false, true])("gives agents the revision in list and view text, and peo
     expect(result.isError, result.content[0].text).not.toBe(true);
     const card = renderLedgerResult(result, op, false, true, { fg: (_token, text) => text });
     const shown = card?.render(120).join("\n");
-    expect(shown).toMatch(/L1\b/);
+    if (op === "list") expect(shown).toMatch(/L1\b/);
+    else {
+      const args = { action: "ledger", op, id: "L1" };
+      const title = renderSpiderCall(args, { fg: (_token: string, text: string) => text, bold: (text: string) => text }, {}).render(120).join("\n");
+      expect(title).toMatch(/L1\b/);
+      expect(shown).not.toMatch(/L1\b/);
+    }
     expect(/revision\s+1\b/i.test(shown ?? "")).toBe(op === "view");
+    const compact = renderLedgerResult(result, op, false, false, { fg: (_token, text) => text })?.render(120).join("\n");
+    expect(/revision\s+1\b/i.test(compact ?? "")).toBe(op === "view");
+    expect(result.content[0].text).toContain(result.details.rows[0].id);
     expect(result.content[0].text).toMatch(/L1\b/);
     expect(result.content[0].text).toMatch(/revision\s+1\b/i);
   }

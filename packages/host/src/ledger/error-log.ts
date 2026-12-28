@@ -11,7 +11,7 @@ const codes = new Set([
   "SQLITE_CONSTRAINT_UNIQUE", "SQLITE_CONSTRAINT_FOREIGNKEY", "SQLITE_CONSTRAINT_NOTNULL",
 ]);
 const sources = ["action.ts", "actions.ts", "status-action.ts", "query.ts", "store.ts", "assignments.ts",
-  "authority.ts", "report-flow.ts", "report-preferences.ts", "reporter.ts", "report-input.ts", "report-model.ts",
+  "authority.ts", "report-flow.ts", "report-preferences.ts", "reporter.ts", "report-model.ts",
   "snapshot.ts", "publish.ts", "requests.ts", "ledger-reviewer.ts", "memory-reviewer.ts", "review-candidates.ts", "review-verdict.ts",
   "complete.ts", "control.ts", "extension.js"];
 

@@ -239,7 +239,7 @@ it("opens the full latest report and retains the selected dated version after pu
   for (let i = 1; i <= 6; i++) publish(i, i === 6 ? 6 : 1);
   commitChange(db, owner, add("Later"));
   const p = panel(() => selection);
-  for (const label of ["Release 6", "facts changed since", "3 to review", "Update 6.1", "Update 6.6"]) expect(p.text()).toContain(label);
+  for (const label of ["Release 6", "Older report, facts have changed since", "3 to review", "Update 6.1", "Update 6.6"]) expect(p.text()).toContain(label);
   expect(p.text()).not.toMatch(/2026-01-06|Release 5|Proof|←→ page/);
   expect(p.press("h")).toContain("Jan 5");
   expect(p.text()).not.toContain("Release 1");
@@ -454,7 +454,7 @@ it("retains a later section when work moves on, without replaying stale cursors"
   expect(p.press(right)).toContain("Update 1.60");
   commitChange(db, owner, add("Move"));
   p.refresh();
-  expect(p.text()).toContain("facts changed since");
+  expect(p.text()).toContain("Older report, facts have changed since");
   p.press("\r");
   expect(targets).toEqual([{ kind: "work", reportId: "report-1", workId: "work-60" }]);
   expect(p.press(left)).toContain("Release 1");
@@ -813,6 +813,18 @@ it("keeps the report accessible if the separate current PR page fails", async ()
   await p.close();
 });
 
+it("removes overview emphasis but preserves section text", async () => {
+  const { selection, publish } = fixture();
+  publish(1, 1, "Proof", "Ship", { overview: "**Release is ready.** Work continues.",
+    work: { 1: { text: "**Checks passed.** Deploy follows." } } });
+  const p = panel(() => selection);
+  expect(p.text()).toContain("Release is ready.");
+  expect(p.text()).toContain("Checks passed.");
+  expect(p.text()).not.toContain("**Release");
+  expect(p.text()).toContain("**Checks passed.");
+  await p.close();
+});
+
 it("places the table between the saved overview and details without changing evidence selection", async () => {
   const { db, selection, publish, id } = fixture();
   publish(1, 6, "Proof", "Ship 界面\u001b[31m\u202e");
@@ -825,7 +837,7 @@ it("places the table between the saved overview and details without changing evi
   const p = panel(() => selection);
   expect(p.press("h")).not.toContain("Workstream");
   const wide = p.press(down, "\r");
-  expect(wide).toMatch(/facts changed since[\s\S]*Release 1[\s\S]*Workstream +State +Next action\s+Ship 界面 +Ongoing +Verify[\s\S]*Task 6 +Ongoing +Verify\s+▌ ● Ship 界面/);
+  expect(wide).toMatch(/Older report, facts have changed since[\s\S]*Release 1[\s\S]*Workstream +State +Next action\s+Ship 界面 +Ongoing +Verify[\s\S]*Task 6 +Ongoing +Verify\s+▌ ● Ship 界面/);
   expect(wide).not.toMatch(/Live goal|Live next|\u202e/);
   const [header, first, second] = wide.split("\n").filter(line => /Workstream|Ongoing/.test(line));
   for (const row of [first, second]) {
@@ -1026,7 +1038,7 @@ it("lays out the briefing with safe text, blocked work first, and only useful ac
   expect(glyphs.map(line => line.trim().split(/ {2,}/)[0])).toEqual(["▌ ▲ Task 5", "● Task 3", "○ Ship", "✓ Task 4", "■ Task 2"]);
   const rendered = rows.join("\n");
   expect(rendered.match(/Await editor/g)).toHaveLength(1);
-  expect(rendered).toMatch(/Checked once\.\s+▌ +Blocked by +Await editor\s+▌ +Next +Verify/);
+  expect(rendered).toMatch(/Checked once\.\s+▌ +Blocked by +Await editor\.\s+▌ +Next +Verify/);
   expect(rendered).toMatch(/Outcome +Finished cleanly/);
   expect(rendered).toContain("1 unchanged pause");
   expect(rendered).toContain("1 closed item");
@@ -1037,6 +1049,67 @@ it("lays out the briefing with safe text, blocked work first, and only useful ac
   expect(p.text()).toContain("6 links");
   p.press(down, down);
   expect(p.text()).toMatch(/■ Task 2\s+▌ +Resumes when +After release/);
+  await p.close();
+});
+
+it("shows the resume date of an unselected pause that is due", async () => {
+  const { publish, selection } = fixture();
+  publish(1, 2, "Proof", "Ship", { unresolved: 0, pausedCount: 1,
+    work: { 2: { state: "paused", resumeWhen: "2000-01-01" } } });
+  const p = panel(() => selection);
+  expect(p.text(130)).toMatch(/Resumes when +2000-01-01/);
+  await p.close();
+});
+
+it("keeps literal asterisks in stored section text", async () => {
+  const { publish, selection } = fixture();
+  publish(1, 1, "Proof", "Ship", { unresolved: 0, overview: "**Summary** is ready.",
+    work: { 1: { text: "Checked packages/**/src and 2**10 calls." } } });
+  const p = panel(() => selection);
+  expect(p.text(130)).toContain("Checked packages/**/src and 2**10 calls.");
+  expect(p.text(130)).toContain("Summary is ready.");
+  await p.close();
+});
+
+it("shows why blocked work has stopped once and keeps the progress note of older reports", async () => {
+  const { publish, selection } = fixture();
+  publish(1, 2, "Proof", "New blocker", { unresolved: 0, work: {
+    1: { state: "blocked", text: "Key expired. Waiting for a new key.", blocker: "Key expired", waitingFor: "a new key" },
+    2: { state: "blocked", text: "Checked again.", blocker: "Approval missing.", waitingFor: "the editor" },
+  } });
+  const p = panel(() => selection);
+  p.terminal.rows = 50;
+  const text = p.text(130);
+  for (const fact of ["Key expired", "a new key", "Approval missing", "the editor", "Checked again"]) {
+    expect(text.split(fact)).toHaveLength(2);
+  }
+  await p.close();
+});
+
+it("does not repeat a truncated blocker excerpt beside the full raw fields", async () => {
+  const { publish, selection } = fixture();
+  publish(1, 1, "Proof", "Ship", { unresolved: 0, work: { 1: {
+    state: "blocked", text: "Access expired. Waiting for A replacement access…", blocker: "Access expired.",
+    waitingFor: "A replacement access token from the vendor",
+  } } });
+  const p = panel(() => selection);
+  const text = p.text(130);
+  expect(text.split("Access expired")).toHaveLength(2);
+  expect(text.split("A replacement access")).toHaveLength(2);
+  expect(text).toContain("token from the vendor");
+  await p.close();
+});
+
+it("shows a delivered outcome once when the section repeats its excerpt", async () => {
+  const { publish, selection } = fixture();
+  publish(1, 1, "Proof", "Ship", { unresolved: 0, work: { 1: {
+    state: "delivered", text: "Installed on all machines. Sessions restored.",
+    outcome: "Installed on all machines. Sessions restored. The deployment passed.",
+  } } });
+  const p = panel(() => selection);
+  const text = p.text(130);
+  expect(text.match(/Installed on all machines/g)).toHaveLength(1);
+  expect(text).toContain("The deployment passed.");
   await p.close();
 });
 
@@ -1051,7 +1124,7 @@ it("shows only true warnings and dates retained reports without displaying their
   const p = panel(() => selection, theme);
   expect(p.text()).toMatch(/incomplete.*corrected/);
   expect(p.render().join("\n")).toContain(theme.fg("warning", "incomplete"));
-  expect(p.text()).not.toMatch(/report-1|facts changed since|unresolved|to review/);
+  expect(p.text()).not.toMatch(/report-1|Older report, facts have changed since|unresolved|to review/);
   expect(p.press("l")).toMatch(/Jan 1, \d\d:\d\d[\s\S]*Retained headline[\s\S]*Saved fact/);
   expect(p.text()).not.toMatch(/v99|2026-01-01T/);
   p.press(esc);

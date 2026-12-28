@@ -91,15 +91,16 @@ describe("pstack skills: shipped set", () => {
     for (const name of SHIPPED_SKILLS) expect(fs.existsSync(path.join(skillsDir, name, "SKILL.md")), name).toBe(true);
   });
 
-  it("asks for short Status prose without repeating structured facts", () => {
+  it("asks for a short Status overview that names every blocker", () => {
     const text = fs.readFileSync(path.join(skillsDir, "status-report/SKILL.md"), "utf8");
-    expect(text).toMatch(/one sentence.*about 90 characters/i);
-    expect(text).toMatch(/second sentence only if something needs the reader/i);
-    expect(text).toMatch(/one or two short sentences/i);
-    expect(text).toMatch(/do not repeat the goal, state, blocker or next action/i);
-    expect(text).toMatch(/request IDs, hashes, run IDs or script names unless the reader needs them to act/i);
-    expect(text).not.toContain("say who is waiting for whom, why, and the next safe action");
-    expect(text).toContain("Copy `unresolvedReviewCount`");
+    expect(text).toMatch(/at most three short sentences/i);
+    expect(text).toMatch(/never more than 440/i);
+    expect(text).toMatch(/name what is waiting for whom and why/i);
+    expect(text).toMatch(/what is paused\. Name exactly the part that is paused and give the reason/i);
+    expect(text).toMatch(/leave out hashes, run IDs and script names unless the reader needs them/i);
+    expect(text).toMatch(/do not all fit, name those that need the reader first and count the rest/i);
+    expect(text).toMatch(/`workerResultSinceCheckpoint` is `blocked` is a blocker/i);
+    expect(text).toMatch(/say that a pause is due only when `pauseDue` is true/i);
   });
 
   it("limits the decision audit to this Pi session, even within a shared workspace", () => {

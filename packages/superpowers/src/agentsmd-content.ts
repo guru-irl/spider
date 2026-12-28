@@ -66,7 +66,7 @@ Ordinary children cannot use the parent's status or decision tools.
 
 ### Status
 
-- Keep Ledger current. Milestones trigger reports. Startup, resume and compaction do not.
+- Keep Ledger current. Milestones trigger reports. Ordinary progress refreshes a pending report or one at least 30 minutes old. Startup, resume and compaction do not.
 - Only the reporter uses \`status-report\` with a Ledger snapshot. The host checks its draft.
 - For progress questions or missed milestones, use \`op: "refresh"\`. Answer from the published report (\`op: "view"\`) in short, plain bullets.
 - Use \`op: "pr"\` with \`add\` when you open a PR. Merged or closed PRs drop off.

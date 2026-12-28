@@ -22,6 +22,7 @@ export type LedgerWork = Active | Paused | Ended;
 export interface LedgerDetail {
   readonly work: LedgerWork;
   readonly completion: string;
+  readonly checkpoint?: string;
   readonly workers: readonly string[];
   /** Block reason followed by the party waited on. */
   readonly blockers: readonly string[];

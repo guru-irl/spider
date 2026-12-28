@@ -64,12 +64,11 @@ function fixture() {
     catalog: [luna, terra],
     getAvailable: () => fake.catalog,
     find: (_provider: string, id: string) => fake.catalog.find(m => m.id === id),
-    streamSimple(model: typeof luna, context: { messages: { content: string }[] }, options: { signal: AbortSignal }) {
+    streamSimple(model: typeof luna, _context: { messages: { content: string }[] }, options: { signal: AbortSignal }) {
       calls.push(db.raw.inTransaction);
       signals.push(options.signal);
       requestedIds.push(model.id);
-      const input = JSON.parse(context.messages[0].content);
-      const answer = model === luna ? { text: `Review remains open: ${input.work?.goal}` } : overview;
+      const answer = { text: overview.text };
       return { result: async () => {
         await fake.hold?.(options.signal);
         return { role: "assistant", content: [{ type: "text", text: JSON.stringify(answer) }],
@@ -317,7 +316,7 @@ it.each([false, true])("exports only committed versions and retries a failed exp
     expect(runtime.status({ action: "status", op: "refresh" }, { ...ctx, toolCallId }).details.requested).toBe(false);
     await runtime.drain();
   }
-  expect(calls).toHaveLength(2);
+  expect(calls).toHaveLength(1);
   expect(warn).toHaveBeenCalledOnce();
   expect(db.prepare("SELECT count(*) FROM ledger_publications").pluck().get()).toBe(1);
   expect(notices()).toHaveLength(1);
@@ -326,7 +325,7 @@ it.each([false, true])("exports only committed versions and retries a failed exp
   expect(ids).toHaveLength(1);
   const text = readFileSync(join(directory, ids[0], "report.txt"), "utf8");
   expect(text).toContain(overview.text);
-  expect(text).toContain("Review remains open: Ship");
+  expect(text).toContain("Done when: Verified");
   expect(text).toContain("Next: Review");
   if (remote) {
     expect(space).not.toHaveBeenCalled();
@@ -349,8 +348,8 @@ it("requests inside an add, then publishes and acknowledges once after commit", 
   expect(calls).toEqual([]);
   const work = add();
   await runtime.drain();
-  expect(calls).toEqual([false, false]);
-  expect(requestedIds).toEqual(["gpt-6-luna", "gpt-6.1-terra"]);
+  expect(calls).toEqual([false]);
+  expect(requestedIds).toEqual(["gpt-6.1-terra"]);
   expect(causes()).toEqual(["parent:add"]);
   expect(db.prepare("SELECT acknowledged_at FROM ledger_notice_intents").pluck().all()).toEqual([expect.any(String)]);
   expect(notices()).toMatchObject([{ message: overview.text }]);
@@ -359,7 +358,7 @@ it("requests inside an add, then publishes and acknowledges once after commit", 
   expect(runtime.status({ action: "status", op: "view" }, ctx).text).toContain(overview.text);
   await runtime.drain();
   expect(causes()).toEqual(["parent:add"]);
-  expect(calls).toHaveLength(2);
+  expect(calls).toHaveLength(1);
 });
 
 it("leaves unavailable work dormant across activation and recovers only committed receipts", async () => {
@@ -387,10 +386,10 @@ it("leaves unavailable work dormant across activation and recovers only committe
   await activate()!.drain();
   expect(notices()).toHaveLength(1);
   expect(causes()).toEqual(["parent:add", "status:refresh"]);
-  expect(calls).toHaveLength(2);
+  expect(calls).toHaveLength(1);
 });
 
-it("distinguishes material progress and state changes from repeated observations", async () => {
+it("coalesces ordinary observations into a pending report and keeps blockers urgent", async () => {
   const { activate, db, add, grant, causes, fake } = fixture();
   fake.available = false;
   const runtime = activate()!;
@@ -401,7 +400,7 @@ it("distinguishes material progress and state changes from repeated observations
   }
   commitChange(db, grant.owner, { id, op: "block", operationId: "hold", expectedRevision: 4,
     reason: "Needs review", waitingFor: "Reviewer", next: "Check" });
-  expect(causes()).toEqual(["parent:add", "parent:hold", "parent:milestone", "parent:start"]);
+  expect(causes()).toEqual(["parent:add", "parent:hold", "parent:milestone", "parent:observation", "parent:start"]);
   expect(db.prepare("SELECT urgent FROM ledger_pending").pluck().all()).toEqual([1]);
   await runtime.drain();
 });
@@ -427,7 +426,7 @@ it.each([false, true])("reports a durable worker outcome once unless replicated 
   await runtime.drain();
   const source = db.prepare("SELECT source_event_id FROM ledger_events WHERE phase='result'").pluck().get();
   expect(causes()).toEqual(foreign ? [] : [source]);
-  expect(calls).toHaveLength(foreign ? 0 : 2);
+  expect(calls).toHaveLength(foreign ? 0 : 1);
   expect(notices()).toHaveLength(foreign ? 0 : 1);
 });
 

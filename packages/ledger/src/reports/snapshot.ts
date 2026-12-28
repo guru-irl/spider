@@ -7,7 +7,7 @@ import { assertOwner } from "../store";
 import { required } from "../transitions";
 import type { Owner, Work } from "../types";
 import type { RequestId } from "./requests";
-import { countReportScope, reportScope } from "./scope";
+import { countReportScope, pauseIsDue, reportScope } from "./scope";
 
 export interface PreviousReport {
   readonly version: number;
@@ -261,6 +261,38 @@ function normalizePart(part: DraftPart): DraftPart {
 const digestStates = ["blocked", "ongoing", "next", "paused", "delivered"] as const;
 type DigestState = typeof digestStates[number];
 const partLimit = 8192;
+
+/** Current work facts for the host reporter, bound to the leased manifest. */
+export function readSnapshotWorks(snapshot: Snapshot): {
+  id: string; sourceRevision: number; state: Work["state"]; goal: string; changed: boolean; folded: boolean;
+  checkpoint: string | null; outcome: string | null; doneWhen: string; reason: string | null;
+  waitingFor: string | null; next: string | null; resumeWhen: string | null; pauseDue: boolean;
+  workerResultSinceCheckpoint: string | null;
+}[] {
+  const { db, owner } = binding(snapshot);
+  return db.transaction(() => {
+    assertSnapshotCurrent(db, owner, snapshot);
+    const since = snapshot.previous?.coveredRevision ?? 0;
+    const rows = db.prepare(`${reportScope} SELECT w.id, s.source_revision AS sourceRevision, w.state, w.goal,
+      s.changed_at>@since AS changed, s.fold_pause AS folded, w.checkpoint, w.outcome, w.done_when AS doneWhen,
+      w.reason, w.waiting_for AS waitingFor, w.next, w.resume_when AS resumeWhen, ${pauseIsDue("w")} AS pauseDue,
+      (SELECT result FROM (SELECT e.step_id, e.phase, e.result, max(e.owner_revision) AS latest FROM ledger_events e
+          WHERE e.work_id=w.id AND e.late=0 AND e.phase IN ('assign','result','blocker')
+          AND e.owner_revision > coalesce((SELECT max(p.owner_revision) FROM ledger_events p
+            WHERE p.work_id=w.id AND p.phase IN ('record','resume','reopen','deliver')), 0) GROUP BY e.step_id)
+        WHERE phase='result' OR (phase='blocker' AND step_id IN (SELECT id FROM ledger_steps WHERE disposition='pending'))
+        ORDER BY phase='blocker' DESC, latest DESC LIMIT 1) AS workerResultSinceCheckpoint
+      FROM report_scope s JOIN ledger_work w ON w.id=s.work_id
+      WHERE s.inclusion='section' ORDER BY w.id`).all({ lease: snapshot.leaseId, since, now: snapshot.scopeTime }) as {
+        id: string; sourceRevision: number; state: Work["state"]; goal: string; changed: number; folded: number;
+        checkpoint: string | null; outcome: string | null; doneWhen: string; reason: string | null;
+        waitingFor: string | null; next: string | null; resumeWhen: string | null; pauseDue: number;
+        workerResultSinceCheckpoint: string | null;
+      }[];
+    if (rows.length !== snapshot.requiredWorkCount) throw Error("Missing report work");
+    return rows.map(row => ({ ...row, changed: Boolean(row.changed), folded: Boolean(row.folded), pauseDue: Boolean(row.pauseDue) }));
+  })();
+}
 
 /** Stage unchanged, not-yet-due pauses without sending their facts to the writer. */
 export function stageFoldedPauses(snapshot: Snapshot): void {

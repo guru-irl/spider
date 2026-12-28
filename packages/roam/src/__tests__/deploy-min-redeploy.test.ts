@@ -279,7 +279,7 @@ it('tries Pi and Spider rollback even when database restoration fails, reporting
     if (step === 'backup' || step === 'collect' || step === 'convert' || step === 'repos' || step === 'restore')
       await dataStep(site, step);
     if (step === 'install' || step === 'revert') await runDeploySite(site, step);
-    if (step === 'repos') { mkdirSync(f.candidate); throw Error('repos interrupted'); }
+    if (step === 'repos') { mkdirSync(f.candidate); writeFileSync(join(f.candidate, 'foreign'), 'do not overwrite'); throw Error('repos interrupted'); }
     if (step === 'restore') throw Error('database restore failed');
     if (step === 'services' || step === 'restart' || step === 'controller') starts.push(step);
   }, undefined, undefined, true);
@@ -287,6 +287,7 @@ it('tries Pi and Spider rollback even when database restoration fails, reporting
   expect(starts).toEqual([]);
   expect(readFileSync(join(f.site.pkg, 'version'), 'utf8')).toBe('old');
   expect(f.active()).toBe('new'); // The foreign candidate path prevents a destructive Pi revert.
+  expect(readFileSync(join(f.candidate, 'foreign'), 'utf8')).toBe('do not overwrite');
 
   const other = piFixture();
   await runDeploySite(other.site, 'install');

@@ -41,7 +41,8 @@ export function stagePi(site: Site, bin: string): void {
     let receipt: PiRecord;
     try { receipt = JSON.parse(readFileSync(join(site.root, 'roam/deploy', previous, 'pi.json'), 'utf8')) as PiRecord; }
     catch { throw Error('Missing previous Pi receipt'); }
-    if (receipt.target !== target || receipt.original.id !== identity(candidate) || receipt.replacement.id !== original.id)
+    const inode = (id: string | null) => id?.split(':')[1]; // The device number can change after a restart.
+    if (receipt.target !== target || !identity(candidate) || inode(receipt.original.id) !== inode(identity(candidate)) || inode(receipt.replacement.id) !== inode(original.id))
       throw Error('Missing or consumed previous Pi package');
   } else {
     const archive = join(site.dir, 'pi.tgz'), bytes = readFileSync(archive);

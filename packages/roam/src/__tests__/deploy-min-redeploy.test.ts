@@ -397,6 +397,22 @@ it.each(['package', 'bin'] as const)('rejects a wrong Pi %s before switching', a
   expect(f.active()).toBe('old');
 });
 
+it('accepts a previous package when device numbers changed since the apply', async () => {
+  const f = archiveFixture();
+  await stageFixturePi(f.site, f.bin);
+  await switchFixturePi(f.site, false);
+  const file = join(f.site.dir, 'pi.json'), receipt = JSON.parse(readFileSync(file, 'utf8'));
+  receipt.original.id = `999999:${receipt.original.id.split(':')[1]}`;
+  receipt.replacement.id = `999998:${receipt.replacement.id.split(':')[1]}`;
+  writeFileSync(file, JSON.stringify(receipt));
+  const run = '22222222-2222-4222-8222-222222222222', dir = join(f.root, 'roam/deploy', run);
+  mkdirSync(dir, { recursive: true });
+  const back: Site = { ...f.site, run, dir, pi: { previous: f.site.run } };
+  await stageFixturePi(back, f.bin);
+  await switchFixturePi(back, false);
+  expect(f.active()).toBe('old');
+});
+
 it('restores each site’s own previous package and refuses to consume it twice', async () => {
   const sites = [archiveFixture('first'), archiveFixture('second')];
   const restored: string[] = [];

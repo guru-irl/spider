@@ -1,5 +1,6 @@
 import { expect, it, onTestFinished, vi } from 'vitest';
 import childProcess from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
@@ -203,6 +204,14 @@ it('stages Pi on all sites before warm sync without changing the ordinary deploy
   expect(incompatible.status).not.toBe(0);
   expect(incompatible.stdout).not.toContain('STOP');
   expect(run(script.replace('ownMinimalWithPi', 'ownMinimal')).stdout).toContain('STOP');
+  const source = join(f.root, 'source-archive.tgz'), payload = Buffer.from('trusted archive');
+  writeFileSync(source, payload);
+  const logPath = launchMinimal(ordinary.root, join(ordinary.dir, 'release.tgz'), false, source);
+  const calls = vi.mocked(childProcess.execFileSync).mock.calls.filter(call => Array.isArray(call[1]) && call[1][0] === 'submit');
+  const latest = calls.at(-1)![1] as string[], submitted = JSON.parse(latest.at(-1)!);
+  expect(readFileSync(join(logPath, '..', 'pi.tgz'))).toEqual(payload);
+  expect(submitted.pi).toEqual({ sha256: createHash('sha256').update(payload).digest('hex') });
+  expect(JSON.stringify(submitted)).not.toContain(source);
 });
 
 it.each(['bad-hash', 'missing-previous'] as const)('does not stop any site if Pi staging fails (%s)', async mode => {

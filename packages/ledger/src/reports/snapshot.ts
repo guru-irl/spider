@@ -276,10 +276,12 @@ export function readSnapshotWorks(snapshot: Snapshot): {
     const rows = db.prepare(`${reportScope} SELECT w.id, s.source_revision AS sourceRevision, w.state, w.goal,
       s.changed_at>@since AS changed, s.fold_pause AS folded, w.checkpoint, w.outcome, w.done_when AS doneWhen,
       w.reason, w.waiting_for AS waitingFor, w.next, w.resume_when AS resumeWhen, ${pauseIsDue("w")} AS pauseDue,
-      (SELECT e.result FROM ledger_events e WHERE e.work_id=w.id AND e.late=0 AND e.phase IN ('result','blocker')
-        AND e.owner_revision > coalesce((SELECT max(p.owner_revision) FROM ledger_events p
-          WHERE p.work_id=w.id AND p.phase IN ('record','resume','reopen','deliver')), 0)
-        ORDER BY e.owner_revision DESC LIMIT 1) AS workerResultSinceCheckpoint
+      (SELECT result FROM (SELECT e.step_id, e.phase, e.result, max(e.owner_revision) AS latest FROM ledger_events e
+          WHERE e.work_id=w.id AND e.late=0 AND e.phase IN ('assign','result','blocker')
+          AND e.owner_revision > coalesce((SELECT max(p.owner_revision) FROM ledger_events p
+            WHERE p.work_id=w.id AND p.phase IN ('record','resume','reopen','deliver')), 0) GROUP BY e.step_id)
+        WHERE phase='result' OR (phase='blocker' AND step_id IN (SELECT id FROM ledger_steps WHERE disposition='pending'))
+        ORDER BY phase='blocker' DESC, latest DESC LIMIT 1) AS workerResultSinceCheckpoint
       FROM report_scope s JOIN ledger_work w ON w.id=s.work_id
       WHERE s.inclusion='section' ORDER BY w.id`).all({ lease: snapshot.leaseId, since, now: snapshot.scopeTime }) as {
         id: string; sourceRevision: number; state: Work["state"]; goal: string; changed: number; folded: number;

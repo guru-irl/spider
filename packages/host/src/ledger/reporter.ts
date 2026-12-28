@@ -59,7 +59,7 @@ function overviewPrompt(sections: OverviewEntry[]): string {
   };
   // Blocked work and its reasons go first, so long goals and notes can't push them out.
   add(ordered.filter(isBlocked), ["workerResultSinceCheckpoint", "blocker"]);
-  add(ordered.filter(entry => !isBlocked(entry)), ["pauseReason", "resumeWhen", "pauseDue", "checkpoint", "nextStep"]);
+  add(ordered.filter(entry => !isBlocked(entry)), ["workerResultSinceCheckpoint", "pauseReason", "resumeWhen", "pauseDue", "checkpoint", "nextStep"]);
   return encode();
 }
 

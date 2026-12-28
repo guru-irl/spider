@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
 import nodeFs from 'node:fs';
+import nodeChildProcess from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterAll, beforeAll, expect, it, onTestFinished, vi } from 'vitest';
@@ -234,6 +235,34 @@ it('rechecks the active Pi when retrying an already restored exchange', async ()
   await expect(switchFixturePi(f.site, true)).rejects.toThrow(/version/i);
   expect(f.id(f.target)).toBe(f.original);
   expect(f.active()).toBe('old');
+});
+
+it('leaves an independently replaced Pi alone when the exchange never started', async () => {
+  const f = piFixture(false);
+  cpSync(f.target, `${f.target}.other`, { recursive: true });
+  renameSync(f.target, `${f.target}.displaced`);
+  renameSync(`${f.target}.other`, f.target);
+  const replaced = f.id(f.target);
+  await expect(switchFixturePi(f.site, false)).rejects.toThrow(/identities/);
+  await switchFixturePi(f.site, true);
+  expect(f.id(f.target)).toBe(replaced);
+  expect(f.active()).toBe('old');
+  expect(existsSync(f.before)).toBe(false);
+});
+
+it('warns only when a revert version check times out', async () => {
+  const f = piFixture(false), timeout = Object.assign(Error('timed out'), { code: 'ETIMEDOUT' });
+  const exec = vi.spyOn(nodeChildProcess, 'execFileSync').mockImplementation(() => { throw timeout; });
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  syncBuiltinESMExports();
+  onTestFinished(() => { exec.mockRestore(); warn.mockRestore(); syncBuiltinESMExports(); });
+  await expect(switchFixturePi(f.site, false)).rejects.toBe(timeout);
+  await expect(switchFixturePi(f.site, true)).resolves.toBeUndefined();
+  expect(f.active()).toBe('old');
+  expect(warn).toHaveBeenCalledWith(expect.stringMatching(/original Pi.*version check timed out/));
+  const denied = Object.assign(Error('denied'), { code: 'EACCES' });
+  exec.mockImplementation(() => { throw denied; });
+  await expect(switchFixturePi(f.site, true)).rejects.toBe(denied);
 });
 
 it('leaves a foreign occupied exchange path untouched', async () => {

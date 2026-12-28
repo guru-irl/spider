@@ -71,8 +71,8 @@ export function switchPi(site: Site, revert: boolean): void {
   let alreadyRestored = false;
   for (;;) {
     const [active, next, old] = [identity(target), identity(candidate), identity(before)];
+    if (revert && active !== null && old === null) { alreadyRestored = true; break; } // Nothing was moved.
     if (active === original.id && next === replacement.id && old === null) {
-      if (revert) { alreadyRestored = true; break; }
       renameSync(target, before);
     } else if (active === null && next === replacement.id && old === original.id) {
       renameSync(revert ? before : candidate, target);
@@ -86,7 +86,12 @@ export function switchPi(site: Site, revert: boolean): void {
   const pkg = JSON.parse(readFileSync(join(target, 'package.json'), 'utf8')) as { name?: string };
   if (pkg.name !== piPackage || realpathSync(bin) !== realpathSync(join(target, entry)))
     throw Error('Pi exchange has an unexpected package or bin target');
-  const version = execFileSync(process.execPath, [bin, '--version'], { encoding: 'utf8', timeout: 10_000 }).trim();
+  let version: string;
+  try { version = execFileSync(process.execPath, [bin, '--version'], { encoding: 'utf8', timeout: 10_000 }).trim(); }
+  catch (error) {
+    if (!revert || (error as NodeJS.ErrnoException).code !== 'ETIMEDOUT') throw error;
+    console.warn(`${site.alias}: the original Pi is back, but its version check timed out`); return;
+  }
   if (version !== expected.version) throw Error(`Pi exchange version mismatch: ${version}`);
   if (!alreadyRestored) console.log(`${site.alias}: Pi ${revert ? replacement.version : original.version} -> ${version}`);
 }

@@ -43,19 +43,23 @@ function overviewPrompt(sections: OverviewEntry[]): string {
   const input = { sections: [] as OverviewEntry[] };
   const encode = () => JSON.stringify(input);
   const included = new Map<OverviewEntry, Omit<OverviewEntry, "state" | "goal" | "changed">>();
-  for (const { state, goal, changed, ...details } of ordered) {
-    const entry: OverviewEntry = { state, goal, changed };
-    input.sections.push(entry);
-    if (fits(encode())) included.set(entry, details);
-    else input.sections.pop();
-  }
-  for (const [entry, details] of included) {
-    for (const field of ["workerResultSinceCheckpoint", "blocker", "pauseReason", "resumeWhen", "pauseDue", "checkpoint", "nextStep"] as const) {
+  const isBlocked = (entry: OverviewEntry) => entry.state === "blocked" || entry.workerResultSinceCheckpoint === "blocked";
+  const add = (entries: OverviewEntry[], fields: (keyof Omit<OverviewEntry, "state" | "goal" | "changed">)[]) => {
+    for (const { state, goal, changed, ...details } of entries) {
+      const entry: OverviewEntry = { state, goal, changed };
+      input.sections.push(entry);
+      if (fits(encode())) included.set(entry, details);
+      else input.sections.pop();
+    }
+    for (const field of fields) for (const [entry, details] of included) {
       if (details[field] === undefined) continue;
       Object.assign(entry, { [field]: details[field] });
       if (!fits(encode())) delete entry[field];
     }
-  }
+  };
+  // Blocked work and its reasons go first, so long goals and notes can't push them out.
+  add(ordered.filter(isBlocked), ["workerResultSinceCheckpoint", "blocker"]);
+  add(ordered.filter(entry => !isBlocked(entry)), ["workerResultSinceCheckpoint", "pauseReason", "resumeWhen", "pauseDue", "checkpoint", "nextStep"]);
   return encode();
 }
 

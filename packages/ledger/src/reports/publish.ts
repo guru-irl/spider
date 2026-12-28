@@ -160,10 +160,12 @@ export function publishReport(db: Db, owner: Owner, { snapshot, corrects, silent
         published_at,headline,unresolved,paused_count,corrects) VALUES (?,?,?,?,?,?,?,?,?,?,?)`)
       .run(publicationId, project, sessionId, version, request, revision, publishedAt, headline, count, pausedCount, corrects ?? null);
     copySections(db, publicationId, leaseId);
-    db.prepare("INSERT INTO ledger_notice_intents(publication_id,acknowledged_at) VALUES (?,?)").run(publicationId, silent ? publishedAt : null);
     const consumed = db.prepare(`DELETE FROM ledger_pending WHERE project=? AND session_id=? AND group_id=?
-      AND lease_id=? AND requested_revision=?`).run(project, sessionId, request, leaseId, revision);
-    if (consumed.changes !== 1) throw new Error("Report request changed");
+      AND lease_id=? AND requested_revision=? RETURNING urgent`).get(project, sessionId, request, leaseId, revision) as { urgent: number } | undefined;
+    if (!consumed) throw new Error("Report request changed");
+    // An imported blocker can make a quiet request urgent without telling its flow.
+    db.prepare("INSERT INTO ledger_notice_intents(publication_id,acknowledged_at) VALUES (?,?)")
+      .run(publicationId, silent && !consumed.urgent ? publishedAt : null);
     return { publicationId, version, coveredRevision: revision, publishedAt };
   }, "immediate")();
 }

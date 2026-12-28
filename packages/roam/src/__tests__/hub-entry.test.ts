@@ -479,7 +479,8 @@ async function twoNodeFixture(capture = true, intercomReady = false, brokerRunni
   writeFileSync(join(f.root, "roam", "config.json"), JSON.stringify({ enabled: true, role: "hub", machineId: HUB,
     hubMachineId: HUB, peers: [peer], discoveryRoots: [], coreUnit: "fixture" }), { mode: 0o600 });
   writeFileSync(join(f.root, "bin", "sqlite3"), `#!${process.execPath}\nconsole.log('3.45.0');\n`, { mode: 0o700 });
-  f.env.PATH = join(f.root, "bin");
+  // The fake launchctl inherits this PATH rather than the service plist's PATH.
+  f.env.PATH = `${join(f.root, "bin")}:/bin`;
   // A real box always has a user systemd. Answer the old-pair queries as systemd 255 does when no unit matches.
   const systemctl = join(f.root, "bin", "systemctl");
   writeFileSync(systemctl, `#!${process.execPath}\nconst args = process.argv.slice(2).join(' ');\n` +

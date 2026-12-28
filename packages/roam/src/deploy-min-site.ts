@@ -3,7 +3,7 @@ import { copyFileSync, cpSync, existsSync, lstatSync, readdirSync, readFileSync,
 import { setTimeout as delay } from 'node:timers/promises';
 import { processStartIdentity } from '@spider/herdr/jobs/handoff';
 import { privateDirectory } from '@spider/herdr/sessions/registry';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import { createConnection } from 'node:net';
 // @ts-expect-error The shim is an executable JavaScript build helper.
 import { extensionShim } from '../../../scripts/extension-shim.mjs';
@@ -375,7 +375,20 @@ async function runStep(site: Site, step: Step): Promise<void> {
     case 'restart': return launch.restart(false, site.committed, site.hubSyncSuppressed, trial);
     case 'controller': return launch.restart(true, site.committed, site.hubSyncSuppressed, trial);
     case 'restore': restoreStores(readStores()); return restoreUsage(site);
-    case 'cleanup': if (trial) cleanTrial(dir); return;
+    case 'cleanup':
+      if (trial) {
+        cleanTrial(dir);
+        if (site.pi && 'sha256' in site.pi) {
+          try {
+            const { target } = JSON.parse(readFileSync(join(dir, 'pi.json'), 'utf8')) as { target: string };
+            if (!isAbsolute(target) || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(run)) throw Error('Invalid trial Pi cleanup path');
+            rmSync(`${target}.stage-${run}`, { recursive: true, force: true });
+          } catch (error) { console.log(`${site.alias}: Pi cleanup warning: ${error}`); }
+          try { rmSync(join(dir, 'pi.tgz'), { force: true }); }
+          catch (error) { console.log(`${site.alias}: Pi cleanup warning: ${error}`); }
+        }
+      }
+      return;
     case 'revert': {
       if (!site.pi) return switchPackage(site, true);
       const errors: unknown[] = [];

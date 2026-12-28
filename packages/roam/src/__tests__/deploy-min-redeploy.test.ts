@@ -426,6 +426,42 @@ it.each(['package', 'bin'] as const)('rejects a wrong Pi %s before switching', a
   expect(f.active()).toBe('old');
 });
 
+it('cleans only this trial’s staged archive and package after rollback', async () => {
+  for (const trial of [true, false]) {
+    const f = archiveFixture(); f.site.trial = trial;
+    await stageFixturePi(f.site, f.bin);
+    await switchFixturePi(f.site, false);
+    if (trial) await switchFixturePi(f.site, true);
+    const stage = `${f.target}.stage-${f.site.run}`, other = `${f.target}.stage-22222222-2222-4222-8222-222222222222`;
+    mkdirSync(other); writeFileSync(join(other, 'keep'), 'other run');
+    const retained = `${f.target}.before-${f.site.run}`;
+    if (trial) { mkdirSync(retained); writeFileSync(join(retained, 'keep'), 'retained'); }
+    await runDeploySite(f.site, 'cleanup');
+    expect(existsSync(stage)).toBe(!trial);
+    expect(existsSync(join(f.site.dir, 'pi.tgz'))).toBe(!trial);
+    expect(readFileSync(join(other, 'keep'), 'utf8')).toBe('other run');
+    expect(existsSync(retained)).toBe(true);
+    expect(f.active()).toBe(trial ? 'old' : 'new');
+  }
+});
+
+it('warns if trial Pi cleanup fails but still removes its archive', async () => {
+  const f = archiveFixture(); f.site.trial = true;
+  await stageFixturePi(f.site, f.bin);
+  const stage = `${f.target}.stage-${f.site.run}`, original = nodeFs.rmSync.bind(nodeFs);
+  const remove = vi.spyOn(nodeFs, 'rmSync').mockImplementation((path, options) => {
+    if (String(path) === stage) throw Error('fixture cleanup denied');
+    return original(path, options);
+  });
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  syncBuiltinESMExports();
+  onTestFinished(() => { remove.mockRestore(); log.mockRestore(); syncBuiltinESMExports(); });
+  await runDeploySite(f.site, 'cleanup');
+  expect(log).toHaveBeenCalledWith(expect.stringMatching(/Pi.*cleanup.*fixture cleanup denied/));
+  expect(existsSync(stage)).toBe(true);
+  expect(existsSync(join(f.site.dir, 'pi.tgz'))).toBe(false);
+});
+
 it('accepts a previous package when device numbers changed since the apply', async () => {
   const f = archiveFixture();
   await stageFixturePi(f.site, f.bin);

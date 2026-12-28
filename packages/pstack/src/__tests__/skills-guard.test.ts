@@ -93,9 +93,10 @@ describe("pstack skills: shipped set", () => {
 
   it("asks for a short Status overview that names every blocker", () => {
     const text = fs.readFileSync(path.join(skillsDir, "status-report/SKILL.md"), "utf8");
-    expect(text).toMatch(/up to three short sentences/i);
+    expect(text).toMatch(/at most three short sentences/i);
     expect(text).toMatch(/never more than 440/i);
-    expect(text).toMatch(/every blocked item, its reason and who or what it waits for/i);
+    expect(text).toMatch(/name what is waiting for whom and why/i);
+    expect(text).toMatch(/what is paused, with the reason/i);
     expect(text).toMatch(/leave out hashes, run IDs and script names/i);
   });
 

@@ -76,7 +76,8 @@ async function ownerFixture(mode: 'warnings' | 'stop-fails' | 'missing' | 'bad-h
   const realRunSite = siteModule.runDeploySite;
   vi.spyOn(siteModule, 'runDeploySite').mockImplementation(async (site, step) => {
     records.push(`hub:${step}`);
-    if (step === 'warm-sync') return realRunSite(site, step);
+    if (step === 'stage-pi') writeFileSync(join(site.dir, 'pi.json'), JSON.stringify({ original: { version: '1.0.0' }, replacement: { version: '2.0.0' } }));
+    if (step === 'warm-sync') { output.push('warm-sync'); return realRunSite(site, step); }
     if (step === 'stop') {
       const message = 'hub: saved pane unavailable';
       console.warn(message);
@@ -125,6 +126,7 @@ async function ownerFixture(mode: 'warnings' | 'stop-fails' | 'missing' | 'bad-h
     const site = JSON.parse(argv[pos + 3]) as siteModule.Site, step = argv[pos + 4] as Step;
     records.push(`${alias}:${step}`);
     if (step === 'stage-pi' && alias === 'box0' && (mode === 'bad-hash' || mode === 'missing-previous')) throw Error(mode);
+    if (step === 'stage-pi') writeFileSync(join(site.dir, 'pi.json'), JSON.stringify({ original: { version: '1.0.0' }, replacement: { version: '2.0.0' } }));
     if (step === 'stop') {
       const warnings = alias === 'box0' ? ['box0: PID 43 not registered, not updated; restart it yourself'] : [];
       writeFileSync(join(site.dir, 'stop-warnings.json'), JSON.stringify(warnings));
@@ -227,6 +229,18 @@ it('stages Pi on all sites before warm sync without changing the ordinary deploy
   expect(readFileSync(join(logPath, '..', 'pi.tgz'))).toEqual(payload);
   expect(submitted.pi).toEqual({ sha256: createHash('sha256').update(payload).digest('hex') });
   expect(JSON.stringify(submitted)).not.toContain(source);
+});
+
+it('logs each site’s staged Pi versions in the owner log before the stop', async () => {
+  const f = await ownerFixture('trace'), site = { ...f.site('pi-log'), pi: { previous: '11111111-1111-4111-8111-111111111111' } };
+  await ownMinimal(site);
+  for (const alias of ['hub', ...f.peers.map(peer => peer.alias)]) {
+    const line = `${alias}: Pi 1.0.0 -> 2.0.0 staged`;
+    expect(f.output.filter(row => row === line)).toHaveLength(1);
+    expect(f.output.indexOf(line)).toBeLessThan(f.output.indexOf('warm-sync'));
+  }
+  expect(Math.max(...f.records.map((row, i) => row.endsWith(':stage-pi') ? i : -1)))
+    .toBeLessThan(f.records.indexOf('hub:warm-sync'));
 });
 
 it.each(['bad-hash', 'missing-previous'] as const)('does not stop any site if Pi staging fails (%s)', async mode => {

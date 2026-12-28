@@ -171,6 +171,8 @@ async function ownOnce(hub: Site, times: ReturnType<typeof createDeployTimes>): 
       await Promise.all(sites.map(async (site, index) => {
         if (index && bytes) await site.put('pi.tgz', bytes);
         await site.run('stage-pi', false);
+        const { original, replacement } = JSON.parse((await site.get('pi.json')).toString()) as { original: { version: string }; replacement: { version: string } };
+        console.log(`${site.alias}: Pi ${original.version} -> ${replacement.version} staged`);
       }));
     } finally { done(); }
   }

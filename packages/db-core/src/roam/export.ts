@@ -124,13 +124,15 @@ export function enqueueRepoMemoryStart(db: Db, hub: MachineId, key: StoreKey, st
       throw new Error("Repository memory start seal changed");
     return headAtCursor(db, cut);
   }
-  const head = check();
-  if (!cut) return 0;
-  const saved = readLocal<number>(db, marker, markerKey);
-  if (saved !== undefined) {
-    if (!Number.isSafeInteger(saved) || saved < cut || saved > head) throw new Error("Invalid repository memory start marker");
+  const existing = db.raw.transaction(() => {
+    const head = check();
+    if (!cut) return 0;
+    const saved = readLocal<number>(db, marker, markerKey);
+    if (saved !== undefined && (!Number.isSafeInteger(saved) || saved < cut || saved > head))
+      throw new Error("Invalid repository memory start marker");
     return saved;
-  }
+  })();
+  if (existing !== undefined) return existing;
   return db.raw.transaction(() => {
     const head = check(), saved = readLocal<number>(db, marker, markerKey);
     if (saved !== undefined) {

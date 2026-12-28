@@ -156,6 +156,41 @@ it("publishes all sealed winners once", () => {
   expect(copies.some(row => row.row_key === "updated")).toBe(false);
 });
 
+it("reads the repository start marker and head from one snapshot", () => {
+  const db = source("repo"), key = "repo:example";
+  enableMemoryCapture(db, key);
+  db.exec(memory);
+  const stream = db.prepare("SELECT stream_id FROM roam_meta").pluck().get() as string;
+  const cut = db.prepare("SELECT max(seq) FROM roam_changes").pluck().get() as number;
+  const initial = readUpgrade(db), digest = "a".repeat(64);
+  const proof = { ...initial, kind: "upgrade", key, release: digest, manifest: digest, backup: digest, inventory: digest,
+    roots: digest, dispositions: [], cut: { machine: machineId, key, instance: initial.instance, stream, through: cut, digest } };
+  db.prepare("UPDATE roam_ledger_upgrade SET proof=? WHERE k=?").run(canonicalScopedJson(proof), '["store"]');
+  const writer = openDb(db.raw.name);
+  db.pragma("busy_timeout = 100");
+  let published = 0;
+  const interleaved: Db = { ...db, prepare(sql) {
+    const statement = db.prepare(sql);
+    if (!sql.startsWith("SELECT coalesce(max(seq), 0) AS seq FROM roam_changes")) return statement;
+    return new Proxy(statement, { get(target, property, receiver) {
+      if (property !== "get") return Reflect.get(target, property, receiver);
+      return (...args: unknown[]) => {
+        const row = target.get(...args);
+        if (!published) published = enqueueRepoMemoryStart(writer, machineId, key, stream, cut);
+        return row;
+      };
+    } });
+  } };
+  try {
+    expect(enqueueRepoMemoryStart(interleaved, machineId, key, stream, cut)).toBe(published);
+    expect(published).toBeGreaterThan(cut);
+    expect(db.prepare("SELECT count(*) FROM roam_changes WHERE change_id LIKE 'memory-replay-v1:repo-cut-v1:%'").pluck().get()).toBe(1);
+    writer.raw.transaction(() => {
+      expect(enqueueRepoMemoryStart(db, machineId, key, stream, cut)).toBe(published);
+    }).immediate();
+  } finally { writer.close(); }
+});
+
 it("rejects an unbound future source by version even before choosing a bulk transfer", async () => {
   const db = source("repo");
   db.exec(`PRAGMA user_version=${SCHEMA_VERSION + 1}`);

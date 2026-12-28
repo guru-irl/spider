@@ -225,10 +225,13 @@ it('stages Pi on all sites before warm sync without changing the ordinary deploy
   expect(run(script.replace('ownMinimalWithPi', 'ownMinimal')).stdout).toContain('STOP');
   const source = join(f.root, 'source-archive.tgz'), payload = Buffer.from('trusted archive');
   writeFileSync(source, payload);
+  vi.stubEnv('SPIDER_ROAM_PI', '/fixture/other/bin/pi');
   const logPath = launchMinimal(ordinary.root, join(ordinary.dir, 'release.tgz'), false, source);
+  vi.unstubAllEnvs();
   const calls = vi.mocked(childProcess.execFileSync).mock.calls.filter(call => Array.isArray(call[1]) && call[1][0] === 'submit');
   const latest = calls.at(-1)![1] as string[], submitted = JSON.parse(latest.at(-1)!);
   expect(readFileSync(join(logPath, '..', 'pi.tgz'))).toEqual(payload);
+  expect(latest).toContain('SPIDER_ROAM_PI=/fixture/other/bin/pi');
   expect(submitted.pi).toEqual({ sha256: createHash('sha256').update(payload).digest('hex') });
   expect(JSON.stringify(submitted)).not.toContain(source);
 });

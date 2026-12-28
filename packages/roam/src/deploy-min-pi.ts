@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { accessSync, constants, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, statfsSync, writeFileSync } from 'node:fs';
-import { dirname, isAbsolute, join, posix, relative, resolve } from 'node:path';
+import { accessSync, constants, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statfsSync, writeFileSync } from 'node:fs';
+import { dirname, isAbsolute, join, posix, relative, sep } from 'node:path';
 import type { Site } from './deploy-min-site';
 
 type PiRecord = { target: string; candidate: string; bin: string; entry: string; source: NonNullable<Site['pi']>;
@@ -26,11 +26,11 @@ function version(root: string, entry: string): string {
 
 export function stagePi(site: Site, bin: string): void {
   if (!site.pi) return;
-  const packagePath = resolve(dirname(bin), '..', 'lib', 'node_modules', '@earendil-works', 'pi-coding-agent');
-  if (!lstatSync(packagePath).isDirectory()) throw Error('Unreadable Pi package target');
-  const target = realpathSync(packagePath);
-  let entry: string;
-  try { entry = relative(target, realpathSync(bin)); } catch { throw Error('Unreadable Pi bin target'); }
+  let cli: string;
+  try { cli = realpathSync(bin); } catch { throw Error('Unreadable Pi bin target'); }
+  const folder = join(sep, 'node_modules', '@earendil-works', 'pi-coding-agent'), at = cli.indexOf(folder + sep);
+  if (at < 0) throw Error('Pi bin is not inside an installed package');
+  const target = cli.slice(0, at + folder.length), entry = relative(target, cli);
   const original = { id: identity(target)!, version: version(target, entry) };
   let candidate: string;
   if ('previous' in site.pi) {
@@ -54,6 +54,7 @@ export function stagePi(site: Site, bin: string): void {
     const staging = `${target}.stage-${site.run}`;
     mkdirSync(staging, { mode: 0o700 });
     execFileSync('/usr/bin/tar', ['-xzpf', archive, '-C', staging, '--no-same-owner']);
+    execFileSync('/bin/chmod', ['-R', 'go-w', staging]);
     candidate = join(staging, 'pi-coding-agent');
   }
   const replacement = { id: identity(candidate)!, version: version(candidate, entry) };
@@ -95,4 +96,11 @@ export function switchPi(site: Site, revert: boolean): void {
   }
   if (version !== expected.version) throw Error(`Pi exchange version mismatch: ${version}`);
   if (!alreadyRestored) console.log(`${site.alias}: Pi ${revert ? replacement.version : original.version} -> ${version}`);
+}
+
+/** Remove a trial's staged package, but only once the original is back. An unfinished undo still needs it. */
+export function cleanStagedPi(site: Site): void {
+  const { target, original } = JSON.parse(readFileSync(join(site.dir, 'pi.json'), 'utf8')) as PiRecord;
+  if (identity(target) !== original.id) throw Error('The original Pi is not back, so the staged package stays');
+  rmSync(`${target}.stage-${site.run}`, { recursive: true, force: true });
 }

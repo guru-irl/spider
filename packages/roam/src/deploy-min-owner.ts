@@ -66,7 +66,7 @@ export function launchMinimal(root: string, archive: string, trial: boolean, pi?
     : `const mod = await import(process.argv[1]); await mod.ownMinimal(JSON.parse(process.argv[2]))`;
   const { env } = localHerdrConnection(root);
   const vars = ['PATH', 'HC_SOCKET', 'HC_SESSION'].map(key => `${key}=${env[key]}`);
-  if (piSource) vars.push(`SPIDER_ROAM_PI=${join(dirname(process.execPath), 'pi')}`);
+  if (piSource) vars.push(`SPIDER_ROAM_PI=${process.env.SPIDER_ROAM_PI || join(dirname(process.execPath), 'pi')}`);
   // launchd, rather than a child of the controller's terminal/process group,
   // owns the runner and both log descriptors after this command returns.
   execFileSync(launchctlBinary(), ['submit', '-l', `com.spider.deploy.${run}`, '-o', log, '-e', log, '--',

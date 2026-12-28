@@ -472,6 +472,37 @@ it('cleans only this trial’s staged archive and package after rollback', async
   }
 });
 
+it('keeps the staged package after a failed trial undo, so a second undo can finish', async () => {
+  const f = archiveFixture(); f.site.trial = true;
+  await stageFixturePi(f.site, f.bin);
+  await switchFixturePi(f.site, false);
+  const before = `${f.target}.before-${f.site.run}`, original = nodeFs.renameSync.bind(nodeFs);
+  const rename = vi.spyOn(nodeFs, 'renameSync').mockImplementation((from, to) => {
+    if (from === before) throw Error('fixture rename denied');
+    return original(from, to);
+  });
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  syncBuiltinESMExports();
+  onTestFinished(() => { rename.mockRestore(); log.mockRestore(); syncBuiltinESMExports(); });
+  await expect(switchFixturePi(f.site, true)).rejects.toThrow(/fixture rename denied/);
+  await runDeploySite(f.site, 'cleanup');
+  expect(log).toHaveBeenCalledWith(expect.stringMatching(/original Pi is not back/));
+  rename.mockRestore(); syncBuiltinESMExports();
+  await switchFixturePi(f.site, true);
+  expect(f.active()).toBe('old');
+});
+
+it('finds the package from a configured CLI file and removes write access for others', async () => {
+  const f = archiveFixture();
+  chmodSync(join(f.source, 'package.json'), 0o666); f.pack(); f.site.pi = { sha256: f.hash() };
+  await stageFixturePi(f.site, join(f.target, 'dist/cli.js'));
+  const receipt = JSON.parse(readFileSync(join(f.site.dir, 'pi.json'), 'utf8'));
+  expect(receipt).toMatchObject({ target: f.target, entry: 'dist/cli.js' });
+  expect(statSync(join(receipt.candidate, 'package.json')).mode & 0o777).toBe(0o644);
+  await switchFixturePi(f.site, false);
+  expect(f.active()).toBe('new');
+});
+
 it('warns if trial Pi cleanup fails but still removes its archive', async () => {
   const f = archiveFixture(); f.site.trial = true;
   await stageFixturePi(f.site, f.bin);

@@ -51,13 +51,19 @@ On apply and rollback, each site stops its verified pane service after the packa
 
 ## Switch Pi with a release
 
-To switch Pi in the same deployment, use a release that supports `--pi` and a trusted archive containing a single `pi-coding-agent/` directory with its dependencies:
+To switch Pi in the same deployment, use a release that supports `--pi` and a trusted archive containing a single `pi-coding-agent/` directory with its dependencies. Before submitting, compare this hash with an independently obtained trusted value:
+
+```sh
+shasum -a 256 /absolute/path/to/pi.tgz
+```
+
+Only if the hashes match, submit the trial:
 
 ```sh
 node dist/roam/cli.mjs roam deploy --release "$archive" --pi /absolute/path/to/pi.tgz --trial
 ```
 
-Remove `--trial` to apply. The runner copies the archive into the private run directory, logs its SHA-256, transfers and checks it on every site, and extracts it beside each active Pi package before stopping anyone. Compare the logged hash with an independently obtained value. The archive is trusted input: its code runs on every site. Modes and relative links are retained. The runner uses each site's configured Pi path, not a `pi` found on `PATH`.
+Remove `--trial` to apply. The runner copies the archive into the private run directory, logs its SHA-256, transfers and checks it on every site, and extracts it beside each active Pi package before stopping anyone. Compare the logged hash with the trusted value too. The archive is trusted input: its code runs on every site. Modes and relative links are retained. The runner uses each site's configured Pi path, not a `pi` found on `PATH`.
 
 Each site logs `Pi <old> -> <new>` after an exchange. A trial switches back before starting sessions, so it does not prove that restarted sessions run the new Pi. After restart attempts, it removes its own staged Pi folder and archive; a cleanup failure warns in the log. Unregistered Pi processes are not stopped; they may fail on a later import and their owners must restart them by hand. Check running processes separately after an apply. Keep provisioning and repair on hold until their version pin matches the installed Pi.
 

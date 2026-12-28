@@ -47,6 +47,7 @@ export function launchMinimal(root: string, archive: string, trial: boolean, pi?
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   copyFileSync(resolve(archive), join(dir, 'release.tgz'));
   execFileSync('/usr/bin/tar', ['-xzf', 'release.tgz'], { cwd: dir });
+  if (pi && !readFileSync(join(dir, 'package/dist/roam/cli-main.mjs'), 'utf8').includes('ownMinimalWithPi')) throw Error('This release cannot switch Pi');
   symlinkSync(join(pkg, 'node_modules'), join(dir, 'node_modules'));
   let piSource: Site['pi'];
   if (pi?.startsWith('previous:')) {

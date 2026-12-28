@@ -61,7 +61,7 @@ it('logs the timing line after an owner preparation failure', async () => {
   expect(log.mock.calls.filter(call => String(call[0]).startsWith('Deploy timing '))).toHaveLength(1);
 });
 
-async function ownerFixture(mode: 'warnings' | 'stop-fails' | 'missing' | 'bad-hash' | 'missing-previous' | 'trace') {
+async function ownerFixture(mode: 'warnings' | 'stop-fails' | 'missing' | 'bad-hash' | 'missing-previous' | 'trace' | 'legacy') {
   const root = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, 'owner-'));
   const peers = Array.from({ length: 7 }, (_, index) => ({ alias: `box${index}`, machineId: `box${index}.fixture.invalid`,
     node: '/fixture/node', pi: '/fixture/pi', cli: '/fixture/dist/cli', core: '/fixture/core', globalRoot: join(root, `box${index}`) }));
@@ -98,8 +98,13 @@ async function ownerFixture(mode: 'warnings' | 'stop-fails' | 'missing' | 'bad-h
   vi.spyOn(performance, 'now').mockImplementation(() => now);
   vi.spyOn(timers, 'setTimeout').mockImplementation(async ms => { now += Number(ms); });
   vi.spyOn(serviceManager, 'launchctlBinary').mockReturnValue('/fixture/launchctl');
-  const execFile = vi.spyOn(childProcess, 'execFileSync').mockImplementation((_bin, args) => {
+  const execFile = vi.spyOn(childProcess, 'execFileSync').mockImplementation((_bin, args, options) => {
     if (Array.isArray(args) && args[0] === 'remove') removed.push(String(args[1]));
+    if (Array.isArray(args) && args[0] === '-xzf') {
+      const dir = join(String((options as { cwd: string }).cwd), 'package/dist/roam');
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'cli-main.mjs'), mode === 'legacy' ? 'export function ownMinimal() {}' : 'export function ownMinimalWithPi() {}');
+    }
     return Buffer.alloc(0) as never;
   });
   syncBuiltinESMExports();
@@ -179,6 +184,16 @@ it('ends a missing-hub deploy cleanly before stops and permits a fresh submissio
   await expect(ownMinimal(fixture.site('next-run'))).rejects.toThrow('fixture sync stops the test after stop');
   expect(fixture.records).toContain('hub:stop');
   expect(fixture.removed).toContain('com.spider.deploy.next-run');
+});
+
+it('refuses an older release before submitting a Pi job but permits ordinary deploys', async () => {
+  const f = await ownerFixture('legacy'), site = f.site('legacy');
+  const submits = () => vi.mocked(childProcess.execFileSync).mock.calls.filter(call => Array.isArray(call[1]) && call[1][0] === 'submit');
+  expect(() => launchMinimal(site.root, join(site.dir, 'release.tgz'), false, 'previous:11111111-1111-4111-8111-111111111111'))
+    .toThrow('This release cannot switch Pi');
+  expect(submits()).toHaveLength(0);
+  launchMinimal(site.root, join(site.dir, 'release.tgz'), false);
+  expect(submits()).toHaveLength(1);
 });
 
 it('stages Pi on all sites before warm sync without changing the ordinary deploy trace', async () => {

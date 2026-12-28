@@ -61,7 +61,7 @@ Remove `--trial` to apply. The runner copies the archive into the private run di
 
 Each site logs `Pi <old> -> <new>` after an exchange. A trial switches back before starting sessions, so it does not prove that restarted sessions run the new Pi. Unregistered Pi processes are not stopped; they may fail on a later import and their owners must restart them by hand. Check running processes separately after an apply. Keep provisioning and repair on hold until their version pin matches the installed Pi.
 
-The original package stays beside each active package as `<pi-package>.before-<run-id>`, with its own local dependencies. Keep it and the private run receipts until recovery is no longer needed. To return to that package, use a matching Spider release and a fresh full deploy:
+The original package stays beside each active package as `<pi-package>.before-<run-id>`, with its own local dependencies. Keep it and the private run receipts until recovery is no longer needed. Build a matching older Spider release that supports `--pi` before the first apply. To return to that package, use that release and a fresh full deploy:
 
 ```sh
 node dist/roam/cli.mjs roam deploy --release /absolute/path/to/older-spider.tgz --pi previous:<apply-run-id>

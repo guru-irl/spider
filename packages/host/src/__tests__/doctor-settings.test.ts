@@ -31,7 +31,7 @@ it("reports effective settings including active-model compaction overrides and n
   expect(lines).toContain("pi cache warming: idle");
   expect(lines).toContain("pi codemode: mode=only inlineBudget=0");
   expect(lines).toContain("pi TUI mode: regular");
-  expect(lines).toContain("pi install telemetry: false");
+  expect(lines).not.toContain("pi install telemetry:");
   expect(JSON.stringify(result)).not.toContain(secret);
   expect(JSON.stringify(result)).not.toContain("httpProxy");
   expect(JSON.stringify(snapshot)).toBe(before);
@@ -43,7 +43,7 @@ it("reports pi defaults when effective settings omit optional values", async () 
   expect(lines).toContain("pi cache warming: streaming");
   expect(lines).toContain("pi codemode: mode=on inlineBudget=3000");
   expect(lines).toContain("pi TUI mode: fullscreen");
-  expect(lines).toContain("pi install telemetry: true");
+  expect(lines).not.toContain("pi install telemetry:");
 });
 
 it("reports a fractional codemode inline budget accepted by pi", async () => {

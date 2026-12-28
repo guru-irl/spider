@@ -20,7 +20,6 @@ export function piSettingsDoctorLines(pi: Pick<ExtensionAPI, "getSettings">, mod
       `- pi cache warming: ${choice(settings.cacheWarming, "streaming", ["off", "streaming", "idle"])}`,
       `- pi codemode: mode=${choice(settings.codemode?.mode, "on", ["on", "only"])} inlineBudget=${number(settings.codemode?.inlineBudget, 3000)} (settings, not active tools)`,
       `- pi TUI mode: ${choice(settings.tuiMode, "fullscreen", ["regular", "fullscreen"])}`,
-      `- pi install telemetry: ${boolean(settings.enableInstallTelemetry, true)}`,
     ];
   } catch (error) {
     return [`- pi settings unavailable: ${safeError(error)}`];

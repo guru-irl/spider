@@ -160,7 +160,7 @@ it("reads effective doctor settings from the real pi API", async () => {
   expect(lines).toContain("pi cache warming: off");
   expect(lines).toContain("pi codemode: mode=on inlineBudget=3000");
   expect(lines).toContain("pi TUI mode: fullscreen");
-  expect(lines).toContain("pi install telemetry: true");
+  expect(lines).not.toContain("pi install telemetry:");
 });
 
 it("returns native edit/write validation errors through the real host", async () => {

@@ -533,10 +533,10 @@ it("cursor inspection reports only committed progress", async () => {
   const { destination, batch, request } = await stagedImport();
   const args = { storeKey: destination.storeKey, sourceMachine: HUB, stream: batch.header.senderStream };
   expect((await handleAgentOperation(operation("cursor-before", "cursor", args), destination.ports)).value)
-    .toEqual({ lastSeq: 0, bulkStoreV1: DEFAULT_LIMITS.bulkMaxBytes });
+    .toEqual({ lastSeq: 0, bulkStoreV1: DEFAULT_LIMITS.bulkMaxBytes, repoMemoryStartV1: true });
   expect((await handleAgentOperation(request, destination.ports)).code).toBe(0);
   expect((await handleAgentOperation(operation("cursor-after", "cursor", args), destination.ports)).value)
-    .toEqual({ lastSeq: batch.header.through, bulkStoreV1: DEFAULT_LIMITS.bulkMaxBytes });
+    .toEqual({ lastSeq: batch.header.through, bulkStoreV1: DEFAULT_LIMITS.bulkMaxBytes, repoMemoryStartV1: true });
 });
 
 it("receipt inspection stays pending until the store commits", async () => {

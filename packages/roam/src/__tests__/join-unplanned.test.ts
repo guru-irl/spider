@@ -79,7 +79,7 @@ function fleet(withForeignRun = false) {
       if (argv[0] !== "roam" || argv[1] !== "agent") throw new Error("unexpected command");
       if (argv[2] === "--v0") {
         expect(JSON.parse(options.stdin!.toString())).toEqual({ version: 1, kind: "hello" });
-        return Buffer.from(JSON.stringify({ ok: true, value: { version: 1, machineId: BOX, pi: true, spider: true, sessionFilterV1: 1 } }));
+        return Buffer.from(JSON.stringify({ ok: true, value: { version: 1, machineId: BOX, pi: true, spider: true, sessionFilterV1: 1, repoMemoryStartV1: true } }));
       }
       return Buffer.from(JSON.stringify(await handleAgentOperation(JSON.parse(argv[2]), ports)));
     },
@@ -102,6 +102,26 @@ function registerOldProject(f: ReturnType<typeof fleet>, name: string) {
     .run(project, project, workFile);
   return { project, workFile, repoFile };
 }
+
+it("refuses an old peer before creating a sealed repo receiver", async () => {
+  const f = fleet();
+  try {
+    const source = () => f.source.prepare("SELECT * FROM roam_changes ORDER BY seq").all();
+    const before = source();
+    const transport: Transport = { ...f.transport, async exec(peer, argv, options) {
+      const bytes = await f.transport.exec(peer, argv, options);
+      if (argv[2] !== "--v0") return bytes;
+      const reply = JSON.parse(bytes.toString());
+      delete reply.value.repoMemoryStartV1;
+      return Buffer.from(JSON.stringify(reply));
+    } };
+    await expect(joinUnplannedStore({ config: f.hubConfig, globalDb: f.hubDb, peer, key: KEY,
+      transport, operationId: "old-peer" })).rejects.toThrow(/has to be updated first/);
+    expect(source()).toEqual(before);
+    expect(readStoreLink(f.boxDb, KEY)).toBeUndefined();
+    expect(f.hubDb.prepare("SELECT peer_stream FROM roam_cursors WHERE peer_stream LIKE 'spider-local:unplanned-pair:%'").all()).toEqual([]);
+  } finally { f.close(); }
+}, 60_000);
 
 it("joins both stores beside a different registered v14 project, but refuses matching keys", async () => {
   const f = fleet(), work = openDb(f.hub.projects[0].path);

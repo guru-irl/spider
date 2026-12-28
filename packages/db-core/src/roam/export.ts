@@ -14,7 +14,8 @@ import { isLedgerEntity } from "./ledger-codec";
 import { LEDGER_ENTITIES } from "./ledger-descriptors";
 import { inspectRoamLayoutV15 } from "./ledger-layout";
 import { readLocal, writeLocal } from "./local-state";
-import { isMemoryReplay, MEMORY_REPLAY_PREFIX } from "./memory-replay";
+import { isMemoryReplay, MEMORY_REPLAY_PREFIX, REPO_START_PREFIX } from "./memory-replay";
+import { readUpgrade } from "./upgrade-store-proof";
 import { peerRowSkip } from "./row-authority";
 import { encodeScopedFrame, ScopedBoundsError, scopedByteLimit, scopedRowLimit } from "./scoped-codec";
 import {
@@ -22,7 +23,7 @@ import {
   scopedHomeDigest, scopedParentRun, scopedRunRoots, type ScopedLedgerRow,
 } from "./scoped-prefix";
 import type { ScopedFrame, ScopedIntent, ScopedParent, ScopedStream } from "./scoped-types";
-import type { BatchArtifact, BatchHeader, ExportPolicy, RecordChange, StoredRecord, StoreKey } from "./types";
+import type { BatchArtifact, BatchHeader, ExportPolicy, MachineId, RecordChange, StoredRecord, StoreKey } from "./types";
 
 interface Meta { machine_id: string; stream_id: string; store_key: StoreKey | null; roamable: number; problem: string | null }
 interface ChangeRow extends ScopedLedgerRow { wire_json: string | null; run_origin: string | null }
@@ -102,6 +103,62 @@ export function enqueueMemoryReplay(db: Db, after: number): void {
       ORDER BY c.seq`).run(MEMORY_REPLAY_PREFIX, scope === "global" ? "global_memory" : "memory",
         meta.machine_id, after, MEMORY_REPLAY_PREFIX.length, MEMORY_REPLAY_PREFIX, MEMORY_REPLAY_PREFIX);
     writeLocal(db, marker, meta.stream_id, true);
+  }).immediate();
+}
+
+/** Publish old repository winners once, without changing their versions or clocks. */
+export function enqueueRepoMemoryStart(db: Db, hub: MachineId, key: StoreKey, stream: string, cut: number): number {
+  const marker = "repo-memory-start-v1", markerKey = JSON.stringify([stream, cut]);
+  function check(): number {
+    requireCurrentSource(db);
+    const meta = db.prepare(`SELECT machine_id,stream_id,store_key,roamable,problem,capture_enabled,importing
+      FROM roam_meta WHERE id=1`).get() as (Meta & { capture_enabled: number; importing: number }) | undefined;
+    if (!meta || meta.machine_id !== hub || meta.stream_id !== stream || meta.store_key !== key || storeScope(key) !== "repo" ||
+        meta.roamable !== 1 || meta.problem !== null || meta.capture_enabled !== 1 || meta.importing !== 0 ||
+        !Number.isSafeInteger(cut) || cut < 0 || !inspectRoamLayoutV15(db, "repo").captureSafe ||
+        db.prepare("SELECT 1 FROM roam_cursors WHERE peer_machine='' AND peer_stream='mapping-fence'").get())
+      throw new Error("Repository memory start source is not ready");
+    const proof = readUpgrade(db);
+    if (proof.kind === "upgrade" ? !proof.cut || proof.machine !== hub || proof.key !== key || proof.stream !== stream ||
+        proof.cut.machine !== hub || proof.cut.key !== key || proof.cut.stream !== stream || proof.cut.through !== cut : cut !== 0)
+      throw new Error("Repository memory start seal changed");
+    return headAtCursor(db, cut);
+  }
+  const existing = db.raw.transaction(() => {
+    const head = check();
+    if (!cut) return 0;
+    const saved = readLocal<number>(db, marker, markerKey);
+    if (saved !== undefined && (!Number.isSafeInteger(saved) || saved < cut || saved > head))
+      throw new Error("Invalid repository memory start marker");
+    return saved;
+  })();
+  if (existing !== undefined) return existing;
+  return db.raw.transaction(() => {
+    const head = check(), saved = readLocal<number>(db, marker, markerKey);
+    if (saved !== undefined) {
+      if (!Number.isSafeInteger(saved) || saved < cut || saved > head) throw new Error("Invalid repository memory start marker");
+      return saved;
+    }
+    if (db.prepare(`SELECT 1 FROM roam_versions v LEFT JOIN roam_changes c ON c.change_id=v.change_id
+      WHERE v.entity='memory' AND (c.change_id IS NULL OR c.entity<>v.entity OR c.row_key<>v.row_key OR
+        c.hlc_ms<>v.hlc_ms OR c.hlc_count<>v.hlc_count OR c.origin_machine<>v.origin_machine OR
+        c.origin_stream<>v.origin_stream OR v.deleted<>(c.op='delete')) LIMIT 1`).get())
+      throw new Error("Unproved repository memory version");
+    const rows = db.prepare(`SELECT c.seq,c.change_id FROM roam_versions v JOIN roam_changes c ON c.change_id=v.change_id
+      WHERE v.entity='memory' AND c.seq<=? ORDER BY c.seq`).all(cut) as Array<{ seq: number; change_id: string }>;
+    const insert = db.prepare(`INSERT INTO roam_changes
+      (change_id,entity,row_key,op,hlc_ms,hlc_count,origin_machine,origin_stream,writer_session,writer_epoch,schema_version,body_json,wire_json)
+      SELECT ?,entity,row_key,op,hlc_ms,hlc_count,origin_machine,origin_stream,writer_session,writer_epoch,?,body_json,wire_json
+      FROM roam_changes WHERE seq=?`);
+    for (const row of rows) {
+      const base = row.change_id.startsWith(MEMORY_REPLAY_PREFIX) ? row.change_id.slice(MEMORY_REPLAY_PREFIX.length) : row.change_id;
+      if (!base || base.startsWith(MEMORY_REPLAY_PREFIX) || base.startsWith("repo-cut-v1:"))
+        throw new Error("Invalid repository memory start identity");
+      insert.run(REPO_START_PREFIX + base, SCHEMA_VERSION, row.seq);
+    }
+    const end = headAtCursor(db, cut);
+    writeLocal(db, marker, markerKey, end);
+    return end;
   }).immediate();
 }
 

@@ -1,7 +1,7 @@
 import { openDbReadOnly, type Db } from "@spider/db-core";
 import { isRoamUuid, parseRoamJson, storeScope } from "@spider/db-core/roam/codec";
 import { readScopedStoreIdentity } from "@spider/db-core/roam/scoped-prefix";
-import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
+import { localEntries, readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { openLinkedStore, readStoreLink } from "@spider/db-core/roam/store-links";
 import { assertPlannedStore, isPlanned, readBinding, readUpgrade } from "@spider/db-core/roam/upgrade-state";
 import type { MachineId, StoreKey } from "@spider/db-core/roam/types";
@@ -19,6 +19,18 @@ const pairName = (machine: MachineId, key: StoreKey) => JSON.stringify([machine,
 /** Only a completed join lets the hub exchange an unplanned store. A peer's own claim does not. */
 export function isJoinedPair(globalDb: Db, machine: MachineId, key: StoreKey, stream: string): boolean {
   return readLocal<{ stream?: unknown }>(globalDb, "unplanned-pair", pairName(machine, key))?.stream === stream;
+}
+
+export function repoStartNeeded(globalDb: Db, key: StoreKey): boolean {
+  if (storeScope(key) !== "repo") return false;
+  const link = readStoreLink(globalDb, key);
+  if (!link || !localEntries<{ stream?: string }>(globalDb, "unplanned-pair").some(entry => {
+    const pair = JSON.parse(entry.key) as unknown;
+    return Array.isArray(pair) && pair[1] === key && entry.value?.stream === link.streamId;
+  })) return false;
+  const db = openLinkedStore(globalDb, link, openDbReadOnly);
+  try { assertPlannedStore(globalDb, key, db); return sealedThrough(db) > 0; }
+  finally { db.close(); }
 }
 
 type Receiver = { stream: string; instance: string };
@@ -153,7 +165,7 @@ export function admitSession(globalDb: Db, machine: MachineId, key: StoreKey, st
   });
 }
 
-export async function assertPeerFiltersSessions(peer: Peer, transport: Transport, config: RoamConfig): Promise<void> {
+export async function assertPeerFiltersSessions(peer: Peer, transport: Transport, config: RoamConfig, repoStart = false): Promise<void> {
   if (!config.enabled || config.role !== "hub" || !config.peers.some(known => isDeepStrictEqual(known, peer)))
     throw new Error("Session filtering requires an enrolled peer");
   assertDispatch(config, peer);
@@ -161,7 +173,8 @@ export async function assertPeerFiltersSessions(peer: Peer, transport: Transport
   if (!isDeepStrictEqual(handle, peer)) throw new Error("Peer identity changed");
   const reply = await callV0(transport, handle, { version: 1, kind: "hello" }, { controlMs: config.limits.controlMs, replyBytes: config.limits.replyBytes });
   if (!reply.ok || reply.value.machineId !== peer.machineId) throw new Error("Peer hello identity could not be verified");
-  if (reply.value.sessionFilterV1 !== 1) throw new MoveRefusal("home-unavailable", `${peer.alias} has to be updated first`);
+  if (reply.value.sessionFilterV1 !== 1 || repoStart && reply.value.repoMemoryStartV1 !== true)
+    throw new MoveRefusal("home-unavailable", `${peer.alias} has to be updated first`);
 }
 
 export async function joinUnplannedStore(input: { config: RoamConfig; globalDb: Db; peer: Peer; key: StoreKey;
@@ -171,7 +184,6 @@ export async function joinUnplannedStore(input: { config: RoamConfig; globalDb: 
       !config.peers.some(known => isDeepStrictEqual(known, peer))) throw new Error("Unplanned join requires an enrolled peer");
   assertDispatch(config, peer);
   assertPeerAdmitted(globalDb, peer.machineId);
-  await assertPeerFiltersSessions(peer, transport, config);
   const plan = upgradePlan(globalDb), binding = readBinding(globalDb), proof = readUpgrade(globalDb);
   if (!binding || binding.hub !== config.machineId || !("manifest" in proof)) throw new Error("Hub upgrade binding is unavailable");
   if (plan && isPlanned(plan, peer.machineId, key)) throw new Error("Store pair is planned");
@@ -189,6 +201,7 @@ export async function joinUnplannedStore(input: { config: RoamConfig; globalDb: 
     args = { storeKey: key, sourceMachine: config.machineId, stream: store.stream, instance, through,
       generation: binding.generation, manifest: proof.manifest };
   } finally { source.close(); }
+  await assertPeerFiltersSessions(peer, transport, config, storeScope(key) === "repo" && (args.through as number) > 0);
   const operation: Operation = { id: operationId, kind: "join-unplanned", machineId: peer.machineId, expectedEpoch: null, args };
   const handle = await transport.resolve(peer);
   if (!isDeepStrictEqual(handle, peer)) throw new Error("Peer identity changed");

@@ -70,6 +70,7 @@ You have **superpowers** with \`spider\`. For non-trivial work, load and follow 
     const instructions = buildSpiderBlock().replace(/\s+/g, " ");
     expect(instructions).toMatch(/ledger.*explicit.*(commitment|workstream)/i);
     expect(instructions).toMatch(/assign.*(run|worker).*(step|workstream)/i);
+    expect(instructions).toMatch(/only the parent changes or delivers it/i);
     expect(instructions).toMatch(/record.*(evidence|checkpoint)/i);
     expect(instructions).toMatch(/parent.*verif.*deliver/i);
     expect(instructions).toMatch(/merge.*(not|never|does not).*deliver/i);
@@ -84,7 +85,10 @@ You have **superpowers** with \`spider\`. For non-trivial work, load and follow 
     expect(instructions).toMatch(/search.*(topic|target)/i);
     expect(instructions).toMatch(/view.*(one|single).*(id|workstream)/i);
     expect(instructions).toMatch(/(five|5).*20.*8\s*KiB/i);
-    expect(instructions).toMatch(/never.*(automatically|automatic).*(cursor|page)/i);
+    expect(instructions).toMatch(/one page at a time/i);
+    expect(instructions).toMatch(/8\s*KiB text \+ details/i);
+    expect(instructions).toMatch(/never (?:auto-follow|automatically follow) (?:a )?(?:cursor|page)/i);
+    expect(instructions).toMatch(/filters cannot expand access/i);
   });
 
   it("explains passive reads, explicit refresh, and the bounded reporter", () => {

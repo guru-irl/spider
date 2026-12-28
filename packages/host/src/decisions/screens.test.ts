@@ -427,7 +427,7 @@ it("opens identical Status frames via the dock, /status, and Option+Shift+S CSI-
   void app.commands.get("status")?.();
   await Promise.resolve();
   expect(app.screen().join("\n")).toContain("No published report");
-  expect(app.screen().join("\n")).not.toContain("Cache strategy");
+  expect(app.screen().join("\n")).toContain("Cache strategy");
   app.send("\x1b");
   app.publish();
   vi.setSystemTime(Date.now() + 11 * 60_000);
@@ -442,8 +442,11 @@ it("opens identical Status frames via the dock, /status, and Option+Shift+S CSI-
   expect(status[1]).toMatch(/Status\s+12 minutes ago/);
   expect(status.join("\n")).not.toMatch(/Parent|unresolved at publication|2026-01-01T/);
   expect(status.join("\n")).toContain(report.headline);
-  expect(status.join("\n")).toContain("Counts may be stale.");
-  expect(status.join("\n")).toMatch(/Next\s+Finish stock alerts\./);
+  expect(status.join("\n")).toContain("Cache strategy");
+  app.send("\x1b[B");
+  expect(app.screen().join("\n")).toContain("Counts may be stale.");
+  expect(app.screen().join("\n")).toMatch(/Next\s+Finish stock alerts\./);
+  app.send("\x1b[A");
   for (const hint of ["Esc close", "h history", "b blockers", "l earlier reports", "p PRs"]) {
     expect(status.join("\n")).toContain(hint);
   }
@@ -515,13 +518,12 @@ it("answers a waiting item in Decisions without changing the published report", 
   await Promise.resolve();
   const status = app.screen();
   expect(status.join("\n")).toContain(report.headline);
-  expect(status.join("\n")).toContain("2 decisions waiting for you");
-  expect(status.join("\n")).not.toMatch(/Waiting on you|Cache strategy|Release timing/u);
+  expect(status.join("\n")).toMatch(/NEEDS YOU +2[\s\S]*Cache strategy[\s\S]*Release timing/u);
   expect(app.store.list().map(row => row.seenRevision)).toEqual([0, 0]);
-  void app.commands.get("decisions")!();
+  app.send("\x1b[B");
+  app.send("\r");
   await Promise.resolve();
   expect(app.screen().join("\n")).toMatch(/Decisions · 2 open[\s\S]*Cache strategy[\s\S]*Release timing/u);
-  await click(app, "Release timing");
   expect(app.screen().join("\n")).toContain("▸ Release timing");
   app.send("1"); app.send("\r");
   await setImmediate();
@@ -532,8 +534,9 @@ it("answers a waiting item in Decisions without changing the published report", 
   app.send("\x1b[115:83;4u");
   await Promise.resolve();
   const after = app.screen();
-  expect(after.join("\n")).toContain("1 decision waiting for you");
-  expect(after.filter(row => !row.includes("decision waiting for you"))).toEqual(status.filter(row => !row.includes("decisions waiting for you")));
+  expect(after.join("\n")).toMatch(/NEEDS YOU +1[\s\S]*Cache strategy/u);
+  expect(after.join("\n")).not.toContain("Release timing");
+  expect(after.join("\n")).toContain(report.headline);
   app.send("\x1b");
   expect({ text: app.editor.getText(), cursor: app.editor.getCursor().col }).toEqual({ text: "unfinished reply", cursor: 4 });
 });

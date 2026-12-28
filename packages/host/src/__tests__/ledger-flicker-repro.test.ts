@@ -17,7 +17,7 @@ const owner = { project: "example", sessionId: "parent" };
 const add = (goal: string) => ({ op: "add" as const, operationId: goal, goal, doneWhen: `Verified ${goal}`, next: "Check" });
 const esc = "\x1b", right = "\x1b[C", pageDown = "\x1b[6~";
 
-function fixture(rows = 12) {
+function fixture(rows = 12, compact = false) {
   vi.stubEnv("PI_SUBAGENT_CHILD", "0");
   vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
   vi.setSystemTime(new Date("2026-01-02T00:00:00Z"));
@@ -26,13 +26,14 @@ function fixture(rows = 12) {
   installLedgerDb(db, "local");
   db.prepare("UPDATE roam_meta SET store_key=?").run(owner.project);
   db.exec("INSERT INTO sessions(id,started_at,origin_machine) VALUES ('parent',1,'local'),('other',1,'local')");
-  const ids = Array.from({ length: 105 }, (_, i) => commitChange(db, owner, {
-    ...add(`Work ${i + 1}`), ...(i === 104 ? { steps: Array.from({ length: 35 }, (_, n) => `Step ${n + 1}: ${"long wrapping detail ".repeat(4)}`) } : {}),
+  const count = compact ? 1 : 105;
+  const ids = Array.from({ length: count }, (_, i) => commitChange(db, owner, {
+    ...add(`Work ${i + 1}`), ...(!compact && i === 104 ? { steps: Array.from({ length: 35 }, (_, n) => `Step ${n + 1}: ${"long wrapping detail ".repeat(4)}`) } : {}),
   }).id);
   db.prepare("INSERT INTO ledger_publications VALUES('pub', 'example', 'parent', 1, 'draft', 1, '2026-01-01T12:00:00Z', 'Report', 0, 0, NULL)").run();
   const insert = db.prepare("INSERT INTO ledger_report_sections VALUES('pub',?,?,?)");
   insert.run(0, "overview", JSON.stringify({ kind: "overview", text: "Report" }));
-  insert.run(1, ids[104], JSON.stringify({ kind: "section", id: ids[104], state: "ongoing", goal: "Work 105", text: "detail ".repeat(90), references: Array.from({ length: 7 }, (_, i) => ({ id: `ref-${i}`, label: `Proof ${i}`, destination: "https://example.org" })) }));
+  insert.run(1, ids[count - 1], JSON.stringify({ kind: "section", id: ids[count - 1], state: "ongoing", goal: `Work ${count}`, text: compact ? "detail" : "detail ".repeat(90), references: Array.from({ length: compact ? 0 : 7 }, (_, i) => ({ id: `ref-${i}`, label: `Proof ${i}`, destination: "https://example.org" })) }));
   const writer = openDb(db.raw.name);
   const ctx = { cwd: root, mode: "tui", hasUI: true, sessionManager: { getSessionId: () => owner.sessionId } } as ExtensionContext;
   const project = { dbPath: db.raw.name, projectKey: owner.project } as unknown as ProjectInfo;
@@ -213,23 +214,86 @@ test("a due boundary refreshes Ledger without a write", async () => {
   f.key(esc); await done;
 });
 
+test("refreshes a title at constant count", async () => {
+  const f = fixture(24, true);
+  const external = openDecisionStore(f.writer, owner.sessionId);
+  const decision = external.post({ title: "Original title", why: "The next step depends on the chosen direction.",
+    question: "Which option?", options: [{ label: "First", effect: "This selects the first available path." },
+      { label: "Second", effect: "This selects the second available path." }], multiSelect: false, waiting: false });
+  const done = f.human.status.open(f.ctx, f.controller.signal, { onHandle() {}, onDismiss() {} });
+  expect(f.frame()).toContain("Original title");
+  expect(f.frame()).not.toContain("Which option?");
+  external.update(decision.id, { title: "Revised title" });
+  f.advance();
+  expect(f.frame()).toContain("Revised title");
+  expect(f.frame()).not.toContain("Original title");
+  const after = f.counters();
+  f.advance();
+  expect(f.counters()).toEqual(after);
+  expect(f.store.list()[0].seenRevision).toBe(0);
+  f.controller.abort(); await done;
+});
+
+test("a saved pause moves to due now without a write", async () => {
+  const f = fixture(24, true);
+  const id = f.ids[0], resumeWhen = "2026-01-02T00:00:02Z";
+  commitChange(f.db, owner, { op: "pause", id, operationId: "pause-status", expectedRevision: 1, reason: "Waiting", resumeWhen });
+  f.db.prepare("DELETE FROM ledger_report_sections WHERE publication_id='pub' AND position=1").run();
+  f.db.prepare("INSERT INTO ledger_report_sections VALUES('pub',1,?,?)")
+    .run(id, JSON.stringify({ kind: "paused", id, state: "paused", goal: "Scheduled task", reason: "Waiting", resumeWhen, references: [] }));
+  const done = f.human.status.open(f.ctx, f.controller.signal, { onHandle() {}, onDismiss() {} });
+  expect(f.frame()).toContain("WAITING FOR A DATE");
+  f.advance();
+  expect(f.frame()).not.toContain("DUE NOW");
+  f.advance();
+  expect(f.frame()).toContain("DUE NOW");
+  const after = f.counters();
+  f.advance();
+  expect(f.counters()).toEqual(after);
+  f.controller.abort(); await done;
+});
+
+test("removes stale titles when native reads fail and restores them on recovery", async () => {
+  const f = fixture(24, true);
+  const external = openDecisionStore(f.writer, owner.sessionId);
+  const decision = external.post({ title: "First title", why: "The next step depends on the chosen direction.",
+    question: "Which option?", options: [{ label: "First", effect: "This selects the first available path." },
+      { label: "Second", effect: "This selects the second available path." }], multiSelect: false, waiting: false });
+  const done = f.human.status.open(f.ctx, f.controller.signal, { onHandle() {}, onDismiss() {} });
+  expect(f.frame()).toContain("First title");
+  external.update(decision.id, { title: "Recovered title" });
+  const failing = vi.spyOn(f.store, "list").mockImplementation(() => { throw new Error("Native unavailable"); });
+  const failingStamp = vi.spyOn(f.store, "needsStamp").mockImplementation(() => { throw new Error("Native unavailable"); });
+  f.advance();
+  expect(f.frame()).not.toMatch(/First title|Recovered title/);
+  expect(f.frame()).toContain("Report");
+  failing.mockRestore();
+  failingStamp.mockRestore();
+  f.advance();
+  expect(f.frame()).toContain("Recovered title");
+  f.controller.abort(); await done;
+});
+
 test("idle Status ticks do not resample native values", async () => {
   const f = fixture();
-  const needs = vi.spyOn(f.store, "readNeeds");
+  const needs = vi.spyOn(f.store, "list");
   const prs = vi.spyOn(f.store, "listPullRequests");
   const reports = vi.spyOn(f.store, "retainedStatuses");
   const done = f.human.status.open(f.ctx, f.controller.signal, { onHandle() {}, onDismiss() {} });
   expect(f.frame()).toContain("Work 105");
   needs.mockClear(); prs.mockClear(); reports.mockClear();
+  const transaction = vi.spyOn(f.db.raw, "transaction");
   f.advance(); f.advance();
   expect(needs).not.toHaveBeenCalled();
   expect(prs).not.toHaveBeenCalled();
   expect(reports).not.toHaveBeenCalled();
+  expect(transaction).toHaveBeenCalledTimes(4); // access and revision, once per tick each
+  transaction.mockRestore();
   f.controller.abort(); await done;
 });
 
-test("native-only PR title and decision count changes reach Status", async () => {
-  const f = fixture(24);
+test("native-only PR and decision title changes reach Status", async () => {
+  const f = fixture(24, true);
   const ref = parsePullRequest("https://github.com/example/repo/pull/42")!;
   f.store.editPullRequests([ref], []);
   const row = f.store.listPullRequests()[0];
@@ -249,10 +313,25 @@ test("native-only PR title and decision count changes reach Status", async () =>
       { label: "Second", effect: "This selects the second available path." }], multiSelect: false, waiting: false });
   f.advance();
   expect(f.counters().requests).toBe(before + 1);
-  expect(f.frame()).toContain("1 decision waiting for you");
+  expect(f.frame()).toContain("Pick a path");
   const after = f.counters();
   f.advance();
   expect(f.counters()).toEqual(after);
+  f.controller.abort(); await done;
+});
+
+test("PR changes reach Status while decisions cannot be read", async () => {
+  const f = fixture(24, true);
+  f.store.editPullRequests([parsePullRequest("https://github.com/example/repo/pull/42")!], []);
+  f.store.savePullRequestResult(f.store.listPullRequests()[0], { kind: "open", title: "First title" }, 1);
+  const done = f.human.status.open(f.ctx, f.controller.signal, { onHandle() {}, onDismiss() {} });
+  expect(f.key("p")).toContain("First title");
+  vi.spyOn(f.store, "list").mockImplementation(() => { throw new Error("Unreadable decision"); });
+  const external = openDecisionStore(f.writer, owner.sessionId);
+  external.savePullRequestResult(external.listPullRequests()[0], { kind: "open", title: "Updated title" }, 2);
+  f.advance();
+  expect(f.frame()).toContain("Updated title");
+  expect(f.key(esc)).toContain("Decisions can't be read right now");
   f.controller.abort(); await done;
 });
 

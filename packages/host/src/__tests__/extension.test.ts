@@ -17,6 +17,7 @@ import {
 } from "@spider/db-core";
 import { scratchDbPath } from "@spider/db-core/testutil";
 import type { ToolReply } from "@spider/ledger";
+import { buildSpiderBlock } from "@spider/superpowers";
 import * as admission from "../roam/admission";
 import * as history from "../session-run-db";
 import { INTERCOM_EXTENSION_REGISTER_EVENT, INTERCOM_EXTENSION_REGISTRY_READY_EVENT, type IntercomExtensionRegistration } from "@spider/intercom/extension-api";
@@ -118,6 +119,17 @@ function fakePi() {
     _tools: tools, _hooks: hooks, _commands: commands,
   };
 }
+
+it("tells parents when to complete steps", () => {
+  const pi = fakePi();
+  spiderExtension(withPiEvents(pi as never), hostUnitPorts);
+  const spider = pi._tools.spider as { description: string };
+  expect(spider.description).toMatch(/As each step finishes.*dispositions.*record or update/);
+  expect(spider.description).toMatch(/pause.*resumeWhen.*schedule/);
+  const guidance = buildSpiderBlock();
+  expect(guidance).toMatch(/As (?:each step finishes|steps finish).*`dispositions`.*`record` or `update`/);
+  expect(guidance).toMatch(/date-only wait.*`pause`.*offset.*`resumeWhen`.*one named `schedule`.*`resume` when due/);
+});
 
 const addPlan = { action: "ledger", op: "add", goal: "Write plan", doneWhen: "Plan approved", next: "Draft plan" } as const;
 const listWork = { action: "ledger", op: "list" } as const;

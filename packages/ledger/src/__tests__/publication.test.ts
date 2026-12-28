@@ -99,6 +99,18 @@ it("rejects intervening changes, incomplete coverage and a superseded reporter",
   expect(readSnapshotPage(parent).isError).toBe(true);
 });
 
+it("puts blocked work first, so it is always on the first page", () => {
+  const { db } = fixture();
+  const earlier = commitChange(db, owner, add);
+  const later = change(db, commitChange(db, owner, { ...add, operationId: "later", goal: "Announce" }), { op: "record", checkpoint: "Built" });
+  const blocked = change(db, later, { op: "block", reason: "Approval", waitingFor: "Reviewer", next: "Ask" });
+  const snapshot = draft(db);
+  section(snapshot, earlier);
+  section(snapshot, blocked);
+  publishReport(db, owner, { snapshot });
+  expect(fitReply(readReport(db, reader)).details.rows.slice(1).map(row => row.id)).toEqual([blocked.id, earlier.id]);
+});
+
 it("requires every pause, forbids hiding changes in a count and tracks unchanged IDs", () => {
   const { db } = fixture();
   const pause = { op: "pause", reason: "Winter", resumeWhen: "Spring" } as const;

@@ -1,7 +1,7 @@
 import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { matchesKey, truncateToWidth, type OverlayHandle } from "@earendil-works/pi-tui";
-import { coverTranscript, FULLSCREEN_READER_OVERLAY, renderOpaquePill, type IconStyle, type StatusPullRequest } from "@spider/ui";
-import { fitReply, type Owner, type Page, readReport, readReportHistory } from "@spider/ledger";
+import { coverTranscript, FULLSCREEN_READER_OVERLAY, type IconStyle, type StatusPullRequest } from "@spider/ui";
+import { fitReply, pauseDueAt, type Owner, type Page, readReport, readReportHistory } from "@spider/ledger";
 import { briefingOrder, renderLedgerStatus, type StatusHint, type StatusItem, type StatusPage } from "../../../ui/src/screens/ledger-status";
 import { reportTableRow } from "../../../ui/src/screens/report-table";
 import { plain } from "../../../ui/src/screens/work-rows";
@@ -11,6 +11,7 @@ import { readOwned } from "./owner-read";
 import type { RefreshReceipt, StatusRefresh } from "./report-runtime";
 import type { ReportProgress } from "./report-flow";
 import { stopText } from "./reporter";
+import type { DecisionId } from "../decisions/types";
 
 export type StatusTarget = { reportId: string; workId: string } & (
   | { kind: "work" }
@@ -21,7 +22,7 @@ export interface StatusSelection extends Pick<LedgerSelection, "db" | "reader"> 
   owner: Owner;
   assertCurrent?(): void;
   table?: boolean;
-  openDecisions?: number;
+  decisions?(): readonly { id: DecisionId; title: string; revision: number }[];
   draftPending?: boolean;
   refresh?: StatusRefresh;
   /** Recheck access to the exact work or copied reference before opening. Never resolve via current PRs. */
@@ -34,11 +35,12 @@ export interface StatusSelection extends Pick<LedgerSelection, "db" | "reader"> 
 export interface StatusLifecycle {
   onHandle(handle: OverlayHandle): void;
   onDismiss(): void;
+  openDecision?(id: DecisionId): void;
 }
 interface StatusScreenPorts {
   lifecycle?: StatusLifecycle;
   authorize(): StatusSelection | undefined;
-  subscribe(refresh: () => false | void, repaint: () => void): () => void;
+  subscribe(refresh: (nativeUnavailable?: boolean) => false | void, repaint: () => void): () => void;
   onPublished?(): void;
   iconStyle?: IconStyle;
   signal?: AbortSignal;
@@ -49,12 +51,21 @@ type Location = { kind: "report"; reportId?: string } | { kind: "history" | "prs
   | { kind: "evidence"; reportId: string; workId: string };
 type Bookmark = { cursor?: string; selected?: string; index?: number; offset?: number };
 type Frame = Bookmark & { location: Location; previous: Bookmark[] };
-type Item = StatusItem & { id: string; target?: StatusTarget; reportId?: string };
-type View = Omit<StatusPage, "items" | "hints" | "openDecisions"> & { items: Item[]; next?: string };
+type Item = StatusItem & { id: string; target?: StatusTarget; reportId?: string; decisionId?: DecisionId; decisionRevision?: number };
+/** `recheckAt` is when this page must be read again even if nothing is written. */
+type View = Omit<StatusPage, "items" | "hints"> & { items: Item[]; next?: string; recheckAt?: number };
 const latest = (): Frame => ({ location: { kind: "report" }, previous: [] });
 const workStates = new Map(briefingOrder.map(state => [state.toLowerCase(), state]));
 const SECTION_LIMIT = 60;
 const EXPIRED_PAGE = "Refresh the results and try again.";
+const reportSections = `FROM (SELECT saved.*, ${pauseDueAt("saved")} AS due_at FROM (
+  SELECT s.section_id AS id, s.position, s.payload, s.payload->>'kind' AS kind,
+    s.payload->>'state' AS state, s.payload->>'resumeWhen' AS resume_when
+  FROM ledger_publications p JOIN ledger_report_sections s USING(publication_id)
+  WHERE p.project=@project AND p.session_id=@session AND p.publication_id=@report
+) saved) sections`;
+const visibleSection = "state IS NOT 'abandoned' AND (kind IS NOT 'paused' OR due_at IS NOT NULL)";
+const groups = ["BLOCKED", "DUE NOW", "IN PROGRESS", "WAITING FOR A DATE", "NOT STARTED", "DELIVERED", "PAUSED"] as const;
 
 class DataReadError extends Error {}
 function dataRead<T>(read: () => T): T {
@@ -110,19 +121,19 @@ function optional(value: unknown): string | undefined {
   return typeof value === "string" && value ? value : undefined;
 }
 
-function section(id: string, reportId: string, text: string, view: View) {
+function section(id: string, reportId: string, text: string, dueAt: number | null, now: number, view: View) {
   const part = JSON.parse(text);
   if (id === "overview" && part.kind === "overview" && typeof part.text === "string") {
     view.overview = part.text;
     return;
   }
   if (part.id !== id || (part.kind !== "section" && part.kind !== "paused")) throw new Error("Invalid section");
-  // The publication keeps these IDs for coverage, but represents them as one count.
-  if (part.kind === "paused") return;
   const state = workStates.get(part.state);
   if (!state || typeof part.goal !== "string" || !Array.isArray(part.references)) throw new Error("Invalid work section");
-  view.items.push({ id, lines: optional(part.text) ? [part.text] : [], target: { kind: "work", reportId, workId: id }, work: {
-    state, goal: part.goal, links: part.references.length, blocker: state === "Paused" ? optional(part.reason)
+  const group = state === "Blocked" ? "BLOCKED" : state === "Ongoing" ? "IN PROGRESS" : state === "Next" ? "NOT STARTED"
+    : state === "Delivered" ? "DELIVERED" : dueAt == null ? "PAUSED" : dueAt <= now ? "DUE NOW" : "WAITING FOR A DATE";
+  view.items.push({ id, group, lines: optional(part.text) ? [part.text] : [], target: { kind: "work", reportId, workId: id }, work: {
+    state, goal: part.goal, dueAt: dueAt ?? undefined, links: part.references.length, blocker: state === "Paused" ? optional(part.reason)
       : stopText(plain(optional(part.blocker) ?? ""), "Waiting for", plain(optional(part.waitingFor) ?? "")) || undefined,
     next: optional(part.nextAction), resume: optional(part.resumeWhen), outcome: optional(part.outcome),
   } });
@@ -131,12 +142,11 @@ function section(id: string, reportId: string, text: string, view: View) {
 function anchorCursor({ db, reader }: Pick<StatusSelection, "db" | "reader">,
   page: Exclude<Page, { error: string }>, selected: string | undefined, reportId?: string): string | undefined {
   if (!selected) return;
-  const query = reportId === undefined
-    ? `SELECT version+1 AS anchor FROM ledger_publications WHERE project=? AND session_id=? AND publication_id=?`
-    : `SELECT s.position-1 AS anchor FROM ledger_publications p JOIN ledger_report_sections s USING(publication_id)
-       WHERE p.project=? AND p.session_id=? AND p.publication_id=? AND s.section_id=? AND s.payload->>'kind' IS NOT 'paused'`;
-  const keys = reportId === undefined ? [selected] : [reportId, selected];
-  const row = dataRead(() => db.prepare(query).get(reader.project, reader.sessionId, ...keys)) as { anchor: number } | undefined;
+  const row = dataRead(() => reportId === undefined
+    ? db.prepare(`SELECT version+1 AS anchor FROM ledger_publications WHERE project=? AND session_id=? AND publication_id=?`)
+      .get(reader.project, reader.sessionId, selected)
+    : db.prepare(`SELECT position-1 AS anchor ${reportSections} WHERE id=@id AND ${visibleSection}`)
+      .get({ project: reader.project, session: reader.sessionId, report: reportId, id: selected })) as { anchor: number } | undefined;
   if (row) return page.cursors.seal({ sortKey: String(row.anchor), id: selected, offset: 0 });
 }
 
@@ -179,53 +189,76 @@ function report(selection: StatusSelection, frame: Frame): View {
         view.warnings.push(`${info.unresolvedReviewCount} to review`);
       }
       const scope = { project: reader.project, session: reader.sessionId, report: reportId };
-      const publishedSections = `FROM ledger_publications p JOIN ledger_report_sections s USING(publication_id)
-        WHERE p.project=@project AND p.session_id=@session AND p.publication_id=@report`;
-      const { blocked, ongoing, next, delivered, pausedSections, pausedParts, closedItems } = dataRead(() => db.prepare(`SELECT
-        count(*) FILTER (WHERE s.payload->>'kind'='section' AND s.payload->>'state'='blocked') AS blocked,
-        count(*) FILTER (WHERE s.payload->>'kind'='section' AND s.payload->>'state'='ongoing') AS ongoing,
-        count(*) FILTER (WHERE s.payload->>'kind'='section' AND s.payload->>'state'='next') AS next,
-        count(*) FILTER (WHERE s.payload->>'kind'='section' AND s.payload->>'state'='delivered') AS delivered,
-        count(*) FILTER (WHERE s.payload->>'kind'='section' AND s.payload->>'state'='paused') AS pausedSections,
-        count(*) FILTER (WHERE s.payload->>'kind'='paused') AS pausedParts,
-        count(*) FILTER (WHERE s.payload->>'state'='abandoned') AS closedItems ${publishedSections}`).get(scope)) as
-        { blocked: number; ongoing: number; next: number; delivered: number; pausedSections: number; pausedParts: number; closedItems: number };
+      const { blocked, ongoing, next, delivered, pausedSections, pausedParts, folded, closedItems } = dataRead(() => db.prepare(`SELECT
+        count(*) FILTER (WHERE kind='section' AND state='blocked') AS blocked,
+        count(*) FILTER (WHERE kind='section' AND state='ongoing') AS ongoing,
+        count(*) FILTER (WHERE kind='section' AND state='next') AS next,
+        count(*) FILTER (WHERE kind='section' AND state='delivered') AS delivered,
+        count(*) FILTER (WHERE kind='section' AND state='paused') AS pausedSections,
+        count(*) FILTER (WHERE kind='paused') AS pausedParts,
+        count(*) FILTER (WHERE kind='paused' AND due_at IS NULL) AS folded,
+        count(*) FILTER (WHERE state='abandoned') AS closedItems ${reportSections}`).get(scope)) as
+        { blocked: number; ongoing: number; next: number; delivered: number; pausedSections: number; pausedParts: number; folded: number; closedItems: number };
       view.totals = { Blocked: blocked, Ongoing: ongoing, Next: next, Delivered: delivered };
       // The old pausedCount stored only unchanged parts; newer reports store the total.
       view.pausedTotal = pausedSections + pausedParts;
-      if (!frame.cursor) view.unchangedPauses = pausedParts;
+      if (!frame.cursor) view.unchangedPauses = folded;
       // The tool's fragment budget does not apply to this authorized local snapshot.
-      const rows = dataRead(() => db.prepare(`SELECT s.section_id AS id, s.position, s.payload AS text,
-        substr(s.payload->>'goal',1,121) AS workstream, substr(s.payload->>'state',1,16) AS state,
-        substr(CASE WHEN s.payload->>'state'='paused' THEN s.payload->>'resumeWhen'
-          ELSE s.payload->>'nextAction' END,1,121) AS action ${publishedSections}
-        AND s.position>=@start AND s.payload->>'state' IS NOT 'abandoned' AND s.payload->>'kind' IS NOT 'paused'
-        ORDER BY s.position LIMIT ${SECTION_LIMIT + 1}`).all({ ...scope, start: Number(first.rows[0].sortKey) })) as
-        { id: string; position: number; text: string; workstream: string | null; state: string | null; action: string | null }[];
+      const rows = dataRead(() => db.prepare(`SELECT id, position, payload AS text, due_at AS dueAt,
+        substr(payload->>'goal',1,121) AS workstream, substr(state,1,16) AS state,
+        substr(CASE WHEN state='paused' THEN resume_when ELSE payload->>'nextAction' END,1,121) AS action ${reportSections}
+        WHERE position>=@start AND ${visibleSection} ORDER BY position LIMIT ${SECTION_LIMIT + 1}`)
+        .all({ ...scope, start: Number(first.rows[0].sortKey) })) as
+        { id: string; position: number; text: string; dueAt: number | null; workstream: string | null; state: string | null; action: string | null }[];
       const clip = (value: string) => {
         const scalars = Array.from(value);
         return scalars.length > 120 ? scalars.slice(0, 120).join("") + "…" : value;
       };
+      const now = target ? view.at ?? Date.now() : Date.now();
       for (const row of rows.slice(0, SECTION_LIMIT)) {
         if (table && row.id !== "overview" && row.workstream && row.state) {
           const cells = reportTableRow({ workstream: clip(row.workstream), state: row.state, action: row.action && clip(row.action) });
           if (cells) (view.table ??= []).push(cells);
         }
-        section(row.id, reportId, row.text, view);
+        section(row.id, reportId, row.text, row.dueAt, now, view);
       }
       if (rows.length > SECTION_LIMIT) {
         const last = rows[SECTION_LIMIT - 1];
         view.next = first.cursors.seal({ id: last.id, sortKey: String(last.position), offset: 0 });
       }
       if (!view.next && closedItems) view.closedItems = closedItems;
-      const rank = (state: string) => briefingOrder.findIndex(value => value === state);
-      view.items.sort((a, b) => rank(a.work!.state) - rank(b.work!.state));
+      const waiting = view.items.flatMap(item => item.work?.dueAt !== undefined && item.work.dueAt > now ? item.work.dueAt : []);
+      if (!target && waiting.length) view.recheckAt = Math.min(...waiting);
+      const ongoingItems = view.items.filter(item => item.work?.state === "Ongoing");
+      if (!target && ongoingItems.length) {
+        const progress = dataRead(() => db.prepare(`SELECT w.id,
+          (SELECT count(*) FROM ledger_steps s WHERE s.work_id=w.id AND s.disposition='completed') AS done,
+          (SELECT count(*) FROM ledger_steps s WHERE s.work_id=w.id AND s.disposition<>'removed') AS total,
+          (SELECT required_result FROM ledger_steps s WHERE s.work_id=w.id AND s.disposition='pending' ORDER BY position LIMIT 1) AS firstOpen
+          FROM ledger_work w WHERE w.project=@project AND w.session_id=@session AND w.state='ongoing'
+            AND w.id IN (SELECT value FROM json_each(@ids))`).all({ project: reader.project, session: reader.sessionId,
+          ids: JSON.stringify(ongoingItems.map(item => item.id)) })) as { id: string; done: number; total: number; firstOpen: string | null }[];
+        const byId = new Map(progress.map(({ id, done, total, firstOpen }) => [id, { done, total, firstOpen: firstOpen ?? undefined }]));
+        for (const item of ongoingItems) item.work!.progress = byId.get(item.id);
+      }
+      view.items.sort((a, b) => groups.indexOf(a.group as typeof groups[number]) - groups.indexOf(b.group as typeof groups[number]) ||
+        (a.work?.dueAt ?? 0) - (b.work?.dueAt ?? 0));
       return { first, view, reportId };
     }
-    const { first, view, reportId } = collect();
-    if (frame.selected && view.next && reportId && !view.items.some(item => item.id === frame.selected)) {
+    let { first, view, reportId } = collect();
+    if (frame.selected && view.next && reportId && !frame.selected.startsWith("decision:") && !view.items.some(item => item.id === frame.selected)) {
       const cursor = anchorCursor({ db, reader }, first, frame.selected, reportId);
-      if (cursor) { frame.cursor = cursor; return collect().view; }
+      if (cursor) { frame.cursor = cursor; view = collect().view; }
+    }
+    if (!target && !frame.cursor && selection.decisions) {
+      try {
+        view.items.unshift(...selection.decisions().map(({ id, title, revision }) => ({
+          id: `decision:${id}`, decisionId: id, decisionRevision: revision, decision: title, group: "NEEDS YOU", lines: [],
+        })));
+      } catch {
+        view.warnings.push("Decisions can't be read right now");
+        view.recheckAt = 0;
+      }
     }
     return view;
   });
@@ -281,7 +314,7 @@ function readView(selection: StatusSelection, frame: Frame): View {
       const view = report(selection, frame);
       if (location.kind === "report" && !location.reportId && !cursor) {
         const draftPending = snapshot(selection, () => dataRead(() => selection.draftPending));
-        if (draftPending || view.items[0]?.id === "empty") {
+        if (draftPending || view.items.some(item => item.id === "empty")) {
           const current = blockers(selection);
           if (draftPending) view.warnings.unshift("Draft pending");
           const first = current.items[0];
@@ -364,11 +397,13 @@ export async function mountLedgerStatusScreen(ui: Pick<ExtensionUIContext, "cust
             data = undefined;
           }
           const item = view?.items[frame.index ?? 0];
-          if (data && item && ((matchesKey(data, "enter") && (item.reportId || (item.target?.kind === "work" ? selection.navigate : item.target && (selection.reference || selection.navigate)))) ||
+          if (data && item && ((matchesKey(data, "enter") && (item.decisionId && ports.lifecycle?.openDecision || item.reportId || (item.target?.kind === "work" ? selection.navigate : item.target && (selection.reference || selection.navigate)))) ||
               (matchesKey(data, "v") && item.work?.links && item.target))) {
             if (update(undefined, true) === false) return false;
             if (!view) return;
-            if (selection.db !== boundDb || identity(selection) !== scope || view.items[frame.index ?? 0]?.id !== item.id) {
+            const refreshed = view.items[frame.index ?? 0];
+            if (selection.db !== boundDb || identity(selection) !== scope || refreshed?.id !== item.id ||
+                refreshed.decisionRevision !== item.decisionRevision) {
               tui.requestRender();
               return;
             }
@@ -411,6 +446,9 @@ export async function mountLedgerStatusScreen(ui: Pick<ExtensionUIContext, "cust
               else if (matchesKey(data, "b") && !parents.length) location = { kind: "blockers" };
               else if (matchesKey(data, "v") && item?.work?.links && item.target) {
                 location = { kind: "evidence", reportId: item.target.reportId, workId: item.target.workId };
+              } else if (matchesKey(data, "enter") && item?.decisionId && ports.lifecycle?.openDecision) {
+                bound();
+                return ports.lifecycle.openDecision(item.decisionId);
               } else if (matchesKey(data, "enter") && item?.reportId) location = { kind: "report", reportId: item.reportId };
               else if (matchesKey(data, "enter") && item?.target?.kind === "reference" && selection.reference) location = item.target;
               else if (matchesKey(data, "enter") && item?.target) return bound().navigate?.(item.target);
@@ -420,12 +458,17 @@ export async function mountLedgerStatusScreen(ui: Pick<ExtensionUIContext, "cust
             }
           }
           const cursor = candidate.cursor, kind = candidate.location.kind;
+          const samePage = candidate.location === frame.location && cursor === frame.cursor;
           const next = readView(selection, candidate);
           bound();
           if (cursor && !candidate.cursor && kind !== "report" && kind !== "history") {
             candidate = { ...(candidate.location === frame.location ? frame : candidate), cursor: undefined, previous: [] };
           }
           if (selection.reader.incomplete) next.warnings.unshift("incomplete");
+          if (samePage && candidate.location.kind === "report" && view && candidate.selected &&
+              view.items.map(item => `${item.id}:${item.group}`).join("|") !== next.items.map(item => `${item.id}:${item.group}`).join("|")) {
+            candidate.offset = 0;
+          }
           const found = next.items.findIndex(item => item.id === candidate.selected);
           candidate.index = found < 0 ? Math.min(candidate.index ?? 0, Math.max(0, next.items.length - 1)) : found;
           candidate.selected = next.items[candidate.index]?.id;
@@ -446,10 +489,14 @@ export async function mountLedgerStatusScreen(ui: Pick<ExtensionUIContext, "cust
       if (ports.signal?.aborted) close();
       ports.signal?.addEventListener("abort", close, { once: true });
       detach = () => { watchRefresh(undefined); ports.signal?.removeEventListener("abort", close); };
-      unsubscribe = ports.subscribe(() => {
+      unsubscribe = ports.subscribe(nativeUnavailable => {
+        if (nativeUnavailable && !atLatest()) return;
         if (receipt?.result?.kind === "current") receipt = undefined;
         return update();
-      }, () => tui.requestRender());
+      }, () => {
+        if (view?.recheckAt !== undefined && view.recheckAt <= Date.now()) update();
+        else tui.requestRender();
+      });
       update();
       return coverTranscript(tui, {
         handleInput: update, invalidate() {},
@@ -463,7 +510,8 @@ export async function mountLedgerStatusScreen(ui: Pick<ExtensionUIContext, "cust
           const item = view.items[index];
           const hints: StatusHint[] = [];
           if (view.items.length > 1) hints.push(["↑↓", "move"]);
-          if (item?.reportId) hints.push(["Enter", "open report"]);
+          if (item?.decisionId && ports.lifecycle?.openDecision) hints.push(["Enter", "decision"]);
+          else if (item?.reportId) hints.push(["Enter", "open report"]);
           else if (item?.target?.kind === "work" && selection.navigate) hints.push(["Enter", "open in Ledger"]);
           else if (item?.target?.kind === "reference" && (selection.reference || selection.navigate)) hints.push(["Enter", "open link"]);
           if (item?.work?.links) hints.push(["v", "links"]);
@@ -476,7 +524,6 @@ export async function mountLedgerStatusScreen(ui: Pick<ExtensionUIContext, "cust
           if (view.next || frame.previous.length) hints.push([view.next && frame.previous.length ? "←→" : view.next ? "→" : "←", "page"]);
           hints.push(["Esc", back.length ? "back" : "close"]);
           const { title, at, earlier, overview, totals, pausedTotal, unchangedPauses, closedItems, table } = view;
-          const openDecisions = atLatest() ? selection.openDecisions : undefined;
           let status = receipt?.result && receipt.progress === progress ? receipt.result : progress;
           if (status?.kind === "failed" && status === progress && progress?.kind === "failed" &&
               (at === undefined ? !progress.attempt || progress.attempt !== receipt?.attempt : progress.at <= at)) {
@@ -486,10 +533,9 @@ export async function mountLedgerStatusScreen(ui: Pick<ExtensionUIContext, "cust
             : status?.kind === "current" ? "Already up to date" : undefined;
           const warnings = stamp || status?.kind === "failed" ? view.warnings.filter(value => value !== "Draft pending") : [...view.warnings];
           if (status?.kind === "failed") warnings.unshift("Couldn't write the report", status.reason);
-          const items = view.items.map(({ work, lines, at }) => ({ work, lines, at }));
-          const result = renderLedgerStatus({ title, at, earlier, progress: stamp, warnings, overview, openDecisions, totals, pausedTotal,
-            unchangedPauses, closedItems, table, items, hints }, index, frame.offset ?? 0, width, tui.terminal.rows, colors, Date.now(),
-            label => typeof theme.style === "function" ? renderOpaquePill(theme, label, { fg: theme.colors.text, bg: theme.colors.selectedBg }) : colors.bold(label));
+          const items = view.items.map(({ work, lines, at, group, decision }) => ({ work, lines, at, group, decision }));
+          const result = renderLedgerStatus({ title, at, earlier, progress: stamp, warnings, overview, totals, pausedTotal,
+            unchangedPauses, closedItems, table, items, hints }, index, frame.offset ?? 0, width, tui.terminal.rows, colors, Date.now());
           ({ maxOffset, minOffset, pageSize } = result);
           frame.offset = Math.max(minOffset, Math.min(frame.offset ?? 0, maxOffset));
           return result.lines;

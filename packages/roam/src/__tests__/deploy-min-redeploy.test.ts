@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterAll, beforeAll, expect, it, onTestFinished, vi } from 'vitest';
 import { migrate, openDb, openDbAt, openDbReadOnly, resolveProjectReadOnlyIn } from '@spider/db-core';
@@ -144,6 +144,120 @@ async function dataStep(site: Site, step: 'backup' | 'collect' | 'convert' | 're
   if (step === 'repos') writeFileSync(join(site.dir, 'all-homes.gz'), readFileSync(join(site.dir, 'homes.gz')));
   await runDeploySite(site, step, token);
 }
+
+// Missing exchanges, toggled retries and mixed package trees must all fail here.
+function piFixture(trial = true) {
+  const fixture = migrated(), { dir } = fixture;
+  const site = { ...redeploySite(fixture, trial), pkg: join(dir, 'spider'), agentDir: join(dir, 'agent'),
+    pi: { sha256: 'a'.repeat(64) } };
+  const target = join(dir, 'pi'), candidate = join(dir, 'pi-candidate'), bin = join(dir, 'bin/pi');
+  for (const [path, version, byte] of [[target, '1.0.0', 'old'], [candidate, '2.0.0', 'new']]) {
+    mkdirSync(join(path, 'dist'), { recursive: true });
+    mkdirSync(join(path, 'node_modules/dependency'), { recursive: true });
+    writeFileSync(join(path, 'package.json'), JSON.stringify({ name: '@earendil-works/pi-coding-agent', version }));
+    writeFileSync(join(path, 'dist/cli.js'), `#!/usr/bin/env node\nconsole.log('${version}')\n`, { mode: 0o755 });
+    writeFileSync(join(path, 'node_modules/dependency/sentinel'), byte);
+  }
+  mkdirSync(join(dir, 'bin'));
+  symlinkSync('../pi/dist/cli.js', bin);
+  const id = (path: string) => { const s = lstatSync(path, { bigint: true }); return `${s.dev}:${s.ino}`; };
+  const original = id(target), replacement = id(candidate), before = `${target}.before-${site.run}`;
+  writeFileSync(join(dir, 'pi.json'), JSON.stringify({ target, candidate, bin, entry: 'dist/cli.js',
+    original: { id: original, version: '1.0.0' }, replacement: { id: replacement, version: '2.0.0' } }));
+  mkdirSync(join(site.pkg, 'node_modules/dep'), { recursive: true });
+  mkdirSync(join(site.dir, 'package'), { recursive: true });
+  mkdirSync(join(site.agentDir, 'extensions'), { recursive: true });
+  writeFileSync(join(site.pkg, 'node_modules/dep/sentinel'), 'old spider dependency');
+  writeFileSync(join(site.pkg, 'version'), 'old');
+  writeFileSync(join(site.dir, 'package/version'), 'new');
+  writeFileSync(join(site.agentDir, 'extensions/spider.ts'), 'old shim');
+  const active = () => readFileSync(join(target, 'node_modules/dependency/sentinel'), 'utf8');
+  return { ...fixture, site, target, candidate, before, bin, original, replacement, id, active };
+}
+
+async function switchFixturePi(site: Site, revert: boolean) {
+  const path = '../deploy-min-pi';
+  const pi = await import(path);
+  pi.switchPi(site, revert);
+}
+
+it.each(['untouched', 'between renames', 'switched'] as const)(
+  'repeats install and revert from the %s exchange state without mixing trees', async state => {
+    for (const revert of [false, true]) {
+      const f = piFixture();
+      if (state !== 'untouched') renameSync(f.target, f.before);
+      if (state === 'switched') renameSync(f.candidate, f.target);
+      await switchFixturePi(f.site, revert);
+      await switchFixturePi(f.site, revert);
+      expect(f.id(f.target)).toBe(revert ? f.original : f.replacement);
+      expect(f.active()).toBe(revert ? 'old' : 'new');
+      expect(f.id(revert ? f.candidate : f.before)).toBe(revert ? f.replacement : f.original);
+      if (!revert) {
+        await switchFixturePi(f.site, true);
+        expect(f.id(f.target)).toBe(f.original);
+        expect(f.active()).toBe('old');
+      }
+    }
+  });
+
+it('leaves a foreign occupied exchange path untouched', async () => {
+  const f = piFixture();
+  renameSync(f.target, f.before);
+  mkdirSync(f.target);
+  writeFileSync(join(f.target, 'foreign'), 'do not overwrite');
+  await expect(switchFixturePi(f.site, false)).rejects.toThrow(/Pi.*exchange/i);
+  expect(readFileSync(join(f.target, 'foreign'), 'utf8')).toBe('do not overwrite');
+  expect(f.id(f.before)).toBe(f.original);
+  expect(f.id(f.candidate)).toBe(f.replacement);
+});
+
+it.each(['trial', 'repos failure', 'apply', 'restart failure'] as const)(
+  'keeps the correct package and Ledger through %s', async mode => {
+    const f = piFixture(mode === 'trial'), starts: string[] = [], before = rows(f.work);
+    const run = deployFleet([f.site], mode === 'trial', async (site, step) => {
+      if (step === 'backup' || step === 'collect' || step === 'convert' || step === 'repos' || step === 'restore')
+        await dataStep(site, step);
+      if (step === 'install' || step === 'revert') await runDeploySite(site, step);
+      if (step === 'install') expect(f.active()).toBe('new');
+      if (step === 'repos' && mode === 'repos failure') throw Error('repos interrupted');
+      if (step === 'services' || step === 'restart' || step === 'controller') starts.push(f.active());
+      if (step === 'restart' && mode === 'restart failure') throw Error('restart interrupted');
+    });
+    if (mode === 'repos failure') await expect(run).rejects.toThrow('repos interrupted');
+    else if (mode === 'restart failure') await expect(run).rejects.toThrow('restart interrupted');
+    else await run;
+    const wanted = mode === 'trial' || mode === 'repos failure' ? 'old' : 'new';
+    expect(starts).toEqual([wanted, wanted, wanted]);
+    expect(f.active()).toBe(wanted);
+    expect(rows(f.work)).toEqual(before);
+    if (wanted === 'old') {
+      expect(readFileSync(join(f.site.pkg, 'version'), 'utf8')).toBe('old');
+      expect(readFileSync(join(f.site.agentDir, 'extensions/spider.ts'), 'utf8')).toBe('old shim');
+    }
+  });
+
+it('tries Pi and Spider rollback even when database restoration fails, reporting both errors', async () => {
+  const f = piFixture(false), starts: string[] = [];
+  const run = deployFleet([f.site], false, async (site, step) => {
+    if (step === 'backup' || step === 'collect' || step === 'convert' || step === 'repos' || step === 'restore')
+      await dataStep(site, step);
+    if (step === 'install' || step === 'revert') await runDeploySite(site, step);
+    if (step === 'repos') { mkdirSync(f.candidate); throw Error('repos interrupted'); }
+    if (step === 'restore') throw Error('database restore failed');
+    if (step === 'services' || step === 'restart' || step === 'controller') starts.push(step);
+  }, undefined, undefined, true);
+  await expect(run).rejects.toThrow(/database restore failed.*Pi/s);
+  expect(starts).toEqual([]);
+  expect(readFileSync(join(f.site.pkg, 'version'), 'utf8')).toBe('old');
+  expect(f.active()).toBe('new'); // The foreign candidate path prevents a destructive Pi revert.
+
+  const other = piFixture();
+  await runDeploySite(other.site, 'install');
+  unlinkSync(join(other.site.dir, 'spider.ts'));
+  await expect(runDeploySite(other.site, 'revert')).rejects.toThrow();
+  expect(other.active()).toBe('old');
+  expect(other.id(other.target)).toBe(other.original);
+});
 
 async function collectAndConvert(site: Site) {
   for (const step of ['backup', 'collect', 'convert'] as const) await dataStep(site, step);

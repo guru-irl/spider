@@ -19,7 +19,7 @@ vi.mock('node:fs/promises', async original => {
 });
 
 type Case = 'unregistered' | 'registered' | 'child' | 'subagent' | 'unreadable-subagent' | 'reused' | 'unreadable' | 'unknown';
-async function scenario(mode: Case) {
+async function scenario(mode: Case, switchingPi = false) {
   const root = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, 'inventory-'));
   onTestFinished(() => { vi.restoreAllMocks(); fake.list.mockReset(); fake.readlink.mockReset(); rmSync(root, { recursive: true, force: true }); });
   const directory = join(root, 'subagent'); mkdirSync(directory, { mode: 0o700 });
@@ -64,7 +64,7 @@ async function scenario(mode: Case) {
     if (mode === 'unknown' && path.includes('/42/')) throw Error('unreadable');
     return path.includes('/42/') ? '/work/a' : '/work/b';
   });
-  await agents(root, root, 'site-a', '', 'fixture').stop();
+  await agents(root, root, 'site-a', '', 'fixture').stop(switchingPi);
   if (mode === 'registered') expect(signals.mock.calls).toEqual([[43, 'SIGTERM']]);
   else expect(signals).not.toHaveBeenCalled();
   const rows: string[] = JSON.parse(readFileSync(join(root, 'stop-warnings.json'), 'utf8'));
@@ -76,6 +76,12 @@ async function scenario(mode: Case) {
 it('reports an unregistered Pi with its machine and folder', async () => {
   const { rows, log } = await scenario('unregistered');
   expect(rows).toEqual([expect.stringMatching(/site-a.*PID 42.*\/work\/a.*not registered.*not updated.*restart it yourself/i)]);
+  expect(log).toContain(rows[0]);
+});
+
+it('warns an unregistered Pi about late imports during a package switch', async () => {
+  const { rows, log } = await scenario('unregistered', true);
+  expect(rows[0]).toMatch(/PID 42.*not registered.*keeps running the old version.*late import.*restart it by hand/i);
   expect(log).toContain(rows[0]);
 });
 

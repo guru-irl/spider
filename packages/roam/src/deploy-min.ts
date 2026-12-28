@@ -84,7 +84,7 @@ export class CommittedRestartError extends AggregateError {
  * run commits, service and restart failures never trigger rollback. */
 export async function deployFleet<Site>(sites: Site[], trial: boolean,
   run: (site: Site, step: Step, committed: boolean, hubSyncSuppressed?: boolean) => Promise<void>,
-  siteName: (site: Site) => string = String, keepNames?: (phase: 'save' | 'restore') => Promise<void>): Promise<void> {
+  siteName: (site: Site) => string = String, keepNames?: (phase: 'save' | 'restore') => Promise<void>, revertBroken = false): Promise<void> {
   let migrating = false, committed = false, hubSyncSuppressed = false;
   async function all(step: Step) {
     const results = await Promise.allSettled(sites.map(site => run(site, step, committed)));
@@ -98,8 +98,8 @@ export async function deployFleet<Site>(sites: Site[], trial: boolean,
     }
   }
   const broken = new Set<Site>(), errors: unknown[] = [];
-  async function each(step: Step, keep = false, skip: Site[] = []) {
-    const results = await Promise.allSettled(sites.filter(site => !broken.has(site) && !skip.includes(site)).map(async site => {
+  async function each(step: Step, keep = false, skip: Site[] = [], includeBroken = false) {
+    const results = await Promise.allSettled(sites.filter(site => (includeBroken || !broken.has(site)) && !skip.includes(site)).map(async site => {
       try { await run(site, step, committed, hubSyncSuppressed && site === sites[0]); } catch (error) {
         if (keep) broken.add(site);
         throw error;
@@ -136,7 +136,7 @@ export async function deployFleet<Site>(sites: Site[], trial: boolean,
     errors.push(failure);
     // No Pi has restarted yet, so no store has newer writes than its backup.
     if (migrating) await each('restore', true);
-    await each('revert', true);
+    await each('revert', true, [], revertBroken);
     // Hub sync runs each box's command, so keep it off if recovery left a site stopped.
     hubSyncSuppressed = broken.size > 0;
     if (hubSyncSuppressed && !broken.has(sites[0])) errors.push(Error('Hub sync left stopped while a site is stopped'));

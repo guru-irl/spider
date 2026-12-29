@@ -179,7 +179,7 @@ async function expectProvisionHold(f: ReturnType<typeof fixture>, reply: unknown
     transport: createTransport({ binary: "/fixture/hc", env: { HC_SOCKET: join(f.root, "fixture.sock") }, enrolled: [peer] }),
     journal, limits: DEFAULT_LIMITS, hubMachineId: "00000000-0000-4000-8000-000000000002",
     source: { agentRoot: dirname(releaseFile), releaseFile, piProviders: [] },
-    release: { pi: "1.2.0", intercom: "spider-owned", spiderSha256: releaseHash, nodeRange: "^22.23.4 || ^26.4.0" },
+    release: { pi: "1.2.0", intercom: "spider-owned", spiderSha256: releaseHash, nodeRange: "22.23.4 || 26.4.0" },
     destination: { home, agentDir: `${home}/.pi/agent`, npmPrefix: `${home}/.local`, supervisor: `${home}/.local/bin/supervisor` },
     withPeerLock: async (_machineId, work) => work(),
     confirm: confirmed, present: unexpected, report: unexpected, verifyPeer: unexpected, resources: unexpected, bootId: unexpected,

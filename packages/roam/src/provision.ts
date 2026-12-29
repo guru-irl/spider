@@ -63,7 +63,7 @@ function validate(input: ProvisionRequest, ports: ProvisionPorts): void {
     throw new Error("invalid-provision-destination");
   }
   if (!/^[a-f0-9]{64}$/.test(ports.release.spiderSha256) || !isExactPiVersion(ports.release.pi) || ports.release.intercom !== "spider-owned" ||
-      ports.release.nodeRange !== "^22.23.4 || ^26.4.0") throw new Error("invalid-release");
+      ports.release.nodeRange !== "22.23.4 || 26.4.0") throw new Error("invalid-release");
 }
 function safeReason(error: unknown): string {
   if (error instanceof AuthError && error.code === "unsupported-credential-command") return `${error.code} (auth.json)`;

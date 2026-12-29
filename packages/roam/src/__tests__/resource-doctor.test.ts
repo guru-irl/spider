@@ -34,7 +34,7 @@ function fixture(value: Inventory = healthyInventory()) {
     async confirm() { throw new Error("unexpected confirmation"); },
     async resources() { throw new Error("local resource probe is forbidden"); },
     async bootId() { throw new Error("boot probe is forbidden"); },
-    release: { pi: "1.2.0", intercom: "spider-owned", spiderSha256: "a".repeat(64), nodeRange: "^22.23.4 || ^26.4.0" },
+    release: { pi: "1.2.0", intercom: "spider-owned", spiderSha256: "a".repeat(64), nodeRange: "22.23.4 || 26.4.0" },
   };
   return { ports, adminRepairCalls, probeCalls, probeOptions };
 }

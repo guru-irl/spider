@@ -6,6 +6,7 @@ import { healthyInventory } from "./bootstrap-fixture";
 it.each([
   { version: "22.18.0", supported: false },
   { version: "22.19.0", supported: false },
+  { version: "22.23.3", supported: false },
   { version: "22.23.4", supported: true },
   { version: "26.4.0", supported: true },
   { version: "22.24.0", supported: true },

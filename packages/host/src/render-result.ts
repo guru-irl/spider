@@ -7,7 +7,7 @@ import { basename, isAbsolute, posix } from "node:path";
 import { mixColors, truncateToWidth, visibleWidth, stripTerminalSequences, wrapTextWithAnsi, type Component as PiComponent } from "@earendil-works/pi-tui";
 import { parseFrontmatter, type Theme } from "@earendil-works/pi-coding-agent";
 import { icon, reopenBackground, sectionRule, terminalOutput, type Component, type IconStyle } from "@spider/ui";
-import { isAgentModelRole, cachedLines, shortModel, renderRoleAccent, formatRunUsage, renderErrorResult, renderExecCall, renderExecResult, renderIndexResult, renderMessageResult, renderKillResult, renderStats, renderModels, renderAssignments, renderConfig, renderBindResult, renderMigrateResult, renderEscalation, statusIcon, fitResultLines, cardDetailIndent, cardMarker, CARD_TEXT_COLUMN, flushLeft, type ExecDetails, type ExecTransferDetails, type ExecKind, type IndexDetails, type MessageDetails, type KillDetails, type BindDetails, type MigrateDetails, type StatsSummary, type EscalationDetails, type ThemeAdapter, type PillVariant, type RunUsageCosts, type RunCostFormatter } from "@spider/ui";
+import { isAgentModelRole, cachedLines, shortModel, renderRoleAccent, formatRunUsage, renderErrorResult, renderExecCall, renderExecResult, renderIndexResult, renderMessageResult, renderKillResult, renderStats, renderModels, renderAssignments, renderConfig, renderBindResult, renderMigrateResult, renderEscalation, statusIcon, fitResultLines, cardDetailIndent, cardMarker, CARD_TEXT_COLUMN, cutWords, flushLeft, type ExecDetails, type ExecTransferDetails, type ExecKind, type IndexDetails, type MessageDetails, type KillDetails, type BindDetails, type MigrateDetails, type StatsSummary, type EscalationDetails, type ThemeAdapter, type PillVariant, type RunUsageCosts, type RunCostFormatter } from "@spider/ui";
 import {
   renderRememberResult,
   renderRecallResult,
@@ -872,6 +872,7 @@ function renderSpiderResultBody(
     const ledger = renderLedgerResult(result ?? {}, context?.args?.op, context?.isError === true || result?.isError === true, expanded, t, context?.args);
     if (ledger) return ledger;
   }
+  if (action === "report" && !isPartial) return renderReportResult(result, context, t, expanded);
   const copyTransfer = action === "exec" ? execCopyTransfer(context?.args) : undefined;
   const copyState = copyTransfer
     ? isPartial ? "partial" : context?.isError === true ? "failed" : "settled"
@@ -1029,6 +1030,22 @@ function renderSpiderResultBody(
     default:
       return textComponent(result, expanded);
   }
+}
+
+/** The title says which report it is; the line below says where to find it. */
+function renderReportResult(result: any, context: any, t: any, expanded: boolean): Component {
+  const failed = context?.isError === true || result?.isError === true || result?.details?.error != null;
+  const queued = result?.details?.status === "queued";
+  const [role, token] = failed ? ["failure", "error"] as const : queued ? ["running", "accent"] as const : ["success", "success"] as const;
+  const title = terminalOutput(String(context?.args?.title ?? "Report"), false).replace(/\s+/gu, " ").trim();
+  const app = /\.html?$/iu.test(String(context?.args?.path ?? "")) ? "Firefox" : "Zed";
+  const error = Array.isArray(result?.content) ? result.content.map((block: any) => block?.text ?? "").join("\n").trim() : "";
+  const note = failed ? terminalOutput(error || "The report was not posted.") : queued ? "On its way to the Mac. It then appears in Reports." : `In Reports, opens in ${app}`;
+  return {
+    render: width => fitResultLines([cardMarker(t.fg(token, icon(t.iconStyle, role))) + t.fg("text", expanded ? title : cutWords(title, width - CARD_TEXT_COLUMN)),
+      ...note.split("\n").map(line => cardDetailIndent() + t.fg(failed ? "error" : "muted", line))], width, expanded, CARD_TEXT_COLUMN),
+    invalidate() {},
+  };
 }
 
 function isExecAction(action: string): action is ExecKind {

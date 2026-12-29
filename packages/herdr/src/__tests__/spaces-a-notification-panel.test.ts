@@ -161,30 +161,6 @@ function panelHost(options: { checking?: boolean; hidden?: boolean; parked?: boo
 function flatten(root: any): any[] { return root && typeof root === 'object' ? [root, ...(root.items ?? []).flatMap(flatten)] : []; }
 function byId(root: any, id: string): any { return flatten(root).find(item => item.styles?.id?.[0] === id); }
 
-it('labels the received memory in the approval view without labeling local memory', async ({ onTestFinished }) => {
-  const h = panelHost();
-  onTestFinished(async () => { await h.drain(); await h.view.close(); });
-  const local = { uuid: 'local', scope: 'global', repoKey: null, ownerSessionId: null, category: 'insight', preview: 'Local note' };
-  const peer = { ...local, uuid: 'peer', preview: 'Received note', origin: 'box-preview.invalid' };
-  h.state.feeds[0].approvals = [local, peer];
-  h.state.memoryReply = (args: string[]) => {
-    expect(args).toEqual(['pending']);
-    return { code: 0, stdout: JSON.stringify({ ok: true, op: 'pending', items: [
-      { ...local, content: 'Local note', createdAt: 1 },
-      { ...peer, content: 'Received note', createdAt: 2, origin: 'box-a.invalid' },
-    ], unavailable: [] }) };
-  };
-  await h.ready; await h.drain();
-  const text = (node: any): string => typeof node === 'string' ? node : (node?.items ?? []).map(text).join(' ');
-  h.view.showMemories(h.cx);
-  expect(text(byId(h.view.render(h.cx), 'memory-peer'))).toContain('From box-preview.invalid');
-  await h.drain();
-  const view = h.view.render(h.cx);
-  expect(text(byId(view, 'memory-peer'))).toContain('From box-a.invalid');
-  expect(text(byId(view, 'memory-local'))).toContain('Local note');
-  expect(text(byId(view, 'memory-local'))).not.toContain('From ');
-});
-
 it('keeps Agents, Notifications and Machines healthy with ten old and seven current feeds', async ({ onTestFinished }) => {
   const root = mkdtempSync(resolve('.spider/scratch/mixed-feeds-'));
   onTestFinished(() => rmSync(root, { recursive: true, force: true }));

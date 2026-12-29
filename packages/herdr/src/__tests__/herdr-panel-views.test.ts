@@ -187,34 +187,13 @@ describe('panel cards', () => {
   });
 });
 
-describe('memories view', () => {
-  test('clicking the memories card lists full text with approve and reject, and decides without pi', async () => {
+describe('memory review', () => {
+  test('pending approvals do not expose review controls or launch memory', async () => {
     const output = await runPanelScene<Record<string, unknown>>(`${LIVE}
-      initView(panel,cx);await tasks[0];await drain();let tree=panel.render(cx);
-      byId(tree,'spider-memories-open').events.on_click({},cx);await drain();tree=panel.render(cx);
-      const view=byId(tree,'spider-memories');
-      const first={title:texts(byId(view,'memories-header')),back:Boolean(byId(view,'memories-back')?.events.on_click),
-        cards:['u1','u2'].map(u=>texts(byId(view,'memory-'+u))),wrap:'whitespace_normal' in byId(view,'memory-text-u1').styles,
-        list:execs.filter(e=>e[0]!=='-e')};
-      byId(view,'approve-u1').events.on_click({},cx);await drain();byId(panel.render(cx),'reject-u2').events.on_click({},cx);await drain();
-      tree=panel.render(cx);const after={cards:[byId(tree,'memory-u1')??null,texts(byId(tree,'memory-error-u2'))],decisions:execs.filter(e=>e[1]==='memory'&&e[2]!=='pending')};
-      byId(tree,'memories-back').events.on_click({},cx);tree=panel.render(cx);
-      console.log(JSON.stringify({first,after,home:Boolean(byId(tree,'spider-sessions')),pi:execs.some(e=>e[1]==='ipc')}));`, feed('planner'));
-    expect(output.first).toEqual({
-      title: ['Memories to review'], back: true, wrap: true,
-      cards: [['insight', 'Global', 'Full text of u1 that is longer than the preview.', 'Approve', 'Reject'], ['convention', 'alpha', 'Full text of u2 that is longer than the preview.', 'Approve', 'Reject']],
-      list: [['/fixture/cli.mjs', 'memory', 'pending', '--repo', '/fixture/alpha/.git']],
-    });
-    expect(output.after).toEqual({ cards: [null, ['This memory is no longer waiting for review.']],
-      decisions: [['/fixture/cli.mjs', 'memory', 'approve', '--scope', 'global', '--uuid', 'u1'], ['/fixture/cli.mjs', 'memory', 'reject', '--scope', 'repo', '--repo', '/fixture/alpha/.git', '--uuid', 'u2']] });
-    expect(output.home).toBe(true);
-    expect(output.pi).toBe(false);
-  });
-  test('an empty list says so', async () => {
-    const output = await runPanelScene<string[]>(`${LIVE}a.approvals=[{uuid:'u1',scope:'global',repoKey:null,ownerSessionId:null,category:'insight',preview:'p'}];files[0]=JSON.stringify(a);
-      initView(panel,cx);await tasks[0];await drain();byId(panel.render(cx),'spider-memories-open').events.on_click({},cx);await drain();
-      byId(panel.render(cx),'approve-u1').events.on_click({},cx);await drain();console.log(JSON.stringify(texts(byId(panel.render(cx),'spider-memories'))));`, feed('planner'));
-    expect(output).toEqual(['Memories to review', 'Nothing to review']);
+      initView(panel,cx);await tasks[0];await drain();
+      console.log(JSON.stringify({button:Boolean(byId(panel.render(cx),'spider-memories-open')),
+        memory:execs.filter(e=>e[1]==='memory')}));`, feed('planner'));
+    expect(output).toEqual({ button: false, memory: [] });
   });
 });
 

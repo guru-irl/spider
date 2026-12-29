@@ -198,7 +198,7 @@ export interface HerdrCliPorts {
   setupParts(request: SetupRequest): Promise<SetupParts>;
   doctorParts(request: SetupRequest): Promise<DoctorParts>;
   ipc?(descriptor: IpcDescriptor, request: SessionIpcRequest): Promise<SessionIpcReply>;
-  /** Memory review with no pi session: the panel's Memories view. */
+  /** Memory review from a human shell without a Pi session. */
   memoryReview?: {
     list(repoKeys: readonly string[]): MemoryReviewReply;
     decide(op: 'approve' | 'reject', target: MemoryReviewTarget): MemoryReviewReply;

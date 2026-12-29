@@ -655,7 +655,7 @@ async function handleControl(args: SpiderArgs, ctx?: DoctorActionCtx, doctorSnap
           } catch (error) {
             if (!(error instanceof PeerMemoryApprovalError)) throw error;
             const origin = memoryOriginLabels(fullCtx!.globalDb)(error.origin);
-            return { error: `This memory came from ${origin}. Ask the user to approve it in the memory review.` };
+            return { error: `This memory came from ${origin}. Ask the user, in a shell outside Pi, to run memory approve.` };
           }
         }
         case "reject":

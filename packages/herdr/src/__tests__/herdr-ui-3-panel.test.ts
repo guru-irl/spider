@@ -84,7 +84,7 @@ describe('panel rendering', () => {
     expect(output.code).toEqual([1, null, 'CaskaydiaCove Nerd Font', '#ffffff12', false]);
     expect(output.pill).toEqual([16, 10.5, '#ffffff0d', false]);
   });
-  test('an intentional row focuses its owner and the Memories control opens its view', async () => {
+  test('an intentional row focuses its owner', async () => {
     const output = await runPanelScene<{ commands: { name: string; args: unknown }[]; hover: boolean[]; tab: unknown[]; view: string; before: unknown[]; hc: unknown[]; configReads: number }>(`const a=JSON.parse(files[0]);a.updatedAt=Date.now();
       a.status={native:'blocked',effective:'blocked',message:'Approve?'};props.labelContract=${JSON.stringify(HerdrLabelContract)};
       a.approvals=[{uuid:'g',scope:'global',repoKey:null,ownerSessionId:null,category:'insight',preview:'p'}];
@@ -93,13 +93,13 @@ describe('panel rendering', () => {
       api.agents=()=>[{address:'planner',pane:'owner-pane',space:'space-3',tab:'t1',title:'Pi',program:{name:'pi'},status:'working'}];api.machines=()=>[{name:null,layout:'ready'}];
       const hc=[];let configReads=0;api.readTextFile=async()=>{configReads++;return null;};api.hc=async args=>{hc.push(args);return {code:0,stdout:JSON.stringify({core:{id:'core'}}),stderr:''};};
       initView(panel,cx);await tasks[0];await drain();const after=Date.now()+10000;Date.now=()=>after;a.updatedAt=after;files[0]=JSON.stringify(a);await panel.reload(cx);for(const timer of timers)for(let i=0;i<5;i++)timer.f(cx);await drain();const tree=panel.render(cx),before=[...hc];
-      const waiting=byId(tree,'need-intentional:'+a.sessionId+':notice-1'), memory=byId(tree,'spider-memories-open');
-      waiting.events.on_click({},cx);waiting.events.on_key_down({keystroke:{key:'a'}},cx);memory.events.on_key_down({keystroke:{key:'enter'}},cx);await drain();
-      console.log(JSON.stringify({commands,hover:[waiting,memory].map(r=>'hover' in r.styles&&'cursor_pointer' in r.styles),tab:[waiting.styles.tab_index?.[0],memory.styles.tab_index?.[0]],view:panel.view.kind,before,hc,configReads}));`, feed('planner'));
+      const waiting=byId(tree,'need-intentional:'+a.sessionId+':notice-1');
+      waiting.events.on_click({},cx);waiting.events.on_key_down({keystroke:{key:'a'}},cx);await drain();
+      console.log(JSON.stringify({commands,hover:[waiting].map(r=>'hover' in r.styles&&'cursor_pointer' in r.styles),tab:[waiting.styles.tab_index?.[0]],view:panel.view.kind,before,hc,configReads}));`, feed('planner'));
     expect(output.commands).toEqual([{ name: 'pane.focus', args: { pane: 'owner-pane' } }]);
-    expect(output.hover).toEqual([true, true]);
-    expect(output.tab).toEqual([0, 0]);
-    expect(output.view).toBe('memories');
+    expect(output.hover).toEqual([true]);
+    expect(output.tab).toEqual([0]);
+    expect(output.view).toBe('home');
     expect(output.before).toEqual([]);
     expect(output.hc).toEqual([['server', 'status', '--json']]);
     expect(output.configReads).toBe(0);

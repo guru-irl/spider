@@ -77,10 +77,10 @@ describe('Spider panel', () => {
         .replace(/import \{[^}]*\} from 'gpui-base';/, "import { v_flex, h_flex } from 'gpui-base';"))).rejects.toThrow('Button');
   });
   test('rejects nonexistent element methods', async () => {
-    await expect(scene(`panel.button('invalid','Invalid',true,()=>{}).label('Invalid');console.log(JSON.stringify([]));`)).rejects.toThrow('label');
+    await expect(scene(`(initView(panel,cx),panel.render(cx)).label('Invalid');console.log(JSON.stringify([]));`)).rejects.toThrow('label');
   });
   test('rejects non-hex background colors', async () => {
-    await expect(scene(`panel.button('invalid','Invalid',true,()=>{}).bg('transparent');console.log(JSON.stringify([]));`)).rejects.toThrow();
+    await expect(scene(`(initView(panel,cx),panel.render(cx)).bg('transparent');console.log(JSON.stringify([]));`)).rejects.toThrow();
   });
   test('live runs are a session fact, not a run list (the sidebar shows runs)', async () => {
     const output=await scene<{text: string[]; facts: string[]}>(`const f=JSON.parse(files[0]);f.runs={rows:[
@@ -232,14 +232,6 @@ describe('Spider panel', () => {
     expect(output.over).toEqual(expect.arrayContaining(['Over pace for the budget']));
     expect(output.over).not.toContain('Over budget pace');
   });
-  test('shared repository approvals load in the Memories view through the CLI, never through a pi session', async () => {
-    const output=await scene<{calls: string[][]; commands: unknown[]; view: string}>(`const a=JSON.parse(files[0]),b=JSON.parse(files[0]);a.updatedAt=b.updatedAt=Date.now();b.sessionId=b.owner.sessionId='other';b.owner.terminal.address='other';
-      a.approvals=[];b.approvals=[{uuid:'approval',scope:'repo',repoKey:'/fixture/repo-b/.git',ownerSessionId:null,category:'insight',preview:'Second'}];files.splice(0,1,JSON.stringify(a),JSON.stringify(b));
-      const calls=[];api.exec=async(cmd,args)=>{if(args[0]!=='-e')calls.push(args);return args[1]==='memory'?{code:0,stdout:JSON.stringify({ok:true,op:'pending',items:[],unavailable:[]}),stderr:''}:{code:0,stdout:JSON.stringify({feeds:files,errors:[]}),stderr:''};};
-      initView(panel,cx);await tasks[0];
-      const button=byId(panel.render(cx),'spider-memories-open');if(button)button.events.on_click({},cx);await drain();console.log(JSON.stringify({calls,commands,view:panel.view.kind}));`);
-    expect(output.calls).toEqual([['/fixture/cli.mjs','memory','pending','--repo','/fixture/repo-b/.git']]);expect(output.commands).toEqual([]);expect(output.view).toBe('memories');
-  });
   test('a run reuses its displayed viewer and focuses the viewer the session returns', async () => {
     const output=await scene<{opened: string[][]; commands: unknown[]}>(`const f=JSON.parse(files[0]);f.updatedAt=Date.now();f.runs={total:2,truncated:false,rows:[
       {id:'live-run',ownerSessionId:'fixture',name:'Live',status:'failed',childMode:'rpc',canSteer:false,startedAt:1,finishedAt:Date.now()-1000,viewer:'displayed',result:'exit 1'},
@@ -387,18 +379,5 @@ describe('Spider panel', () => {
     expect(rows.sessions[0].feed.approvals).toContainEqual(first.approvals[1]);
     expect(rows.sharedApprovals.some(a => a.uuid === 'owned')).toBe(false);
   });
-  test('session-owned and shared memories remain accessible without automatic notices', async () => {
-    const output = await scene<{ session: string[]; all: string[]; view: string; memories: boolean[] }>(`const f=JSON.parse(files[0]);
-      f.approvals.push({uuid:'owned',scope:'repo',repoKey:'repo-a',ownerSessionId:'fixture',category:'insight',preview:'Only this session'});
-      files[0]=JSON.stringify(f);initView(panel,cx);await tasks[0];panel.expanded.add('fixture');const tree=panel.render(cx);
-      const session=texts(byId(tree,'session-fixture')),all=texts(tree);
-      byId(tree,'spider-memories-open').events.on_click({},cx);await drain();const review=panel.render(cx);
-      console.log(JSON.stringify({session,all,view:panel.view.kind,memories:['approval','owned'].map(id=>Boolean(byId(review,'memory-'+id)))}));`);
-    expect(output.all.filter(text => /memor|from|shared/.test(text))).toEqual([]);
-    expect(output.all.join(' ')).not.toContain('Needs you');
-    expect(output.all.join(' ')).not.toMatch(/Only this session|Review this|Shared approvals/);
-    expect(output.session.join(' ')).not.toContain('memor');
-    expect(output.view).toBe('memories');
-    expect(output.memories).toEqual([true, true]);
-  });
+
 });

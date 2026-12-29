@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { View, div, svg } from 'gpui-kit';
-import { v_flex, h_flex, Button, TextView } from 'gpui-base';
+import { v_flex, h_flex, TextView } from 'gpui-base';
 import * as gpuiBase from 'gpui-base';
 import { exec, run, theme, watchFolder, panes, spaces, shared, setShared, props } from 'herdr';
 import * as herdr from 'herdr';
 import { FEED_REFRESH_MS, agentDisplayName, createFeedLoad, createFeedReader, panelIpcArgv, parseSessionIpcReply, requestPaneService } from './shared/feed.js';
-import { panelSessionState, projectSpacePanel, projectNotifications, pruneDismissed, readDismissed, notificationBadge, panelIsShown, projectMemoryReview, ledgerOpenRequest, projectSessionView, selectedSpace, notificationText, panelConfigProblem, soundPreference, describePanelProblems, describeFeedError, doctorCommand, projectSpaceNotifications, readDockSelection, relativeAge, ownerReadOptions, SPACE_NOTIFICATION_DISMISSED_KEY, spaceNotificationDismissals } from './data.js';
+import { panelSessionState, projectSpacePanel, projectNotifications, pruneDismissed, readDismissed, notificationBadge, panelIsShown, ledgerOpenRequest, projectSessionView, selectedSpace, notificationText, panelConfigProblem, soundPreference, describePanelProblems, describeFeedError, doctorCommand, projectSpaceNotifications, readDockSelection, relativeAge, ownerReadOptions, SPACE_NOTIFICATION_DISMISSED_KEY, spaceNotificationDismissals } from './data.js';
 /* spider-look:panel-snapshot-index-import */import { projectNavigation, indexPaneNavigation } from './shared/navigation.js';
 /* spider-look:panel-b-imports */import { describeOpenFailure } from './shared/open-failure.js';
 import { FEED_DISCONNECT_MS } from './shared/feed.js';
@@ -79,7 +79,7 @@ export default class SpiderPanel extends View {
     this.config = config; this.feeds = []; this.liveOwners = new Set(); this.errors = []; this.expanded = new Set(); this.pendingActions = new Set(); this.closed = false;
     this.coreId = ''; this.machineIds = new Map();
     this.notificationRead = 'pending'; this.notificationErrors = [];
-    // What the body shows: the home list, the Memories view, or one session's view.
+    // What the body shows: the home list or one session.
     this.view = { kind: 'home' };
     this.handle = cx.focus_handle();
     // A panel without usable paths starts nothing; render() explains how to fix it.
@@ -442,49 +442,8 @@ export default class SpiderPanel extends View {
       if (!this.closed) run('pane.focus', {terminal:viewer});
     } catch (error) { this.unavailable('Run view', error.message, cx); }
   }
-  /** Run one memory review command through spider's CLI; no pi session is involved. */
-  async memoryCli(args) {
-    const reply = await exec(this.config.nodePath, [this.config.cliPath, 'memory', ...args]);
-    let value = null; try { value = JSON.parse(String(reply.stdout).trim().split('\n').pop()); } catch { value = null; }
-    if (!value || typeof value !== 'object') throw new Error(reply.stderr?.trim() || 'Spider gave no answer.');
-    if (value.ok !== true) throw new Error(typeof value.message === 'string' ? value.message : 'Spider refused the request.');
-    return value;
-  }
-  showMemories(cx) {
-    this.view = { kind: 'memories' }; this.review = { loading: true, text: new Map(), decided: new Set(), busy: new Set(), failures: new Map(), error: null };
-    cx.notify();
-    cx.spawn(cx => this.loadReview(cx));
-  }
-  async loadReview(cx) {
-    const review = this.review;
-    try {
-      const repos = [...new Set(projectMemoryReview(this.feeds).filter(row => row.scope === 'repo' && row.repoKey).map(row => row.repoKey))];
-      const reply = await this.memoryCli(['pending', ...repos.flatMap(repo => ['--repo', repo])]);
-      for (const item of Array.isArray(reply.items) ? reply.items : [])
-        if (item && typeof item.content === 'string') review.text.set(JSON.stringify([item.scope, item.repoKey ?? null, item.uuid]), item);
-    } catch (error) { review.error = error.message; }
-    review.loading = false;
-    if (!this.closed && this.review === review) cx.notify();
-  }
-  async decide(row, op, cx) {
-    const review = this.review;
-    if (review.busy.has(row.key)) return;
-    review.busy.add(row.key); review.failures.delete(row.key); cx.notify();
-    try {
-      await this.memoryCli([op, '--scope', row.scope, ...(row.scope === 'repo' ? ['--repo', row.repoKey] : []), '--uuid', row.uuid]);
-      review.decided.add(row.key);
-    } catch (error) { review.failures.set(row.key, error.message); }
-    review.busy.delete(row.key);
-    if (!this.closed && this.review === review) cx.notify();
-  }
   mono() { return this.config?.fonts?.paths ?? 'CaskaydiaCove Nerd Font'; }
   muted() { const t = theme(); return t.muted ?? t.dim; }
-  button(id, label, enabled, action, reason = '') {
-    const t = theme();
-    return Button.new(id).child(label).px(10).py(2).rounded(0).border(1).border_color(HAIRLINE).disabled(!enabled).tooltip(reason || label)
-      .bg('#00000000').text_size(11.5).text_color(enabled ? t.foreground : t.dim).hover(s => s.bg(t.hover))
-      .on_click((_event, cx) => { if (enabled) action(cx); });
-  }
   /**
    * Agents and machines get a slim pill (small icon, monospace name, a faint
    * fill); a command reads like markdown inline code.
@@ -711,7 +670,7 @@ export default class SpiderPanel extends View {
     return v_flex().gap(6).child(div().text_color(t.dim).child(skipped ? "Spider couldn't read any session feed." : 'No live sessions')).child(doctor());
   }
   showSession(id, cx) { this.view = { kind: 'session', id }; cx.notify(); }
-  showHome(cx) { this.view = { kind: 'home' }; this.review = null; cx.notify(); }
+  showHome(cx) { this.view = { kind: 'home' }; cx.notify(); }
   /** A view's header: a back control and the title. */
   viewHeader(id, title, cx, identity = false) {
     const t = theme();
@@ -725,30 +684,6 @@ export default class SpiderPanel extends View {
       .child(div().flex_1().min_w(0).truncate().text_size(13.5).font_medium().text_color(t.foreground).child(identity ? italicName(TextView, `panel-header-${id}`, title, t.foreground) : title));
   }
   sectionTitle(text) { return div().w_full().pt(10).pb(4).text_size(12).font_medium().text_color(this.muted()).child(text); }
-  /** Pending memories with their full text, and Approve and Reject for each. */
-  memoriesView(cx) {
-    const t = theme(), review = this.review ?? { loading: true, text: new Map(), decided: new Set(), busy: new Set(), failures: new Map(), error: null };
-    const rows = projectMemoryReview(this.feeds).filter(row => !review.decided.has(row.key));
-    const view = v_flex().id('spider-memories').w_full().gap(8).child(this.viewHeader('memories', 'Memories to review', cx));
-    if (review.error) view.child(this.problemLine("Spider couldn't load the memories.", review.error, null, 'memories-error'));
-    if (!rows.length) return view.child(div().id('memories-empty').text_color(t.dim).child('Nothing to review'));
-    return view.children(rows.map(row => {
-      const full = review.text.get(row.key), busy = review.busy.has(row.key), failure = review.failures.get(row.key);
-      const text = full ? full.content : row.preview;
-      const origin = full ? full.origin : row.origin;
-      return v_flex().id(`memory-${row.uuid}`).w_full().p(10).gap(8).border(1).border_color(CARD_BORDER)
-        .child(h_flex().gap(8).items_center().text_size(11.5).text_color(this.muted())
-          .child(div().flex_none().font_medium().child(row.category))
-          .child(div().min_w(0).truncate().tooltip(row.scope === 'global' ? 'Global memory' : row.repoKey ?? 'Repo memory').child(row.scopeLabel))
-          .when(typeof origin === 'string' && origin.length > 0, e => e.child(div().min_w(0).truncate().tooltip(`From ${origin}`).child(`From ${origin}`))))
-        .child(div().id(`memory-text-${row.uuid}`).w_full().whitespace_normal().text_size(12.5).text_color(full || review.loading ? t.foreground : t.dim)
-          .tooltip(full || review.loading ? text : 'Full text unavailable; showing the preview').child(text))
-        .when(Boolean(failure), e => e.child(div().id(`memory-error-${row.uuid}`).text_size(12).text_color(t.ansi1 ?? DANGER).child(failure)))
-        .child(h_flex().gap(6)
-          .child(this.button(`approve-${row.uuid}`, 'Approve', !busy, cx => cx.spawn(cx => this.decide(row, 'approve', cx)), 'Keep this memory'))
-          .child(this.button(`reject-${row.uuid}`, 'Reject', !busy, cx => cx.spawn(cx => this.decide(row, 'reject', cx)), 'Discard this memory')));
-    }));
-  }
   /** The status mark of a run, by state; colour only for failure. */
   runMark(status) {
     const t = theme();
@@ -957,14 +892,9 @@ export default class SpiderPanel extends View {
           .child(svg(`${OWN_ICONS}/bell.svg`).size(14).flex_none())
           .when(count > 0, e => e.child(div().id('spider-bell-count').font_family(mono).text_size(12).child(String(count))))))
         .child(div().flex_1())
-        .child(div().id('spider-memories-open').p(4).text_color(t.dim).cursor_pointer().tab_index(0).tooltip('Review memories')
-          .hover(s => s.bg(t.hover).text_color(t.foreground)).on_click((_event, current) => this.showMemories(current))
-          .on_key_down((event, current) => { const key = event?.keystroke?.key ?? event?.key; if (key === 'enter' || key === 'space') this.showMemories(current); })
-          .child(svg('mods/spider-chrome/file-text.svg').size(14)))
         .child(close))
       .child(v_flex().id('spider-scroll').flex_1().min_h(0).overflow_y_scrollbar().px(16).pb(12)
         .when(problems.all.length > 0, e => e.child(this.problemsGroup(problems)))
-        .when(this.view.kind === 'memories', e => e.child(this.memoriesView(cx)))
         .when(this.view.kind === 'session', e => e.child(this.sessionView(cx)))
         // Intentional notices retain their actions here; the rail's Notifications view never uses them.
         .when(home && count > 0, e => e.child(v_flex().id('spider-notifications').gap(6).pb(12)

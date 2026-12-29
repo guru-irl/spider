@@ -107,7 +107,7 @@ export function decideMemoryReview(dbs: MemoryReviewDbs, op: 'approve' | 'reject
       return { ok: true, op, uuid: target.uuid };
     });
   } catch (error) {
-    if (error instanceof PeerMemoryApprovalError) return { ok: false, code: 'peer-approval-required', message: 'Ask the user to approve this memory in the Herdr memory review panel.' };
+    if (error instanceof PeerMemoryApprovalError) return { ok: false, code: 'peer-approval-required', message: 'Ask the user, in a shell outside Pi, to run memory approve.' };
     if (error instanceof MemoryOverflowError) return { ok: false, code: 'memory-full', message: 'Memory is full. In pi, forget an entry with spider control memory, then approve again.' };
     if (error instanceof MemoryCredentialError) return { ok: false, code: 'credential', message: error.message };
     throw error;

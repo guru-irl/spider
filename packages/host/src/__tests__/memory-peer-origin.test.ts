@@ -135,7 +135,7 @@ it("lets the agent reject received memory but not approve it", async ({ onTestFi
   const run = toolFixture(hub, onTestFinished);
   const uuid = await receiveMemory(hub, onTestFinished);
   const approval = await run("approve", uuid);
-  expect(approval.content[0]).toMatchObject({ text: expect.stringMatching(/^Error:.*box-a\.invalid.*ask the user.*memory review/i) });
+  expect(approval.content[0]).toMatchObject({ text: expect.stringMatching(/^Error:.*box-a\.invalid.*ask the user.*shell.*memory approve/i) });
   expect(getMemory(hub.db, "global", uuid)?.status).toBe("staged");
   expect((await run("reject", uuid)).details).toMatchObject({ ok: true, uuid });
   expect(getMemory(hub.db, "global", uuid)?.status).toBe("rejected");
@@ -151,7 +151,7 @@ it("refuses repo memory approval through the tool when the text came from a peer
   onTestFinished(() => db.close());
   const uuid = await receiveMemory({ db, storeKey: "repo:fixture-repo" }, onTestFinished, "repo");
   expect(await run("approve", uuid, "repo")).toMatchObject({ isError: true,
-    content: [{ text: expect.stringMatching(/^Error:.*box-a\.invalid.*memory review/i) }],
+    content: [{ text: expect.stringMatching(/^Error:.*box-a\.invalid.*shell.*memory approve/i) }],
   });
   expect(getMemory(db, "repo", uuid)?.status).toBe("staged");
 });
@@ -164,12 +164,12 @@ it.for([
   const hub = hubFixture(onTestFinished);
   const uuid = await receiveMemory(hub, onTestFinished);
   expect(await approveViaCli(hub.root, uuid, env)).toMatchObject({ exitCode: 1,
-    reply: { ok: false, message: expect.stringMatching(/memory review panel/i) },
+    reply: { ok: false, message: expect.stringMatching(/shell.*memory approve/i) },
   });
   expect(getMemory(hub.db, "global", uuid)?.status).toBe("staged");
 });
 
-it("approves peer text through the CLI when launched like the panel", async ({ onTestFinished }) => {
+it("approves peer text through the CLI from a human shell", async ({ onTestFinished }) => {
   const hub = hubFixture(onTestFinished);
   const uuid = await receiveMemory(hub, onTestFinished);
   expect(await approveViaCli(hub.root, uuid, {})).toEqual({ exitCode: 0, reply: { ok: true, op: "approve", uuid } });

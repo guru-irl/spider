@@ -200,6 +200,23 @@ it('publishes a private atomic snapshot, retries it unchanged, and waits for a m
   expect(readFileSync(join(dir, 'report.md'), 'utf8')).toBe('snapshot');
 });
 
+it('gives the Reports panel the session of a remote report only with a matching origin', async () => {
+  const f = fixture(), reports = join(f.home, 'catalog', 'reports');
+  const add = (id: string, origin: Record<string, unknown> | null) => {
+    const dir = join(reports, id), sha256 = createHash('sha256').update('snapshot').digest('hex');
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(dir, 'report.md'), 'snapshot', { mode: 0o600 });
+    writeFileSync(join(dir, 'metadata.json'), JSON.stringify({ id, title: 'Notes', agent: 'Writer', spaceId: null, createdAt: 1,
+      extension: '.md', sha256, sessionId: 'session-r', generation: 'b'.repeat(32) }), { mode: 0o600 });
+    if (origin) writeFileSync(join(dir, 'origin.json'), JSON.stringify({ id, sha256, coreId: 'c'.repeat(32), ...origin }), { mode: 0o600 });
+  };
+  add('1'.repeat(64), {});
+  add('2'.repeat(64), { sha256: '0'.repeat(64) });
+  add('3'.repeat(64), null);
+  const rows = await reportCatalog(join(f.home, 'catalog'), async () => {}).list();
+  expect(rows.map(row => [row.id[0], row.spaceId, row.sessionId])).toEqual([['1', null, 'session-r'], ['2', null, undefined], ['3', null, undefined]]);
+});
+
 it('retries the original snapshot after its source is removed', async () => {
   const f = fixture(); f.provision();
   const first = await f.post();
@@ -304,14 +321,14 @@ it('reports queued until the matching receiver acknowledgment and never requests
   let lookups = 0;
   f.session.space = async () => { lookups++; return 'unmapped-remote-space'; };
   const queued = await executeReportPost(f.args, f.session, { deliver: f.deliver });
-  expect(queued.text).toMatch(/^Queued report /);
+  expect(queued.text).toBe(`Queued "Notes". It appears in Reports once the Mac has picked it up. Don't post it again. ID: ${queued.details.id}`);
   expect(queued.details.status).toBe('queued');
   expect(lookups).toBe(0);
   const dir = join(f.outbox, queued.details.id);
   expect(JSON.parse(readFileSync(join(dir, 'metadata.json'), 'utf8')).spaceId).toBeNull();
   acknowledge(dir, { id: queued.details.id, sha256: createHash('sha256').update('snapshot').digest('hex'), status: 'published' });
   const published = await executeReportPost(f.args, f.session, { deliver: f.deliver });
-  expect(published.text).toMatch(/^Published report /);
+  expect(published.text).toBe(`Published "Notes" in Reports. ID: ${published.details.id}`);
   expect(published.details.status).toBe('published');
   expect(lookups).toBe(0);
 });
@@ -339,7 +356,7 @@ it('routes a roamed box action through the production default outbox', async () 
   expect(action).toBeTypeOf('function');
   const ctx = { cwd: f.home, sessionId: 'session', toolCallId: 'call', globalDb: db };
   const queued = await action!(f.args, ctx as never) as { text: string; details: { id: string; status: string } };
-  expect(queued.text).toMatch(/^Queued report /);
+  expect(queued.text).toBe(`Queued "Notes". It appears in Reports once the Mac has picked it up. Don't post it again. ID: ${queued.details.id}`);
   expect(queued.details.status).toBe('queued');
   const dir = join(f.outbox, queued.details.id);
   expect(JSON.parse(readFileSync(join(dir, 'metadata.json'), 'utf8'))).toMatchObject({ agent: 'Writer', spaceId: null, sessionId: 'session', generation: 'a'.repeat(32) });
@@ -347,7 +364,7 @@ it('routes a roamed box action through the production default outbox', async () 
   expect(await action!(f.args, ctx as never)).toEqual(queued);
   acknowledge(dir, { id: queued.details.id, sha256: createHash('sha256').update('snapshot').digest('hex'), status: 'published' });
   const published = await action!(f.args, ctx as never) as { text: string; details: { status: string } };
-  expect(published.text).toMatch(/^Published report /);
+  expect(published.text).toMatch(/^Published "Notes" in Reports\. ID: [a-f0-9]{64}$/);
   expect(published.details.status).toBe('published');
 });
 

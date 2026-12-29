@@ -28,7 +28,8 @@ it('stages a standalone panel with all its relative imports', () => {
 function nodes(el: any): any[] { return typeof el === 'object' ? [el, ...el.items.flatMap(nodes)] : []; }
 function text(el: any): string[] { return typeof el === 'string' ? [el] : el.items.flatMap(text); }
 function agent(name: string, id: string, accent?: string, space = 'a') {
-  return { pane: { pane: `pane-${id}`, terminal: id, tab: `tab-${space}`, title: `π - ${name} - work` },
+  // reports: Herdr lists an agent only while its program reports a status.
+  return { reports: true, pane: { pane: `pane-${id}`, terminal: id, tab: `tab-${space}`, title: `π - ${name} - work` },
     terminal: { address: id, state: 'live', labels: { 'spider.kind': 'session', 'spider.session': id,
       ...(accent === undefined ? {} : { 'spider.session-accent': accent }) } as Record<string, string> } };
 }
@@ -39,7 +40,9 @@ function mount(reports: Report[], hidden = false, agents: ReturnType<typeof agen
   let tick: () => void;
   const cx = { notify() {}, stop_propagation() {}, spawn(fn: (cx: unknown) => unknown) { tasks.push(Promise.resolve().then(() => fn(cx))); },
     timer: { every(_ms: number, fn: (cx: unknown) => void) { tick = () => fn(cx); return { cancel() { state.cancelled = true; } }; } } };
-  const inventory = { panes: () => agents.filter(a => a.terminal.state === 'live').map(a => a.pane), terminals: () => agents.map(a => a.terminal) };
+  const shown = () => agents.filter(a => a.terminal.state === 'live' && a.pane.tab);
+  const inventory = { panes: () => shown().map(a => a.pane), terminals: () => [...new Map(agents.map(a => [a.terminal.address, a.terminal])).values()],
+    agents: () => shown().filter(a => a.reports).map(a => ({ address: a.terminal.address, pane: a.pane.pane, space: a.pane.tab.replace('tab-', '') })) };
   const api = { ...ui['gpui-kit'], ...ui['gpui-base'], accentPill, DEFAULT_SESSION_ACCENT, sessionAccent, italicName, panelIsShown, selectedSpace, createReportClient, ...inventory,
     Date: class extends Date { static now() { return state.now; } }, herdr: inventory, theme: () => palette, props: () => config, layout: () => panel,
     spaces: () => ['a', 'b'].map(id => ({ id, name: id === 'a' ? 'Studio' : 'Home', active: id === state.space, tabs: [{ id: `tab-${id}` }] })),
@@ -88,6 +91,53 @@ it('shows the current space newest first with local date groups, then includes u
   s.state.space = ''; s.key('reports-current');
   expect(text(s.render())).not.toContain('draft.md');
   s.click('reports-close'); expect(s.commands).toEqual([['layout.hide', { id: 'panel' }]]);
+});
+
+it('shows a report from another machine in the space its agent is in now', async () => {
+  const remote = agent('lumen', 'gpn/t7', 'session-r:#8b2020', 'b');
+  const s = mount([{ ...row, spaceId: null, sessionId: 'session-r' }], false, [remote]);
+  await s.drain();
+  expect(text(s.render())).toContain('Studio · 0 reports');
+  s.state.space = 'b';
+  expect(text(s.render())).toEqual(expect.arrayContaining(['Home · 1 report', '1 unread', row.title]));
+  remote.pane.tab = 'tab-a';
+  expect(text(s.render())).not.toContain(row.title);
+  s.state.space = 'a';
+  expect(text(s.render())).toContain(row.title);
+  remote.reports = false; // Pi has quit; its shell and labels are still there.
+  expect(text(s.render())).not.toContain(row.title);
+  s.click('reports-all');
+  expect(text(s.render())).toContain(row.title);
+});
+
+it('keeps a report under All when its agent is open in two spaces or its pane shows another session', async () => {
+  const report = { ...row, spaceId: null, sessionId: 'session-r' };
+  const twice = mount([report], false, [agent('lumen', 'one', 'session-r:#8b2020'), agent('lumen', 'two', 'session-r:#8b2020', 'b')]);
+  await twice.drain();
+  expect(text(twice.render())).not.toContain(row.title);
+  const one = agent('lumen', 'one', 'session-r:#8b2020', 'b'), other = { ...one, pane: { ...one.pane, pane: 'pane-again', tab: 'tab-a' } };
+  for (const order of [[one, other], [other, one]]) {
+    const mirrored = mount([report], false, order);
+    await mirrored.drain();
+    expect(text(mirrored.render())).not.toContain(row.title);
+  }
+  const switched = mount([report], false, [agent('lumen', 'one', 'session-n:#8b2020')]);
+  await switched.drain();
+  expect(text(switched.render())).not.toContain(row.title);
+});
+
+it('finds the space of an agent whose session also has a terminal without a pane or a labelled viewer elsewhere', async () => {
+  const hidden = agent('lumen', 'two', 'session-r:#8b2020'), viewer = agent('lumen', 'three', 'session-r:#8b2020', 'b');
+  hidden.pane.tab = ''; viewer.terminal.labels['spider.kind'] = 'viewer';
+  const s = mount([{ ...row, spaceId: null, sessionId: 'session-r' }], false, [agent('lumen', 'one', 'session-r:#8b2020'), hidden, viewer]);
+  await s.drain();
+  expect(text(s.render())).toContain(row.title);
+});
+
+it('keeps the space saved with a report from this Mac after its agent moves', async () => {
+  const s = mount([{ ...row, sessionId: 'session-m' }], false, [agent('lumen', 'one', 'session-m:#8b2020', 'b')]);
+  await s.drain();
+  expect(text(s.render())).toContain(row.title);
 });
 
 it('opens from the entire row once, passing only its ID, with a real pill and a muted app hint', async () => {

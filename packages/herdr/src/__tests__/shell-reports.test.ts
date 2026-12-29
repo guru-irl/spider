@@ -126,6 +126,13 @@ it('keeps a report under All when its agent is open in two spaces or its pane sh
   expect(text(switched.render())).not.toContain(row.title);
 });
 
+it('finds the space of an agent whose session ID contains a colon', async () => {
+  const id = 'Pi.agent_1:two-three';
+  const s = mount([{ ...row, spaceId: null, sessionId: id }], false, [agent('lumen', 'one', `${id}:#8b2020`)]);
+  await s.drain();
+  expect(text(s.render())).toContain(row.title);
+});
+
 it('finds the space of an agent whose session also has a terminal without a pane or a labelled viewer elsewhere', async () => {
   const hidden = agent('lumen', 'two', 'session-r:#8b2020'), viewer = agent('lumen', 'three', 'session-r:#8b2020', 'b');
   hidden.pane.tab = ''; viewer.terminal.labels['spider.kind'] = 'viewer';

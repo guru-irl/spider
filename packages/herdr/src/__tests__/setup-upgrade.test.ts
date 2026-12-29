@@ -1,10 +1,21 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import { afterEach, expect, test } from 'vitest';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { afterEach, expect, test, vi } from 'vitest';
+import * as fs from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile, symlink, rename } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import { execFileSync } from 'node:child_process';
 import * as backup from '../setup/backup.js';
-import type { InstallFile } from '../setup/installer.js';
+import { setupHerdr, type InstallFile, type SetupContext, type SetupRequest } from '../setup/installer.js';
+import { fixture as setupFixture, registerSetupCleanup } from './setup-fixture.js';
+import { createInProcessHerdrHarness } from './setup-inprocess-harness.js';
+import { createProductionHerdrCliPorts } from '../../../host/src/herdr/ports.js';
+
+vi.mock('node:fs/promises', async importOriginal => {
+  const actual = await importOriginal<typeof fs>();
+  return { ...actual, readFile: vi.fn(actual.readFile), rename: vi.fn(actual.rename), open: vi.fn(actual.open), unlink: vi.fn(actual.unlink) };
+});
+registerSetupCleanup();
 const roots: string[] = [];
 afterEach(async () => { for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true }); });
 async function fx() {
@@ -77,4 +88,62 @@ test('keys: rollback after the user deleted keys.json', async () => {
   expect(saved.entries).toEqual([]);
   expect(warnings).toEqual([expect.stringMatching(/keys\.json.*deleted.*released/i)]);
   expect(await readFile(path).then(() => true, () => false)).toBe(false);
+});
+
+test('enrollment preserves recovered owners and saved paths across a bin switch', async () => {
+  const f = await setupFixture('fake', createInProcessHerdrHarness);
+  const assets = join(f.h.root, 'packages/herdr/assets/shell'), cli = join(f.h.root, 'dist/herdr/cli.mjs');
+  await mkdir(assets, { recursive: true }); await mkdir(dirname(cli), { recursive: true });
+  await writeFile(join(assets, 'resume.sh'), await readFile(join(process.cwd(), 'packages/herdr/assets/shell/resume.sh')));
+  await writeFile(cli, `process.stdout.write("printf resume-ok")`);
+  const ports = createProductionHerdrCliPorts(f.h.root, { SPIDER_GLOBAL_ROOT: f.request.config.globalRoot, HC_SOCKET: f.h.localSocket, HC_SESSION: 'fixture' });
+  f.parts.installResume = (await ports.setupParts(f.request)).installResume;
+  await writeFile(f.request.config.shellRc, 'alias mine=keep\n');
+  const first = await setupHerdr(f.request, f.parts), preflight = f.parts.preflight;
+  const nodeBin = join(f.request.config.globalRoot, 'node-bin'), stable = join(nodeBin, 'node');
+  const one = join(f.h.root, 'bin-one'), two = join(f.h.root, 'bin-two');
+  await mkdir(one); await mkdir(two); await symlink(process.execPath, join(one, 'node')); await symlink(process.execPath, join(two, 'node'));
+  await chmod(f.request.config.globalRoot, 0o700); await symlink(one, nodeBin);
+  f.parts.preflight = async request => ({ ...await preflight(request), recoveredCutover: first.cutover!, cutoverActions: [] });
+  const cutover = vi.fn(async () => { throw new Error('Must not restart recovered owners'); });
+  f.parts.cutover = cutover;
+  await setupHerdr(f.request, f.parts);
+  const enrolled = await backup.readJournal(f.request.journalRoot);
+  expect(enrolled.launcherNodePath).toBe(stable);
+  expect(cutover).not.toHaveBeenCalled();
+  const props = JSON.parse(await readFile(f.paths.props, 'utf8'));
+  expect(props.mods.every((mod: { props: { nodePath: string } }) => mod.props.nodePath === stable)).toBe(true);
+  const rc = await readFile(f.request.config.shellRc, 'utf8');
+  expect(rc).toContain(stable); expect(rc).toContain('alias mine=keep');
+  await symlink(two, join(f.h.root, 'next')); await rename(join(f.h.root, 'next'), nodeBin); await rm(one, { recursive: true });
+  expect((await setupHerdr(f.request, f.parts)).writes).toEqual([]);
+  expect((await backup.readJournal(f.request.journalRoot)).cutoverFingerprint).toBe(enrolled.cutoverFingerprint);
+  const launcher = ports.spacePorts(f.request).launcher.nodePath;
+  expect(launcher).toBe(stable);
+  expect(execFileSync(launcher, ['--version'], { encoding: 'utf8' }).trim()).toBe(process.version);
+  expect(execFileSync('/bin/zsh', ['-f', '-i', '-c', `. '${f.request.config.shellRc}'`], {
+    env: { HOME: f.h.root, PATH: '/usr/bin:/bin', HC_TERMINAL_ID: 'fixture', HC_TERMINAL_SOCKET: join(f.h.root, 'core.sock') }, encoding: 'utf8',
+  })).toContain('resume-ok');
+  await writeFile(f.request.config.shellRc, rc.replace('# spider:resume:start', '# spider:resume:start\nuser change'));
+  await expect(setupHerdr(f.request, f.parts)).rejects.toMatchObject({ code: 'managed-artifact-changed' });
+  await writeFile(f.request.config.shellRc, rc);
+  const reconcile = vi.fn(async (_request: SetupRequest, context: SetupContext) => { await context.recordCutover(first.cutover!); return first.cutover!; });
+  f.parts.reconcileCutover = reconcile;
+  f.parts.preflight = async request => ({ ...await preflight(request), recoveredCutover: first.cutover!, cutoverActions: ['allocate'], cutoverNeedsRecheck: true });
+  await setupHerdr(f.request, f.parts);
+  expect(reconcile).toHaveBeenCalledOnce();
+  await ports.dispose();
+});
+
+test('an unchanged install repairs a stale launcher-only journal entry', async () => {
+  const f = await setupFixture('fake', createInProcessHerdrHarness);
+  const bin = join(f.h.root, 'bin'); await mkdir(bin); await symlink(process.execPath, join(bin, 'node'));
+  const stable = join(f.request.config.globalRoot, 'node-bin', 'node');
+  await chmod(f.request.config.globalRoot, 0o700); await symlink(bin, join(f.request.config.globalRoot, 'node-bin'));
+  const first = await setupHerdr(f.request, f.parts), preflight = f.parts.preflight;
+  f.parts.preflight = async request => ({ ...await preflight(request), recoveredCutover: first.cutover!, cutoverActions: [] });
+  const journal = await backup.readJournal(f.request.journalRoot); journal.launcherNodePath = '/obsolete/node';
+  await backup.saveJournal(f.request.journalRoot, journal);
+  expect((await setupHerdr(f.request, f.parts)).writes).toEqual([]);
+  expect((await backup.readJournal(f.request.journalRoot)).launcherNodePath).toBe(stable);
 });

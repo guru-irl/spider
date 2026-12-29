@@ -49,6 +49,7 @@ import { createDoctorFeedInspection } from './doctor-feeds.js';
 import { sessionFeedIsFresh } from '@spider/herdr/feed/freshness';
 import { rejectSymlinks, snapshot, digest, managedProjection, rootNotesValue, readJournal, saveJournal, withSetupLock, validateFiles, prepareBackups, applyFiles, missingKeyMapMessage, type KeyBinding, type KeySections } from '@spider/herdr/setup/backup';
 import { CoreOnlySetupError, runtimeInstallPath, standardHerdrConfigPath, type SetupRequest, type SetupParts, type SetupContext, type CutoverResult, type InstallFile, type RuntimeRootObservation, type ProbeTarget } from '@spider/herdr/setup/installer';
+import { localNodePath, resumeLaunchEnvironment } from '@spider/herdr/setup/local-node';
 import { reportCatalog, type ReportAdapters } from '../reports.js';
 import { observeReportSpaces } from './report-spaces.js';
 import { localReportPreview } from './report-preview.js';
@@ -508,7 +509,7 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
         await walk(directory); return files;
       },
       layoutSnapshot: () => readAppLayout(request.config.app.binary, appEnv(request)),
-      launcher: { nodePath: process.execPath, cliPath: join(packageRoot, 'dist/herdr/cli.mjs'), configPath: request.configPath, generation: readPauseGeneration(request.config.globalRoot) }, clock: Date.now,
+      launcher: { nodePath: localNodePath(request.config.globalRoot), cliPath: join(packageRoot, 'dist/herdr/cli.mjs'), configPath: request.configPath, generation: readPauseGeneration(request.config.globalRoot) }, clock: Date.now,
       waitForChange: (deadline, signal) => new Promise<void>(resolve => { let timer: ReturnType<typeof setTimeout>; const done = () => { clearTimeout(timer); signal.removeEventListener('abort', done); resolve(); }; timer = setTimeout(done, Math.max(0, Math.min(250, deadline - Date.now()))); signal.addEventListener('abort', done, { once: true }); if (signal.aborted) done(); }),
       reportLive: records => { for (const record of records) process.stderr.write(`Close session ${record.sessionName ?? record.sessionId ?? '(unnamed)'} (PID ${record.pid}) before cutover.\n`); },
       reportBlocked: message => process.stderr.write(message + '\n'),
@@ -863,7 +864,7 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
       const journal = await readJournal(request.journalRoot);
       const release = ['mods', 'clones', 'patch-version', 'layout-theme'].includes(item) ? await appVersion(request) : undefined;
       const hasToast = true;
-      const context: SetupContext = { labelContract: HerdrLabelContract, installed: Object.fromEntries(journal.entries.flatMap(entry => entry.after === null ? [] : [[entry.path, entry.after] as const])), retiredTerminals: [], priorCutover: journal.cutover, recordCutover: async () => { throw new HerdrError('doctor-read-only', 'Doctor cannot record a cutover'); }, modProps: modNames.map(name => ({ directory: join(request.config.app.home, 'mods', `spider-${name}`), props: { modId: `spider-${name}`, feedRoot: join(request.config.globalRoot, 'herdr'), cliPath: join(packageRoot, 'dist/herdr/cli.mjs'), nodePath: process.execPath, appBinary: request.config.app.binary, configPath: request.configPath, labelContract: HerdrLabelContract } })) };
+      const context: SetupContext = { labelContract: HerdrLabelContract, installed: Object.fromEntries(journal.entries.flatMap(entry => entry.after === null ? [] : [[entry.path, entry.after] as const])), retiredTerminals: [], priorCutover: journal.cutover, recordCutover: async () => { throw new HerdrError('doctor-read-only', 'Doctor cannot record a cutover'); }, modProps: modNames.map(name => ({ directory: join(request.config.app.home, 'mods', `spider-${name}`), props: { modId: `spider-${name}`, feedRoot: join(request.config.globalRoot, 'herdr'), cliPath: join(packageRoot, 'dist/herdr/cli.mjs'), nodePath: localNodePath(request.config.globalRoot), appBinary: request.config.app.binary, configPath: request.configPath, labelContract: HerdrLabelContract } })) };
       const compareFiles = async (files: readonly InstallFile[]) => {
         const parents = new Set(files.map(file => dirname(resolve(file.path))));
         for (const parent of parents) await rejectSymlinks(parent);
@@ -988,7 +989,7 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
       }
       if (item === 'resume') {
         const hookPath = join(request.config.globalRoot, 'herdr/resume.sh');
-        const expected = Buffer.from(buildResumeBlock({ nodePath: process.execPath, cliPath: join(packageRoot, 'dist/herdr/cli.mjs'), configPath: request.configPath, hookPath }));
+        const expected = Buffer.from(buildResumeBlock({ nodePath: localNodePath(request.config.globalRoot), cliPath: join(packageRoot, 'dist/herdr/cli.mjs'), configPath: request.configPath, hookPath }));
         if (managedProjection((await snapshot(request.config.shellRc)).bytes, { kind: 'resume' }) !== managedProjection(expected, { kind: 'resume' })) return failure('resume-block-mismatch', 'The marked resume block is missing or changed');
         if (!(await snapshot(hookPath)).bytes?.equals(await readFile(join(packageRoot, 'packages/herdr/assets/shell/resume.sh')))) return failure('resume-hook-mismatch', 'Installed resume hook differs');
         return { failures: [] };
@@ -1221,7 +1222,7 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
         installResume: async (request, context) => {
           const hookPath = join(request.config.globalRoot, 'herdr/resume.sh'), current = await snapshot(request.config.shellRc);
           let block: string;
-          try { block = buildResumeBlock({ nodePath: process.execPath, cliPath: join(packageRoot, 'dist/herdr/cli.mjs'), configPath: request.configPath, hookPath, existingRc: current.bytes?.toString() }); }
+          try { block = buildResumeBlock({ nodePath: localNodePath(request.config.globalRoot), cliPath: join(packageRoot, 'dist/herdr/cli.mjs'), configPath: request.configPath, hookPath, existingRc: current.bytes?.toString() }); }
           catch (error) {
             if (error instanceof HerdrError && error.code === 'resume-hook-conflict' && context.installed[request.config.shellRc]) throw new HerdrError('managed-artifact-changed', `Restore the single recorded spider resume block in ${request.config.shellRc}, then rerun setup. Unrelated shell edits are preserved.`);
             throw error;
@@ -1400,7 +1401,7 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
             if (!accepted || accepted.sessionId !== offer.sessionId || !admitDeploy(globalRoot, 'resume', accepted.sessionId)) return watch;
             offer = accepted;
           }
-          const shell = resumeOfferShell(offer, { nodePath: process.execPath, cliPath: join(packageRoot, 'dist/herdr/cli.mjs'), configPath: request.configPath, hookPath: join(root, 'resume.sh') }, mode);
+          const shell = resumeOfferShell(offer, { nodePath: localNodePath(request.config.globalRoot), cliPath: join(packageRoot, 'dist/herdr/cli.mjs'), configPath: request.configPath, hookPath: join(root, 'resume.sh') }, mode);
           const marker = `  (cd -- ${shellQuote(offer.cwd)} && command `;
           if (!shell.includes(marker)) throw new Error('resume-offer-invalid');
           return watch + shell.replace(marker, `  (cd -- ${shellQuote(offer.cwd)} && SPIDER_HERDR_RESUME_GENERATION=${generation} command `);
@@ -1430,7 +1431,7 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
       const resume = !selection.cutover && env.HC_TERMINAL_ID && env.HC_TERMINAL_SOCKET ? { registry: createTerminalRegistry(root), terminal: await client(request).caller(env) } : undefined;
       await withProcessLock(root, `resume-launch:${file}`, () => launchSession({ sessionFile: file, sessionId: selection.sessionId as SessionId, cwd: selection.cwd, environment: { agentDirectory: request.config.agentDirectory, extensionArguments: [] } }, { leases: inventory.leases, processInventory: inventory, processIdentity: identity, env: launchEnv, resume, leasePolicy: selection.cutover ? { mode: 'cutover' } : { mode: 'switch', sessionId: selection.sessionId as SessionId },
         spawnPi: async spawnRequest => withDeploySpawn(globalRoot, generation, async () => {
-          const childEnv = { ...spawnRequest.env };
+          const childEnv = selection.cutover ? { ...spawnRequest.env } : resumeLaunchEnvironment(spawnRequest.env, request.config.globalRoot);
           delete childEnv.SPIDER_DEPLOY_LAUNCH_FILE;
           const child = spawn(spawnRequest.argv[0], spawnRequest.argv.slice(1), { cwd: spawnRequest.cwd, env: childEnv, stdio: 'inherit' });
           // Subscribe before any await: startup failure can precede lease transfer or owner activation.

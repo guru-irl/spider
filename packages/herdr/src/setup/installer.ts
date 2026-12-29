@@ -11,6 +11,7 @@ import { digest, snapshot, atomicWrite, removeFile, readJournal, saveJournal, ow
 import { probeLaunch, type DoctorReport, type RuntimeInventory } from './doctor.js';
 import { checkRemoteNodeVersion, REMOTE_NODE_MINIMUM } from '../remote/node-version.js';
 import { shellQuote } from '../sessions/resume.js';
+import { localNodePath } from './local-node.js';
 import { chmod, lstat, mkdir, rmdir } from 'node:fs/promises';
 import type { RuntimeDirectoryProbe } from '../remote/runtime.js';
 import { planModStorage } from './mod-storage.js';
@@ -259,7 +260,7 @@ async function installedModProps(request: SetupRequest, copies: readonly ModCopy
       throw new HerdrError('invalid-mod-id', 'Every installed modId must equal its direct mod-directory name');
     await rejectSymlinks(directory);
     result.push({ directory, props: { ...copy.props, modId, localMachineName: localMachineLabel(), feedRoot: join(request.config.globalRoot, 'herdr'),
-        cliPath: join(request.packageRoot, 'dist/herdr/cli.mjs'), nodePath: process.execPath, appBinary: request.config.app.binary, configPath: request.configPath, labelContract: HerdrLabelContract } });
+        cliPath: join(request.packageRoot, 'dist/herdr/cli.mjs'), nodePath: localNodePath(request.config.globalRoot), appBinary: request.config.app.binary, configPath: request.configPath, labelContract: HerdrLabelContract } });
   }
   return result;
 }
@@ -319,6 +320,7 @@ export async function setupHerdr(request: SetupRequest, parts: SetupParts): Prom
     };
     const reconcilingCutover = journal.cutoverPending;
     let needsAppSelection = !journal.verified;
+    const nodePath = localNodePath(request.config.globalRoot);
     const preflight = await parts.preflight(request);
     const modProps = await installedModProps(request, preflight.mods);
     if (journal.cutoverPending) {
@@ -330,7 +332,7 @@ export async function setupHerdr(request: SetupRequest, parts: SetupParts): Prom
     }
     const fingerprint = digest(Buffer.from(JSON.stringify({ assets: preflight.fingerprint, config: request.config, targets: preflight.targets, modProps })));
     const retiredTerminals = !journal.verified && journal.fingerprint === fingerprint ? journal.retiredTerminals : [...preflight.retiredTerminals];
-    const cutoverFingerprint = digest(Buffer.from(JSON.stringify({ layout: request.config.layout ?? 'panes', spaces: request.config.spaces, core: preflight.coreIdentity, appHome: request.config.app.home, agentDirectory: request.config.agentDirectory, globalRoot: request.config.globalRoot, configPath: request.configPath, cliPath: join(request.packageRoot, 'dist/herdr/cli.mjs'), nodePath: process.execPath })));
+    const cutoverFingerprint = digest(Buffer.from(JSON.stringify({ layout: request.config.layout ?? 'panes', spaces: request.config.spaces, core: preflight.coreIdentity, appHome: request.config.app.home, agentDirectory: request.config.agentDirectory, globalRoot: request.config.globalRoot, configPath: request.configPath, cliPath: join(request.packageRoot, 'dist/herdr/cli.mjs'), nodePath })));
     const runningInPlace = journal.verified && !reconcilingCutover && preflight.recoveredCutover && preflight.cutoverActions?.length === 0;
     const cutoverNeeded = !runningInPlace && (preflight.cutoverNeedsRecheck || reconcilingCutover || !journal.verified || journal.cutover === null || (journal.cutoverFingerprint === undefined ? !journal.verified || journal.fingerprint !== fingerprint : journal.cutoverFingerprint !== cutoverFingerprint));
     const previousCutover = JSON.stringify([journal.cutover, journal.cutoverFingerprint]);
@@ -343,7 +345,7 @@ export async function setupHerdr(request: SetupRequest, parts: SetupParts): Prom
         assertNoRetiredTerminalReuse(retiredTerminals, result);
         journal.cutover = result;
         journal.cutoverFingerprint = cutoverFingerprint;
-        journal.launcherNodePath = process.execPath;
+        journal.launcherNodePath = nodePath;
         journal.cutoverPending = false;
         await saveSetupJournal();
       } };
@@ -648,7 +650,8 @@ export async function setupHerdr(request: SetupRequest, parts: SetupParts): Prom
     const runtimeTemplates = new Set(runtimeTemplatePaths(request));
     const runtimeRewritten = (file: InstallFile) => file.path === layoutPath || file.copyFrom || runtimeTemplates.has(file.path);
     const substantive = !!migration || retired.length > 0 || !!selectionFile || fileActions.some(action => action.action !== 'unchanged' && files.some(file => file.path === action.path && !file.snapshotOnly && !runtimeRewritten(file) && digest(file.bytes) !== file.expected)) || !!endpointPlan?.changed;
-    if (!unchanged || endpointPlan?.changed || !endpointPlan && parts.stagePaneEndpoint || cutoverMetadataChanged || runningInPlace && preflight.cutoverNeedsRecheck && parts.persistCutover)
+    const launcherMetadataChanged = unchanged && nodePath !== process.execPath && journal.launcherNodePath !== nodePath;
+    if (!unchanged || endpointPlan?.changed || !endpointPlan && parts.stagePaneEndpoint || cutoverMetadataChanged || launcherMetadataChanged || runningInPlace && preflight.cutoverNeedsRecheck && parts.persistCutover)
       checkpoint = await beginRunCheckpoint(request.journalRoot, checkpointPaths, substantive);
     try {
       if (migration) {
@@ -675,6 +678,7 @@ export async function setupHerdr(request: SetupRequest, parts: SetupParts): Prom
       if (unchanged) {
         await sweepRetiredFonts();
         await bootstrap(); // Repair root loss without repeating cutover or unrelated setup writes.
+        if (launcherMetadataChanged) { journal.launcherNodePath = nodePath; await saveSetupJournal(); }
         const doctor = await verify();
         if (doctor.failures.length) throw new HerdrError('setup-verification-failed', 'Installed setup failed verification', { failures: doctor.failures });
         if (recordRuntimes() || cutoverMetadataChanged) {
@@ -817,7 +821,7 @@ export async function setupHerdr(request: SetupRequest, parts: SetupParts): Prom
           writes.push(legacyPath);
         }
         journal.cutoverFingerprint = cutoverFingerprint;
-        journal.launcherNodePath = process.execPath;
+        journal.launcherNodePath = nodePath;
         assertNoRetiredTerminalReuse(retiredTerminals, cutover);
         journal.cutover = cutover;
         journal.cutoverPending = false;

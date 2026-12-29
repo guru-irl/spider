@@ -68,12 +68,11 @@ export function panelConfigProblem(props) {
 
 // What a failed action was, and why, in words.
 const ACTIONS = {
-  'Run view': "The run's output didn't open.", 'Notification action': "The notice's action didn't run.",
+  'Notification action': "The notice's action didn't run.",
 };
 const CAUSES = {
   'Owner endpoint unavailable': "Its pi session isn't reachable.", 'Owner unavailable': "Its pi session isn't reachable.",
   "This computer's Herdr restarted; reopen the session": "This computer's Herdr restarted; reopen the session.",
-  'Unknown notification': 'Spider no longer has that notice.', 'Action unavailable': 'The notice has no action.',
 };
 const SERVICE_HEALTH = new Set(['Feed watch', 'Notifications', 'Notification setup', 'Notification commands', 'Notification sound']);
 const feedCount = n => n === 1 ? 'a session feed' : `${n} session feeds`;
@@ -86,15 +85,16 @@ const TRUNCATED = /^Snapshot truncated/;
 
 /**
  * Action failures and missing feeds, in order of first appearance. Service
- * health belongs in doctor, not the Agents list. A failed session listing is
- * reported inside Sessions instead of as a separate problem row.
+ * health belongs in doctor, not the Agents list.
  */
 export function describePanelProblems(errors, options = {}) {
   const limit = options.limit ?? 3, groups = new Map();
-  let sessions = null;
   for (const error of errors) {
     const message = String(error.message ?? '');
-    if (error.scope === 'sessions' && !TRUNCATED.test(message)) { sessions ??= { detail: message }; continue; }
+    if (error.scope === 'sessions' && !TRUNCATED.test(message)) {
+      const key = 'sessions:read', group = groups.get(key) ?? { key, text: "Spider couldn't read the session feeds.", tips: [] };
+      group.tips.push(message); groups.set(key, group); continue;
+    }
     if (error.scope === 'feed' || TRUNCATED.test(message)) {
       const kind = TRUNCATED.test(message) ? 'truncated' : FEED_CODES[message] ? message : 'unreadable', key = `feed:${kind}`;
       // One snapshot reports each feed once, so every entry is a feed.
@@ -113,7 +113,7 @@ export function describePanelProblems(errors, options = {}) {
     if (!groups.has(key)) groups.set(key, { key, text, tips: [message], command: error.command ?? null });
   }
   const all = [...groups.values()].map(group => ({ key: group.key, text: group.text, tip: [...new Set(group.tips)].join('\n'), command: group.command ?? null }));
-  return { rows: all.slice(0, limit), all, more: Math.max(0, all.length - limit), sessions };
+  return { rows: all.slice(0, limit), all, more: Math.max(0, all.length - limit) };
 }
 
 /** Request the feed reader's verified liveness evidence for placed owners. */

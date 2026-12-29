@@ -138,7 +138,7 @@ const textOf = (root: any) => elements(root).flatMap(node => (node.items ?? []).
 function views(ownerLabels: Record<string, string> = {}, withIpc = false, withScroll: boolean | 'legacy' = true) {
   const ui = createUiModules();
   const viewport = { offset: 0, height: 500, visible: true };
-  const scroll = { offset: () => ({ x: 0, y: viewport.offset }), viewport_size: () => ({ width: 300, height: viewport.height }), release: () => true };
+  const scroll = { offset: () => ({ x: 0, y: viewport.offset }), viewport_size: () => ({ width: 300, height: viewport.height }), scroll_to_item: (index: number) => { viewport.offset = index * 64; }, release: () => true };
   const gpuiBase = { ...ui['gpui-base'], ScrollHandle: withScroll === 'legacy' ? { new: () => ({ scroll_to_item() {} }) } : withScroll ? { new: () => scroll } : {} };
   const tabs = new Map<string, string>();
   const other = { id: 'other', name: 'Other project', active: false, tabs: [{ id: 'other-tab' }] };
@@ -279,6 +279,22 @@ it('filters Notifications by space and type without changing the dock', async ()
   await panel.view.close();
 });
 
+it('reports stale feeds only within the chosen space scope', async ({ onTestFinished }) => {
+  const s = views(), rail = s.load('spider-rail'), panel = s.load('spider');
+  onTestFinished(async () => { await panel.view.close(); await rail.view.close(); });
+  s.sessionFeeds[0]!.needs = { openDecisions: 0, waiting: false };
+  s.sessionFeeds[1]!.updatedAt = Date.now() - 60_000;
+  s.tabs.set('worker', 'other-tab');
+  await s.drain(); await panel.view.reload(s.cx);
+  expect(rail.byId('rail-all').styles.accessibility_label).toEqual(['Notifications: 0 items']);
+  expect(textOf(panel.byId('notifications-list'))).toContain('No notifications.');
+  panel.click('notifications-all');
+  expect(textOf(panel.byId('notifications-list'))).toContain('Some notification feeds are stale.');
+  panel.click('notifications-current');
+  s.sessionFeeds[0]!.updatedAt = Date.now() - 60_000; await panel.view.reload(s.cx);
+  expect(textOf(panel.byId('notifications-list'))).toContain('Some notification feeds are stale.');
+});
+
 it('keeps a no-space type choice transient and offers All spaces', async () => {
   const s = views(), panel = s.load('spider'); await s.drain(); s.setSpace('missing');
   expect(textOf(panel.byId('notifications-list'))).toContain('Select a space or choose All.');
@@ -287,6 +303,43 @@ it('keeps a no-space type choice transient and offers All spaces', async () => {
   panel.click('notifications-all');
   expect(textOf(panel.byId('notifications-list'))).toContain('is waiting on 2 decisions');
   await panel.view.close();
+});
+
+it('ignores outdated scope and type controls after the active space changes', async ({ onTestFinished }) => {
+  const s = views(), panel = s.load('spider');
+  onTestFinished(() => panel.view.close());
+  await s.drain();
+  const oldScope = panel.byId('notifications-all'), oldType = panel.byId('notifications-type-decisions');
+  s.setSpace('other');
+  oldScope.events.on_click({}, s.cx); oldType.events.on_click({}, s.cx);
+  expect(panel.byId('notifications-current').styles.accessibility_label).toEqual(['Current space, selected']);
+  expect(panel.byId('notifications-type-all').styles.accessibility_label).toEqual(['All types, selected']);
+  expect(s.storage.has('spider.dock-view/work')).toBe(false);
+  expect(s.storage.has('spider.dock-view/other')).toBe(false);
+  panel.click('notifications-all'); panel.click('notifications-type-decisions');
+  expect(s.storage.get('spider.dock-view/other')).toEqual({ view: 'notifications', filter: 'decisions' });
+});
+
+it('ignores an outdated type control after its scope or type changes', async ({ onTestFinished }) => {
+  const s = views(), panel = s.load('spider');
+  onTestFinished(() => panel.view.close());
+  await s.drain();
+  const oldType = panel.byId('notifications-type-decisions');
+  panel.click('notifications-all'); oldType.events.on_click({}, s.cx);
+  expect(s.storage.has('spider.dock-view/work')).toBe(false);
+  const oldStatus = panel.byId('notifications-type-status');
+  panel.click('notifications-type-decisions'); oldStatus.events.on_click({}, s.cx);
+  expect(s.storage.get('spider.dock-view/work')).toEqual({ view: 'notifications', filter: 'decisions' });
+});
+
+it('returns the notification list to the top after either choice', async ({ onTestFinished }) => {
+  const s = views(), panel = s.load('spider');
+  onTestFinished(() => panel.view.close());
+  await s.drain();
+  s.viewport.offset = 128; panel.click('notifications-all');
+  expect(s.viewport.offset).toBe(0);
+  s.viewport.offset = 128; panel.click('notifications-type-status');
+  expect(s.viewport.offset).toBe(0);
 });
 
 it('ignores a stale Clear callback after a choice changes', async () => {
@@ -410,6 +463,7 @@ it('shows only the existing notification fields and space name for another proje
   const row = panel.byId(`notification-[\"status\",\"worker\",${worker.needs.status!.at}]`);
   const text = textOf(row);
   expect(text).toEqual(expect.arrayContaining(['Reviewer', 'posted a status update', 'Ready for review', 'Other project', '1m ago']));
+  expect(textOf(panel.byId('notification-["status","planner",50000]'))).not.toContain('Work');
   expect(JSON.stringify(row)).not.toMatch(/project-secret|secret message|secret ledger/);
   const headline = elements(row).find(node => node.styles.tooltip?.[0] === 'Reviewer posted a status update');
   expect(headline?.items[1]?.styles.font_semibold).toEqual([]);
@@ -446,6 +500,26 @@ it('marks only rendered, on-screen status rows as read across spaces', async () 
   s.viewport.offset = 64; tick();
   expect(s.storage.get('spider.notifications.statusSeen')).toEqual([['planner', 50_000], ['worker', 55_000]]);
   await panel.view.close(); await rail.view.close();
+});
+
+it('marks visible statuses read under All with no selected space', async ({ onTestFinished }) => {
+  const s = views(), rail = s.load('spider-rail'), panel = s.load('spider');
+  onTestFinished(async () => { await panel.view.close(); await rail.view.close(); });
+  await s.drain(); rail.click('rail-all'); s.setSpace('missing');
+  panel.click('notifications-all'); panel.click('notifications-type-status'); panel.render();
+  s.ticks.find(timer => timer.ms === 2000)!.tick();
+  expect(s.storage.get('spider.notifications.statusSeen')).toEqual([['planner', 50_000]]);
+});
+
+it('shows notifications instead of a saved Machines view without a rail', async ({ onTestFinished }) => {
+  const s = views(), panel = s.load('spider');
+  onTestFinished(() => panel.view.close());
+  await s.drain();
+  panel.view.config.rail = false;
+  s.storage.set('spider.dock-view/work', { view: 'machines' });
+  expect(panel.byId('notifications-header')).toBeDefined();
+  expect(panel.byId('machines-header')).toBeUndefined();
+  expect(textOf(panel.byId('notifications-list'))).toContain('The build is ready');
 });
 
 it.each([false, 'legacy'] as const)('does not mark statuses seen without viewport bounds (%s)', async mode => {
@@ -520,7 +594,18 @@ it('shows a service problem instead of a fresh empty list after a failed panel f
   s.setFailed(true); await panel.view.reload(s.cx);
   expect(textOf(panel.byId('notifications-list'))).not.toContain('No notifications.');
   expect(textOf(panel.byId('notifications-list'))).toContain('Notifications are unavailable.');
+  const problem = panel.byId('problem-0');
+  expect(textOf(problem)).toContain("Spider couldn't read the session feeds.");
+  expect(problem.styles.tooltip).toEqual(['Reader failed']);
   await panel.view.close();
+});
+
+it('insets the problem group above the notification controls', async ({ onTestFinished }) => {
+  const s = views(), panel = s.load('spider');
+  onTestFinished(() => panel.view.close());
+  await s.drain();
+  panel.view.unavailable('Notification action', 'Owner unavailable', s.cx);
+  expect(panel.byId('spider-problems').styles).toMatchObject({ flex_none: [], px: [9], pt: [11], pb: [12] });
 });
 
 it('marks a status timestamp seen only while the dock shows status rows', async () => {

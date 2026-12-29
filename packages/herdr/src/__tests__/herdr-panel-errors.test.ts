@@ -51,7 +51,7 @@ describe('runtime problems', () => {
   test('one group at the top, plain sentences, merged duplicates and a +N more overflow', async () => {
     const output = await scene(`${snapshot('files', `[{source:'a',message:'unsafe-feed-path'},{source:'b',message:'unsafe-feed-path'},{source:'c',message:'feed-too-large'},
       {source:'d',message:'EACCES'},{source:'sessions',message:'Snapshot truncated: feed total exceeds reply limit'}]`)}
-      initView(panel,cx);await tasks[0];panel.unavailable('Run view','Owner endpoint unavailable',cx);panel.unavailable('Run view','Owner endpoint unavailable',cx);
+      initView(panel,cx);await tasks[0];panel.unavailable('Notification action','Owner endpoint unavailable',cx);panel.unavailable('Notification action','Owner endpoint unavailable',cx);
       const closed=panel.render(cx);const first=closed.items.find(Boolean)?.styles?.id?.[0];
       byId(closed,'spider-problems-more').events.on_click({},cx);const open=panel.render(cx);
       console.log(JSON.stringify({closed:{...seen(byId(closed,'spider-problems')),first},open:seen(byId(open,'spider-problems')),all:seen(open)}));`) as unknown as { closed: Seen & { first: string }; open: Seen; all: Seen };
@@ -68,7 +68,7 @@ describe('runtime problems', () => {
       "Spider skipped a session feed larger than 1 MB.",
       "Spider couldn't read a session feed.",
       'Some older sessions are hidden because their feeds exceed what the panel reads at once.',
-      "The run's output didn't open. Its pi session isn't reachable.",
+      "The notice's action didn't run. Its pi session isn't reachable.",
       'Show fewer',
     ]);
     expect(output.all.text.join(' ')).not.toMatch(/unavailable:|unsafe-feed-path|feed-too-large|EACCES|·/);
@@ -78,29 +78,40 @@ describe('runtime problems', () => {
   test('shows action failures but leaves background service warnings out', async () => {
     const output = await scene(`initView(panel,cx);await tasks[0];
       for(const source of ['Feed watch','Notifications','Notification setup','Notification commands','Notification sound'])panel.unavailable(source,'offline',cx);
-      panel.unavailable('Notification action','Owner unavailable',cx);panel.unavailable('Run view','Owner endpoint unavailable',cx);
+      panel.unavailable('Notification action','Owner unavailable',cx);panel.unavailable('Notification action','Run /reload to enable session reopening',cx);
       console.log(JSON.stringify(seen(byId(panel.render(cx),'spider-problems'))));`);
     expect(output.text).toEqual([
       "The notice's action didn't run. Its pi session isn't reachable.",
-      "The run's output didn't open. Its pi session isn't reachable.",
+      "The notice's action didn't run. Run /reload to enable session reopening.",
     ]);
   });
   test('action feedback survives a feed reload and expires after a minute', async () => {
     const output = await scene(`let now=Date.now();Date.now=()=>now;initView(panel,cx);await tasks[0];
-      panel.unavailable('Run view','Owner endpoint unavailable',cx);
+      panel.unavailable('Notification action','Owner endpoint unavailable',cx);
       await panel.reload(cx);const kept=texts(byId(panel.render(cx),'spider-problems'));
       now+=61000;await panel.reload(cx);console.log(JSON.stringify({kept,gone:byId(panel.render(cx),'spider-problems')===undefined}));`) as unknown as { kept: string[]; gone: boolean };
-    expect(output.kept).toEqual(["The run's output didn't open. Its pi session isn't reachable."]);
+    expect(output.kept).toEqual(["The notice's action didn't run. Its pi session isn't reachable."]);
     expect(output.gone).toBe(true);
   });
 });
 
 describe('problem projections', () => {
   test('cap the visible rows and count the rest', () => {
-    const errors = ['Run view', 'Job output', 'View action', 'Notification action', 'Session focus'].map(source => ({ source, message: 'x' }));
+    const errors = ['Notification action', 'Job output', 'View action', 'Other action', 'Session focus'].map(source => ({ source, message: 'x' }));
     const problems = describePanelProblems(errors, { limit: 3 });
     expect(problems.rows).toHaveLength(3); expect(problems.more).toBe(2);
     expect(describePanelProblems(errors, { limit: 10 }).more).toBe(0);
+  });
+  test('groups failed session listings as problems and keeps truncation separate', () => {
+    const problems = describePanelProblems([
+      { source: 'sessions', scope: 'sessions', message: 'permission denied' },
+      { source: 'sessions', scope: 'sessions', message: 'device unavailable' },
+      { source: 'sessions', scope: 'sessions', message: 'Snapshot truncated: too many feeds' },
+    ]);
+    expect(problems.rows).toHaveLength(2);
+    expect(problems.rows[0]).toMatchObject({ text: "Spider couldn't read the session feeds.", tip: 'permission denied\ndevice unavailable' });
+    expect(problems.rows[1]).toMatchObject({ text: 'Some older sessions are hidden because their feeds exceed what the panel reads at once.' });
+    expect(problems).not.toHaveProperty('sessions');
   });
   test('name the bad keys in the technical line', () => {
     expect(panelConfigProblem({ feedRoot: '/a', cliPath: 'b', nodePath: '/c', configPath: '/d/../e' })?.detail).toBe('Not absolute paths in the layout props: cliPath, configPath.');

@@ -104,7 +104,7 @@ test('the production sidebar re-arms a failed watch after its bounded fallback a
 });
 
 
-test('a disconnected machine raises no card and identity is queried only by explicit refresh', async () => {
+test('a disconnected machine raises no card or identity query on refresh', async () => {
   const result = await runPanelScene<{ rows: string[][]; configReads: number; before: unknown[]; hcCalls: unknown[] }>(`
     let now=100000,configReads=0,deliver;Date.now=()=>now;const hcCalls=[];
     props.labelContract=${JSON.stringify(HerdrLabelContract)};props.machines=[{name:'build.invalid'}];api.readTextFile=async()=>{configReads++;return JSON.stringify({machines:props.machines});};
@@ -117,7 +117,7 @@ test('a disconnected machine raises no card and identity is queried only by expl
   expect(result.rows).toEqual([['No notifications.'], ['No notifications.'], ['No notifications.'], ['No notifications.']]);
   expect(result.configReads).toBe(0);
   expect(result.before).toEqual([]);
-  expect(result.hcCalls).toEqual([['server', 'status', '--json']]);
+  expect(result.hcCalls).toEqual([]);
 });
 
 test('hidden or visible, passive updates never query core identity', async () => {
@@ -131,6 +131,6 @@ test('hidden or visible, passive updates never query core identity', async () =>
     const before=[...calls];deliver('refresh');for(let i=0;i<50;i++)await Promise.resolve();
     panel.close();console.log(JSON.stringify({calls,before,configReads}));`, panelFeed());
   expect(result.before).toEqual([]);
-  expect(result.calls).toEqual([['server', 'status', '--json']]);
+  expect(result.calls).toEqual([]);
   expect(result.configReads).toBe(0);
 });

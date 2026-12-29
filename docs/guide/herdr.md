@@ -663,7 +663,7 @@ HTML previews expire after 7 days. If a preview is unavailable or expired, the r
 
 Open the bell to see open decisions and the latest status update for each session. Choose **Current space** or **All** in the first row. The second row chooses **All**, **Decisions**, or **Status updates**. The first All means all spaces; the second means both notification types. Current space is selected each time the panel is loaded. Spider remembers the type choice per space until you switch that space to Machines.
 
-The bell counts undismissed rows in the current space, regardless of the choices in the panel. There is one row per session and type, so two open decisions in one session count as one row. The application badge counts sessions with open decisions in the current space, even if you dismiss their rows. It clears when those decisions close.
+The bell counts undismissed rows in the current space, regardless of the choices in the panel. There is one row per session and type, so two open decisions in one session count as one row. While the Spider panel is running, the application badge counts sessions with open decisions in the current space, even if you dismiss their rows. It clears when those decisions close or the panel stops.
 
 Click a row, or focus it and press Enter or Space, to focus the owning pane and open Decisions or Status in Pi. A status becomes read when its full row is visible or you open it. Read status rows remain visible and counted until dismissed.
 
@@ -693,7 +693,7 @@ node <installed-package>/dist/herdr/cli.mjs memory approve --scope global --uuid
 
 ### Problems
 
-Problems that do not stop the panel appear above Notifications. Spider groups repeated feed errors and puts the technical reason in a tooltip. The panel reports when feeds are missing, stale, invalid, or too large. A failed action is shown without changing the decision or status.
+Problems that do not stop the panel appear above Notifications. Spider groups repeated feed errors and puts the technical reason in a tooltip. The panel reports failed reads and feeds that are stale, invalid, or too large. With no feeds, it shows no notifications. A failed action is shown without changing the decision or status.
 
 ### When the panel can't start
 

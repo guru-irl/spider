@@ -14,8 +14,6 @@ import { createDecisionToasts, observeNotificationSounds, soundNotifications } f
 // Neutral chrome: colour only marks failure (danger) and needs-you (amber).
 const DANGER = '#ff6b6b';
 const PILL = '#ffffff0d', CODE = '#ffffff12', CARD_BORDER = '#58585b';
-// Herdr has no robot or bell icon; spider ships them with its agents mod.
-const OWN_ICONS = 'mods/spider-agents';
 const PANEL_TICK_MS = 2000;
 const MACHINES_POLL_MS = 10000;
 const MACHINE_OK = '#4fc27a', MACHINE_BAD = '#e0a33a', MACHINE_UNKNOWN = '#6e6e72', MACHINE_MUTED = '#8e8e92', MACHINE_LABEL = '#b4b4b5';
@@ -72,7 +70,6 @@ export default class SpiderPanel extends View {
   init(_props, cx) {
     const config = props();
     this.config = config; this.feeds = []; this.liveOwners = new Set(); this.errors = []; this.pendingActions = new Set(); this.closed = false;
-    this.coreId = ''; this.machineIds = new Map();
     this.notificationRead = 'pending'; this.notificationErrors = []; this.all = false; this.noSpaceFilter = 'all';
     this.handle = cx.focus_handle();
     // A panel without usable paths starts nothing; render() explains how to fix it.
@@ -117,10 +114,7 @@ export default class SpiderPanel extends View {
     this.refreshTask = cx.spawn(async current => {
       try { while (!this.closed) {
         const command = await herdr.nextCommand(); if (this.closed) return;
-        if (command === 'refresh') {
-          await this.reload(current);
-          try { await this.refreshIdentity(current, null); } catch { /* Actions verify identity before dispatch. */ }
-        }
+        if (command === 'refresh') await this.reload(current);
       } } catch { /* Closing the panel ends its command stream. */ }
     });
   }
@@ -294,21 +288,18 @@ export default class SpiderPanel extends View {
         return JSON.parse(reply.stdout);
       } finally { timer?.cancel(); }
     };
-    this.coreId = ''; this.machineIds = new Map();
     const core = await query(['server', 'status', '--json']);
     if (this.closed) return;
     if (typeof core?.core?.id !== 'string' || !core.core.id) throw new Error('Owner identity unavailable');
-    this.coreId = core.core.id;
-    if (!feed) return;
     const address = feed.owner.terminal.address, machine = address.includes('/') ? address.slice(0, address.indexOf('/')) : null;
-    if (!machine && feed.owner.terminal.coreId !== this.coreId) throw new Error("This computer's Herdr restarted; reopen the session");
+    if (!machine && feed.owner.terminal.coreId !== core.core.id) throw new Error("This computer's Herdr restarted; reopen the session");
     if (machine) {
       const answer = await query(['machine', 'ls', '--json']);
       const values = Array.isArray(answer?.machines) ? answer.machines : [];
       const remote = values.find(item => item.name === machine);
       if (remote && remote.state !== 'connected') throw new Error(`Owner on ${machine} is unreachable`);
-      this.machineIds = new Map(values.filter(item => item.state === 'connected' && typeof item.name === 'string' && typeof item.id === 'string').map(item => [item.name, item.id]));
-      const matches = [...this.machineIds].filter(([name, id]) => id === feed.owner.terminal.coreId && (!machine || name === machine));
+      const machineIds = new Map(values.filter(item => item.state === 'connected' && typeof item.name === 'string' && typeof item.id === 'string').map(item => [item.name, item.id]));
+      const matches = [...machineIds].filter(([name, id]) => id === feed.owner.terminal.coreId && name === machine);
       if (matches.length !== 1) throw new Error(`${machine ?? 'Remote machine'} was rebuilt or can't be verified`);
     }
   }
@@ -360,18 +351,9 @@ export default class SpiderPanel extends View {
   }
   mono() { return this.config?.fonts?.paths ?? 'CaskaydiaCove Nerd Font'; }
   muted() { const t = theme(); return t.muted ?? t.dim; }
-  /**
-   * Agents and machines get a slim pill (small icon, monospace name, a faint
-   * fill); a command reads like markdown inline code.
-   */
   pill(part, id) {
-    if (part.type === 'command') return div().id(id).flex_none().min_w(0).max_w(200).px(4).bg(CODE)
+    return div().id(id).flex_none().min_w(0).max_w(200).px(4).bg(CODE)
       .font_family(this.mono()).text_size(11.5).text_color(theme().foreground).truncate().tooltip(part.text).child(part.text);
-    const icon = part.type === 'agent' ? (part.icon === 'subagent' ? `${OWN_ICONS}/bot.svg` : 'mods/spider-chrome/terminal.svg') : 'mods/spider-chrome/server.svg';
-    return h_flex().id(id).h(16).px(5).gap(3).flex_none().min_w(0).max_w(170).items_center().bg(PILL)
-      .font_family(this.mono()).text_size(10.5).text_color(this.muted()).tooltip(part.text)
-      .child(svg(icon).size(10).flex_none())
-      .child(div().min_w(0).truncate().child(part.type === 'agent' ? italicName(TextView, `panel-${id}`, part.text, this.muted()) : part.text));
   }
   notificationControl(element, label, action) {
     const t = theme();
@@ -396,7 +378,7 @@ export default class SpiderPanel extends View {
   /** Runtime problems in one compact group: merged, capped, with a toggle for the rest. */
   problemsGroup(problems) {
     const t = theme(), rows = this.problemsOpen ? problems.all : problems.rows;
-    return v_flex().id('spider-problems').w_full().gap(6).pb(12)
+    return v_flex().id('spider-problems').flex_none().w_full().gap(6).px(9).pt(11).pb(12)
       .children(rows.map((row, index) => this.problemLine(row.text, row.tip, row.command, `problem-${index}`)))
       .when(problems.all.length > problems.rows.length, e => e.child(div().id('spider-problems-more').ml(19).text_size(12).text_color(t.dim).cursor_pointer()
         .hover(s => s.text_color(t.foreground)).tab_index(0)
@@ -427,9 +409,10 @@ export default class SpiderPanel extends View {
     const stored = readDockSelection(space.id, shared);
     return !this.config?.rail && stored.view === 'machines' ? { view: 'notifications', filter: 'all' } : stored;
   }
-  notifications(space, now, seen = this.statusSeen()) {
+  notifications(space, now, seen = this.statusSeen(), onlyCurrent = false) {
+    const availableSpaces = spaces();
     return projectSpaceNotifications({ feeds: this.feeds, space, now,
-      scope: { spaces: spaces(), panes: panes(), terminals: herdr.terminals(), liveOwners: this.liveOwners },
+      scope: { spaces: onlyCurrent ? availableSpaces.filter(item => item.id === space?.id) : availableSpaces, panes: panes(), terminals: herdr.terminals(), liveOwners: this.liveOwners },
       read: this.notificationRead, errors: this.notificationErrors, seen, displayName: agentDisplayName,
       dismissed: spaceNotificationDismissals(shared(SPACE_NOTIFICATION_DISMISSED_KEY)) });
   }
@@ -488,7 +471,7 @@ export default class SpiderPanel extends View {
     finally { this.pendingActions.delete(row.key); if (!this.closed) cx.notify(); }
   }
   notificationsView(root, close, space, filter, now) {
-    const model = this.notifications(space, now), all = this.all, spaceId = space?.id ?? null;
+    const all = this.all, model = this.notifications(space, now, undefined, !all), spaceId = space?.id ?? null;
     const rows = notificationRows(model, space, all, filter);
     const t = theme(), muted = '#b4b4b5';
     const icon = name => svg(`${NOTIFICATION_ICONS}/${name}.svg`).size(15).flex_none();

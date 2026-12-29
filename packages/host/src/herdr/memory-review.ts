@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-// Memory review for the Herdr panel, with no pi session: the same staging
-// functions as `spider control memory sub=approve|reject`, behind the CLI.
+// Memory review without a Pi session: the same staging functions as
+// `spider control memory sub=approve|reject`, behind the CLI.
 import { openExistingRepo, openGlobal, openGlobalReadOnly, openRepoReadOnly, resolveProject, type Db } from '@spider/db-core';
 import { resolveSessionRunProject } from '../session-run-db.js';
 import { approvePending, getMemory, rejectPending, MemoryOverflowError, PeerMemoryApprovalError, MemoryCredentialError, type MemoryApprovalRequester, type MemoryScope } from '@spider/memory';
@@ -107,7 +107,7 @@ export function decideMemoryReview(dbs: MemoryReviewDbs, op: 'approve' | 'reject
       return { ok: true, op, uuid: target.uuid };
     });
   } catch (error) {
-    if (error instanceof PeerMemoryApprovalError) return { ok: false, code: 'peer-approval-required', message: 'Ask the user, in a shell outside Pi, to run memory approve.' };
+    if (error instanceof PeerMemoryApprovalError) return { ok: false, code: 'peer-approval-required', message: 'Ask the user to approve it from a shell outside Pi. See Review memories in the Herdr guide.' };
     if (error instanceof MemoryOverflowError) return { ok: false, code: 'memory-full', message: 'Memory is full. In pi, forget an entry with spider control memory, then approve again.' };
     if (error instanceof MemoryCredentialError) return { ok: false, code: 'credential', message: error.message };
     throw error;

@@ -454,7 +454,7 @@ it('does not report a notification action failure when a background core query f
   } finally { await h.view.close(); }
 });
 
-it('queries identity for explicit activation and refresh, not passive work', async () => {
+it('queries identity only for explicit activation, not refresh or passive work', async () => {
   const h = panelHost(); h.state.feeds[0].needs = { openDecisions: 1, waiting: true, decision: { id: 'D1', at: Date.now(), preview: 'Choose' } };
   await h.ready; await h.drain(); expect(h.calls.filter(call => call[0] === 'hc')).toEqual([]);
   h.view.render(h.cx); h.view.pendingReload = true; h.view.reloadAt = Date.now() - 4000; h.timers.find(timer => timer.ms === 2000).fn(h.cx); await h.drain();
@@ -462,7 +462,7 @@ it('queries identity for explicit activation and refresh, not passive work', asy
   byId(h.view.render(h.cx), 'notification-body-["decision","owner","D1"]').events.on_click({}, h.cx); await h.drain();
   expect(h.calls.filter(call => call[0] === 'hc')).toEqual([['hc', ['server', 'status', '--json']]]);
   h.state.command('refresh'); for (let i = 0; i < 30; i++) await Promise.resolve();
-  expect(h.calls.filter(call => call[0] === 'hc')).toEqual([['hc', ['server', 'status', '--json']], ['hc', ['server', 'status', '--json']]]);
+  expect(h.calls.filter(call => call[0] === 'hc')).toEqual([['hc', ['server', 'status', '--json']]]);
   await h.view.close();
 });
 

@@ -320,7 +320,7 @@ export async function setupHerdr(request: SetupRequest, parts: SetupParts): Prom
     };
     const reconcilingCutover = journal.cutoverPending;
     let needsAppSelection = !journal.verified;
-    const nodePath = localNodePath(request.config.globalRoot);
+    const nodePath = localNodePath(request.config.globalRoot, true);
     const preflight = await parts.preflight(request);
     const modProps = await installedModProps(request, preflight.mods);
     if (journal.cutoverPending) {
@@ -650,8 +650,7 @@ export async function setupHerdr(request: SetupRequest, parts: SetupParts): Prom
     const runtimeTemplates = new Set(runtimeTemplatePaths(request));
     const runtimeRewritten = (file: InstallFile) => file.path === layoutPath || file.copyFrom || runtimeTemplates.has(file.path);
     const substantive = !!migration || retired.length > 0 || !!selectionFile || fileActions.some(action => action.action !== 'unchanged' && files.some(file => file.path === action.path && !file.snapshotOnly && !runtimeRewritten(file) && digest(file.bytes) !== file.expected)) || !!endpointPlan?.changed;
-    const launcherMetadataChanged = unchanged && nodePath !== process.execPath && journal.launcherNodePath !== nodePath;
-    if (!unchanged || endpointPlan?.changed || !endpointPlan && parts.stagePaneEndpoint || cutoverMetadataChanged || launcherMetadataChanged || runningInPlace && preflight.cutoverNeedsRecheck && parts.persistCutover)
+    if (!unchanged || endpointPlan?.changed || !endpointPlan && parts.stagePaneEndpoint || cutoverMetadataChanged || runningInPlace && preflight.cutoverNeedsRecheck && parts.persistCutover)
       checkpoint = await beginRunCheckpoint(request.journalRoot, checkpointPaths, substantive);
     try {
       if (migration) {
@@ -678,7 +677,6 @@ export async function setupHerdr(request: SetupRequest, parts: SetupParts): Prom
       if (unchanged) {
         await sweepRetiredFonts();
         await bootstrap(); // Repair root loss without repeating cutover or unrelated setup writes.
-        if (launcherMetadataChanged) { journal.launcherNodePath = nodePath; await saveSetupJournal(); }
         const doctor = await verify();
         if (doctor.failures.length) throw new HerdrError('setup-verification-failed', 'Installed setup failed verification', { failures: doctor.failures });
         if (recordRuntimes() || cutoverMetadataChanged) {

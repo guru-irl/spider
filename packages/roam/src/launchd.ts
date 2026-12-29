@@ -1,7 +1,7 @@
 import { resolveParticipantPi } from "./launcher";
 import { createHash, randomBytes } from "node:crypto";
 import { accessSync, closeSync, constants, fchmodSync, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { homedir, userInfo } from "node:os";
 import { assertTestConfigPath } from "@spider/db-core";
 import { selectedSocket } from "@spider/herdr/client/parse";
@@ -57,13 +57,13 @@ function executable(path: string, node: boolean): string {
   catch { throw new Error("Service executable is not accessible"); }
   return file;
 }
-export function hubExecutables(root: string, node: string, pi: string): { node: string; pi: string; enrolled?: boolean } {
-  const realNode = executable(node, true), realPi = executable(pi, true), stableNode = localNodePath(root);
+export function hubExecutables(root: string, node: string, pi: string): { node: string; pi: string } {
+  const realNode = executable(node, true), realPi = executable(pi, true), stableNode = localNodePath(root, true);
   if (stableNode === process.execPath) return { node: realNode, pi: realPi };
   const stablePi = join(dirname(stableNode), 'pi');
   if (executable(stableNode, true) !== realNode || executable(stablePi, true) !== realPi)
     throw new Error(`Selected Node and Pi must match ${dirname(stableNode)}`);
-  return { node: stableNode, pi: stablePi, enrolled: true };
+  return { node: stableNode, pi: stablePi };
 }
 function existingFile(file: string): void {
   try {
@@ -206,8 +206,7 @@ export async function installHubService(input: { node: string; cli: string; glob
   let participant = executable(pi, true), v0Path: string | undefined;
   if (input.mode === 'v0') {
     const pair = hubExecutables(root, input.node, pi); node = pair.node; participant = pair.pi;
-    const entries = toolPath(env.PATH, node).split(delimiter);
-    v0Path = pair.enrolled ? [...entries.slice(1), entries[0]].join(delimiter) : entries.join(delimiter);
+    v0Path = toolPath(env.PATH, node);
   }
   if (input.mode !== "v0" && label !== LABEL) await removeDefinition(join(directory, `${LABEL}.plist`), root, LABEL, ports, true);
   writeDefinition(file, definition(node, cli, root, out, err, participant, label, selection, serviceHome, hc, v0Path), root, label, previous);

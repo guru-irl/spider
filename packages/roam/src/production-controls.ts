@@ -223,7 +223,7 @@ export async function configureV0Service(root: string, enabled: boolean, options
         if (enabled) hubCoreSelection(process.env);
         const ports = options.launchd ?? servicePorts();
         if (enabled && cli && pi) {
-          const pair = hubExecutables(root, process.execPath, pi);
+          hubExecutables(root, process.execPath, pi);
           prepareV0MemoryCapture(root);
           if (hubServiceExists(root, ports.plistDir)) {
             changed = true;
@@ -231,7 +231,7 @@ export async function configureV0Service(root: string, enabled: boolean, options
             removed.push("Removed the legacy roaming hub launchd service.");
           }
           changed = true;
-          await installHubService({ node: pair.node, cli, globalRoot: root, pi: pair.pi, hc, mode: "v0" }, ports);
+          await installHubService({ node: process.execPath, cli, globalRoot: root, pi, hc, mode: "v0" }, ports);
           await setEnabled(true);
         } else {
           changed = true;

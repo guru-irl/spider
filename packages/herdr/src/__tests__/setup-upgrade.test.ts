@@ -136,16 +136,3 @@ test('enrollment preserves recovered owners and saved paths across a bin switch'
   expect(reconcile).toHaveBeenCalledOnce();
   await ports.dispose();
 });
-
-test('an unchanged install repairs a stale launcher-only journal entry', async () => {
-  const f = await setupFixture('fake', createInProcessHerdrHarness); usePlatform('darwin');
-  const bin = join(f.h.root, 'bin'); await mkdir(bin); await symlink(process.execPath, join(bin, 'node'));
-  const stable = join(f.request.config.globalRoot, 'node-bin', 'node');
-  await chmod(f.request.config.globalRoot, 0o700); await symlink(bin, join(f.request.config.globalRoot, 'node-bin'));
-  const first = await setupHerdr(f.request, f.parts), preflight = f.parts.preflight;
-  f.parts.preflight = async request => ({ ...await preflight(request), recoveredCutover: first.cutover!, cutoverActions: [] });
-  const journal = await backup.readJournal(f.request.journalRoot); journal.launcherNodePath = '/obsolete/node';
-  await backup.saveJournal(f.request.journalRoot, journal);
-  expect((await setupHerdr(f.request, f.parts)).writes).toEqual([]);
-  expect((await backup.readJournal(f.request.journalRoot)).launcherNodePath).toBe(stable);
-});

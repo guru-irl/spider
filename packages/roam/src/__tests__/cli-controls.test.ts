@@ -138,10 +138,11 @@ it("hub v0 keeps the enrolled pair and PATH after switching bins", async () => {
   const file = launchd.hubServiceFile(f.root, ports.plistDir, 'v0'), before = readFileSync(file, 'utf8');
   expect(before).toContain(`<string>${stableNode}</string>`); expect(before).toContain(`<string>${stablePi}</string>`);
   const servicePath = /<key>PATH<\/key><string>([^<]*)<\/string>/.exec(before)![1];
-  expect(servicePath.split(':').at(-1)).toBe(dirname(stableNode));
+  expect(servicePath.split(':')[0]).toBe(dirname(stableNode));
   expect(servicePath.split(':')).toContain(first);
-  expect(servicePath.split(':').indexOf('/fixture/tools')).toBeLessThan(servicePath.split(':').indexOf(dirname(stableNode)));
-  symlinkSync(second, join(f.root, 'next')); renameSync(join(f.root, 'next'), link); rmSync(first, { recursive: true });
+  symlinkSync(second, join(f.root, 'next')); renameSync(join(f.root, 'next'), link);
+  expect(execFileSync('pi', [], { encoding: 'utf8', env: { PATH: servicePath } }).trim()).toBe('second');
+  rmSync(first, { recursive: true });
   expect(execFileSync(stablePi, [], { encoding: 'utf8', env: { PATH: servicePath } }).trim()).toBe('second');
   const withoutSystem = servicePath.split(':').filter(entry => !['/usr/bin', '/bin', '/usr/sbin', '/sbin'].includes(entry)).join(':');
   expect(execFileSync(stablePi, [], { encoding: 'utf8', env: { PATH: withoutSystem } }).trim()).toBe('second');
@@ -166,6 +167,10 @@ it('hub v0 refuses a missing or mismatched enrolled Pi without replacing its pli
   expect(calls).toEqual([]); expect(readFileSync(file, 'utf8')).toBe(before);
   unlinkSync(join(bin, 'pi'));
   await expect(launchd.installHubService(input, ports)).rejects.toThrow();
+  expect(calls).toEqual([]); expect(readFileSync(file, 'utf8')).toBe(before);
+  symlinkSync(entry, join(bin, 'pi'));
+  unlinkSync(join(f.root, 'node-bin')); symlinkSync(join(f.root, 'missing-bin'), join(f.root, 'node-bin'));
+  await expect(launchd.installHubService(input, ports)).rejects.toThrow(/node-bin/);
   expect(calls).toEqual([]); expect(readFileSync(file, 'utf8')).toBe(before);
 });
 

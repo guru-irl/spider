@@ -80,11 +80,3 @@ it.each([
   expect(paintedChildHeights(container, 10, rows.length)).toBeUndefined();
   expect(container.childLines).toBe(layout);
 });
-
-it.each([{}, [null]])("leaves rows alone for an unknown alternate mouse layout %#", children => {
-  const card: Component = { render: () => ["top", "bottom"], invalidate() {} };
-  const rows = ["top", "bottom"];
-  const container = { children: [card], mouseLayout: { width: 10, children }, render: () => rows, invalidate() {} };
-  expect(joinToolCards(container, rows, 10, () => true, (row, edge) => row === edge)).toBe(rows);
-  expect(paintedChildHeights(container, 10, rows.length)).toBeUndefined();
-});

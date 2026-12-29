@@ -525,6 +525,8 @@ it('uses one bounded retry window even when different agents stay unreadable', a
   });
   await expect(f.stop()).rejects.toThrow(/Cannot verify Pi/);
   expect(f.kill).not.toHaveBeenCalled();
+  // Nobody was stopped, so their panes stay kept.
+  expect(f.requests.filter(row => row.method === 'terminal.keep')).toEqual([]);
   expect(failures).toBeGreaterThan(3);
   expect(time).toBeGreaterThanOrEqual(30_000);
   expect(time).toBeLessThanOrEqual(34_000);

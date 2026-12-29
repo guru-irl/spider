@@ -757,7 +757,6 @@ export function agents(root: string, dir: string, alias: string, controller: str
     saveWarnings();
     writeFileSync(join(dir, 'exited-agents.json'), JSON.stringify(gone.map(p => p.sessionId ?? `PID ${p.pid}`)), { mode: 0o600 });
     if (!existsSync(roster)) writeFileSync(roster, JSON.stringify(await captureRegistrations(captures)), { mode: 0o600 });
-    for (const a of saved) if (a.record.keep) await terminalKeep(core.socket, core.coreId, a.address, false);
     const targets = [...pending, ...live];
     let readings: (boolean | undefined)[] = [], retryUntil: number | undefined, unknown: PresenceRecord | undefined;
     // Keep checking every target in each pass, within one shared retry window.
@@ -773,6 +772,7 @@ export function agents(root: string, dir: string, alias: string, controller: str
       if (performance.now() >= retryUntil!) throw Error(`Cannot verify Pi ${unknown!.sessionId ?? unknown!.pid} (PID ${unknown!.pid})`);
       await delay(Math.min(250, retryUntil! - performance.now()));
     }
+    for (const a of saved) if (a.record.keep) await terminalKeep(core.socket, core.coreId, a.address, false);
     const stopped = [];
     // Record the old identities before any signal, including a partial stop.
     const signalling = captures.filter(({ pid, birth }) => targets.some((p, index) => readings[index] && p.pid === pid && p.startIdentity === birth));

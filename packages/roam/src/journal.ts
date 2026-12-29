@@ -256,6 +256,7 @@ function repairCompletedProvisions(db: Db): void {
 }
 
 const artifactKinds = new Set(["export", "artifact-transfer", "artifact-pull", "sync-accept", "import", "move", "session-start"]);
+const artifactKindFilter = `kind IN (${[...artifactKinds].map(() => "?").join(",")})`;
 export function readOnlyOperation(kind: string): boolean { return ["stores", "inventory", "cursor", "receipt", "split"].includes(kind); }
 function referenceTerms(value: string): string[] { return [value, basename(value).replace(/\.ndjson$/, "")]; }
 function referenceHash(value: string): string { return createHash("sha256").update(value).digest("hex"); }
@@ -363,8 +364,7 @@ export function openJournal(file: string): ArtifactJournal {
     if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='freeze_journal'").get() &&
         db.prepare("SELECT 1 FROM freeze_journal WHERE state IS NULL OR state NOT IN ('complete','aborted') LIMIT 1").get()) return () => true;
     const references = new Set<string>();
-    for (const row of db.prepare("SELECT * FROM roam_operations WHERE released=0").all() as ReferenceRow[]) {
-      if (!artifactKinds.has(row.kind)) continue;
+    for (const row of db.prepare(`SELECT * FROM roam_operations WHERE ${artifactKindFilter} AND released=0`).iterate(...artifactKinds) as Iterable<ReferenceRow>) {
       if (row.result_json === null && row.references_json === null) return () => true;
       for (const ref of rowReferences(db, row)) references.add(ref);
     }
@@ -459,7 +459,7 @@ export function openJournal(file: string): ArtifactJournal {
     releaseArtifact(value) {
       const terms = referenceTerms(value).map(referenceHash);
       withDatabase(file, db => db.raw.transaction(() => {
-        for (const row of db.prepare("SELECT * FROM roam_operations WHERE result_json IS NOT NULL AND released=0").all() as ReferenceRow[]) {
+        for (const row of db.prepare(`SELECT * FROM roam_operations WHERE ${artifactKindFilter} AND result_json IS NOT NULL AND released=0`).all(...artifactKinds) as ReferenceRow[]) {
           const refs = rowReferences(db, row);
           if (terms.some(term => refs.has(term))) db.prepare("UPDATE roam_operations SET released=1 WHERE operation_id=?").run(row.operation_id);
         }

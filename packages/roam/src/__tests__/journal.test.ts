@@ -1,12 +1,12 @@
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { build } from 'vite';
 import { openDb } from "@spider/db-core";
 import { scratchDbPath } from "@spider/db-core/testutil";
 import type { Operation } from "../contracts";
-import { openJournal } from "../journal";
+import { openFreezeJournal, openJournal } from "../journal";
 
 const roots: string[] = [];
 function fixture(): { root: string; file: string } {
@@ -196,6 +196,115 @@ it("releases exact references while decoding an identical result once", () => {
   expect(journal.referenceCheck()("pending-only")).toBe(true);
   journal.releaseArtifact("extra-target");
   expect(released()).toEqual(["mixed", "other", "result"]);
+});
+
+it("releases only the matching transfer without decoding unrelated ledger proofs", () => {
+  const { file } = fixture(), journal = openJournal(file);
+  for (const [id, artifactId] of [["target-transfer", "target"], ["other-transfer", "other"]]) {
+    journal.begin({ ...operation, id, kind: "artifact-transfer", args: { artifactId } });
+    journal.record(id, "done", { artifactId });
+  }
+  const db = openDb(file);
+  try {
+    const insert = db.prepare(`INSERT INTO roam_operations
+      (operation_id,machine_id,kind,digest,result_json,references_json,completed_at)
+      VALUES (?,?,'ledger-proof','digest',?,'[]',1)`);
+    db.raw.transaction(() => {
+      for (let i = 0; i < 64; i++) insert.run(`proof-${i}`, operation.machineId,
+        JSON.stringify({ artifactId: "target", payload: "x".repeat(8192) }));
+      insert.run("proof-broken", operation.machineId, "{");
+      db.prepare("INSERT INTO roam_operation_actions(operation_id,action,result_json) VALUES ('proof-0','done','{')").run();
+    })();
+  } finally { db.close(); }
+  expect(journal.referenceCheck()("target")).toBe(true);
+  expect(journal.referenceCheck()("unrelated")).toBe(false);
+  journal.releaseArtifact("target");
+  expect(journal.referenceCheck()("target")).toBe(false);
+  expect(journal.referenceCheck()("other")).toBe(true);
+  const check = openDb(file);
+  try {
+    expect(check.prepare("SELECT operation_id FROM roam_operations WHERE released=1 ORDER BY operation_id").all())
+      .toEqual([{ operation_id: "target-transfer" }]);
+  } finally { check.close(); }
+});
+
+it("checks artifact references without reading unrelated overflow pages", () => {
+  const { file } = fixture(), journal = openJournal(file);
+  journal.begin({ ...operation, id: "held", args: { artifactId: "held-file" } });
+  journal.record("held", "done", { artifactId: "held-file" });
+  const db = openDb(file);
+  let page = 0, pageSize = 0;
+  try {
+    db.prepare(`INSERT INTO roam_operations(operation_id,machine_id,kind,digest,result_json,references_json,completed_at)
+      VALUES ('proof',?,'ledger-proof','digest',?,'[]',1)`)
+      .run(operation.machineId, JSON.stringify({ payload: "x".repeat(32768) }));
+    page = (db.prepare("SELECT pageno FROM dbstat WHERE name='roam_operations' AND pagetype='overflow' ORDER BY pageno LIMIT 1").get() as { pageno: number }).pageno;
+    pageSize = db.raw.pragma("page_size", { simple: true }) as number;
+    db.raw.pragma("wal_checkpoint(TRUNCATE)");
+  } finally { db.close(); }
+  // Damage only the unrelated receipt's overflow chain, not its row header.
+  const fd = openSync(file, "r+");
+  try { const invalidPage = Buffer.alloc(4); invalidPage.writeUInt32BE(0x7fffffff); writeSync(fd, invalidPage, 0, 4, (page - 1) * pageSize); }
+  finally { closeSync(fd); }
+  const check = openDb(file);
+  try { expect(() => check.prepare("SELECT result_json FROM roam_operations WHERE operation_id='proof'").get()).toThrow(); }
+  finally { check.close(); }
+  expect(journal.referenceCheck()("held-file")).toBe(true);
+  expect(journal.referenceCheck()("unrelated")).toBe(false);
+});
+
+it.each(["export", "artifact-transfer", "artifact-pull", "sync-accept", "import", "move", "session-start"])(
+  "%s protects and releases references from arguments, actions and results", kind => {
+    const { file } = fixture(), journal = openJournal(file);
+    for (const [id, args, action, result] of [
+      ["args", { artifactId: "args-file" }, {}, {}],
+      ["action", {}, { file: "/fixture/action-file.ndjson" }, {}],
+      ["result", {}, {}, { artifactId: "result-file" }],
+    ] as const) {
+      journal.begin({ ...operation, id, kind, args });
+      journal.record(id, "staged", action);
+      journal.record(id, "done", result);
+    }
+    journal.begin({ ...operation, id: "pending", kind, args: { artifactId: "pending-file" } });
+    for (const value of ["args-file", "action-file", "result-file", "pending-file"]) expect(journal.referenceCheck()(value)).toBe(true);
+    expect(journal.prune(Date.now() + 2000, 1000)).toEqual([]);
+    journal.releaseArtifact("pending-file");
+    expect(journal.referenceCheck()("pending-file")).toBe(true);
+    journal.releaseArtifact("args-file");
+    expect(journal.referenceCheck()("args-file")).toBe(false);
+    expect(journal.referenceCheck()("action-file")).toBe(true);
+    expect(journal.referenceCheck()("result-file")).toBe(true);
+    journal.releaseArtifact("action-file");
+    expect(journal.referenceCheck()("action-file")).toBe(false);
+    expect(journal.referenceCheck()("result-file")).toBe(true);
+    journal.releaseArtifact("result-file");
+    expect(journal.referenceCheck()("result-file")).toBe(false);
+    expect(journal.prune(Date.now() + 2000, 1000).sort()).toEqual(["action", "args", "result"]);
+    expect(journal.referenceCheck()("pending-file")).toBe(true);
+  },
+);
+
+it("keeps everything for legacy unfinished artifact operations without references", () => {
+  const { file } = fixture(), journal = openJournal(file);
+  journal.begin({ ...operation, id: "old-pending", args: {} });
+  const db = openDb(file);
+  try { db.prepare("UPDATE roam_operations SET references_json=NULL WHERE operation_id='old-pending'").run(); }
+  finally { db.close(); }
+  expect(journal.referenceCheck()("anything")).toBe(true);
+  journal.releaseArtifact("anything");
+  expect(journal.referenceCheck()("anything")).toBe(true);
+  journal.cancel("old-pending");
+  expect(journal.referenceCheck()("anything")).toBe(false);
+});
+
+it("keeps everything while a freeze is unfinished", () => {
+  const { file } = fixture(), journal = openFreezeJournal(file);
+  journal.beginFreeze("session", "move", 1);
+  expect(journal.referenceCheck()("anything")).toBe(true);
+  journal.advanceFreeze("session", "move", 1, "frozen");
+  expect(journal.referenceCheck()("anything")).toBe(true);
+  journal.advanceFreeze("session", "move", 1, "complete");
+  expect(journal.referenceCheck()("anything")).toBe(false);
 });
 
 it.each(["result", "action", "references"])("keeps all releases rolled back on malformed %s evidence", field => {

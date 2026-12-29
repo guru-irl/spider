@@ -351,7 +351,7 @@ export default class SpiderPanel extends View {
     if (!feed.ipc || panelSessionState(feed, Date.now()) !== 'live') throw new Error('Owner endpoint unavailable');
     const descriptor = {version:1,sessionId:feed.sessionId,generation:feed.generation,...feed.ipc};
     const [command, ...args] = panelIpcArgv(this.config.nodePath,this.config.cliPath,descriptor,{...request,generation:feed.generation});
-    const result = await exec(command,args, ['openSession', 'openRun', 'openJob'].includes(request.op) ? { timeout: 65000 } : undefined), reply = parseSessionIpcReply(result.stdout);
+    const result = await exec(command,args), reply = parseSessionIpcReply(result.stdout);
     if (!reply) throw new Error('Invalid IPC reply');
     if (!reply.ok) throw new Error(reply.message);
     if (result.code !== 0) throw new Error('IPC action failed');

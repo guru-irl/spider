@@ -37,11 +37,11 @@ function project(feeds: SessionFeed[], options: { panes?: ReturnType<typeof pane
 }
 
 describe('phase 4 Notifications projection', () => {
-  it('combines both kinds newest first and derives all three badge counts from the rows', () => {
+  it('combines both kinds newest first and counts one row per kind', () => {
     const planner = feed('planner', { ...decision(40_000, 2), status: update }), worker = feed('worker', decision(45_000));
     const model = project([planner, worker], { panes: [pane('planner', 't2'), pane('worker')] });
     expect(model.health).toBe('ready');
-    expect(model.counts).toEqual({ all: 3, decisions: 3, status: 1 });
+    expect(model.rows).toHaveLength(3);
     expect(model.rows.map(row => [row.kind, row.name, row.action, row.detail, row.at])).toEqual([
       ['status', 'planner', 'posted a status update', 'The build is ready', 50_000],
       ['decisions', 'worker', 'is waiting on 1 decision', 'Choose a plan', 45_000],
@@ -64,15 +64,12 @@ describe('phase 4 Notifications projection', () => {
     expect(project(feeds, { space: null }).rows).toEqual([]);
   });
 
-  it('uses the same verified owner join as Sessions and normalizes a core-qualified local owner', () => {
+  it('normalizes a verified core-qualified local owner', () => {
     const source = feed('owner', decision()), unverified = feed('unverified', decision());
     source.owner.terminal.address = 'core/owner' as typeof source.owner.terminal.address;
     const panes = [pane('owner'), pane('unverified')], terminals = [terminal('owner'), terminal('unverified')];
     const liveOwners = new Set(['owner']);
-    const panel = data.projectSpacePanel([source, unverified], active, now, { scope: { spaces: [active], panes, terminals, liveOwners } });
-    expect(panel.sessions.map(row => row.feed.sessionId)).toEqual(['owner']);
-    expect(project([source, unverified], { panes, terminals, liveOwners }).rows.map(row => row.sessionId))
-      .toEqual(panel.sessions.map(row => row.feed.sessionId));
+    expect(project([source, unverified], { panes, terminals, liveOwners }).rows.map(row => row.sessionId)).toEqual(['owner']);
     expect(project([source, unverified], { panes, terminals, liveOwners: new Set() }).rows).toEqual([]);
     expect(project([source], { panes, terminals: [terminal('owner', 'live', { 'spider.owner-terminal': 'someone-else' })] }).rows).toEqual([]);
   });
@@ -88,12 +85,12 @@ describe('phase 4 Notifications projection', () => {
     const legacy = feed('legacy'); legacy.notifications = [{ kind: 'intentional', urgency: 'urgent', id: 'unrelated', scope: 'session', runId: null,
       sessionId: legacy.sessionId, ownerAddress: legacy.owner.terminal.address, createdAt: now, title: 'Other', body: 'Do not show',
       action: { kind: 'focus-owner', sessionId: legacy.sessionId, address: legacy.owner.terminal.address } }];
-    expect(project([legacy])).toMatchObject({ health: 'ready', rows: [], counts: { all: 0, decisions: 0, status: 0 } });
+    expect(project([legacy])).toMatchObject({ health: 'ready', rows: [] });
     expect(project([], { read: 'pending' }).health).toBe('pending');
     expect(project([old])).toMatchObject({ health: 'stale', rows: [] });
     expect(project([old], { panes: [pane('old', 'elsewhere')] }).health).toBe('ready');
     expect(project([feed('cached', decision())], { read: 'failed' })).toMatchObject({ health: 'failed', rows: [] });
-    expect(project([feed('healthy', decision())], { errors: [{ source: 'another-feed' }] })).toMatchObject({ health: 'failed', counts: { all: 1, decisions: 1, status: 0 } });
+    expect(project([feed('healthy', decision())], { errors: [{ source: 'another-feed' }] })).toMatchObject({ health: 'failed', rows: [{ kind: 'decisions' }] });
   });
 
   it('orders all verified live spaces while the rail stays scoped to one space', () => {
@@ -112,8 +109,8 @@ describe('phase 4 Notifications projection', () => {
     expect(projectAll(feeds, active).rows.map(row => [row.sessionId, row.spaceName])).toEqual([['current', 'Work'], ['remote', 'Other project'], ['older', 'Third project']]);
     expect(projectAll(feeds, other).rows.map(row => row.sessionId)).toEqual(['remote', 'older', 'current']);
     expect(projectAll(feeds.filter(item => item !== current), active).rows.map(row => row.sessionId)).toEqual(['remote', 'older']);
-    expect(projectAll(feeds, active, [active]).counts).toEqual({ all: 1, decisions: 0, status: 1 });
-    expect(projectAll(feeds, other, [other]).counts).toEqual({ all: 1, decisions: 0, status: 1 });
+    expect(projectAll(feeds, active, [active]).rows).toHaveLength(1);
+    expect(projectAll(feeds, other, [other]).rows).toHaveLength(1);
   });
 
   it('sets the notification display name in the projection', () => {

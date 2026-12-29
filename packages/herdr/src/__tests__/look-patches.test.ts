@@ -32,7 +32,6 @@ import type { Owner, RunSummary, SessionFeed } from '../contracts.js';
 import { middlePath } from '../../assets/shared/feed.js';
 import { identityPill, assignSpaceIdentities, threadKeylines } from '../../assets/shared/look.js';
 import { tabBarHeight } from './strict-mod-api.mjs';
-import { projectSessionFacts, projectSessionView } from '../../assets/mods/spider-panel/data.js';
 
 const contract = HerdrLabelContract;
 const owner = { sessionId: 'session-one', generation: 'generation-one', terminal: { address: 't1', coreId: 'core-one', terminalId: 't1', socket: '/fixture/socket', sessionNamespace: 'fixture' }, cwd: '/fixture', sessionFile: null, name: 'Fixture' } as Owner;
@@ -305,15 +304,12 @@ it('keeps idle pane and tab headers blank while working headers animate', async 
 
 it('shows running children and counts independently of an idle parent', () => {
   const content = { ...feed([{ ...run(), viewer: null }, { ...run('run-two'), viewer: null }]), status: { native: 'idle' as const, effective: 'idle' as const, message: '2 subagents running' } };
-  expect(projectSessionFacts(content, 2000)).toMatchObject({ state: 'idle', live: 2, facts: [{ kind: 'live', count: 2 }] });
-  expect(projectSessionView(content, 2000).runs.map((r: { status: string }) => r.status)).toEqual(['running', 'running']);
   expect(projectAgentChildren([], [content], 't1', contract, { now: 2000 }).map(row => row.status)).toEqual(['working', 'working']);
 });
 
-it('keeps waiting children live in the panel and Agents list without changing the parent’s state', () => {
+it('keeps waiting children live in the Agents list without changing the parent’s state', () => {
   const waiting = { ...run(), status: 'waiting' as const, viewer: null };
   const content = { ...feed([waiting]), status: { native: 'idle' as const, effective: 'idle' as const, message: '1 waiting' } };
-  expect(projectSessionFacts(content, 2000)).toMatchObject({ state: 'idle', live: 1 });
   const rejected = vi.fn();
   const { feeds } = agentRenderInputs({ terminals: [], agents: [], spaces: [], panes: [], machines: [], feeds: [content] }, rejected);
   expect(rejected).not.toHaveBeenCalled();

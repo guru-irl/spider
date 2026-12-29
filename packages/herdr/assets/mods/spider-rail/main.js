@@ -86,7 +86,7 @@ export default class SpiderRail extends View {
   }
   button([id, name, icon, unit], on, model) {
     const external = id.startsWith('ext-');
-    const t = theme(), total = external ? this.badges.get(id) ?? 0 : unit ? model.counts[id] : 0;
+    const t = theme(), total = external ? this.badges.get(id) ?? 0 : unit ? model.rows.length : 0;
     const health = unit ? model.health : 'ready';
     const summary = unit && (total || health === 'ready') ? `${name}: ${total} ${unit}${total === 1 ? '' : 's'}` : external && total ? `${name}: ${total}` : name;
     const note = health === 'pending' ? 'loading' : health === 'stale' ? 'some notifications are stale' : health === 'failed' ? 'some notifications are unavailable' : '';

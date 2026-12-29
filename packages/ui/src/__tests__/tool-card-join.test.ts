@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import { Spacer, type Component } from "@earendil-works/pi-tui";
-import { joinToolCards } from "../tool-card-join.js";
+import { joinToolCards, paintedChildHeights } from "../tool-card-join.js";
 
 it("joins cards and routes clicks on repeated cached pi 1.6 layouts", () => {
   const clicks: string[] = [];
@@ -33,7 +33,9 @@ it("joins cards and routes clicks on repeated cached pi 1.6 layouts", () => {
   };
   const draw = () => joinToolCards(container, container.render(), 10,
     child => child === first || child === second, (row, edge) => row === edge);
+  expect(paintedChildHeights(container, 10, 7)).toEqual([3, 1, 3]);
   expect(draw()).toEqual(["top", "first", "bottom", "top", "second", "bottom"]);
+  expect(paintedChildHeights(container, 10, 6)).toEqual([3, 0, 3]);
   expect(draw()).toEqual(["top", "first", "bottom", "top", "second", "bottom"]);
   expect(container.handleMouse({ type: "click", button: "left", x: 0, y: 4, width: 10, height: 6 })).toEqual({ handled: true });
   expect(clicks).toEqual(["second:1"]);

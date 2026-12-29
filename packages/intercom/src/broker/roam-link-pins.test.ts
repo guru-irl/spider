@@ -506,7 +506,8 @@ it.each([
   { version: "22.23.4", sqlite: true, ready: true },
   { version: "22.23.4", sqlite: false, ready: false },
   { version: "26.4.0", sqlite: true, ready: true },
-  { version: "26.4.1", sqlite: true, ready: false },
+  { version: "26.3.9", sqlite: true, ready: false },
+  { version: "26.15.1", sqlite: true, ready: true },
 ])("advertises readiness only for a supported Node and built-in SQLite ($version, $sqlite)", async ({ version, sqlite, ready }) => {
   if (sqlite) expect(prerequisiteDiagnostics({ ...healthyInventory(), nodeVersion: version })).toHaveLength(ready ? 0 : 1);
   const dir = mkdtempSync(join(testTmpDir(), "pin-version-"));

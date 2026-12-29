@@ -135,6 +135,8 @@ export interface DoctorPorts {
   confirm(target: string, providers: readonly string[]): Promise<boolean>;
   resources(): Promise<Pick<Inventory, "softNofile" | "hardNofile" | "inotifyInstances" | "inotifyWatches">>;
   bootId(): Promise<string>;
+  /** `nodeRange` is part of the digest saved with an unfinished install. Changing the text stops that install from
+   * being resumed. It is not the version rule: `supportsRoamNode` decides that. */
   release: { pi: string; intercom: "spider-owned"; spiderSha256: string; nodeRange: "22.23.4 || 26.4.0" };
   verifyPeer?(): Promise<ProvisionVerification>;
 }

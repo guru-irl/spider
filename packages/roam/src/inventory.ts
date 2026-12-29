@@ -1,4 +1,4 @@
-import { ROAM_NODE_VERSIONS } from "@spider/intercom/roam-node-versions";
+import { supportsRoamNode } from "@spider/intercom/roam-node-versions";
 import type { BootstrapPeer, Diagnostic, Transport } from "./contracts";
 import { normalizeConfiguredClis, normalizeCoreUnit, sanitizeBootstrapError } from "./bootstrap-reply";
 import type { BootstrapOptions, Inventory } from "./provision-contracts";
@@ -13,8 +13,8 @@ export function prerequisiteDiagnostics(value: Inventory): Diagnostic[] {
   if (!value.core.unitOwned && !value.core.socketOwned) block("An existing Herdr core owned by this user is required.");
   if (!value.roaming.rootSafe) block("The roaming root or existing identity is unsafe or cannot be verified.");
   else if (value.roaming.identityExists && value.roaming.machineId === null) block("The existing roaming machine identity is invalid or unreadable.");
-  if (!ROAM_NODE_VERSIONS.includes(value.nodeVersion)) {
-    block(`Node must be at least 22.19.0 and match a tested version, ${ROAM_NODE_VERSIONS.join(" or ")}.`);
+  if (!supportsRoamNode(value.nodeVersion)) {
+    block("Node must be 22.23.4 or a later 22 release, or 26.4.0 or a later 26 release.");
   }
   return diagnostics;
 }

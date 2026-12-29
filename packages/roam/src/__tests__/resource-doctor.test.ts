@@ -48,7 +48,7 @@ it("inventory refuses missing prerequisites without sudo", async () => {
     { ...healthyInventory(), systemdUser: false },
     { ...healthyInventory(), core: { unit: null, unitExists: false, unitOwned: false, transient: null, socketExists: false, socketOwned: false } },
     { ...healthyInventory(), nodeVersion: "22.18.0" },
-    { ...healthyInventory(), nodeVersion: "26.4.1" },
+    { ...healthyInventory(), nodeVersion: "26.3.9" },
   ];
   for (const value of cases) {
     const test = fixture(value);

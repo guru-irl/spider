@@ -666,7 +666,7 @@ The Spider panel shows notifications and sessions for the selected space, with a
 
 Open **Reports** to see reports from the current Herdr space, newest first. Select **All** to include other spaces and reports without a space. A dot marks each unread report.
 
-Reports posted on the Mac stay in the space where the agent posted them. Reports from a roaming agent follow its current space on the Mac. If spider can't verify the agent's placement, those reports appear only under **All**.
+Reports posted on the Mac stay in the space where the agent posted them. Reports from another machine, or without a saved space, appear in the space where their agent is open now. If it isn't open, or is open in more than one space, they appear only under **All**.
 
 Each published Ledger status also gets a text copy for **Reports**. The Mac saves it locally. A box needs a private `~/spider-share/reports` directory and a Mac collector configured for that box. A queued copy isn't visible on the Mac until the collector imports it. If delivery fails, read the original in `/status`. After restoring delivery, `status op:"refresh"` retries the current copy without creating a duplicate version.
 

@@ -257,7 +257,7 @@ export const DEFAULT_SESSION_ACCENT = '#82aaff';
 
 export function sessionAccent({ labels, sessionId }) {
   const value = labels?.['spider.session-accent'];
-  const accent = typeof value === 'string' && /^([^:]+):(#[0-9a-f]{6})$/i.exec(value);
+  const accent = typeof value === 'string' && /^(.+):(#[0-9a-f]{6})$/i.exec(value);
   return accent && (!sessionId || accent[1] === sessionId) ? accent[2] : undefined;
 }
 

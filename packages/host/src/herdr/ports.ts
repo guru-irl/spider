@@ -51,7 +51,6 @@ import { rejectSymlinks, snapshot, digest, managedProjection, rootNotesValue, re
 import { CoreOnlySetupError, runtimeInstallPath, standardHerdrConfigPath, type SetupRequest, type SetupParts, type SetupContext, type CutoverResult, type InstallFile, type RuntimeRootObservation, type ProbeTarget } from '@spider/herdr/setup/installer';
 import { localNodePath, resumeLaunchEnvironment } from '@spider/herdr/setup/local-node';
 import { reportCatalog, type ReportAdapters } from '../reports.js';
-import { observeReportSpaces } from './report-spaces.js';
 import { localReportPreview } from './report-preview.js';
 import { createMachineStatusPorts, type HerdrCliPorts } from '@spider/herdr/setup/cli';
 import type { CoreId, CoreIdentity, TerminalHandle, TerminalIdentity, TerminalAddress, TerminalPlacement, MachineName, HcRunRequest } from '@spider/herdr';
@@ -317,8 +316,8 @@ export async function readJobJournal(root: string, owner: Owner): Promise<readon
 }
 
 
-export async function readAppLayout(binary: string, env: Readonly<NodeJS.ProcessEnv>, timeoutMs?: number): Promise<LayoutSnapshot> {
-  const raw = await invokeAppCli(binary, ['ls'], env, undefined, undefined, { timeoutMs }) as { spaces?: unknown };
+export async function readAppLayout(binary: string, env: Readonly<NodeJS.ProcessEnv>): Promise<LayoutSnapshot> {
+  const raw = await invokeAppCli(binary, ['ls'], env) as { spaces?: unknown };
   if (!Array.isArray(raw.spaces)) throw new HerdrError('app-disconnected', 'No read-only app space document');
   const spaces: LayoutSnapshot['spaces'] = raw.spaces.map((value: unknown) => {
     const space = value as { id?: unknown; name?: unknown; tabs?: unknown };
@@ -1062,14 +1061,6 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
       execFileSync('/usr/bin/open', ['-a', 'Zed', file], { stdio: 'ignore', timeout: 10_000 });
     }, {
       openPreview: reports.openPreview ?? localReportPreview(globalRoot),
-      async resolveSpaces(batch) {
-        if (process.platform !== 'darwin') return new Map();
-        const { config } = await readRequest();
-        if (config.mode === 'core-only' || config.enabled === false || resolve(config.globalRoot) !== resolve(globalRoot)) return new Map();
-        const { app, core } = config;
-        return observeReportSpaces(batch, globalRoot, core.binary, env,
-          timeoutMs => readAppLayout(app.binary, { ...env, HERDR_APP_HOME: app.home }, timeoutMs));
-      },
     }),
     machines: createMachineStatusPorts(globalRoot, { env, hcBinary: async () => (await readRequest()).config.core.binary }),
     spacePorts,

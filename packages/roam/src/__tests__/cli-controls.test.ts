@@ -14,6 +14,7 @@ import { peerEnabledDiagnostics } from "../peer-enabled";
 import { openJournal } from "../journal";
 import { isRevoked } from "../revocation";
 import { afterEach, expect, it, vi } from "vitest";
+import { usePlatform } from '../../../herdr/src/__tests__/fake-platform.js';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -121,7 +122,7 @@ it.each(["missing", "invalid"] as const)("remote doctor reports %s local configu
 });
 
 it("hub v0 keeps the enrolled pair and PATH after switching bins", async () => {
-  const f = await fixture(HUB, undefined, false), first = join(f.root, 'one'), second = join(f.root, 'two');
+  const f = await fixture(HUB, undefined, false), first = join(f.root, 'one'), second = join(f.root, 'two'); usePlatform('darwin');
   mkdirSync(first); mkdirSync(second); chmodSync(f.root, 0o700);
   for (const [bin, label] of [[first, 'first'], [second, 'second']]) {
     symlinkSync(process.execPath, join(bin, 'node'));
@@ -135,11 +136,6 @@ it("hub v0 keeps the enrolled pair and PATH after switching bins", async () => {
     env: { HOME: f.root, PATH: [bin, '/fixture/tools', '/usr/bin', '/bin'].join(':') } });
   await launchd.installHubService(input(first), ports);
   const file = launchd.hubServiceFile(f.root, ports.plistDir, 'v0'), before = readFileSync(file, 'utf8');
-  if (process.platform !== 'darwin') {
-    expect(before).toContain(`<string>${process.execPath}</string>`);
-    expect(before).toContain(`<string>${join(first, 'pi-entry.mjs')}</string>`);
-    return;
-  }
   expect(before).toContain(`<string>${stableNode}</string>`); expect(before).toContain(`<string>${stablePi}</string>`);
   const servicePath = /<key>PATH<\/key><string>([^<]*)<\/string>/.exec(before)![1];
   expect(servicePath.split(':').at(-1)).toBe(dirname(stableNode));
@@ -147,6 +143,8 @@ it("hub v0 keeps the enrolled pair and PATH after switching bins", async () => {
   expect(servicePath.split(':').indexOf('/fixture/tools')).toBeLessThan(servicePath.split(':').indexOf(dirname(stableNode)));
   symlinkSync(second, join(f.root, 'next')); renameSync(join(f.root, 'next'), link); rmSync(first, { recursive: true });
   expect(execFileSync(stablePi, [], { encoding: 'utf8', env: { PATH: servicePath } }).trim()).toBe('second');
+  const withoutSystem = servicePath.split(':').filter(entry => !['/usr/bin', '/bin', '/usr/sbin', '/sbin'].includes(entry)).join(':');
+  expect(execFileSync(stablePi, [], { encoding: 'utf8', env: { PATH: withoutSystem } }).trim()).toBe('second');
   expect(execFileSync(stableNode, ['--version'], { encoding: 'utf8' }).trim()).toBe(process.version);
   await launchd.installHubService(input(second), ports);
   const after = readFileSync(file, 'utf8');
@@ -155,7 +153,7 @@ it("hub v0 keeps the enrolled pair and PATH after switching bins", async () => {
 });
 
 it('hub v0 refuses a missing or mismatched enrolled Pi without replacing its plist', async () => {
-  const f = await fixture(HUB, undefined, false), bin = join(f.root, 'bin'); mkdirSync(bin); chmodSync(f.root, 0o700);
+  const f = await fixture(HUB, undefined, false), bin = join(f.root, 'bin'); usePlatform('darwin'); mkdirSync(bin); chmodSync(f.root, 0o700);
   symlinkSync(process.execPath, join(bin, 'node'));
   const entry = join(f.root, 'pi.mjs'); writeFileSync(entry, '#!/usr/bin/env node\n', { mode: 0o700 });
   symlinkSync(entry, join(bin, 'pi')); symlinkSync(bin, join(f.root, 'node-bin'));
@@ -164,11 +162,6 @@ it('hub v0 refuses a missing or mismatched enrolled Pi without replacing its pli
   await launchd.installHubService(input, ports);
   const file = launchd.hubServiceFile(f.root, ports.plistDir, 'v0'), before = readFileSync(file, 'utf8');
   calls.length = 0;
-  if (process.platform !== 'darwin') {
-    await expect(launchd.installHubService({ ...input, pi: process.execPath }, ports)).resolves.toBeUndefined();
-    expect(calls).toContain('bootstrap');
-    return;
-  }
   await expect(launchd.installHubService({ ...input, pi: process.execPath }, ports)).rejects.toThrow();
   expect(calls).toEqual([]); expect(readFileSync(file, 'utf8')).toBe(before);
   unlinkSync(join(bin, 'pi'));

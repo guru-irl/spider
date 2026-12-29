@@ -26,9 +26,12 @@ test('enrollment keeps the link spelling after switching the bin directory', () 
 });
 
 test('an absent link or a non-Mac installation keeps the existing executable', () => {
-  const { root, link } = fixture();
+  const { root, first, link } = fixture();
   expect(localNodePath(root, process.execPath, 'darwin')).toBe(process.execPath);
-  symlinkSync(join(root, 'missing'), link);
+  symlinkSync(first, link);
+  expect(localNodePath(root, process.execPath, 'linux')).toBe(process.execPath);
+  expect(localNodePath(root, process.execPath, 'win32')).toBe(process.execPath);
+  rmSync(link); symlinkSync(join(root, 'missing'), link);
   expect(localNodePath(root, process.execPath, 'linux')).toBe(process.execPath);
   expect(localNodePath(root, process.execPath, 'win32')).toBe(process.execPath);
 });

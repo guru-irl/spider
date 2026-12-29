@@ -8,6 +8,7 @@ import { runHerdrCli } from '../../../herdr/src/setup/cli.js';
 import { createProductionHerdrCliPorts } from '../herdr/ports.js';
 import { createProcessInventory } from '../herdr/process-inventory.js';
 import { configFixtureCwd } from './herdr-config-fixture.js';
+import { usePlatform } from '../../../herdr/src/__tests__/fake-platform.js';
 
 const launch = vi.hoisted(() => ({ bin: '', agent: '' }));
 vi.mock('node:child_process', async original => {
@@ -79,11 +80,11 @@ it('resume starts the selected Pi after the previous bin disappears', async () =
   const env = { ...process.env, HOME: home, SPIDER_GLOBAL_ROOT: root, PATH: `${first}:/usr/bin:/bin` };
   const cli = configFixtureCwd(createProductionHerdrCliPorts(root, env, {}, { processInventory: inventory }), root), errors: string[] = [];
   cli.stderr = message => errors.push(message);
+  usePlatform('darwin');
   try {
     const running = runHerdrCli(['resume', '--config', configPath, '--file', file, '--session-id', 'saved', '--cwd', root], cli);
     const outcome = await Promise.race([connected.then(socket => ({ socket })), running.then(code => ({ code }))]);
     if ('code' in outcome) {
-      if (process.platform !== 'darwin') { expect(outcome.code).not.toBe(0); return; }
       expect(outcome.code, errors.join('\n')).toBe(0);
       throw new Error('Pi exited before the fixture handshake');
     }

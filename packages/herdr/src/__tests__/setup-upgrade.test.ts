@@ -9,6 +9,7 @@ import * as backup from '../setup/backup.js';
 import { setupHerdr, type InstallFile, type SetupContext, type SetupRequest } from '../setup/installer.js';
 import { fixture as setupFixture, registerSetupCleanup } from './setup-fixture.js';
 import { createInProcessHerdrHarness } from './setup-inprocess-harness.js';
+import { usePlatform } from './fake-platform.js';
 import { createProductionHerdrCliPorts } from '../../../host/src/herdr/ports.js';
 
 vi.mock('node:fs/promises', async importOriginal => {
@@ -100,6 +101,7 @@ test('enrollment preserves recovered owners and saved paths across a bin switch'
   f.parts.installResume = (await ports.setupParts(f.request)).installResume;
   await writeFile(f.request.config.shellRc, 'alias mine=keep\n');
   const first = await setupHerdr(f.request, f.parts), preflight = f.parts.preflight;
+  usePlatform('darwin');
   const nodeBin = join(f.request.config.globalRoot, 'node-bin'), stable = join(nodeBin, 'node');
   const one = join(f.h.root, 'bin-one'), two = join(f.h.root, 'bin-two');
   await mkdir(one); await mkdir(two); await symlink(process.execPath, join(one, 'node')); await symlink(process.execPath, join(two, 'node'));
@@ -121,7 +123,7 @@ test('enrollment preserves recovered owners and saved paths across a bin switch'
   const launcher = ports.spacePorts(f.request).launcher.nodePath;
   expect(launcher).toBe(stable);
   expect(execFileSync(launcher, ['--version'], { encoding: 'utf8' }).trim()).toBe(process.version);
-  expect(execFileSync('/bin/zsh', ['-f', '-i', '-c', `. '${f.request.config.shellRc}'`], {
+  expect(execFileSync('/bin/bash', ['-f', '-i', '-c', `. '${f.request.config.shellRc}'`], {
     env: { HOME: f.h.root, PATH: '/usr/bin:/bin', HC_TERMINAL_ID: 'fixture', HC_TERMINAL_SOCKET: join(f.h.root, 'core.sock') }, encoding: 'utf8',
   })).toContain('resume-ok');
   await writeFile(f.request.config.shellRc, rc.replace('# spider:resume:start', '# spider:resume:start\nuser change'));
@@ -136,7 +138,7 @@ test('enrollment preserves recovered owners and saved paths across a bin switch'
 });
 
 test('an unchanged install repairs a stale launcher-only journal entry', async () => {
-  const f = await setupFixture('fake', createInProcessHerdrHarness);
+  const f = await setupFixture('fake', createInProcessHerdrHarness); usePlatform('darwin');
   const bin = join(f.h.root, 'bin'); await mkdir(bin); await symlink(process.execPath, join(bin, 'node'));
   const stable = join(f.request.config.globalRoot, 'node-bin', 'node');
   await chmod(f.request.config.globalRoot, 0o700); await symlink(bin, join(f.request.config.globalRoot, 'node-bin'));

@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, readFileSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
+import { usePlatform } from '../../../herdr/src/__tests__/fake-platform.js';
 import { migrate, openDb, type Db } from "@spider/db-core";
 import { putPlan, readAck, readBinding, readPlan, readUpgrade, saveBinding } from "@spider/db-core/roam/upgrade-state";
 import { canonicalScopedJson, readScopedStoreIdentity } from "@spider/db-core/roam/scoped-prefix";
@@ -409,15 +410,10 @@ it('enable keeps the legacy hub when the enrolled Pi differs from the selected P
   const bin = join(root, 'selected-bin'); mkdirSync(bin); chmodSync(root, 0o700);
   symlinkSync(process.execPath, join(bin, 'node'));
   writeFileSync(join(bin, 'pi'), '#!/bin/sh\nexit 0\n', { mode: 0o700 });
-  symlinkSync(bin, join(root, 'node-bin'));
+  symlinkSync(bin, join(root, 'node-bin')); usePlatform('darwin');
   const result = await configureV0Service(root, true, { resolveCli: () => process.execPath, launchd: ports });
   const unit = renderSupervisorUnit({ node: '/box/bin/node', supervisor: '/box/supervisor.mjs', globalRoot: '/box/data', coreUnit: 'herdr.service', mode: 'v0' });
   expect(unit).toContain('ExecStart="/box/bin/node"'); expect(unit).not.toContain('node-bin');
-  if (process.platform !== 'darwin') {
-    expect(result.code, result.message).toBe(0);
-    expect(calls).toContain('bootout');
-    return;
-  }
   expect(result.code, result.message).toBe(1);
   expect(calls).toEqual([]); expect(readFileSync(file, 'utf8')).toBe(before);
 });

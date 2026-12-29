@@ -14,10 +14,11 @@ import { peerEnabledDiagnostics } from "../peer-enabled";
 import { openJournal } from "../journal";
 import { isRevoked } from "../revocation";
 import { afterEach, expect, it, vi } from "vitest";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createServer } from "node:net";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { main } from "../cli";
 import { controlText, safeControlOutcome } from "../commands";
 import { requestHubControl, startHubControl, type HubControlReply, type HubControlRequest } from "../control-socket";
@@ -117,6 +118,62 @@ it.each(["missing", "invalid"] as const)("remote doctor reports %s local configu
   expect(f.err.join("")).not.toContain("peer-");
   expect(await f.invoke(["roam", "doctor", "box-1.invalid", "--json"])).toBe(1);
   expect(JSON.parse(f.out.join(""))).toMatchObject({ reason: "roaming-config-unavailable", repairCommand: "spider roam doctor" });
+});
+
+it("hub v0 keeps the enrolled pair and PATH after switching bins", async () => {
+  const f = await fixture(HUB, undefined, false), first = join(f.root, 'one'), second = join(f.root, 'two');
+  mkdirSync(first); mkdirSync(second); chmodSync(f.root, 0o700);
+  for (const [bin, label] of [[first, 'first'], [second, 'second']]) {
+    symlinkSync(process.execPath, join(bin, 'node'));
+    const entry = join(bin, 'pi-entry.mjs'); writeFileSync(entry, `#!/usr/bin/env node\nconsole.log('${label}')\n`, { mode: 0o700 });
+    symlinkSync(entry, join(bin, 'pi'));
+  }
+  const link = join(f.root, 'node-bin'), stableNode = join(link, 'node'), stablePi = join(link, 'pi');
+  symlinkSync(first, link);
+  const calls: string[] = [], ports = { plistDir: join(f.root, 'LaunchAgents'), serviceHome: f.root, async launchctl(args: readonly string[]) { calls.push(args[0]); } };
+  const input = (bin: string) => ({ node: process.execPath, cli: process.execPath, globalRoot: f.root, pi: join(bin, 'pi'), mode: 'v0' as const,
+    env: { HOME: f.root, PATH: [bin, '/fixture/tools', '/usr/bin', '/bin'].join(':') } });
+  await launchd.installHubService(input(first), ports);
+  const file = launchd.hubServiceFile(f.root, ports.plistDir, 'v0'), before = readFileSync(file, 'utf8');
+  if (process.platform !== 'darwin') {
+    expect(before).toContain(`<string>${process.execPath}</string>`);
+    expect(before).toContain(`<string>${join(first, 'pi-entry.mjs')}</string>`);
+    return;
+  }
+  expect(before).toContain(`<string>${stableNode}</string>`); expect(before).toContain(`<string>${stablePi}</string>`);
+  const servicePath = /<key>PATH<\/key><string>([^<]*)<\/string>/.exec(before)![1];
+  expect(servicePath.split(':').at(-1)).toBe(dirname(stableNode));
+  expect(servicePath.split(':')).toContain(first);
+  expect(servicePath.split(':').indexOf('/fixture/tools')).toBeLessThan(servicePath.split(':').indexOf(dirname(stableNode)));
+  symlinkSync(second, join(f.root, 'next')); renameSync(join(f.root, 'next'), link); rmSync(first, { recursive: true });
+  expect(execFileSync(stablePi, [], { encoding: 'utf8', env: { PATH: servicePath } }).trim()).toBe('second');
+  expect(execFileSync(stableNode, ['--version'], { encoding: 'utf8' }).trim()).toBe(process.version);
+  await launchd.installHubService(input(second), ports);
+  const after = readFileSync(file, 'utf8');
+  expect(after).toContain(`<string>${stableNode}</string>`); expect(after).toContain(`<string>${stablePi}</string>`);
+  expect(after).not.toContain(first); expect(after).not.toContain(join(second, 'pi-entry.mjs'));
+});
+
+it('hub v0 refuses a missing or mismatched enrolled Pi without replacing its plist', async () => {
+  const f = await fixture(HUB, undefined, false), bin = join(f.root, 'bin'); mkdirSync(bin); chmodSync(f.root, 0o700);
+  symlinkSync(process.execPath, join(bin, 'node'));
+  const entry = join(f.root, 'pi.mjs'); writeFileSync(entry, '#!/usr/bin/env node\n', { mode: 0o700 });
+  symlinkSync(entry, join(bin, 'pi')); symlinkSync(bin, join(f.root, 'node-bin'));
+  const calls: string[] = [], ports = { plistDir: join(f.root, 'LaunchAgents'), serviceHome: f.root, async launchctl(args: readonly string[]) { calls.push(args[0]); } };
+  const input = { node: process.execPath, cli: process.execPath, globalRoot: f.root, pi: join(bin, 'pi'), mode: 'v0' as const, env: { HOME: f.root, PATH: bin } };
+  await launchd.installHubService(input, ports);
+  const file = launchd.hubServiceFile(f.root, ports.plistDir, 'v0'), before = readFileSync(file, 'utf8');
+  calls.length = 0;
+  if (process.platform !== 'darwin') {
+    await expect(launchd.installHubService({ ...input, pi: process.execPath }, ports)).resolves.toBeUndefined();
+    expect(calls).toContain('bootstrap');
+    return;
+  }
+  await expect(launchd.installHubService({ ...input, pi: process.execPath }, ports)).rejects.toThrow();
+  expect(calls).toEqual([]); expect(readFileSync(file, 'utf8')).toBe(before);
+  unlinkSync(join(bin, 'pi'));
+  await expect(launchd.installHubService(input, ports)).rejects.toThrow();
+  expect(calls).toEqual([]); expect(readFileSync(file, 'utf8')).toBe(before);
 });
 
 it("remote doctor reports an unenrolled machine without inventing a peer failure", async () => {

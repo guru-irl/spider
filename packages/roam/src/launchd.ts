@@ -1,10 +1,11 @@
 import { resolveParticipantPi } from "./launcher";
 import { createHash, randomBytes } from "node:crypto";
 import { accessSync, closeSync, constants, fchmodSync, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { homedir, userInfo } from "node:os";
 import { assertTestConfigPath } from "@spider/db-core";
 import { selectedSocket } from "@spider/herdr/client/parse";
+import { localNodePath } from "@spider/herdr/setup/local-node";
 import { configSocket } from "@spider/herdr/client/socket-config";
 import { privateDirectory } from "./staging";
 import { toolPath } from "./relocate/launch-environment";
@@ -55,6 +56,14 @@ function executable(path: string, node: boolean): string {
   try { accessSync(file, node ? constants.X_OK : constants.R_OK); }
   catch { throw new Error("Service executable is not accessible"); }
   return file;
+}
+export function hubExecutables(root: string, node: string, pi: string): { node: string; pi: string; enrolled?: boolean } {
+  const realNode = executable(node, true), realPi = executable(pi, true), stableNode = localNodePath(root);
+  if (stableNode === process.execPath) return { node: realNode, pi: realPi };
+  const stablePi = join(dirname(stableNode), 'pi');
+  if (executable(stableNode, true) !== realNode || executable(stablePi, true) !== realPi)
+    throw new Error(`Selected Node and Pi must match ${dirname(stableNode)}`);
+  return { node: stableNode, pi: stablePi, enrolled: true };
 }
 function existingFile(file: string): void {
   try {
@@ -180,7 +189,7 @@ export async function installHubService(input: { node: string; cli: string; glob
   const selection = hubCoreSelection(env), serviceHome = absolute(ports.serviceHome ?? serviceManagerHome());
   const configuredHc = input.mode === "v0" ? input.hc ?? env.SPIDER_ROAM_HC : undefined;
   const hc = configuredHc ? executable(configuredHc, true) : undefined;
-  const node = executable(input.node, true), cli = executable(input.cli, false);
+  let node = executable(input.node, true); const cli = executable(input.cli, false);
   const root = absolute(input.globalRoot), directory = absolute(ports.plistDir), label = hubServiceLabel(root, input.mode);
   const file = hubServiceFile(root, directory, input.mode), logDirectory = join(root, "roam", "logs");
   const logName = input.mode === "v0" ? "hub-v0" : "hub";
@@ -194,9 +203,14 @@ export async function installHubService(input: { node: string; cli: string; glob
   openLog(out); openLog(err);
   const pi = input.pi ?? resolveParticipantPi();
   if (!pi) throw new Error("participant-pi-unavailable");
-  const participant = executable(pi, true);
+  let participant = executable(pi, true), v0Path: string | undefined;
+  if (input.mode === 'v0') {
+    const pair = hubExecutables(root, input.node, pi); node = pair.node; participant = pair.pi;
+    const entries = toolPath(env.PATH, node).split(delimiter);
+    v0Path = pair.enrolled ? [...entries.slice(1), entries[0]].join(delimiter) : entries.join(delimiter);
+  }
   if (input.mode !== "v0" && label !== LABEL) await removeDefinition(join(directory, `${LABEL}.plist`), root, LABEL, ports, true);
-  writeDefinition(file, definition(node, cli, root, out, err, participant, label, selection, serviceHome, hc, input.mode === "v0" ? toolPath(env.PATH,node) : undefined), root, label, previous);
+  writeDefinition(file, definition(node, cli, root, out, err, participant, label, selection, serviceHome, hc, v0Path), root, label, previous);
   const domain = `gui/${uid}`;
   try { await ports.launchctl(["bootout", domain, file]); }
   catch (error) { if ((error as { code?: unknown } | null)?.code !== "service-not-loaded") throw error; }

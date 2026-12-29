@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { chmodSync, readFileSync, mkdirSync, mkdtempSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, readFileSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { migrate, openDb, type Db } from "@spider/db-core";
@@ -19,6 +19,7 @@ import type { Peer } from "../contracts";
 import { assertCompatibleConsumers, type DiagnosticPorts } from "../diagnostics";
 import { runIntercomEnrollCli } from "../intercom-cli";
 import * as legacy from "../legacy-upgrade";
+import * as launchd from "../launchd";
 import * as local from "../local-diagnostics";
 import { peerEnabledDiagnostics } from "../peer-enabled";
 import { runContextCutover } from "../relocate/context-cutover";
@@ -26,6 +27,7 @@ import { persistProvisionPeer, withProvisionConfiguration } from "../provision-c
 import { dispatchPeers, dispatchOptions } from "../peer-policy";
 import { publishDirectPeerLocked, readPublishedDirectPeers } from "../peer-publication";
 import { configureV0Service } from "../production-controls";
+import { renderSupervisorUnit } from "../systemd";
 import { runProvisionCli } from "../provision-cli";
 import * as provisionLock from "../provision-lock";
 import { createProductionRecoveryPorts } from "../recovery-transport";
@@ -394,6 +396,30 @@ it.each(["production controls", "provision", "publication", "cleanup"])("%s pres
   expect(dispatchPeers(load())).toEqual([allowed]);
   unlinkSync(policy);
   expect(dispatchPeers(load())).toEqual([]);
+});
+
+it('enable keeps the legacy hub when the enrolled Pi differs from the selected Pi', async () => {
+  const { root } = doctorFixture();
+  const db = openDb(join(root, 'spider.db')); try { migrate(db, 'global', { machineId: HUB, globalRoot: root }); } finally { db.close(); }
+  vi.spyOn(legacy, 'inspectLegacyUpgrade').mockResolvedValue({ status: 'legacy-upgrade-ready', findings: [] });
+  vi.spyOn(local, 'createLocalDiagnosticPorts').mockImplementation(localProbes);
+  const calls: string[] = [], ports = { plistDir: join(root, 'LaunchAgents'), serviceHome: root, async launchctl(args: readonly string[]) { calls.push(args[0]); } };
+  await launchd.installHubService({ node: process.execPath, cli: process.execPath, globalRoot: root, pi: process.execPath, env: { HOME: root } }, ports);
+  const file = launchd.hubServiceFile(root, ports.plistDir), before = readFileSync(file, 'utf8'); calls.length = 0;
+  const bin = join(root, 'selected-bin'); mkdirSync(bin); chmodSync(root, 0o700);
+  symlinkSync(process.execPath, join(bin, 'node'));
+  writeFileSync(join(bin, 'pi'), '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+  symlinkSync(bin, join(root, 'node-bin'));
+  const result = await configureV0Service(root, true, { resolveCli: () => process.execPath, launchd: ports });
+  const unit = renderSupervisorUnit({ node: '/box/bin/node', supervisor: '/box/supervisor.mjs', globalRoot: '/box/data', coreUnit: 'herdr.service', mode: 'v0' });
+  expect(unit).toContain('ExecStart="/box/bin/node"'); expect(unit).not.toContain('node-bin');
+  if (process.platform !== 'darwin') {
+    expect(result.code, result.message).toBe(0);
+    expect(calls).toContain('bootout');
+    return;
+  }
+  expect(result.code, result.message).toBe(1);
+  expect(calls).toEqual([]); expect(readFileSync(file, 'utf8')).toBe(before);
 });
 
 it("enable preflight checks consumers and launch warnings before service installation", async () => {

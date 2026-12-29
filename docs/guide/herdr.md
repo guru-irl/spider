@@ -101,6 +101,23 @@ The file's `globalRoot` must be the same spider global root that pi uses. Feeds,
 
 The file's `agentDirectory` must be the pi agent directory that your shell uses: the directory in `PI_CODING_AGENT_DIR`, or pi's default. Setup and rollback compare the two before they change anything. If they differ, they stop with `agent-directory-mismatch` and name both paths. Change `agentDirectory` in the file, or set `PI_CODING_AGENT_DIR` in the shell, so that the two match.
 
+### Use a stable Node path on macOS
+
+This opt-in link lets setup and the roaming hub keep one Node path across runtime updates. Without the link, existing behavior is unchanged.
+
+1. Choose a private Spider global root and an absolute Node `bin` directory. Put that directory first on `PATH` and use its `node` for the checks. In a fresh process, check that the Node release meets the installed Herdr and Roam version requirements. Check the platform, architecture, and Node module ABI against the installed native modules. Open `node:sqlite` and `better-sqlite3` in memory, load `sqlite-vec`, and query `vec_version()`. Load the installed ONNX bindings if enabled. Check the native pin, the Pi release and patches, and `pi --version` and `npm --version` from that directory.
+2. Record the existing `node-bin` target or its absence. Confirm that `node-bin` is absent or is a symlink owned by you, and that the global root is private. Stop if another file occupies the path. Set `ROOT` to the global root and `BIN` to the validated absolute directory, then publish the link on macOS:
+
+	```sh
+	ln -s "$BIN" "$ROOT/.node-bin.$$" && mv -fh "$ROOT/.node-bin.$$" "$ROOT/node-bin"
+	```
+
+	Check the link and its `node` and `pi` executables. Never unlink the old link before replacing it.
+3. For first enrollment, back up the hub plist, setup journal, shell rc, and Herdr layout files. Compare custom plist and layout edits before replacing anything. Put the selected bin directory first on `PATH` and run `spider roam enable` with the same root and core selection. Check the hub arguments, Pi, PATH, and health. Run setup from a plain shell under the selected Node, review its dry run and refusals, and preserve shell and layout edits. A verified owner can stay open; close only the sessions setup names when a replacement is necessary.
+4. Reload the layout and check both active and saved Herdr layout snapshots after an app save. If a snapshot remains stale, save work and use a separate app-closed window to back it up and update only the old local Node path. Do not edit terminal records. Reload Pi to publish the SSH wrapper and start a fresh shell to check resume.
+5. For later updates, validate the new pair first, then replace the one link as in step 2. Existing processes keep their old runtime. Keep the old Node folder, or a link in its place, until Herdr's background service has been started again under the new path, at the latest with the next restart of the Mac. Restart affected sessions and services safely, check ownership, resume, picker, pane, and peer connectivity, then retire the old runtime.
+6. To roll back a later switch, republish the recorded target and restore matching dependencies if needed. Restart and recheck affected processes. To undo first enrollment, use the setup checkpoint's `rollback --undo-upgrade` after checking ownership, restore app snapshots with the app stopped, and restore the previous owned plist. Preserve intervening edits. Full rollback is not upgrade undo.
+
 ### Run setup
 
 1. Write your configuration file outside any repository. Start from `packages/herdr/assets/config.example.json`. See [The configuration file](#the-configuration-file).

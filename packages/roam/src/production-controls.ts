@@ -20,7 +20,7 @@ import { withProcessLock, writePrivateJson } from "@spider/herdr/sessions/regist
 import { shellQuote } from "@spider/herdr/sessions/launch-environment";
 import type { Diagnostic, Peer, RoamConfig, Transport } from "./contracts";
 import { LEGACY_MOVE_UPGRADE_ADVICE, assertCompatibleConsumers } from "./diagnostics";
-import { hubCoreSelection, hubServiceExists, installHubService, removeHubService, type LaunchdPorts } from "./launchd";
+import { hubCoreSelection, hubExecutables, hubServiceExists, installHubService, removeHubService, type LaunchdPorts } from "./launchd";
 import { createLocalDiagnosticPorts, isPendingLaunchDiagnostic, localPendingLaunchDiagnostics } from "./local-diagnostics";
 import { compatibleConsumerPorts } from "./remote-observations";
 import { openLocalCore, readLocalIdentity } from "./runtime";
@@ -223,6 +223,7 @@ export async function configureV0Service(root: string, enabled: boolean, options
         if (enabled) hubCoreSelection(process.env);
         const ports = options.launchd ?? servicePorts();
         if (enabled && cli && pi) {
+          const pair = hubExecutables(root, process.execPath, pi);
           prepareV0MemoryCapture(root);
           if (hubServiceExists(root, ports.plistDir)) {
             changed = true;
@@ -230,7 +231,7 @@ export async function configureV0Service(root: string, enabled: boolean, options
             removed.push("Removed the legacy roaming hub launchd service.");
           }
           changed = true;
-          await installHubService({ node: process.execPath, cli, globalRoot: root, pi, hc, mode: "v0" }, ports);
+          await installHubService({ node: pair.node, cli, globalRoot: root, pi: pair.pi, hc, mode: "v0" }, ports);
           await setEnabled(true);
         } else {
           changed = true;

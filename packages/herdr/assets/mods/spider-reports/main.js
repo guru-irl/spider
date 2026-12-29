@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Gurupungav Narayanan
 import { View, div, svg } from 'gpui-kit';
 import { v_flex, h_flex, TextView } from 'gpui-base';
-import { exec, layout, panes, props, run, spaces, terminals, theme } from 'herdr';
+import { agents, exec, layout, panes, props, run, spaces, terminals, theme } from 'herdr';
 import * as herdr from 'herdr';
 import { createReportClient } from './backend.js';
 import { panelIsShown, selectedSpace } from './data.js';
@@ -36,7 +36,15 @@ function reportAuthors(spaces) {
     const name = /^π - (.+) - [^/]*$/.exec(pane.title ?? '')?.[1];
     return owner && name ? [{ ...owner, name, spaceId: tabs.get(pane.tab) }] : [];
   });
-  return { owners, placed };
+  return { owners, placed, open: agents() };
+}
+
+// A report without a saved space, like every report from another machine, belongs where its agent is open now.
+function reportSpace(row, { owners, open }) {
+  if (row.spaceId !== null || !row.sessionId) return row.spaceId;
+  const own = new Set(owners.filter(({ labels }) => sessionAccent({ labels, sessionId: row.sessionId })).map(owner => owner.address));
+  const found = new Set(open.filter(agent => own.has(agent.address)).map(agent => agent.space));
+  return found.size === 1 ? found.values().next().value : null;
 }
 
 function reportAccent(row, { owners, placed }) {
@@ -140,8 +148,8 @@ export default class Reports extends View {
     const now = Date.now();
     if (this.read === 'pending' || now - this.lastRefresh >= 1000) this.refresh(cx);
     const t = theme(), allSpaces = spaces(), space = selectedSpace(allSpaces);
-    const rows = this.all ? this.rows : this.rows.filter(row => space && row.spaceId === space.id);
-    const authors = rows.length ? reportAuthors(allSpaces) : null;
+    const authors = this.rows.length ? reportAuthors(allSpaces) : null;
+    const rows = this.all ? this.rows : this.rows.filter(row => space && reportSpace(row, authors) === space.id);
     const unread = rows.filter(row => row.unread).length;
     const scope = this.all ? 'All spaces' : space?.name ?? 'Current space';
     const tip = this.read === 'pending' ? 'Loading reports…' : this.read === 'failed' ? 'Could not load reports.'

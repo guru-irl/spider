@@ -34,9 +34,10 @@ export interface PanelScope {
 }
 export interface PanelExtras { dismissed?: ReadonlyMap<string, number> | ReadonlySet<string>; scope?: PanelScope }
 export type NotificationFilter = 'all' | 'decisions' | 'status';
-export type DockButton = 'reports' | 'sessions' | 'machines' | NotificationFilter | `ext-${string}`;
-export type DockSelection = { view: 'sessions' } | { view: 'machines' } | { view: 'notifications'; filter: NotificationFilter };
+export type DockButton = 'reports' | 'machines' | 'all' | `ext-${string}`;
+export type DockSelection = { view: 'machines' } | { view: 'notifications'; filter: NotificationFilter };
 export function readDockSelection(spaceId: string | null, read: (key: string) => unknown): DockSelection;
+export function selectNotificationType(spaceId: string | null, filter: NotificationFilter, setShared: (key: string, value: DockSelection) => unknown): void;
 export function dockPressedButton(layout: unknown, selection: DockSelection): DockButton | null;
 export function pressDockButton(layout: unknown, spaceId: string | null, button: DockButton, ports: {
   shared(key: string): unknown;

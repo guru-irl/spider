@@ -324,7 +324,7 @@ function placedOwners(feeds, scope, preferred) {
   });
 }
 
-const DOCK_SESSIONS = { view: 'sessions' }, DOCK_MACHINES = { view: 'machines' };
+const DOCK_NOTIFICATIONS = { view: 'notifications', filter: 'all' }, DOCK_MACHINES = { view: 'machines' };
 const dockViewKey = spaceId => `spider.dock-view/${spaceId}`;
 const notificationFilter = value => value === 'all' || value === 'decisions' || value === 'status';
 
@@ -332,7 +332,12 @@ export function readDockSelection(spaceId, read) {
   const stored = spaceId ? read(dockViewKey(spaceId)) : null;
   if (stored?.view === 'machines') return DOCK_MACHINES;
   return stored?.view === 'notifications' && notificationFilter(stored.filter)
-    ? { view: 'notifications', filter: stored.filter } : DOCK_SESSIONS;
+    ? { view: 'notifications', filter: stored.filter } : DOCK_NOTIFICATIONS;
+}
+
+/** Save only the type choice; space scope is local to the mounted panel. */
+export function selectNotificationType(spaceId, filter, setShared) {
+  if (spaceId && notificationFilter(filter)) setShared(dockViewKey(spaceId), { view: 'notifications', filter });
 }
 
 function findLayoutNode(node, id) {
@@ -353,7 +358,7 @@ function pressedDockButton(dock, selection) {
   if (!dock || dock.hidden) return null;
   if (dock.child === 'reports' || (typeof dock.child === 'string' && dock.child.startsWith('ext-'))) return dock.child;
   if (dock.child !== 'spider') return null;
-  return selection.view === 'notifications' ? selection.filter : selection.view;
+  return selection.view === 'notifications' ? 'all' : selection.view;
 }
 
 export function dockPressedButton(layout, selection) {
@@ -370,9 +375,9 @@ export function pressDockButton(layout, spaceId, button, { shared, setShared, ru
     return;
   }
   let child = button;
-  if (button === 'sessions' || button === 'machines' || notificationFilter(button)) {
+  if (button === 'all' || button === 'machines') {
     child = 'spider';
-    const next = button === 'sessions' ? DOCK_SESSIONS : button === 'machines' ? DOCK_MACHINES : { view: 'notifications', filter: button };
+    const next = button === 'machines' ? DOCK_MACHINES : previous.view === 'notifications' ? previous : DOCK_NOTIFICATIONS;
     if (next.view !== previous.view || next.filter !== previous.filter) setShared(dockViewKey(spaceId), next);
   }
   if (dock.hidden || dock.child !== child) run('layout.select', { stack: 'panel-body', child });

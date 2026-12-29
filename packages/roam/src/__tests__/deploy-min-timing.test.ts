@@ -61,7 +61,7 @@ it('logs the timing line after an owner preparation failure', async () => {
   expect(log.mock.calls.filter(call => String(call[0]).startsWith('Deploy timing '))).toHaveLength(1);
 });
 
-async function ownerFixture(mode: 'warnings' | 'stop-fails' | 'missing' | 'bad-hash' | 'missing-previous' | 'trace' | 'legacy' | 'restore-fails') {
+async function ownerFixture(mode: 'warnings' | 'stop-fails' | 'missing' | 'bad-hash' | 'missing-previous' | 'trace' | 'legacy' | 'restore-fails' | 'sync-warning') {
   const root = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, 'owner-'));
   const peers = Array.from({ length: 7 }, (_, index) => ({ alias: `box${index}`, machineId: `box${index}.fixture.invalid`,
     node: '/fixture/node', pi: '/fixture/pi', cli: '/fixture/dist/cli', core: '/fixture/core', globalRoot: join(root, `box${index}`) }));
@@ -84,12 +84,13 @@ async function ownerFixture(mode: 'warnings' | 'stop-fails' | 'missing' | 'bad-h
       writeFileSync(join(site.dir, 'stop-warnings.json'), JSON.stringify([message]));
       writeFileSync(join(site.dir, 'stopped-children.json'), '[]');
     }
-    if (step === 'sync' && mode !== 'trace' && mode !== 'restore-fails') throw Error('fixture sync stops the test after stop');
+    if (step === 'sync' && mode === 'sync-warning') site.syncWarnings?.push('Sync still moved changes on the third completed round; remaining changes will sync later.');
+    if (step === 'sync' && mode !== 'trace' && mode !== 'restore-fails' && mode !== 'sync-warning') throw Error('fixture sync stops the test after stop');
     if (mode === 'restore-fails' && step === 'repos') throw Error('repos interrupted');
     if (mode === 'restore-fails' && step === 'restore') throw Error('database restore failed');
-    if ((mode === 'trace' || mode === 'restore-fails') && step === 'collect') writeFileSync(join(site.dir, 'part.gz'), siteModule.encode({ machine: site.machine, alreadyMigrated: [], skippedForeign: [] }));
-    if ((mode === 'trace' || mode === 'restore-fails') && step === 'convert') writeFileSync(join(site.dir, 'homes.gz'), siteModule.encode([]));
-    if (step === 'restart' && mode !== 'trace' && mode !== 'restore-fails') await agents(site.root, site.dir, site.alias, '', site.machine).restart(false);
+    if ((mode === 'trace' || mode === 'restore-fails' || mode === 'sync-warning') && step === 'collect') writeFileSync(join(site.dir, 'part.gz'), siteModule.encode({ machine: site.machine, alreadyMigrated: [], skippedForeign: [] }));
+    if ((mode === 'trace' || mode === 'restore-fails' || mode === 'sync-warning') && step === 'convert') writeFileSync(join(site.dir, 'homes.gz'), siteModule.encode([]));
+    if (step === 'restart' && mode !== 'trace' && mode !== 'restore-fails' && mode !== 'sync-warning') await agents(site.root, site.dir, site.alias, '', site.machine).restart(false);
   });
   vi.spyOn(service, 'requestV0Services').mockReturnValue({ sync: async () => {
     if (!present) throw Error('missing');
@@ -140,14 +141,14 @@ async function ownerFixture(mode: 'warnings' | 'stop-fails' | 'missing' | 'bad-h
       if (result.status !== 0) throw Error(result.stderr);
       return Buffer.from(result.stdout);
     }
-    if ((mode === 'trace' || mode === 'restore-fails') && step === 'collect') writeFileSync(join(site.dir, 'part.gz'), siteModule.encode({ machine: site.machine, alreadyMigrated: [], skippedForeign: [] }));
-    if ((mode === 'trace' || mode === 'restore-fails') && step === 'convert') writeFileSync(join(site.dir, 'homes.gz'), siteModule.encode([]));
+    if ((mode === 'trace' || mode === 'restore-fails' || mode === 'sync-warning') && step === 'collect') writeFileSync(join(site.dir, 'part.gz'), siteModule.encode({ machine: site.machine, alreadyMigrated: [], skippedForeign: [] }));
+    if ((mode === 'trace' || mode === 'restore-fails' || mode === 'sync-warning') && step === 'convert') writeFileSync(join(site.dir, 'homes.gz'), siteModule.encode([]));
     if (step === 'restart' && mode === 'trace' && alias === 'box0') {
       writeFileSync(join(site.dir, 'restart-warnings.json'), JSON.stringify([
         'router: Steamer autostart timer active; Steamer returns on its own. Return not verified.',
       ]));
     }
-    if (step === 'restart' && mode !== 'trace' && mode !== 'restore-fails') await agents(site.root, site.dir, alias, '', site.machine).restart(false);
+    if (step === 'restart' && mode !== 'trace' && mode !== 'restore-fails' && mode !== 'sync-warning') await agents(site.root, site.dir, alias, '', site.machine).restart(false);
     return Buffer.alloc(0);
   } } as never);
   onTestFinished(() => {
@@ -202,6 +203,15 @@ it('reports a peer timer-owned session as unverified in the deploy output', asyn
     'box0/router: Steamer autostart timer active; Steamer returns on its own. Return not verified.',
   ]);
   expect(f.output.some(line => line.startsWith('Complete timer-warning'))).toBe(true);
+});
+
+it('prints the sync warning once alongside a successful deploy result', async () => {
+  const f = await ownerFixture('sync-warning');
+  await ownMinimal(f.site('sync-warning'));
+  expect(f.output.filter(line => line.includes('Sync still moved changes'))).toEqual([
+    'Sync still moved changes on the third completed round; remaining changes will sync later.',
+  ]);
+  expect(f.output.some(line => line.startsWith('Complete sync-warning'))).toBe(true);
 });
 
 it('refuses an older release before submitting a Pi job but permits ordinary deploys', async () => {

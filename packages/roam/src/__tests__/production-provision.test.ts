@@ -40,7 +40,7 @@ function fixture() {
   const ports = create!({ root, hubMachineId: machineId, peer: bootstrapPeer, operationId: "op-1", transport: port, journal, limits: DEFAULT_LIMITS,
     source: { agentRoot: root, releaseFile: join(root, "release.tgz"), piProviders: [] },
     destination: { home: "/home/fixture", agentDir: "/home/fixture/.pi/agent", npmPrefix: "/home/fixture/.local", supervisor: "/home/fixture/.local/supervisor.mjs" },
-    release: { pi: "1.2.0", intercom: "spider-owned", spiderSha256: "a".repeat(64), nodeRange: "22.23.4 || 26.4.0" },
+    release: { pi: "1.2.0", intercom: "spider-owned", spiderSha256: "a".repeat(64), nodeRange: "^22.23.4 || ^26.4.0" },
     present: async () => {}, confirm: async () => true, report: async () => {}, resources: async () => ({}), bootId: async () => "fixture", lockOptions: options,
     persistPeer: (peer: typeof bootstrapPeer) => persistProvisionPeer(root, peer, options) });
   return { root, roam, machineId, ports, transport, core, claims, participation, previews };

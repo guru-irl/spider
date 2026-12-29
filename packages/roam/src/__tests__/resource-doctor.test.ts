@@ -34,7 +34,7 @@ function fixture(value: Inventory = healthyInventory()) {
     async confirm() { throw new Error("unexpected confirmation"); },
     async resources() { throw new Error("local resource probe is forbidden"); },
     async bootId() { throw new Error("boot probe is forbidden"); },
-    release: { pi: "1.2.0", intercom: "spider-owned", spiderSha256: "a".repeat(64), nodeRange: "22.23.4 || 26.4.0" },
+    release: { pi: "1.2.0", intercom: "spider-owned", spiderSha256: "a".repeat(64), nodeRange: "^22.23.4 || ^26.4.0" },
   };
   return { ports, adminRepairCalls, probeCalls, probeOptions };
 }
@@ -48,7 +48,7 @@ it("inventory refuses missing prerequisites without sudo", async () => {
     { ...healthyInventory(), systemdUser: false },
     { ...healthyInventory(), core: { unit: null, unitExists: false, unitOwned: false, transient: null, socketExists: false, socketOwned: false } },
     { ...healthyInventory(), nodeVersion: "22.18.0" },
-    { ...healthyInventory(), nodeVersion: "26.4.1" },
+    { ...healthyInventory(), nodeVersion: "26.3.9" },
   ];
   for (const value of cases) {
     const test = fixture(value);

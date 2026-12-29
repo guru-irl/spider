@@ -8,7 +8,13 @@ it.each([
   { version: "22.19.0", supported: false },
   { version: "22.23.4", supported: true },
   { version: "26.4.0", supported: true },
-  { version: "26.4.1", supported: false },
+  { version: "22.24.0", supported: true },
+  { version: "24.24.0", supported: false },
+  { version: "26.3.9", supported: false },
+  { version: "26.4.1", supported: true },
+  { version: "26.15.1", supported: true },
+  { version: "26.16.0-nightly20261220", supported: false },
+  { version: "27.0.0", supported: false },
 ])("inventory and the broker agree on Node $version", ({ version, supported }) => {
   const original = Object.getOwnPropertyDescriptor(process.versions, "node")!;
   onTestFinished(() => { Object.defineProperty(process.versions, "node", original); });

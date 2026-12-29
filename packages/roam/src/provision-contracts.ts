@@ -135,7 +135,7 @@ export interface DoctorPorts {
   confirm(target: string, providers: readonly string[]): Promise<boolean>;
   resources(): Promise<Pick<Inventory, "softNofile" | "hardNofile" | "inotifyInstances" | "inotifyWatches">>;
   bootId(): Promise<string>;
-  release: { pi: string; intercom: "spider-owned"; spiderSha256: string; nodeRange: "22.23.4 || 26.4.0" };
+  release: { pi: string; intercom: "spider-owned"; spiderSha256: string; nodeRange: "^22.23.4 || ^26.4.0" };
   verifyPeer?(): Promise<ProvisionVerification>;
 }
 export interface ProvisionPreview {

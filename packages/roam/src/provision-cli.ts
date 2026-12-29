@@ -785,7 +785,7 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: ProvisionC
     const ports = createProductionProvisionPorts({ enrollment, beginInstall: beginEnrollment, persistPeer: updated => publication
       ? publishProvisionPeer(input.root, publication, enrollment) : persistProvisionPeer(input.root, updated, undefined, configured), root: input.root, hubMachineId: config.machineId, peer, operationId: `${operationId}-install`, transport, journal, limits: config.limits,
       source: { agentRoot, releaseFile: pinned.file, piProviders: input.useDestinationAuth ? [] : ["github-copilot"] }, destination,
-      release: { pi, intercom: "spider-owned", spiderSha256: pinned.sha256, nodeRange: "22.23.4 || 26.4.0" },
+      release: { pi, intercom: "spider-owned", spiderSha256: pinned.sha256, nodeRange: "^22.23.4 || ^26.4.0" },
       async present(preview) { shownSettings = { fingerprint: preview.settingsFingerprint, keys: [...preview.settingsKeys] }; presentInventory(preview, io.out); },
       async confirm() { return confirmProvision(journal, { ...request, settingsFingerprint: shownSettings.fingerprint, settingsKeys: shownSettings.keys },
         { tty, yes: input.yes, consent: input.consent, consentedProviders: input.consentedProviders, actor: userInfo().username, now: Date.now,

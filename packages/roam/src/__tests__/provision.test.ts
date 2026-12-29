@@ -72,7 +72,7 @@ function fixture() {
     },
     async resources() { throw new Error("local resource probe is forbidden"); },
     async bootId() { throw new Error("local boot probe is forbidden"); },
-    release: { pi: "1.2.0", intercom: "spider-owned", spiderSha256: sha256, nodeRange: "22.23.4 || 26.4.0" },
+    release: { pi: "1.2.0", intercom: "spider-owned", spiderSha256: sha256, nodeRange: "^22.23.4 || ^26.4.0" },
     source: { agentRoot: source, releaseFile, piProviders: ["github-copilot"] }, destination: virtual,
     async present(value: unknown) { events.push("present"); preview.push(value); },
     async report(value: unknown) { events.push("report"); diagnostics.push(value); },

@@ -67,7 +67,7 @@ function provisionFixture() {
     },
     async resources() { throw new Error("host resource probe forbidden"); },
     async bootId() { throw new Error("host boot probe forbidden"); },
-    release: { pi: "1.2.0", intercom: "spider-owned", spiderSha256: createHash("sha256").update(readFileSync(release)).digest("hex"), nodeRange: "22.23.4 || 26.4.0" },
+    release: { pi: "1.2.0", intercom: "spider-owned", spiderSha256: createHash("sha256").update(readFileSync(release)).digest("hex"), nodeRange: "^22.23.4 || ^26.4.0" },
     source: { agentRoot: source, releaseFile: release, piProviders: ["fixture"] },
     destination: { home, agentDir, npmPrefix, supervisor },
     async present() {}, async report(rows) { diagnostics.push(...rows); },

@@ -22,7 +22,7 @@ import { finalizeExistingRunRow } from "./legacy-finalize";
 import { isLocalRun } from "./roam-origin";
 import { execFileSync } from "node:child_process";
 import type { SteerAck } from "./rpc-child";
-import { PERSISTED_EVENT_TYPES } from "./schemas";
+import { PERSISTED_EVENT_TYPES } from "./run-events";
 import { deliverCompletion } from "./completion-delivery";
 import { recordRunUsage, warnUsage } from "./usage";
 import { isTerminalRunStatus, RunStore } from "./run-store";

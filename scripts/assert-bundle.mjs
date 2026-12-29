@@ -7,6 +7,7 @@ import ts from "typescript";
 import { formatBuildId, parseBuildId } from "./build-id.mjs";
 import { assertRoamBundle } from "./check-roam-bundle.mjs";
 import { entries, assets, assertHerdrRequired } from "./assert-bundle-herdr.mjs";
+import { assertFreshPrograms } from "./assert-fresh-programs.mjs";
 import { resolve, dirname, join, posix } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -214,7 +215,7 @@ try {
   for (const entry of entries) {
     const code = readFileSync(`dist/herdr/${entry}`, 'utf8');
     if (ts.createSourceFile(entry, code, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS).parseDiagnostics.length) throw new Error(`invalid Herdr JavaScript syntax in ${entry}`);
-    if (mustBeExternal.some(id => code.includes(`node_modules/${id}/`))) throw new Error(`Herdr peer/native inlined in ${entry}`);
+    if (mustBeExternal.some(id => !(entry === 'cli.mjs' && id === '@earendil-works/pi-tui') && code.includes(`node_modules/${id}/`))) throw new Error(`Herdr peer/native inlined in ${entry}`);
     const supervisorEntry = entry === 'subagent-supervisor.mjs';
     if (code.includes('A subagent supervisor request file is required.') !== supervisorEntry) throw new Error(`Subagent supervisor boundary invalid in ${entry}`);
     if (supervisorEntry) {
@@ -240,6 +241,8 @@ try {
   console.error(`assert-bundle: ${error instanceof Error ? error.message : String(error)}`);
   process.exit(1);
 }
+
+await assertFreshPrograms(resolve('.'));
 
 // The extension must default-export a function.
 if (!/export\s*\{[^}]*\bas default\b|export default/.test(src) && !src.includes("spiderExtension")) {

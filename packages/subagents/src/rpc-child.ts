@@ -7,7 +7,7 @@ import { messageText, parseEscalationLines } from "./escalation-lines";
 import { bindEventSink, newEventGateState, reportEvent, unbindEventSink, type EventSink } from "./rpc-event-gate";
 import { isSlashCommand, literalSteer } from "./steer-text";
 export { MAX_BUFFERED_BYTES, MAX_BUFFERED_EVENTS, MAX_BUFFERED_PERSISTED, MAX_BUFFERED_PERSISTED_BYTES } from "./rpc-event-gate";
-export { PERSISTED_EVENT_TYPES } from "./schemas";
+export { PERSISTED_EVENT_TYPES } from "./run-events";
 
 /** Accept pi 1.x dispositions and legacy pi 0.87 replies without the field. */
 interface RpcInputResponse {

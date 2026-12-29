@@ -142,6 +142,11 @@ async function ownerFixture(mode: 'warnings' | 'stop-fails' | 'missing' | 'bad-h
     }
     if ((mode === 'trace' || mode === 'restore-fails') && step === 'collect') writeFileSync(join(site.dir, 'part.gz'), siteModule.encode({ machine: site.machine, alreadyMigrated: [], skippedForeign: [] }));
     if ((mode === 'trace' || mode === 'restore-fails') && step === 'convert') writeFileSync(join(site.dir, 'homes.gz'), siteModule.encode([]));
+    if (step === 'restart' && mode === 'trace' && alias === 'box0') {
+      writeFileSync(join(site.dir, 'restart-warnings.json'), JSON.stringify([
+        'router: Steamer autostart timer active; Steamer returns on its own. Return not verified.',
+      ]));
+    }
     if (step === 'restart' && mode !== 'trace' && mode !== 'restore-fails') await agents(site.root, site.dir, alias, '', site.machine).restart(false);
     return Buffer.alloc(0);
   } } as never);
@@ -188,6 +193,15 @@ it('ends a missing-hub deploy cleanly before stops and permits a fresh submissio
   await expect(ownMinimal(fixture.site('next-run'))).rejects.toThrow('fixture sync stops the test after stop');
   expect(fixture.records).toContain('hub:stop');
   expect(fixture.removed).toContain('com.spider.deploy.next-run');
+});
+
+it('reports a peer timer-owned session as unverified in the deploy output', async () => {
+  const f = await ownerFixture('trace');
+  await ownMinimal(f.site('timer-warning'));
+  expect(f.output.filter(line => line.includes('Steamer autostart timer active'))).toEqual([
+    'box0/router: Steamer autostart timer active; Steamer returns on its own. Return not verified.',
+  ]);
+  expect(f.output.some(line => line.startsWith('Complete timer-warning'))).toBe(true);
 });
 
 it('refuses an older release before submitting a Pi job but permits ordinary deploys', async () => {

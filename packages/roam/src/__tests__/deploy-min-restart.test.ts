@@ -819,13 +819,13 @@ it('waits for the supervisor to retry a transient refusal without replaying it',
   expect(restored).toEqual(['home']);
 });
 
-it.each(['supervisor', 'timer'] as const)('reports a %s owner that exits after taking its lock', async launcher => {
+it('reports a supervisor owner that exits after taking its lock', async () => {
   const { ports, launches, restored } = restartFixture();
   let time = 0;
   ports.now = () => time; ports.pause = async ms => { time += ms; };
   ports.observe = async () => time < 1_000 ? { kind: 'live', pid: 9, birth: 'start', address: 'owned' } : { kind: 'free' };
   ports.terminal = async () => ({ state: 'finished', text: 'The installed context could not be verified' });
-  expect(await restartSaved([item('home', launcher)], ports))
+  expect(await restartSaved([item('home', 'supervisor')], ports))
     .toMatchObject([{ session: 'home', reason: expect.stringContaining('The installed context could not be verified') }]);
   expect(launches).toEqual([]);
   expect(restored).toEqual([]);
@@ -838,16 +838,6 @@ it('requires the same process identity throughout the stability window', async (
   ports.observe = async () => ({ kind: 'live', pid: 7, birth: time < 30_000 ? 'old' : 'new', address: 'owner' });
   expect(await restartSaved([item('home', 'supervisor')], ports)).toEqual([]);
   expect(time).toBeGreaterThanOrEqual(65_000);
-});
-
-it('allows the timer-owned router a late healthy start', async () => {
-  const { ports, launches } = restartFixture();
-  let time = 0;
-  ports.now = () => time; ports.pause = async ms => { time += ms; };
-  ports.observe = async () => time < 360_000 ? { kind: 'free' } : { kind: 'live', pid: 7, birth: 'start', address: 'router' };
-  expect(await restartSaved([item('router', 'timer')], ports)).toEqual([]);
-  expect(time).toBeGreaterThanOrEqual(395_000);
-  expect(launches).toEqual([]);
 });
 
 it.each([
@@ -987,12 +977,36 @@ it('keeps the router timer as the sole launcher', async () => {
   writeFileSync(row.file, JSON.stringify({ type: 'session', id: 'router', cwd: '/work', version: 3 }) + '\n');
   const options = { database: '', machine: BOX, managed: false, timerReady: true };
   const prepared = await prepareRestartItems([row], options);
-  expect(prepared.items.map(value => value.launcher)).toEqual(['timer']);
-  const { ports, launches } = restartFixture();
-  ports.observe = async () => ({ kind: 'live', pid: 5, birth: 'start', address: 'router' });
+  expect(prepared.items).toEqual([]);
+  expect(prepared.failures).toEqual([]);
+  expect(prepared.warnings).toEqual(['router: Steamer autostart timer active; Steamer returns on its own. Return not verified.']);
+  const { ports, launches, restored } = restartFixture();
+  const observe = vi.fn(ports.observe), pause = vi.fn(ports.pause);
+  ports.observe = observe; ports.pause = pause;
   expect(await restartSaved(prepared.items, ports)).toEqual([]);
   expect(launches).toEqual([]);
+  expect(restored).toEqual([]);
+  expect(observe).not.toHaveBeenCalled();
+  expect(pause).not.toHaveBeenCalled();
   expect((await prepareRestartItems([row], { ...options, timerReady: false })).failures).toMatchObject([{ session: 'old' }]);
+});
+
+it('saves the unverified timer-owned return in restart warnings', async () => {
+  const dir = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, 'router-warning-'));
+  onTestFinished(() => { vi.unstubAllEnvs(); rmSync(dir, { recursive: true, force: true }); });
+  const systemctl = join(dir, 'systemctl');
+  writeFileSync(systemctl, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+  vi.stubEnv('SPIDER_TEST_ROAM_SYSTEMCTL', systemctl);
+  const row = item('router', 'deploy').agent;
+  row.file = join(dir, 'router.jsonl'); row.session = 'router'; row.name = 'steamer';
+  writeFileSync(row.file, JSON.stringify({ type: 'session', id: 'router', cwd: '/work', version: 3 }) + '\n');
+  writeFileSync(join(dir, 'agents.json'), JSON.stringify([row]));
+  writeFileSync(join(dir, 'timers.json'), JSON.stringify(['steamer-autostart.timer']));
+  await expect(agents(dir, dir, 'box', '', 'box').restart(false)).resolves.toBeUndefined();
+  expect(JSON.parse(readFileSync(join(dir, 'restart-warnings.json'), 'utf8'))).toEqual([
+    'router: Steamer autostart timer active; Steamer returns on its own. Return not verified.',
+  ]);
+  expect(JSON.parse(readFileSync(join(dir, 'restart-failures.json'), 'utf8'))).toEqual([]);
 });
 
 it('checks a live ID lock even without a presence file', async () => {

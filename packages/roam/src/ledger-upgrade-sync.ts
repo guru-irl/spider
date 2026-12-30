@@ -282,7 +282,7 @@ export function receiveProof(ports: AgentPorts, operation: Operation): JsonObjec
     reply = { ...context(step), kind: "release", roots: step.decisions.map(d => d.root) };
   }
   const value = checkReply(step, reply, original) as unknown as JsonObject;
-  if (entry.kind !== "done") ports.journal.record(operation.id, "done", { value });
+  if (entry.kind !== "done") ports.journal.record(operation.id, "done", {});
   return value;
 }
 

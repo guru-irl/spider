@@ -145,6 +145,7 @@ export async function sweepOldMoveCopies(root: string, config: RoamConfig, now: 
 
 export function scheduleOldMoveCopies(root: string, config: RoamConfig, clock: Clock, globalDb: Db): () => Promise<void> {
   let stopped = false, pending = Promise.resolve(), cancel: (() => void) | undefined;
+  const shutdown = new AbortController();
   const run = () => {
     const now = clock.now();
     pending = (async () => {
@@ -152,11 +153,11 @@ export function scheduleOldMoveCopies(root: string, config: RoamConfig, clock: C
       if (stopped) return;
       try {
         const { batchIds } = readPendingSync(globalDb, config.machineId);
-        const count = await pruneJournal(join(root, "roam", "journal.db"), now - Math.max(config.limits.retentionMs, DEFAULT_LIMITS.retentionMs), config.role, batchIds, () => stopped);
+        const count = await pruneJournal(join(root, "roam", "journal.db"), now - Math.max(config.limits.retentionMs, DEFAULT_LIMITS.retentionMs), config.role, batchIds, () => stopped, shutdown.signal);
         if (count) console.error(`Roam journal cleanup removed ${count} operations.`);
       } catch { console.error("Roam journal cleanup skipped: evidence or database unavailable."); }
     })().finally(() => { if (!stopped) cancel = clock.later(daily, run); });
   };
   cancel = clock.later(0, run);
-  return async () => { stopped = true; cancel?.(); await pending; };
+  return async () => { stopped = true; shutdown.abort(); cancel?.(); await pending; };
 }

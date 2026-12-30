@@ -3,6 +3,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { build } from 'vite';
+import * as core from "@spider/db-core";
 import { openDb } from "@spider/db-core";
 import { scratchDbPath } from "@spider/db-core/testutil";
 import type { Operation } from "../contracts";
@@ -515,15 +516,85 @@ it("never sweeps a journal through a symlinked parent", async () => {
   expect(journal.lookupOperation(id)?.state).toBe("done");
 });
 
-it("stops on a busy writer and resumes after it releases the database", async () => {
+it.each(["transaction", "open"] as const)("retries a busy %s and finishes the same cleanup pass", async where => {
   const { file } = fixture(), journal = openJournal(file), eligible = `accept-${syncId(10)}`;
   completedSync(journal, eligible); ageAndRelease(file, [eligible]);
   const writer = openDb(file, { busyTimeoutMs: 0, checkpointOnClose: false });
+  const original = core.openDb;
+  const opening = where === "open" ? vi.spyOn(core, "openDb").mockImplementation((path, options) => {
+    if (path === file && options?.busyTimeoutMs === 0) {
+      opening.mockRestore();
+      throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
+    }
+    return original(path, options);
+  }) : undefined;
+  if (where === "transaction") writer.exec("BEGIN IMMEDIATE");
+  vi.useFakeTimers();
+  try {
+    let finished = false;
+    const pass = pruneJournal(file, 1000, "hub", new Set(), () => false).then(count => { finished = true; return count; });
+    await Promise.resolve();
+    expect(finished).toBe(false);
+    if (where === "transaction") writer.exec("ROLLBACK");
+    await vi.runAllTimersAsync();
+    expect(await pass).toBe(1);
+    expect(journal.lookupOperation(eligible)).toBeNull();
+  } finally { opening?.mockRestore(); if (writer.raw.inTransaction) writer.exec("ROLLBACK"); writer.close(); vi.useRealTimers(); }
+});
+
+it("resumes from its committed position when a writer interrupts a later page", async () => {
+  const { file } = fixture(), journal = openJournal(file), template = "protected-000";
+  completedSync(journal, template, "enable-capture");
+  copyCompletedOperations(file, template, Array.from({ length: 129 }, (_, i) => `protected-${String(i + 1).padStart(3, "0")}`));
+  const eligible = `accept-${syncId(19)}`;
+  completedSync(journal, eligible); ageAndRelease(file, [eligible], 2);
+  const writer = openDb(file, { busyTimeoutMs: 0, checkpointOnClose: false });
+  writer.prepare("UPDATE roam_operations SET completed_at=1 WHERE kind='enable-capture'").run();
+  vi.useFakeTimers();
+  try {
+    setImmediate(() => writer.exec("BEGIN IMMEDIATE"));
+    const pass = pruneJournal(file, 1000, "hub", new Set(), () => false);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(writer.raw.inTransaction).toBe(true);
+    expect(writer.prepare("SELECT completed_at FROM roam_journal_sweep WHERE id=1").get()).toEqual({ completed_at: 1 });
+    writer.exec("ROLLBACK");
+    await vi.runAllTimersAsync();
+    expect(await pass).toBe(1);
+    expect(journal.lookupOperation(eligible)).toBeNull();
+    expect(journal.lookupOperation(template)?.state).toBe("done");
+  } finally { if (writer.raw.inTransaction) writer.exec("ROLLBACK"); writer.close(); vi.useRealTimers(); }
+});
+
+it("stops retrying a busy journal after a bounded pass and reports it", async () => {
+  const { file } = fixture(); openJournal(file);
+  const writer = openDb(file, { busyTimeoutMs: 0, checkpointOnClose: false });
   writer.exec("BEGIN IMMEDIATE");
-  try { expect(await pruneJournal(file, 1000, "hub", new Set(), () => false)).toBe(0); }
-  finally { writer.exec("ROLLBACK"); writer.close(); }
-  expect(journal.lookupOperation(eligible)?.state).toBe("done");
-  expect(await pruneJournal(file, 1000, "hub", new Set(), () => false)).toBe(1);
+  const log = vi.spyOn(console, "error").mockImplementation(() => {});
+  vi.useFakeTimers();
+  try {
+    const started = Date.now();
+    const pass = pruneJournal(file, 1000, "hub", new Set(), () => false);
+    await vi.runAllTimersAsync();
+    expect(await pass).toBe(0);
+    expect(Date.now() - started).toBe(59_000);
+    expect(log.mock.calls.flat().join(" ")).toMatch(/busy.*next/i);
+  } finally { writer.exec("ROLLBACK"); writer.close(); vi.useRealTimers(); log.mockRestore(); }
+});
+
+it("interrupts a busy retry immediately on shutdown", async () => {
+  const { file } = fixture(); openJournal(file);
+  const writer = openDb(file, { busyTimeoutMs: 0, checkpointOnClose: false });
+  writer.exec("BEGIN IMMEDIATE");
+  const controller = new AbortController();
+  vi.useFakeTimers();
+  try {
+    let finished = false;
+    const pass = pruneJournal(file, 1000, "hub", new Set(), () => controller.signal.aborted, controller.signal).then(count => { finished = true; return count; });
+    await Promise.resolve(); expect(finished).toBe(false);
+    controller.abort();
+    expect(await pass).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally { writer.exec("ROLLBACK"); writer.close(); vi.useRealTimers(); }
 });
 
 it("keeps oversized or excessively long action histories and reservation-linked operations", async () => {

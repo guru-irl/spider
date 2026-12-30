@@ -214,6 +214,23 @@ it("still cleans move files and schedules the next day when journal pins are unr
   expect(nextDelay).toBe(24 * 60 * 60_000);
 });
 
+it("stops immediately while journal cleanup waits for a busy writer", async () => {
+  const f = await contextRelocateFixture(), root = f.box.root, config = boxConfig(f.config);
+  const writer = openDb(join(root, "roam", "journal.db"), { busyTimeoutMs: 0, checkpointOnClose: false });
+  writer.exec("BEGIN IMMEDIATE");
+  let fire!: () => void;
+  const clock = { now: () => oldNow(config), later(_ms: number, fn: () => void) { fire = fn; return () => {}; } };
+  vi.useFakeTimers();
+  try {
+    const stop = scheduleOldMoveCopies(root, config, clock, f.box.db);
+    fire();
+    await Promise.resolve(); await Promise.resolve();
+    expect(vi.getTimerCount()).toBe(1);
+    await stop();
+    expect(vi.getTimerCount()).toBe(0);
+  } finally { writer.exec("ROLLBACK"); writer.close(); vi.useRealTimers(); }
+});
+
 it("stop waits for the current cleanup and prevents the next artifact", async () => {
   const f = await contextRelocateFixture(), root = f.box.root, config = boxConfig(f.config);
   const artifacts = [2010, 2011, 2012].map(n => sessionArtifactForMove(move(n)));

@@ -417,33 +417,34 @@ function checkedRetentionJournal(file: string): boolean {
 }
 
 /** Expire only settled sync evidence. Missing, ambiguous or unreadable evidence stays. */
-export async function pruneJournal(file: string, cutoff: number, role: RoamConfig["role"], pinned: ReadonlySet<string>, stopped: () => boolean): Promise<number> {
+export async function pruneJournal(file: string, cutoff: number, role: RoamConfig["role"], pinned: ReadonlySet<string>, stopped: () => boolean, signal?: AbortSignal): Promise<number> {
   if (!Number.isSafeInteger(cutoff) || cutoff < 0 || !["hub", "box"].includes(role)) throw new Error("Invalid journal retention");
   if (!checkedRetentionJournal(file)) return 0;
-  const db = openDb(file, { fileMustExist: true, busyTimeoutMs: 0, checkpointOnClose: false });
-  let removed = 0, proofKept = false;
-  try {
-    db.pragma("synchronous = FULL");
-    const metadata = `operation_id,machine_id,expected_epoch,kind,digest,released,completed_at,
-      octet_length(result_json) AS result_bytes,octet_length(references_json) AS references_bytes`;
-    const find = db.prepare(`SELECT ${metadata} FROM roam_operations WHERE operation_id=?`);
-    const page = db.prepare(`SELECT ${metadata} FROM roam_operations INDEXED BY roam_operations_retention
-      WHERE completed_at <= ? AND (completed_at,operation_id) > (?,?) ORDER BY completed_at,operation_id LIMIT ?`);
-    const headers = db.prepare(`SELECT action,octet_length(result_json) AS bytes FROM roam_operation_actions
-      WHERE operation_id=? ORDER BY seq LIMIT ?`);
-    const values = db.prepare("SELECT action,result_json FROM roam_operation_actions WHERE operation_id=? ORDER BY seq LIMIT ?");
-    const body = db.prepare("SELECT result_json,references_json FROM roam_operations WHERE operation_id=?");
-    const reservation = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='roam_peer_reservations'").get()
-      ? db.prepare("SELECT 1 FROM roam_peer_reservations WHERE machine_id=? AND operation_id IN (?,?)") : null;
-    const deleteActions = db.prepare("DELETE FROM roam_operation_actions WHERE operation_id=?");
-    const deleteOperation = db.prepare("DELETE FROM roam_operations WHERE operation_id=?");
-    const deleteStops = db.prepare("DELETE FROM roam_relocate_stop_checks WHERE seq IN (SELECT seq FROM roam_relocate_stop_checks WHERE recorded_at <= ? ORDER BY recorded_at LIMIT 128)");
-    const progress = db.prepare("SELECT completed_at,operation_id FROM roam_journal_sweep WHERE id=1").get() as { completed_at: number; operation_id: string } | undefined;
-    if (progress && (!Number.isSafeInteger(progress.completed_at) || typeof progress.operation_id !== "string")) throw new Error("Invalid journal sweep cursor");
-    let afterTime = progress?.completed_at ?? -1, afterId = progress?.operation_id ?? "";
-    while (!stopped()) {
-      let exhausted = false, committed = 0;
-      try {
+  let removed = 0, busyAttempts = 0;
+  const run = async () => {
+    const db = openDb(file, { fileMustExist: true, busyTimeoutMs: 0, checkpointOnClose: false });
+    let proofKept = false;
+    try {
+      db.pragma("synchronous = FULL");
+      const metadata = `operation_id,machine_id,expected_epoch,kind,digest,released,completed_at,
+        octet_length(result_json) AS result_bytes,octet_length(references_json) AS references_bytes`;
+      const find = db.prepare(`SELECT ${metadata} FROM roam_operations WHERE operation_id=?`);
+      const page = db.prepare(`SELECT ${metadata} FROM roam_operations INDEXED BY roam_operations_retention
+        WHERE completed_at <= ? AND (completed_at,operation_id) > (?,?) ORDER BY completed_at,operation_id LIMIT ?`);
+      const headers = db.prepare(`SELECT action,octet_length(result_json) AS bytes FROM roam_operation_actions
+        WHERE operation_id=? ORDER BY seq LIMIT ?`);
+      const values = db.prepare("SELECT action,result_json FROM roam_operation_actions WHERE operation_id=? ORDER BY seq LIMIT ?");
+      const body = db.prepare("SELECT result_json,references_json FROM roam_operations WHERE operation_id=?");
+      const reservation = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='roam_peer_reservations'").get()
+        ? db.prepare("SELECT 1 FROM roam_peer_reservations WHERE machine_id=? AND operation_id IN (?,?)") : null;
+      const deleteActions = db.prepare("DELETE FROM roam_operation_actions WHERE operation_id=?");
+      const deleteOperation = db.prepare("DELETE FROM roam_operations WHERE operation_id=?");
+      const deleteStops = db.prepare("DELETE FROM roam_relocate_stop_checks WHERE seq IN (SELECT seq FROM roam_relocate_stop_checks WHERE recorded_at <= ? ORDER BY recorded_at LIMIT 128)");
+      const progress = db.prepare("SELECT completed_at,operation_id FROM roam_journal_sweep WHERE id=1").get() as { completed_at: number; operation_id: string } | undefined;
+      if (progress && (!Number.isSafeInteger(progress.completed_at) || typeof progress.operation_id !== "string")) throw new Error("Invalid journal sweep cursor");
+      let afterTime = progress?.completed_at ?? -1, afterId = progress?.operation_id ?? "";
+      while (!stopped()) {
+        let exhausted = false, committed = 0;
         db.raw.transaction(() => {
           if (stopped()) return;
           const rows = page.all(cutoff, afterTime, afterId, retentionBatch) as RetentionRow[];
@@ -527,15 +528,29 @@ export async function pruneJournal(file: string, cutoff: number, role: RoamConfi
           if (last && !stopped()) deleteStops.run(cutoff);
         }).immediate();
         removed += committed;
-      } catch (error) {
-        if (/SQLITE_BUSY|SQLITE_LOCKED|database is locked/i.test(`${(error as { code?: string })?.code ?? ""} ${error instanceof Error ? error.message : ""}`)) return removed;
-        throw error;
+        if (exhausted || stopped()) break;
+        await new Promise<void>(resolve => setImmediate(resolve));
       }
-      if (exhausted || stopped()) break;
-      await new Promise<void>(resolve => setImmediate(resolve));
+    } finally { db.close(); }
+  };
+  while (!stopped()) {
+    try { await run(); return removed; }
+    catch (error) {
+      if (!/SQLITE_BUSY|SQLITE_LOCKED|database is locked/i.test(`${(error as { code?: string })?.code ?? ""} ${error instanceof Error ? error.message : ""}`)) throw error;
+      if (++busyAttempts >= 60) {
+        console.error("Roam journal cleanup is busy; continuing on the next pass.");
+        return removed;
+      }
     }
-    return removed;
-  } finally { db.close(); }
+    if (stopped() || signal?.aborted) break;
+    await new Promise<void>(resolve => {
+      const done = () => { clearTimeout(timer); signal?.removeEventListener("abort", done); resolve(); };
+      const timer = setTimeout(done, 1000);
+      signal?.addEventListener("abort", done, { once: true });
+      if (signal?.aborted) done();
+    });
+  }
+  return removed;
 }
 
 /** A local operation journal. Each call closes its SQLite handle after commit. */

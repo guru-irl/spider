@@ -263,6 +263,25 @@ it('every successful check resets consecutive watch failures', async () => {
   } finally { await f.close(); vi.useRealTimers(); }
 }, 30000);
 
+it('a new session starts with a fresh count of failed checks', async () => {
+  const f = await childFixture();
+  try {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    const mount = f.mount(); await f.emit('session_start');
+    vi.spyOn(liveness, 'isCoreAvailable').mockResolvedValueOnce(false).mockResolvedValueOnce(false)
+      .mockResolvedValueOnce(true).mockResolvedValue(false);
+    await vi.advanceTimersByTimeAsync(2000); await vi.advanceTimersByTimeAsync(2000);
+    expect(mount.enabled()).toBe(true);
+    await f.emit('session_start', { reason: 'reload' });
+    expect(mount.enabled()).toBe(true);
+    await vi.advanceTimersByTimeAsync(2000); expect(mount.enabled()).toBe(true);
+    await vi.advanceTimersByTimeAsync(2000); expect(mount.enabled()).toBe(true);
+    await vi.advanceTimersByTimeAsync(2000);
+    await vi.waitFor(() => expect(mount.enabled()).toBe(false));
+    expect(f.errors).toHaveLength(1);
+  } finally { await f.close(); vi.useRealTimers(); }
+}, 30000);
+
 it('a slow watch check counts only once even if another watch tick arrives', async () => {
   const f = await childFixture();
   let release: ((available: boolean) => void) | undefined;

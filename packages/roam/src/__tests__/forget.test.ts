@@ -16,7 +16,7 @@ import * as supervisor from "../supervisor";
 import * as recovery from "../move-recovery";
 import { assignInitialHome, casHome, sessionHome } from "../homes";
 import { appendMirror } from "../mirrors";
-import { openJournal } from "../journal";
+import { openJournal, pruneJournal } from "../journal";
 import { inspectSession } from "../session-file";
 import { BOX, HUB, OTHER, recoveryFixture } from "./recovery-fixture";
 const cleanups: (() => void)[] = [];
@@ -228,7 +228,7 @@ it("completed recovery receipts survive pruning without leaving pending operatio
   const home = sessionHome(f.global.db, "session-a");
   if (!home || home === "unknown" || !home.moveId) throw new Error("missing restored home");
   expect(f.journal.lookupOperation(home.moveId)?.state).toBe("done");
-  f.journal.prune(Date.now() + 8 * 24 * 60 * 60 * 1000, 1);
+  await pruneJournal(join(f.root, "journal.db"), Date.now() + 8 * 24 * 60 * 60 * 1000, "hub", new Set(), () => false);
   const restarted = openJournal(join(f.root, "journal.db"));
   const next = await forget.forgetMachine({ machineId: BOX, confirmation: `destroyed ${BOX}` }, { ...f.ports, journal: restarted });
   expect(next.value).toEqual([home]);

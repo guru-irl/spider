@@ -70,7 +70,7 @@ export function replayLaunchVariables(current: Readonly<NodeJS.ProcessEnv>, laun
 const OMIT_VALUE = new Set(['--session', '--session-id', '--fork', '--provider', '--model', '--thinking', '--name', '-n']);
 const OMIT_SWITCH = new Set(['--continue', '-c', '--resume', '-r', '--no-session']);
 const VALUE = new Set([
-  ...OMIT_VALUE, '--mode', '--export', '--api-key', '--models', '--system-prompt', '--append-system-prompt', '--session-dir',
+  ...OMIT_VALUE, '--mode', '--export', '--api-key', '--models', '--system-prompt', '--append-system-prompt', '--session-dir', '--agent-dir',
   '--tools', '-t', '--exclude-tools', '-xt', '--extension', '-e', '--skill', '--prompt-template', '--theme', '--use-theme', '--tui-mode',
 ]);
 export const launchFlagTakesValue = (flag: string): boolean => VALUE.has(flag);
@@ -79,6 +79,33 @@ const SWITCH = new Set([
   '--no-prompt-templates', '-np', '--no-themes', '--no-context-files', '-nc', '--verbose', '--approve', '-a', '--no-approve', '-na', '--offline',
 ]);
 const NONINTERACTIVE = new Set(['--print', '-p', '--export', '--list-models', '--help', '-h', '--version', '-v']);
+
+/** Select deploy arguments using Pi 1.11's option boundaries. */
+export function restrictionArguments(argv: readonly string[]): { args: string[]; limits: string[] } {
+  const args: string[] = [], limits: string[] = [], input = [...argv]; let trust = -1;
+  // Pi removes --agent-dir before parsing any other option.
+  for (let i = 0; i < input.length && input[i] !== '--'; i++) if (input[i] === '--agent-dir') input.splice(i--, 2);
+  for (let i = 0; i < input.length; i++) {
+    const flag = input[i]; if (flag === '--') break;
+    if (['--tools', '-t', '--exclude-tools', '-xt', '--models'].includes(flag)) {
+      const value = input[++i]; if (value === undefined) continue;
+      // Pi trims list values, but its early --agent-dir pass checks the raw argument.
+      args.push(flag, value === '--agent-dir' ? ` ${value}` : value);
+      const tools = flag === '--tools' || flag === '-t', excluded = flag === '--exclude-tools' || flag === '-xt';
+      const previous = limits.findIndex(name => tools ? name === '--tools' || name === '-t' : excluded && (name === '--exclude-tools' || name === '-xt'));
+      if (previous !== -1) limits.splice(previous, 1);
+      const names = value.split(',').map(name => name.trim()).filter(Boolean);
+      if (tools ? !names[0]?.startsWith('+') || names.some(name => name.startsWith('-')) : excluded && names.length > 0) limits.push(flag);
+    } else if (['--approve', '-a', '--no-approve', '-na'].includes(flag)) {
+      if (trust !== -1) args.splice(trust, 1);
+      trust = args.length; args.push(flag);
+    } else if (['--no-tools', '-nt', '--no-builtin-tools', '-nbt', '--no-mcp', '--no-extensions', '-ne',
+      '--no-context-files', '-nc', '--offline'].includes(flag)) {
+      args.push(flag); if (!['--no-context-files', '-nc', '--offline'].includes(flag)) limits.push(flag);
+    } else if (VALUE.has(flag) && flag !== '--agent-dir') i++;
+  }
+  return { args, limits };
+}
 // Pi's utils/paths isLocalPath: these are package sources, not relative files.
 export function isLocalLaunchSource(value: string): boolean {
   return !/^(?:npm:|git:|github:|http:|https:|ssh:|builtin:)/.test(value.trim());

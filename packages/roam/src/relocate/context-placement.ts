@@ -17,6 +17,7 @@ import { readManagedHome, sameManagedHome } from "./home";
 import { incomingMoveAction, json, parseContextPlan, parseFolderIdentity, parseMoveTarget, parseNativeOrigin, parsePlacementV1, readLocalArrival, object } from "./journal";
 import { inspectLiveSession } from "./live-session";
 import { MoveRefusal, nativeLogicalPath, type FolderIdentity, type LogicalPath } from "./logical-path";
+import { assertMovableToolLimits } from "./launch-environment";
 import { assertMoveSpace, readMovePolicy, readMoveSpaceFloor, policyMissing, withPolicyWrite } from "./move-policy";
 import { convertedLegacyArrival, isConvertedLegacyPlacement, recoverBoxLegacyLogicalPath } from "./context-cutover";
 import { nativeOriginRecord, readManagedPlacementValue, writeLocalRecord } from "./local-records";
@@ -249,6 +250,8 @@ export async function selectBoxSource(hubMachineId: MachineId, moveId: RelocateI
       throw conflict("The box has not observed the exact source home.");
     const candidate = await inspectBoxOrigin(source.sessionId, options);
     if (!candidate || candidate.stopped) throw conflict("The box cannot prove the initial running session.");
+    // Refuse before the placement is saved: it marks the session as managed.
+    await assertMovableToolLimits(options.root, source.sessionId, candidate.placement.file);
     const selected = { ...candidate.placement, logicalPath: logicalPath ?? candidate.placement.logicalPath };
     options.globalDb.raw.transaction(() => {
       const current = localContextPlacement(source.sessionId, options);
@@ -269,6 +272,7 @@ export async function selectBoxSource(hubMachineId: MachineId, moveId: RelocateI
     ...(placement.historyMachine !== source.machineId && { historyMachine: placement.historyMachine }) };
   const decision = { hubMachineId, request, placement, folder, sourceFile };
   await inspectContextSource(placement, source, options);
+  await assertMovableToolLimits(options.root, source.sessionId, placement.file);
   const link = verifyStoreLink(options.globalDb, placement.stores[0]);
   const db = openLinkedStore(options.globalDb, link, openDbReadOnly);
   try { const proof = readUpgrade(db); if (proof.kind !== "fresh" && proof.kind !== "noLegacy" && !readRelease(db, link.key, source.sessionId)) {

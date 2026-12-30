@@ -10,6 +10,7 @@ import { createHcClient, getTerminalRecord, invokeCli, observeCoreIdentity } fro
 import type { TerminalAddress } from '@spider/herdr';
 import { processStartIdentity } from '@spider/herdr/jobs/handoff';
 import { createProcessPresence, type PresenceRecord } from '@spider/herdr/sessions/presence';
+import { processRestrictionArguments } from '@spider/herdr/sessions/registry';
 import { bootIdChanged, inspectIdLock, localBootId } from '@spider/herdr/sessions/id-lock';
 import { createSessionLeases } from '@spider/herdr/sessions/lease';
 import { readSessionHeader } from '@spider/herdr/sessions/launcher';
@@ -741,7 +742,13 @@ export function agents(root: string, dir: string, alias: string, controller: str
         const { restart_env: own } = record;
         const install = ['PI_CODING_AGENT_DIR', 'SPIDER_GLOBAL_ROOT'].flatMap(key =>
           own[key] !== undefined || env[key] === undefined ? [] : [`${key}=${env[key]}`]);
-        record.argv = ['/usr/bin/env', `PATH=${env.PATH}`, ...install, process.env.SPIDER_ROAM_PI || join(dirname(process.execPath), 'pi'), ...p.extensionArguments, '--session', file];
+        const restrictions = await processRestrictionArguments(join(root, 'herdr'), { pid: p.pid, startIdentity: p.startIdentity,
+          sessionId: header.id, sessionFile: file, address });
+        if (restrictions.warning) {
+          const warning = `${p.sessionName || header.id}: started again without its old tool limits, because they could not be read`;
+          warnings.push(warning); console.warn(warning);
+        }
+        record.argv = ['/usr/bin/env', `PATH=${env.PATH}`, ...install, process.env.SPIDER_ROAM_PI || join(dirname(process.execPath), 'pi'), ...p.extensionArguments, ...restrictions.args, '--session', file];
         record.cwd = header.cwd;
       } else {
         record.argv = record.argv.filter((arg, i, argv) => !arg.startsWith('--session=') && arg !== '--session' && argv[i - 1] !== '--session');

@@ -4,6 +4,7 @@ import { existsSync, symlinkSync, utimesSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { openDb } from "@spider/db-core";
+import { writeLocal } from "@spider/db-core/roam/local-state";
 import * as staging from "../staging";
 import { stageArtifact } from "../artifacts";
 import { parseCheckpoint, sessionArtifactForMove } from "../relocate/journal";
@@ -198,13 +199,45 @@ it("reads completed moves beyond the first 128 journal rows", async () => {
   expect(existsSync(out(f.hub.root, artifact))).toBe(false);
 });
 
+it("still cleans move files and schedules the next day when journal pins are unreadable", async () => {
+  const f = await contextRelocateFixture(), root = f.box.root, config = boxConfig(f.config), artifact = sessionArtifactForMove(move(2030));
+  await stageArtifact(f.file, "session", config.limits, { root: rootOf(root), artifactId: artifact });
+  writeLocal(f.box.db, "sync-peer", mac, { pending: null });
+  let fire!: () => void, finished!: () => void, nextDelay = 0;
+  const done = new Promise<void>(resolve => { finished = resolve; });
+  const clock = { now: () => oldNow(config), later(ms: number, fn: () => void) {
+    if (ms === 0) fire = fn; else { nextDelay = ms; finished(); } return () => {};
+  } };
+  const stop = scheduleOldMoveCopies(root, config, clock, f.box.db);
+  fire(); await done; await stop();
+  expect(existsSync(out(root, artifact))).toBe(false);
+  expect(nextDelay).toBe(24 * 60 * 60_000);
+});
+
+it("stops immediately while journal cleanup waits for a busy writer", async () => {
+  const f = await contextRelocateFixture(), root = f.box.root, config = boxConfig(f.config);
+  const writer = openDb(join(root, "roam", "journal.db"), { busyTimeoutMs: 0, checkpointOnClose: false });
+  writer.exec("BEGIN IMMEDIATE");
+  let fire!: () => void;
+  const clock = { now: () => oldNow(config), later(_ms: number, fn: () => void) { fire = fn; return () => {}; } };
+  vi.useFakeTimers();
+  try {
+    const stop = scheduleOldMoveCopies(root, config, clock, f.box.db);
+    fire();
+    await Promise.resolve(); await Promise.resolve();
+    expect(vi.getTimerCount()).toBe(1);
+    await stop();
+    expect(vi.getTimerCount()).toBe(0);
+  } finally { writer.exec("ROLLBACK"); writer.close(); vi.useRealTimers(); }
+});
+
 it("stop waits for the current cleanup and prevents the next artifact", async () => {
   const f = await contextRelocateFixture(), root = f.box.root, config = boxConfig(f.config);
   const artifacts = [2010, 2011, 2012].map(n => sessionArtifactForMove(move(n)));
   for (const artifact of artifacts) await stageArtifact(f.file, "session", config.limits, { root: rootOf(root), artifactId: artifact });
   let fire!: () => void;
   const clock = { now: () => oldNow(config), later(_ms: number, fn: () => void) { fire = fn; return () => {}; } };
-  const stop = scheduleOldMoveCopies(root, config, clock), events: string[] = [];
+  const stop = scheduleOldMoveCopies(root, config, clock, f.box.db), events: string[] = [];
   let stopping: Promise<void> | undefined;
   const rm = fs.rmSync;
   vi.spyOn(fs, "rmSync").mockImplementation((path, options) => {

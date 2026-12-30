@@ -4,8 +4,8 @@ vi.mock('../relocate/local-process', async original => ({
 }));
 import { spawnSync } from 'node:child_process';
 import { createServer, type Server } from 'node:net';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import timers from 'node:timers/promises';
 import { syncBuiltinESMExports } from 'node:module';
@@ -13,6 +13,7 @@ import { IntercomClient } from '@spider/intercom/broker/client';
 import * as hc from '@spider/herdr/client/hc';
 import * as handoff from '@spider/herdr/jobs/handoff';
 import { createProcessPresence, type PresenceRecord } from '@spider/herdr/sessions/presence';
+import { createTerminalRegistry } from '@spider/herdr/sessions/registry';
 import * as local from '../relocate/local';
 import { agents, restartSaved, type Agent, type RestartPorts } from '../deploy-min-agents';
 import { replayTerminal, terminalKeep } from '../deploy-min-terminal';
@@ -118,9 +119,20 @@ it('stops only the recorded process and replays its saved session and arguments'
   } }]);
 });
 
+async function recordLaunch(f: Awaited<ReturnType<typeof fixture>>, argv: string[], birth = 'birth') {
+  await createTerminalRegistry(join(f.root, 'herdr')).record({
+    owner: { sessionId: 'saved', generation: 'generation', sessionFile: f.file, cwd: '/work', name: null,
+      terminal: { coreId: 'core-a', terminalId: 't1', address: 't1', socket: f.socket, sessionNamespace: 'fixture' } } as any,
+    recordedAt: 10, coreStartedAt: 1, activityId: '0123456789abcdef0123456789abcdef',
+    environment: { agentDirectory: join(f.root, 'agent'), extensionArguments: [] },
+    launch: { program: '/fixture/pi', cwd: '/work', variables: {}, argv },
+  }, { pid, startIdentity: birth });
+}
+
 it('restarts a Pi typed in a shell without relying on the core PATH', async () => {
   const extensions = ['--extension', '/fixture/extension with spaces.ts', '-e', '/fixture/second.ts'];
   const f = await fixture({ shell: true, extensionArguments: extensions });
+  await recordLaunch(f, ['--tools', 'read']);
   const pi = join(f.root, 'pi');
   writeFileSync(pi, '#!/usr/bin/env node\nprocess.stdout.write(JSON.stringify(process.argv.slice(2)))\n', { mode: 0o700 });
   vi.stubEnv('SPIDER_ROAM_PI', pi);
@@ -130,7 +142,7 @@ it('restarts a Pi typed in a shell without relying on the core PATH', async () =
   const argv = saved.record.argv;
   const launched = spawnSync(argv[0], argv.slice(1), { env: { PATH: '/nonexistent' }, encoding: 'utf8' });
   expect({ status: launched.status, stderr: launched.stderr }).toEqual({ status: 0, stderr: '' });
-  expect(JSON.parse(launched.stdout)).toEqual([...extensions, '--session', f.file]);
+  expect(JSON.parse(launched.stdout)).toEqual([...extensions, '--tools', 'read', '--session', f.file]);
   expect(saved.record.cwd).toBe('/work');
 
   // On the next deploy the env wrapper has exec'd Pi in the terminal PID.
@@ -142,6 +154,145 @@ it('restarts a Pi typed in a shell without relying on the core PATH', async () =
   expect(again.record.argv).toEqual(argv);
   await replayTerminal(f.socket, 'core-a', again.record);
   expect(f.requests.filter(row => row.method === 'terminal.run')[0].params.argv).toEqual(argv);
+});
+
+it('keeps a flag-shaped tool value and the session through consecutive deploys', async () => {
+  const f = await fixture({ shell: true });
+  await recordLaunch(f, ['--name', '--', '--tools', '--agent-dir']);
+  await f.stop();
+  const [first] = JSON.parse(readFileSync(join(f.root, 'agents.json'), 'utf8')) as Agent[];
+  expect(first.record.argv.slice(-4)).toEqual(['--tools', ' --agent-dir', '--session', f.file]);
+  unlinkSync(join(f.root, 'agents.json'));
+  f.stopped.delete(pid);
+  f.terminal.mockResolvedValue({ pid, state: 'live', keep: true, argv: first.record.argv, cwd: '/work', labels: {}, restart_env: {} });
+  await f.stop();
+  const [second] = JSON.parse(readFileSync(join(f.root, 'agents.json'), 'utf8')) as Agent[];
+  expect(second.record.argv).toEqual(first.record.argv);
+});
+
+it('continues a shell deploy without a launch record or a tool-limit warning', async () => {
+  const f = await fixture({ shell: true });
+  await f.stop();
+  expect(f.kill.mock.calls).toEqual([[pid, 'SIGTERM']]);
+  expect(JSON.parse(readFileSync(join(f.root, 'agents.json'), 'utf8'))).toHaveLength(1);
+  expect(readFileSync(join(f.root, 'stop-warnings.json'), 'utf8')).not.toMatch(/tool limits/);
+});
+
+it('continues a shell deploy with a broken launch record and one tool-limit warning', async () => {
+  const f = await fixture({ shell: true });
+  await recordLaunch(f, ['--tools', 'read']);
+  const directory = join(f.root, 'agent', 'spider', 'herdr', 'launch-environments');
+  writeFileSync(join(directory, readdirSync(directory)[0]), '{broken', { mode: 0o600 });
+  await f.stop();
+  expect(f.kill.mock.calls).toEqual([[pid, 'SIGTERM']]);
+  const [saved] = JSON.parse(readFileSync(join(f.root, 'agents.json'), 'utf8')) as Agent[];
+  expect(saved.record.argv).not.toContain('--tools');
+  expect(JSON.parse(readFileSync(join(f.root, 'stop-warnings.json'), 'utf8')).filter((s: string) => /tool limits/.test(s))).toHaveLength(1);
+});
+
+it('keeps shell limits despite an unrelated damaged mapping', async () => {
+  const f = await fixture({ shell: true });
+  await recordLaunch(f, ['--no-tools']);
+  writeFileSync(join(f.root, 'herdr', 'terminals', 'damaged.json'), '{broken', { mode: 0o600 });
+  await f.stop();
+  const [saved] = JSON.parse(readFileSync(join(f.root, 'agents.json'), 'utf8')) as Agent[];
+  expect(saved.record.argv).toContain('--no-tools');
+  expect(JSON.parse(readFileSync(join(f.root, 'stop-warnings.json'), 'utf8')).filter((s: string) => /tool limits/.test(s))).toHaveLength(0);
+  expect(f.kill.mock.calls).toEqual([[pid, 'SIGTERM']]);
+});
+
+it('does not replay a launch record belonging to a different process birth', async () => {
+  const f = await fixture({ shell: true });
+  await recordLaunch(f, ['--no-tools'], 'old-birth');
+  await f.stop();
+  const [saved] = JSON.parse(readFileSync(join(f.root, 'agents.json'), 'utf8')) as Agent[];
+  expect(saved.record.argv).not.toContain('--no-tools');
+  expect(JSON.parse(readFileSync(join(f.root, 'stop-warnings.json'), 'utf8')).filter((s: string) => /tool limits/.test(s))).toHaveLength(1);
+  expect(f.kill.mock.calls).toEqual([[pid, 'SIGTERM']]);
+});
+
+it('retains the shell Pi tool limits without copying its API key into deploy data', async () => {
+  const f = await fixture({ shell: true });
+  const secret = 'fixture-secret-value';
+  await recordLaunch(f, ['--api-key', secret, '-t', 'read,spider', '-xt', 'write', '-nbt']);
+  await f.stop();
+  const savedText = readFileSync(join(f.root, 'agents.json'), 'utf8');
+  const [saved] = JSON.parse(savedText) as Agent[];
+  expect(saved.record.argv.slice(-7)).toEqual(['-t', 'read,spider', '-xt', 'write', '-nbt', '--session', f.file]);
+  expect(savedText.includes(secret)).toBe(false);
+});
+
+it.each([
+  [['--tools', 'read'], ['--tools', 'read']],
+  [['-t', 'read'], ['-t', 'read']],
+  [['--exclude-tools', 'write'], ['--exclude-tools', 'write']],
+  [['-xt', 'write'], ['-xt', 'write']],
+  [['--no-tools'], ['--no-tools']],
+  [['-nt'], ['-nt']],
+  [['--no-builtin-tools'], ['--no-builtin-tools']],
+  [['-nbt'], ['-nbt']],
+  [['--no-mcp'], ['--no-mcp']],
+  [['--no-extensions'], ['--no-extensions']],
+  [['-ne'], ['-ne']],
+  [['--no-approve'], ['--no-approve']],
+  [['-na'], ['-na']],
+  [['--approve'], ['--approve']],
+  [['--no-approve', '--tools', 'read', '--approve'], ['--tools', 'read', '--approve']],
+  [['-a', '--tools', 'read', '-na'], ['--tools', 'read', '-na']],
+  [['--no-approve', '-na'], ['-na']],
+  [['--no-context-files'], ['--no-context-files']],
+  [['-nc'], ['-nc']],
+  [['--no-skills', '--skill', '/fixture/skill'], []],
+  [['-ns'], []],
+  [['--no-prompt-templates', '--prompt-template', '/fixture/prompt'], []],
+  [['-np'], []],
+  [['--offline'], ['--offline']],
+  [['--models', 'provider/allowed-*'], ['--models', 'provider/allowed-*']],
+  [['--model=provider/example', '--tools=read'], []],
+  [['--append-system-prompt', 'fixture-private-prompt', '--tools', 'read'], ['--tools', 'read']],
+  [['--plan', '--tools', 'read'], ['--tools', 'read']],
+  [['--tools', '-bash'], ['--tools', '-bash']],
+  [['--tools', '+codemode'], ['--tools', '+codemode']],
+  [['--tools', ''], ['--tools', '']],
+  [['--exclude-tools', ''], ['--exclude-tools', '']],
+  [['--exclude-tools', '-bash'], ['--exclude-tools', '-bash']],
+  [['--agent-dir', '--tools', 'read'], []],
+  [['--agent-dir', '/fixture/agent', '--tools', 'read'], ['--tools', 'read']],
+  [['--tools', '--agent-dir', '/fixture/agent', 'read'], ['--tools', 'read']],
+  [['--', '--tools', 'read'], []],
+  [['--api-key', '--tools', '--name', '--no-tools', '--', '--tools', 'read'], []],
+])('replays only restrictions from a shell launch', async (argv, expected) => {
+  const f = await fixture({ shell: true });
+  await recordLaunch(f, argv);
+  await f.stop();
+  const [saved] = JSON.parse(readFileSync(join(f.root, 'agents.json'), 'utf8')) as Agent[];
+  const executable = process.env.SPIDER_ROAM_PI || join(dirname(process.execPath), 'pi');
+  const at = saved.record.argv.indexOf(executable);
+  expect(at).toBeGreaterThan(-1);
+  expect(saved.record.argv.slice(at + 1)).toEqual([...expected, '--session', f.file]);
+});
+
+it.each([['--custom-policy=restricted'], ['--system-prompt', 'fixture-private-prompt']])('keeps shell limits despite an unreplayed option', async (...argv) => {
+  const f = await fixture({ shell: true });
+  await recordLaunch(f, ['--tools', 'read', ...argv]);
+  await f.stop();
+  const text = readFileSync(join(f.root, 'agents.json'), 'utf8');
+  const [saved] = JSON.parse(text) as Agent[];
+  expect(saved.record.argv.slice(-4)).toEqual(['--tools', 'read', '--session', f.file]);
+  expect(text).not.toContain('fixture-private-prompt');
+  expect(f.kill.mock.calls).toEqual([[pid, 'SIGTERM']]);
+  expect(JSON.parse(readFileSync(join(f.root, 'stop-warnings.json'), 'utf8')).filter((s: string) => /tool limits/.test(s))).toHaveLength(0);
+});
+
+it('replays a direct Pi with its original prompt and credential arguments', async () => {
+  const f = await fixture();
+  const argv = ['pi', '--system-prompt', 'fixture-prompt', '--api-key', 'fixture-value'];
+  f.terminal.mockResolvedValue({ pid, state: 'live', keep: true, argv, cwd: '/work', labels: {}, restart_env: { SERVICE_TOKEN: 'fixture-value' } });
+  await f.stop();
+  const [saved] = JSON.parse(readFileSync(join(f.root, 'agents.json'), 'utf8')) as Agent[];
+  expect(saved.record.argv).toEqual([...argv, '--session', f.file]);
+  expect(saved.record.restart_env).toEqual({ SERVICE_TOKEN: 'fixture-value' });
+  expect(f.kill.mock.calls).toEqual([[pid, 'SIGTERM']]);
 });
 
 it('keeps direct Pi arguments while rewriting the session to the saved file', async () => {

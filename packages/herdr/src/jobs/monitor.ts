@@ -541,7 +541,7 @@ export function createJobMonitor(options: JobMonitorOptions, sharedCleanup?: Cle
             }
             if (job.phase.kind !== 'finished') {
               job.phase = { kind: 'disconnected', address, lastSeq: 0 };
-              waiter(job.id).resolve({ exitCode: null, reason: 'unknown', signal: null, finishedAt: options.clock() });
+              waiter(job.id).resolve({ exitCode: null, reason: 'disconnected', signal: null, finishedAt: options.clock() });
             }
           }
           await persist();

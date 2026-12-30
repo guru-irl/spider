@@ -95,7 +95,7 @@ export async function executeRemote(request: RemoteExecuteRequest, ports: Remote
   let finish: JobFinish | undefined; let finishedAt: number | undefined;
   let finishLost = false;
   let releaseCollection: (() => void) | undefined;
-  void job.finished.then(value => { finish = value; finishedAt = ports.clock(); if (value.reason === 'unknown' || value.reason === 'release-uncertain' || value.evidenceConflict) releaseCollection?.(); }, () => { finishLost = true; });
+  void job.finished.then(value => { finish = value; finishedAt = ports.clock(); if (value.reason === 'unknown' || value.reason === 'disconnected' || value.reason === 'release-uncertain' || value.evidenceConflict) releaseCollection?.(); }, () => { finishLost = true; });
   const result = (outcome: RemoteResult['outcome'], exitCode: number | null, signal?: string): RemoteResult => ({
     stdout: latest.stdout, stderr: latest.stderr, exitCode, outcome, timedOut, remote,
     ...(warnings.length ? { warnings } : {}),
@@ -141,7 +141,7 @@ export async function executeRemote(request: RemoteExecuteRequest, ports: Remote
         const remaining = timedOut ? Math.max(0, settlementDeadlineAt! - ports.clock()) : request.timeout === undefined ? undefined : Math.max(0, request.timeout - (ports.clock() - startedAt));
         if (remaining !== undefined) collectionTimer = setTimeout(() => { collectionExpired = true; releaseCollection?.(); }, remaining);
         void activeReader.collect().then(resolve, reject);
-        if (finish?.reason === 'unknown' || finish?.reason === 'release-uncertain' || finish?.evidenceConflict) releaseCollection();
+        if (finish?.reason === 'unknown' || finish?.reason === 'disconnected' || finish?.reason === 'release-uncertain' || finish?.evidenceConflict) releaseCollection();
       }).finally(() => {
         clearTimeout(collectionTimer);
         if (abortCollection) request.signal?.removeEventListener('abort', abortCollection);
@@ -177,6 +177,13 @@ export async function executeRemote(request: RemoteExecuteRequest, ports: Remote
       if (finish?.reason === 'release-uncertain') {
         const value = uncertainResult();
         value.stderr += `${value.stderr ? '\n' : ''}Release acknowledgement was lost; the command may be running.`;
+        return value;
+      }
+      if (finish?.reason === 'disconnected') {
+        if (checks.get(checkKey) === check) checks.delete(checkKey);
+        await ports.jobs.detach(job.id);
+        const value = uncertainResult();
+        value.stderr += `${value.stderr ? '\n' : ''}The connection dropped or output could not be read; the command may still be running. Wait for the spider.job_done notice.`;
         return value;
       }
       if (outputUnreadable && finish) return acknowledge(unreadableResult(finish));

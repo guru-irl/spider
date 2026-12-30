@@ -415,11 +415,11 @@ test('a restart-labelled finish with a real exit code still conflicts with a dif
   const { journalRoot, store } = await savedJob(f, native);
   const first = await runActivation(f, journalRoot);
   const job = (await store.read()).jobs[0];
-  expect(job.phase.kind).toBe('disconnected');
+  expect(job.phase).toMatchObject({ kind: 'finished', result: { exitCode: null, reason: 'unknown' } });
   expect(job.evidenceConflict).toBe(true);
   expect(job.exitEvidence).toMatchObject({ native: { exitCode: 0 }, receipt: { exitCode: 17 } });
   expect(job.settledMarked).toBe(false);
-  expect(first.notices).toEqual([]);
+  expect(first.notices).toHaveLength(1);
   expect(first.errors).toEqual([]);
 }, 15000);
 
@@ -445,12 +445,12 @@ test('does not reread a real conflict after complete output', async () => {
   const { journalRoot, store } = await savedJob(f, native);
   const first = await runActivation(f, journalRoot);
   const job = (await store.read()).jobs[0];
-  expect(job.phase.kind).toBe('disconnected');
+  expect(job.phase).toMatchObject({ kind: 'finished', result: { exitCode: null, reason: 'unknown' } });
   expect(job.evidenceConflict).toBe(true);
   expect(job.exitEvidence).toMatchObject({ native: { exitCode: 0 }, receipt: { exitCode: 17 } });
   expect(job.output?.complete).toBe(true);
   expect(first.reads).toBeGreaterThan(0);
-  expect(first.notices).toEqual([]);
+  expect(first.notices).toHaveLength(1);
   expect(first.errors).toEqual([]);
   const second = await runActivation(f, journalRoot);
   expect(second).toEqual({ reads: 0, notices: [], errors: [] });

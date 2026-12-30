@@ -179,7 +179,7 @@ export async function executeRemote(request: RemoteExecuteRequest, ports: Remote
         value.stderr += `${value.stderr ? '\n' : ''}Release or monitoring could not be confirmed; the command may be running.`;
         return value;
       }
-      if (finish?.reason === 'disconnected' || outputUnreadable && !finish && !timedOut && (request.timeout === undefined || ports.clock() - startedAt < request.timeout)) {
+      if (finish?.reason === 'disconnected') {
         if (checks.get(checkKey) === check) checks.delete(checkKey);
         let detached = true;
         try { await ports.jobs.detach(job.id); } catch { detached = false; }

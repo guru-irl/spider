@@ -47,6 +47,22 @@ it('reports a conflict once even when output is incomplete', async () => {
   expect(h.notices[0].content).toContain('partial output');
 });
 
+it('leaves a complete older disconnected conflict alone when remote files are gone', async () => {
+  const h = await monitorFixture(); h.early();
+  h.options.outputCollector.collect = async job => ({ complete: true, summary: 'complete output',
+    receipt: { jobId: job.id, nonce: 'nonce', finish: { ...finish, exitCode: 25 } } });
+  const jobs = h.monitor(), handle = await jobs.start(program, h.owner, on, { background: true });
+  await handle.finished; await jobs.shutdown('reload');
+  const store = createJobStore(h.f.root, h.owner.sessionId), journal = await store.read();
+  Object.assign(journal.jobs[0], { phase: { kind: 'disconnected', address: handle.address, lastSeq: 0 }, notice: 'pending', noticeMode: 'async', noticeDelivered: false });
+  await store.write(journal); h.notices.length = 0;
+  let reads = 0;
+  h.options.outputCollector.collect = async () => { reads++; throw new Error('remote files missing'); };
+  const resumed = h.monitor(); await resumed.activate(h.owner); await resumed.reconcile();
+  expect(reads).toBe(0); expect(h.notices).toEqual([]); expect(h.errors).toEqual([]);
+  expect((await store.read()).jobs[0]).toMatchObject({ phase: { kind: 'disconnected' }, evidenceConflict: true, output: { complete: true } });
+});
+
 it('lets the parent finish a child journal after a conflict notice', async () => {
   const h = await monitorFixture(); h.early();
   h.options.outputCollector.collect = async job => ({ complete: true, summary: 'complete output',

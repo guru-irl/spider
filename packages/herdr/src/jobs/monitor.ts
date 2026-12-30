@@ -467,7 +467,7 @@ export function createJobMonitor(options: JobMonitorOptions, sharedCleanup?: Cle
     if (job.outputLost) { await deliver(job); return; }
     const probeOnce = needsOldOutputProbe(job);
     if (!probeOnce && journal.writer?.crashJobs?.includes(job.id)) return;
-    if (job.evidenceConflict && job.phase.kind === 'finished') { await deliver(job); return; }
+    if (job.evidenceConflict && (job.phase.kind === 'finished' || job.output?.complete)) { await deliver(job); return; }
     if (job.settledMarked && job.phase.kind === 'finished' && job.output?.complete) { await deliver(job); return; }
     const address = addressOf(job); if (!address || !job.nonce) return;
     if (stopping || closed || outputCoolingDown(job) || collections.has(job.id)) return;

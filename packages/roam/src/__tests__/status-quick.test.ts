@@ -105,7 +105,7 @@ it("scoped status reads only the requested session's bound project", async () =>
   expect(reads.mock.calls.map(([file]) => file)).toEqual([files[1]]);
 });
 
-it.each(["session home", "peer observation"])("says the cached status is incomplete when a %s cannot be read", async kind => {
+it.each([["session home", true], ["peer observation", true], ["broken warning list", true], ["valid warning", false]] as const)("cached status with a %s: read failed = %s", async (kind, failed) => {
   const root = mkdtempSync(join(dirname(scratchDbPath("quick-status")), "quick-status-")); roots.push(root);
   vi.stubEnv("HOME", root); vi.stubEnv("SPIDER_GLOBAL_ROOT", root); vi.stubEnv("PATH", root);
   writeEnabledConfig(root, { peers: [{ machineId: PEER, alias: "peer.invalid", node: "/fixture/node", pi: "/fixture/pi",
@@ -114,9 +114,13 @@ it.each(["session home", "peer observation"])("says the cached status is incompl
   try {
     migrate(global, "global", { machineId: HUB, globalRoot: root });
     if (kind === "peer observation") writeLocal(global, "sync-peer", PEER, { observation: { machineId: PEER, observedAt: "broken" } });
+    else if (kind === "broken warning list") writeLocal(global, "peer-hosting-warnings", PEER, "broken");
+    else if (kind === "valid warning") writeLocal(global, "peer-hosting-warnings", PEER,
+      [{ sessionId: "session-a", code: "supervisor-hosting-error", check: "restart", since: 1, count: 3 }]);
     else global.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,move_id,updated_at,state,destination) VALUES ('session-a',?,3,NULL,100,'moving',?)").run(PEER, HUB);
   } finally { global.close(); }
   const out: string[] = [];
   expect(await main(["roam", "status"], { out: text => out.push(text), err: text => out.push(text) })).toBe(0);
-  expect(out.join("")).toMatch(/Status is cached and incomplete or unavailable/);
+  expect(out.join("")).toContain(`Status is cached${failed ? " and incomplete or unavailable" : ""}.\n`);
+  if (kind === "valid warning") expect(out.join("")).toContain("supervisor-hosting-error");
 });

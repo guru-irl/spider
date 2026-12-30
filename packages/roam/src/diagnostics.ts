@@ -277,6 +277,7 @@ export function readStatus(config: RoamConfig, ports: StatusPorts): RoamStatus {
       lastSyncAt: observation?.lastSyncAt ?? null, observationAgeMs, backlog, failure: observation?.failure ?? null };
   });
   const diagnostics: Diagnostic[] = [];
+  let unread = false;
   if (ports.globalDb) try {
     for (const warning of readHostingWarnings(ports.globalDb)) diagnostics.push(hostingWarningDiagnostic(warning.sessionId, warning));
     for (const peer of config.peers) {
@@ -294,7 +295,7 @@ export function readStatus(config: RoamConfig, ports: StatusPorts): RoamStatus {
       const operation = /^[A-Za-z0-9._-]{1,256}$/.test(key) ? `${key}: ` : "";
       diagnostics.push({ severity: "warning", reason: `Move recovery pending: ${operation}${reason}. ${LEGACY_MOVE_UPGRADE_ADVICE}`, repairCommand: null });
     }
-  } catch { diagnostics.push({ severity: "warning", reason: `Move recovery diagnostics are unavailable. ${LEGACY_MOVE_UPGRADE_ADVICE}`, repairCommand: null }); }
+  } catch { unread = true; diagnostics.push({ severity: "warning", reason: `Move recovery diagnostics are unavailable. ${LEGACY_MOVE_UPGRADE_ADVICE}`, repairCommand: null }); }
   let sourceCleanups: RoamStatus['sourceCleanups'] = ports.journalAvailable === false ? null : [];
   let incompleteOperations: RoamStatus["incompleteOperations"] = ports.journalAvailable === false ? null : [];
   if (ports.journalDb) try {
@@ -316,13 +317,14 @@ export function readStatus(config: RoamConfig, ports: StatusPorts): RoamStatus {
           seen.add(row.sessionId); sourceCleanups?.push({ sessionId: row.sessionId, sourceMachine: row.sourceMachine, sourceCleanup });
         }
       } catch {
+        unread = true;
         if (!diagnostics.length) diagnostics.push({ severity: "warning", reason: "Source cleanup evidence is invalid.", repairCommand: null });
       }
     }
   } catch { sourceCleanups = null; }
   const available = ports.globalDb !== null;
-  const readFailed = !available || incompleteOperations === null || sourceCleanups === null || diagnostics.length > 0;
-  return { enabled: config.enabled, cached: true, available, readFailed, complete: !readFailed && ports.inventoryComplete !== false,
+  const readFailed = !available || incompleteOperations === null || sourceCleanups === null || unread;
+  return { enabled: config.enabled, cached: true, available, readFailed, complete: !readFailed && ports.inventoryComplete !== false && diagnostics.length === 0,
     homes, homeConflicts, sessions: [], conversationFeeds: [], stores, peers, warnings, suspensions, incompleteOperations, sourceCleanups, diagnostics };
 }
 

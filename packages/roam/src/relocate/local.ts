@@ -518,7 +518,8 @@ export async function stopLocalSession(sessionId: SessionId, moving: MovingHome 
         }
         target = survivor;
         if (!alive.length || clock.now() >= deadline) alive.push(...await io.groupBlockers(groups));
-        if (!alive.length) break;
+        // What's left to wait for is Pi's terminal.
+        if (!alive.length) { target = root; break; }
         if (clock.now() >= deadline) return busy(alive);
         if (rootGone && canEscalate.length && clock.now() >= softDeadline) {
           for (const child of canEscalate.splice(0)) {

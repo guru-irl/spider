@@ -189,7 +189,8 @@ export async function executeRemote(request: RemoteExecuteRequest, ports: Remote
         let detached = true;
         try { await ports.jobs.detach(job.id, !timedOut); } catch { detached = false; }
         if (request.signal?.aborted && !aborted || expired()) { // Cancelled or expired meanwhile: try to stop it as usual.
-          if (detached) try { await ports.jobs.detach(job.id, false); } catch { /* The stop below still runs. */ }
+          // Even a failed handover may have been saved.
+          try { await ports.jobs.detach(job.id, false); } catch { /* The stop below still runs. */ }
           continue;
         }
         const value = uncertainResult();

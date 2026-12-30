@@ -936,11 +936,13 @@ export function createJobMonitor(options: JobMonitorOptions, sharedCleanup?: Cle
     },
     detach: async (id, keepRunning) => { await serial(async () => { if (closed) throw new HerdrError('disposed', 'Job monitor is closed'); const job = tracked(id); job.detached = true; if (keepRunning !== undefined) job.callerOwned = keepRunning; job.noticeMode = 'async'; await persist(); await collect(job); }); const collection = collections.get(id); if (collection?.readSettled()) { await collection.task; await collection.done; } },
     toolReturned: (id: JobId) => serial(async () => {
+      if (closed) return;
       const job = journal.jobs.find(value => value.id === id); if (!job) return;
       if (unreturned.delete(id)) { job.updatedAt = options.clock(); await persist(); }
       if (job.detached) await release(job);
     }),
     consumeNotice: id => serial(async () => {
+      if (closed) return;
       const job = journal.jobs.find(value => value.id === id); if (!job) return;
       observeNotice(job); await persist(); await markSettled(job);
     }),

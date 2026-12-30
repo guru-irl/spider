@@ -20,7 +20,9 @@ it.each([[true, false, true], [false, false, true], [false, true, true], [false,
   expect(String(error)).toMatch(/command did not start/i);
   expect(herdrErrorNotice(error)).toMatch(/command did not start/i);
   expect(launches).toBe(1);
-  expect(h.terminals.size).toBe(terminalMade ? 1 : 0);
+  // A terminal whose address is known gets closed. Otherwise only a later look can find it.
+  expect(h.terminals.size).toBe(terminalMade && !(createdObserved && !eventsAvailable) ? 1 : 0);
+  expect(String(error).includes('Reconciliation will recover')).toBe(eventsAvailable);
   expect(writes.filter(path => path.endsWith('/release.json'))).toEqual([]);
   expect((await createJobStore(h.f.root, h.owner.sessionId).read()).jobs[0].phase.kind).toBe(eventsAvailable ? 'preparing' : 'launch-failed');
 });

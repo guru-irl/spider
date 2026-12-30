@@ -55,8 +55,8 @@ it('releases an already stalled log read when the monitor detects a drop', async
     await reading.promise; drop.resolve();
     const result = await executing;
     expect(result).toMatchObject({ outcome: 'unknown', exitCode: null });
-    expect(result.stderr).toMatch(/may still be running/i);
-    expect(result.stderr).toContain('spider.job_done');
+    expect(result.warnings?.join('\n')).toMatch(/may still be running/i);
+    expect(result.warnings?.join('\n')).toContain('spider.job_done');
     expect(h.notices).toEqual([]); expect(h.kills).toEqual([]);
     online = true; now += 300_001; h.complete(result.remote.address!);
     await monitor.reconcile(); await noticed.promise;
@@ -75,8 +75,8 @@ it('keeps the unknown result when detachment cannot be saved', async () => {
     logSink: async () => ({ collect: async () => ({ stdout: '', stderr: '', stdoutBytes: 0, stderrBytes: 0, complete: false, capped: false, receipt: null }), dispose() {} }),
   });
   expect(result).toMatchObject({ outcome: 'unknown', exitCode: null });
-  expect(result.stderr).toMatch(/may still be running/i);
-  expect(result.stderr).toMatch(/notice.*not guaranteed/i);
+  expect(result.warnings?.join('\n')).toMatch(/may still be running/i);
+  expect(result.warnings?.join('\n')).toMatch(/notice.*not guaranteed/i);
   expect(result.backgroundJob?.id).toBe(result.remote.jobId);
   expect(h.kills).toEqual([]); expect(h.terminals.size).toBe(1);
 });
@@ -169,9 +169,9 @@ it.each([false, true])('reports a dropped foreground call once (log read pending
   expect(result).toMatchObject({ outcome: 'unknown', exitCode: null });
   const store = createJobStore(h.f.root, h.owner.sessionId);
   expect((await store.read()).jobs[0]).toMatchObject({ detached: true, callerOwned: true, notice: 'pending' });
-  expect(result.stderr).toMatch(/connection.*(?:drop|lost)/i);
-  expect(result.stderr).toMatch(/may still be running/i);
-  expect(result.stderr).toContain('spider.job_done');
+  expect(result.warnings?.join('\n')).toMatch(/connection.*(?:drop|lost)/i);
+  expect(result.warnings?.join('\n')).toMatch(/may still be running/i);
+  expect(result.warnings?.join('\n')).toContain('spider.job_done');
   expect(h.terminals.size).toBe(1);
 
   online = true; now += 300_001;
@@ -196,7 +196,7 @@ it('tries to stop a dropped foreground call whose time limit has passed', async 
     logSink: async () => ({ collect: async () => new Promise<never>(() => {}), dispose() {} }),
   });
   expect(result).toMatchObject({ outcome: 'unknown', exitCode: null, timedOut: true });
-  expect(result.stderr).toMatch(/time limit.*notice is not guaranteed/i);
+  expect(result.warnings?.join('\n')).toMatch(/time limit.*notice is not guaranteed/i);
   expect(h.kills).toEqual([result.remote.address]);
   expect((await createJobStore(h.f.root, h.owner.sessionId).read()).jobs[0]).toMatchObject({ detached: true, callerOwned: false });
 });
@@ -258,7 +258,7 @@ it('leaves the job list alone when a dropped call is handed over after a reload'
     logSink: async () => ({ collect: async () => new Promise<never>(() => {}), dispose() {} }),
   });
   expect(result).toMatchObject({ outcome: 'unknown', exitCode: null });
-  expect(result.stderr).toMatch(/notice.*not guaranteed/i);
+  expect(result.warnings?.join('\n')).toMatch(/notice.*not guaranteed/i);
   expect(saved?.jobs).toHaveLength(1); expect(await store.read()).toEqual(saved);
 });
 
@@ -284,7 +284,7 @@ it('refuses a handover that arrives during the last write of a reload', async ()
     logSink: async () => ({ collect: async () => new Promise<never>(() => {}), dispose() {} }),
   });
   expect(result).toMatchObject({ outcome: 'unknown', exitCode: null });
-  expect(result.stderr).toMatch(/notice.*not guaranteed/i);
+  expect(result.warnings?.join('\n')).toMatch(/notice.*not guaranteed/i);
   expect(saved?.jobs[0]).toMatchObject({ detached: false }); expect(await store.read()).toEqual(saved);
 });
 

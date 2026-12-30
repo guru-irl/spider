@@ -193,9 +193,9 @@ export async function executeRemote(request: RemoteExecuteRequest, ports: Remote
           try { await ports.jobs.detach(job.id, false); } catch { /* The stop below still runs. */ }
           continue;
         }
-        const value = uncertainResult();
-        value.stderr += `${value.stderr ? '\n' : ''}The connection dropped or output could not be read; the command may still be running. ${timedOut ? 'Its time limit passed, and Spider could not confirm that it stopped; a notice is not guaranteed.' : detached ? 'Wait for the spider.job_done notice.' : 'Detachment could not be confirmed; a notice is not guaranteed.'}`;
-        return value;
+        // Warnings come first in the reply, so long output can't push this one out.
+        warn(`The connection dropped or output could not be read; the command may still be running. ${timedOut ? 'Its time limit passed, and Spider could not confirm that it stopped; a notice is not guaranteed.' : detached ? 'Wait for the spider.job_done notice.' : 'Detachment could not be confirmed; a notice is not guaranteed.'}`);
+        return uncertainResult();
       }
       if (outputUnreadable && finish) return acknowledge(unreadableResult(finish));
       if (finish?.reason === 'unknown' || finish?.evidenceConflict) return acknowledge(uncertainResult());

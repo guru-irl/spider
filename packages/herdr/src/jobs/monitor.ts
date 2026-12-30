@@ -843,9 +843,12 @@ export function createJobMonitor(options: JobMonitorOptions, sharedCleanup?: Cle
                 const ready = await waitForEvents(stream!.ready, startOptions.signal).then(() => true, cause => { if (startOptions.signal?.aborted) throw cause; return false; });
                 // A created event can precede its reply; it is handled after this serialized operation.
                 // Query the original core snapshot for the labelled identity.
-                const matching = ready ? discovered.get(id) : undefined;
-                if (matching) address = matching;
-                else throw new HerdrError(ready ? 'launch-uncertain' : 'launch-failed', 'Launch reply was lost; the command did not start because no release was sent. Reconciliation will recover the preassigned job ID', { jobId: id, cause: String(error), releaseNotStarted: true });
+                const matching = discovered.get(id);
+                if (ready && matching) address = matching;
+                else {
+                  if (matching) job.phase = { kind: 'waiting-for-pane', address: matching }; // The cleanup below can close it.
+                  throw new HerdrError(ready ? 'launch-uncertain' : 'launch-failed', `Launch reply was lost; the command did not start because no release was sent.${ready ? ' Reconciliation will recover the preassigned job ID' : ''}`, { jobId: id, cause: String(error), releaseNotStarted: true });
+                }
               }
               job.phase = { kind: 'waiting-for-pane', address }; await persist();
               await releaseRemoteJob(job, { hc: options.hc, signal: startOptions.signal, nonce: job.nonce, releaseDeadlineAt: job.releaseDeadlineAt, requestedAt, queueWaitMs, clock: options.clock,

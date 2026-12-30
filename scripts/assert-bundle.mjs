@@ -214,7 +214,8 @@ try {
   for (const entry of entries) {
     const code = readFileSync(`dist/herdr/${entry}`, 'utf8');
     if (ts.createSourceFile(entry, code, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS).parseDiagnostics.length) throw new Error(`invalid Herdr JavaScript syntax in ${entry}`);
-    if (mustBeExternal.some(id => code.includes(`node_modules/${id}/`))) throw new Error(`Herdr peer/native inlined in ${entry}`);
+    const peerCode = entry === 'cli.mjs' ? code.replace(/^\/\/ node_modules\/@earendil-works\/pi-tui\/dist\/keys\.js\r?$/gm, '') : code;
+    if (mustBeExternal.some(id => peerCode.includes(`node_modules/${id}/`))) throw new Error(`Herdr peer/native inlined in ${entry}`);
     const supervisorEntry = entry === 'subagent-supervisor.mjs';
     if (code.includes('A subagent supervisor request file is required.') !== supervisorEntry) throw new Error(`Subagent supervisor boundary invalid in ${entry}`);
     if (supervisorEntry) {

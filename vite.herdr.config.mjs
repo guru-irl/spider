@@ -36,10 +36,17 @@ export default defineConfig(({ mode }) => {
       target: 'node22', outDir: 'dist/herdr', emptyOutDir: mode === 'cli',
       minify: false, sourcemap: false, ssr: entry,
       rollupOptions: {
-        external: id => builtins.has(id) || peers.some(peer => id === peer || id.startsWith(`${peer}/`)),
-        // These doctor-only modules have no required import side effects. Without this,
-        // their unused exports pull heavy dependencies into every short CLI command.
-        treeshake: { moduleSideEffects: id => mode !== 'cli' || !['/packages/host/src/compaction/legacy.ts', '/packages/subagents/src/durable-adoption.ts', '/packages/subagents/src/schemas.ts'].some(file => id.endsWith(file)) },
+        external: (id, importer) => builtins.has(id) || !(mode === 'cli' && id === '@earendil-works/pi-tui' && importer?.endsWith('/packages/herdr/src/shortcuts/register.ts')) &&
+          peers.some(peer => id === peer || id.startsWith(`${peer}/`)),
+        // These CLI-only unused exports otherwise pull UI initialization and
+        // schemas into short commands. The key matcher is bundled for doctor.
+        treeshake: { moduleSideEffects: id => mode !== 'cli' || (
+          id !== 'typebox/value' && id !== '@earendil-works/pi-tui' && !id.includes('/node_modules/@earendil-works/pi-tui/') && ![
+            '/packages/host/src/compaction/legacy.ts', '/packages/subagents/src/durable-adoption.ts',
+            '/packages/subagents/src/schemas.ts', '/packages/ui/src/components/hinge.ts',
+            '/packages/ui/src/components/intro-web.ts', '/packages/ui/src/components/intro-updates.ts',
+          ].some(file => id.endsWith(file))
+        ) },
         output: {
           format: 'es', entryFileNames: `${mode}.mjs`, codeSplitting: false,
           banner: `/*! SPDX-License-Identifier: MIT — Herdr runtime. See NOTICE.md. SPIDER_HERDR_RUNTIME_ENTRY=${mode === 'remote-runtime'} SPIDER_PANE_ENDPOINT_ENTRY=${mode === 'pane-endpoint'}${buildMarker ? ` ${buildMarker}` : ''} */`,

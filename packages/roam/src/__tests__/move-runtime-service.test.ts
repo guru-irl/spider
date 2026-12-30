@@ -268,7 +268,13 @@ it.each(["ready", "pending", "successor-pending", "successor-revoked", "successo
     f.journal.record(nextTask, "done", {});
   }
   if (scenario === "pruned" || scenario === "source-offline" || scenario === "home-changes-during-presentation") {
-    expect(f.journal.prune(Date.now() + 8 * 24 * 60 * 60 * 1000, 1)).toContain(oldTask);
+    // A previous generic sweep could have removed this completed receipt.
+    f.db.raw.transaction(() => {
+      for (const id of [oldTask, presentationTaskId(nextMove)]) {
+        f.db.prepare("DELETE FROM roam_operation_actions WHERE operation_id=?").run(id);
+        expect(f.db.prepare("DELETE FROM roam_operations WHERE operation_id=? AND result_json IS NOT NULL").run(id).changes).toBe(1);
+      }
+    }).immediate();
     expect(f.journal.lookupOperation(presentationTaskId(nextMove))).toBeNull();
     sourceAvailable = true;
   }

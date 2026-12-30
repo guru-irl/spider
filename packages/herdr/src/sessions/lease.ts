@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import { processStartTime } from '../../../subagents/src/process-identity.js';
+import { probeProcess } from '../../../subagents/src/process-probe.js';
 import { unlink } from 'node:fs/promises';
 import { join, isAbsolute, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
@@ -99,12 +99,9 @@ export function createSessionLeases(root: string): SessionLeases {
     try { return await withProcessLock(root, `lease:${canonical}`, () => operation(canonical), policy?.mode === 'switch' || policy?.mode === 'bookkeeping' ? {
       ...(policy.mode === 'bookkeeping' ? { timeoutMs: 0 } : {}),
       probe: async pid => {
-        const startIdentity = processStartTime(pid);
-        if (pid === process.pid) return startIdentity ? { kind: 'live', startIdentity } : { kind: 'unknown' };
-        if (!startIdentity) {
-          try { process.kill(pid, 0); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ESRCH') return { kind: 'absent' }; }
-          return { kind: 'unknown' };
-        }
+        const observed = probeProcess(pid);
+        if (pid === process.pid || observed.kind !== 'live') return observed;
+        const { startIdentity } = observed;
         const records = await (inventory?.presence ?? createProcessPresence(root)).list();
         return records.some(record => record.pid === pid && record.startIdentity === startIdentity) ? { kind: 'live', startIdentity } : { kind: 'absent' };
       },

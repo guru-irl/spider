@@ -1,7 +1,7 @@
 import { afterEach, expect, it } from "vitest";
 import { execFileSync } from "node:child_process";
 import { lstatSync, renameSync, chmodSync, existsSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, join, relative } from "node:path";
 import { createReplica } from "@spider/db-core/testutil";
 import { localEntries, readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { linkVerifiedStore, readStoreLink } from "@spider/db-core/roam/store-links";
@@ -39,28 +39,37 @@ it.each(["project", "repository"] as const)("lists and prunes a deleted %s store
   else expect(f.db.prepare("SELECT git_common_dir FROM projects").get()).toEqual({ git_common_dir: null });
 });
 
-it.each([
-  { name: "removed with Git", state: "candidate" },
-  { name: "whose folder is missing but that Git still lists", state: "unavailable" },
-  { name: "whose repository is missing too", state: "unavailable" },
-] as const)("treats a worktree $name as $state", ({ name, state }) => {
-  const f = fixture(), main = join(f.root, "main"), worktree = join(f.root, "volume", "tree"), other = join(f.root, "volume", "tree-2");
-  const git = (...args: string[]) => execFileSync("git", ["-C", main, "-c", "user.name=t", "-c", "user.email=t@t.invalid", ...args], { stdio: "pipe" });
-  mkdirSync(main); git("init", "-q"); git("commit", "-q", "--allow-empty", "-m", "first");
+type Worktrees = { git(...args: string[]): void; gitDir: string; tree: string; other: string; volume: string; main: string };
+const unmount = ({ volume }: Worktrees) => rmSync(volume, { recursive: true });
+const rewriteGitdir = (w: Worktrees, text: string) => { writeFileSync(join(w.gitDir, "worktrees", basename(w.tree), "gitdir"), text); unmount(w); };
+const removedWorktrees: Array<[name: string, pruned: boolean, change: (w: Worktrees) => void, options?: { gitDir?: string; alone?: boolean }]> = [
+  ["removed with Git", true, w => w.git("worktree", "remove", w.tree)],
+  ["removed as the last one", true, w => { w.git("worktree", "remove", w.tree); w.git("worktree", "remove", w.other); }],
+  ["that is missing but still listed", false, unmount],
+  ["listed with a relative path", false, w => rewriteGitdir(w, relative(join(w.gitDir, "worktrees", basename(w.tree)), join(w.tree, ".git")))],
+  ["listed with other capitals and accents", false, w => rewriteGitdir(w, `${w.tree.normalize("NFD").toUpperCase()}/.git\n`)],
+  ["whose entry in Git is empty", false, w => rewriteGitdir(w, "")],
+  ["whose repository is gone", false, w => { unmount(w); rmSync(w.main, { recursive: true }); }],
+  ["whose Git folder is empty", false, w => { unmount(w); for (const name of ["HEAD", "worktrees"]) rmSync(join(w.gitDir, name), { recursive: true }); }],
+  ["whose Git folder is elsewhere", false, w => { w.git("worktree", "remove", w.tree); renameSync(w.gitDir, join(w.main, "..", "store")); }, { gitDir: "store" }],
+  ["that is the last project of its repository", false, w => w.git("worktree", "remove", w.tree), { alone: true }],
+];
+it.each(removedWorktrees)("a worktree %s: pruned %s", (_name, pruned, change, { gitDir, alone } = {}) => {
+  const f = fixture(), main = join(f.root, "main"), volume = join(f.root, "volume"), tree = join(volume, "tr\u00e9"), other = join(volume, "other");
+  const git = (...args: string[]) => { execFileSync("git", ["-C", main, "-c", "user.name=t", "-c", "user.email=t@t.invalid", ...args], { stdio: "pipe" }); };
+  const add = (folder: string) => f.db.prepare("INSERT INTO projects(project_key,real_path,db_path,git_common_dir,created_at,last_seen_at) VALUES (?,?,?,?,1,1)")
+    .run(folder, folder, join(folder, ".spider", "project.db"), gitDir ? join(f.root, gitDir) : join(main, ".git"));
+  mkdirSync(join(main, ".spider"), { recursive: true }); writeFileSync(join(main, ".spider", "project.db"), "");
+  git("init", "-q"); git("commit", "-q", "--allow-empty", "-m", "first");
   mkdirSync(join(main, ".git", "spider")); writeFileSync(join(main, ".git", "spider", "repo.db"), "");
-  for (const path of [worktree, other]) git("worktree", "add", "-q", "--detach", path);
-  if (name === "removed with Git") git("worktree", "remove", worktree);
-  else rmSync(dirname(worktree), { recursive: true });
-  if (name === "whose repository is missing too") rmSync(main, { recursive: true });
-  const folders = [worktree, join(worktree, "packages", "one")];
-  for (const folder of folders) f.db.prepare("INSERT INTO projects(project_key,real_path,db_path,git_common_dir,created_at,last_seen_at) VALUES (?,?,?,?,1,1)")
-    .run(folder, folder, join(folder, ".spider", "project.db"), join(main, ".git"));
-  const paths = folders.map(folder => join(folder, ".spider", "project.db"));
-  const result = pruneMissingStores(f.db, true);
-  expect(result.candidates.map(entry => entry.path)).toEqual(state === "candidate" ? paths : []);
-  expect(result.removed.map(entry => entry.path)).toEqual(state === "candidate" ? paths : []);
-  expect(result.unavailable.filter(entry => entry.key.startsWith("project:")).map(entry => entry.path)).toEqual(state === "candidate" ? [] : paths);
-  expect(f.db.prepare("SELECT count(*) AS n FROM projects").get()).toEqual({ n: state === "candidate" ? 0 : 2 });
+  for (const path of [tree, other]) git("worktree", "add", "-q", "--detach", path);
+  if (!alone) add(main);
+  const folders = [tree, join(tree, "packages", "one")]; folders.forEach(add);
+  change({ git, gitDir: join(main, ".git"), tree, other, volume, main });
+  const result = pruneMissingStores(f.db, true), keys = folders.map(folder => `project:${folder}`);
+  expect(result.removed.map(entry => entry.key).filter(key => keys.includes(key))).toEqual(pruned ? keys : []);
+  expect(result.unavailable.map(entry => entry.key).filter(key => keys.includes(key))).toEqual(pruned ? [] : keys);
+  expect(f.db.prepare("SELECT count(*) AS n FROM projects WHERE project_key IN (?,?)").get(...folders)).toEqual({ n: pruned ? 0 : 2 });
 });
 
 it.each(["missing-container", "symlink-folder", "dangling-folder", "symlink-container", "symlink-ancestor"] as const)("keeps a project with an unsafe %s", mode => {

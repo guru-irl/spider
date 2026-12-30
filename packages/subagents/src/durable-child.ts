@@ -203,14 +203,14 @@ export function spawnDurableChild(spec: ChildSpawnSpec): ChildHandle {
   try {
     const failureSource = `const dir=dirname(process.argv[2]),starting=join(dir,'starting.json'),exit=join(dir,'exit.json'),logPath=join(dir,'supervisor.log');
 const report=reason=>{if(!existsSync(starting))try{writeFileSync(exit,JSON.stringify({exitCode:1,result:'Subagent supervisor '+reason+'. See '+logPath}),{mode:0o600,flag:'wx'});}catch(error){if(error.code!=='EEXIST')console.error(error);}};`;
-    const launcherSource = `import {spawn} from 'node:child_process';import{existsSync,watch,writeFileSync}from'node:fs';import{dirname,join}from'node:path';
+    // Poll, don't watch: a late event or a used-up watcher limit would stop every subagent.
+    const launcherSource = `import {spawn} from 'node:child_process';import{existsSync,writeFileSync}from'node:fs';import{dirname,join}from'node:path';
 ${failureSource}
-let watcher;try{watcher=watch(dir,()=>{if(existsSync(starting))release()});}catch(error){report('could not watch startup: '+error.message);process.exit(1);}
 const child=spawn(process.execPath,[process.argv[1],process.argv[2],String(process.pid)],{detached:true,stdio:'inherit',windowsHide:true});
-function release(){watcher.close();child.unref();}
+const poll=setInterval(()=>{if(existsSync(starting))release()},20);
+function release(){clearInterval(poll);child.unref();}
 child.on('error',error=>{report('could not be started: '+error.message);release();process.exitCode=1});
-child.on('exit',(code,signal)=>{report(signal?'exited on '+signal:'exited with code '+code);release();});
-if(existsSync(starting))release();`;
+child.on('exit',(code,signal)=>{report(signal?'exited on '+signal:'exited with code '+code);release();});`;
     const hostedSource = `import {spawn} from 'node:child_process';import{existsSync,openSync,closeSync,writeFileSync}from'node:fs';import{dirname,join}from'node:path';
 ${failureSource}
 const log=openSync(process.argv[3],'a',0o600);

@@ -224,18 +224,34 @@ export async function runRemoteRuntime(requestFile: string): Promise<number> {
   let cancellation: NodeJS.Signals | null = null;
   let explicitCancel = false, checkingCancel = false;
   let cancelWatcher: ReturnType<typeof setInterval> | undefined;
-  let cancelEscalation: Promise<void> | undefined;
+  let stopping: Promise<void> | undefined;
   let escalation: ReturnType<typeof setTimeout> | undefined;
+  let members: ReadonlyMap<number, string> = new Map();
+  const running = () => child !== undefined && child.exitCode === null && child.signalCode === null;
+  /** Signal the payload's process group, then kill what is left of it. The group is still ours while its leader runs or a member from before the signal is left. */
+  const stopGroup = (pid: number, signal: NodeJS.Signals) => {
+    const target = process.platform === 'win32' ? pid : -pid;
+    try { process.kill(target, signal); } catch { /* Already exited. */ }
+    stopping ??= new Promise(resolve => {
+      escalation = setTimeout(() => {
+        try {
+          const left = running() ? null : groupIdentities(pid);
+          if (!left || [...members].some(([member, started]) => left.get(member) === started)) process.kill(target, 'SIGKILL');
+        } catch { /* The group exited, or its identity cannot be proved. */ }
+        resolve();
+      }, 1500);
+    });
+  };
   const forward = (signal: NodeJS.Signals) => {
     cancellation = signal;
-    if (child?.pid) {
-      try { process.kill(process.platform === 'win32' ? child.pid : -child.pid, signal); } catch { /* already exited */ }
-      if (!escalation) { escalation = setTimeout(() => { if (child?.pid && child.exitCode === null && child.signalCode === null) { try { process.kill(process.platform === 'win32' ? child.pid : -child.pid, 'SIGKILL'); } catch {} } }, 1500); escalation.unref(); }
-    }
+    if (!child?.pid) return;
+    if (running() && !stopping && process.platform !== 'win32') try { members = groupIdentities(child.pid); } catch { /* The signal matters more. */ }
+    stopGroup(child.pid, signal);
   };
   const handlers = { SIGHUP: () => forward('SIGHUP'), SIGINT: () => forward('SIGINT'), SIGTERM: () => forward('SIGTERM') };
   for (const [signal, handler] of Object.entries(handlers)) process.on(signal, handler);
-  const removeHandlers = () => { for (const [signal, handler] of Object.entries(handlers)) process.off(signal, handler); if (escalation) clearTimeout(escalation); if (cancelWatcher) clearInterval(cancelWatcher); };
+  // A cancel ends everything the job started, even if the job itself fails first.
+  const removeHandlers = () => { for (const [signal, handler] of Object.entries(handlers)) process.off(signal, handler); if (escalation && !explicitCancel) clearTimeout(escalation); if (cancelWatcher) clearInterval(cancelWatcher); };
   const terminate = (signal: NodeJS.Signals): number => {
     removeHandlers(); process.kill(process.pid, signal);
     return 128 + (constants.signals[signal] ?? 0);
@@ -293,19 +309,13 @@ export async function runRemoteRuntime(requestFile: string): Promise<number> {
       void (async () => {
         try {
           const cancel = record(JSON.parse((await readBoundedFile(join(directory, 'cancel.json'), 1024)).toString()));
-          if (cancel.nonce !== request.nonce || cancel.jobId !== request.jobId || !child?.pid || child.exitCode !== null || child.signalCode !== null) return;
+          if (cancel.nonce !== request.nonce || cancel.jobId !== request.jobId || !child?.pid || !running()) return;
           const pid = child.pid;
-          const original = process.platform === 'win32' ? new Map([[pid, 'windows']]) : groupIdentities(pid);
-          if (!original.has(pid)) return;
+          const current = process.platform === 'win32' ? new Map<number, string>() : groupIdentities(pid);
+          if (process.platform !== 'win32' && !current.has(pid)) return;
+          members = current;
           explicitCancel = true;
-          try { process.kill(process.platform === 'win32' ? pid : -pid, 'SIGTERM'); } catch { /* Already exited. */ }
-          cancelEscalation = new Promise(resolve => setTimeout(() => {
-            try {
-              const current = process.platform === 'win32' ? new Map([[pid, 'windows']]) : groupIdentities(pid);
-              if ([...original].some(([member, started]) => current.get(member) === started)) process.kill(process.platform === 'win32' ? pid : -pid, 'SIGKILL');
-            } catch { /* The group exited, or its identity cannot be proved. */ }
-            resolve();
-          }, 1500));
+          stopGroup(pid, 'SIGTERM');
         } catch { /* Missing or incomplete cancellation publications are retried. */ }
         finally { checkingCancel = false; }
       })();
@@ -354,13 +364,13 @@ export async function runRemoteRuntime(requestFile: string): Promise<number> {
     };
     await Promise.all([capture('stdout'), capture('stderr')]);
     const result = await finished;
-    if (explicitCancel) { await cancelEscalation; await receipt('cancelled', 137, null); return 137; }
+    if (explicitCancel) { await stopping; await receipt('cancelled', 137, null); return 137; }
     if (result.error) { await receipt('spawn-error', null, null, result.error.message); return 127; }
     if (result.signal) { await receipt('signal', null, result.signal); return terminate(result.signal); }
     if (result.code === null) { await receipt('spawn-error', null, null, 'Payload exited without a code or signal'); return 127; }
     await receipt('exited', result.code, null); return result.code;
   } catch (error) {
-    if (child?.pid && child.exitCode === null && child.signalCode === null) { try { process.kill(process.platform === 'win32' ? child.pid : -child.pid, 'SIGKILL'); } catch {} }
+    if (child?.pid && running()) { try { process.kill(process.platform === 'win32' ? child.pid : -child.pid, 'SIGKILL'); } catch {} }
     const message = error instanceof Error ? error.message : String(error);
     const needsSetup = rootProbeFailed || error instanceof RemoteRuntimeError && error.code.startsWith('runtime-root-');
     await receipt('spawn-error', null, null, needsSetup ? `${message}; rerun spider herdr setup` : message);

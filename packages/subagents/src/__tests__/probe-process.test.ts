@@ -3,6 +3,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import { readFileSync } from 'node:fs';
+import type { Writable } from 'node:stream';
 import { probeProcess } from '../process-probe.js';
 
 let parent: ChildProcess | undefined;
@@ -35,8 +36,11 @@ it('does not call an unreadable process gone', () => {
 // macOS still reports a start time for such a process, so it counts as running there.
 it.skipIf(process.platform !== 'linux')('counts an ended process that its parent has not collected as gone', async () => {
   // The shell starts a child and then becomes a program that never collects it.
-  parent = spawn('/bin/sh', ['-c', 'sleep 0 & echo $!; exec sleep 60'], { stdio: ['ignore', 'pipe', 'ignore'] });
+  parent = spawn('/bin/sh', ['-c', 'cat <&3 & echo $!; exec sleep 60'], { stdio: ['ignore', 'pipe', 'ignore', 'pipe'] });
   const pid = Number(String((await once(parent.stdout!, 'data'))[0]).trim());
+  // End the child only then. The shell itself could still collect it.
+  await vi.waitFor(() => expect(readFileSync(`/proc/${parent!.pid}/comm`, 'utf8')).toBe('sleep\n'), { timeout: 10_000 });
+  (parent.stdio[3] as Writable).end();
   await vi.waitFor(() => expect(probeProcess(pid)).toEqual({ kind: 'absent' }), { timeout: 10_000 });
   expect(readFileSync(`/proc/${pid}/stat`, 'utf8')).toContain(') Z ');
 }, 20_000);

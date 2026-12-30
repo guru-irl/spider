@@ -18,7 +18,7 @@ afterEach(async () => {
   root = undefined;
 });
 
-it.each(['zombie', 'collected', 'unreadable', 'malformed', 'reused', 'busy thread'] as const)('handles a cached holder that becomes %s', async state => {
+it.each(['zombie', 'collected', 'unreadable', 'malformed', 'reused', 'running again', 'busy thread'] as const)('handles a cached holder that becomes %s', async state => {
   const base = resolve('.spider/scratch');
   await mkdir(base, { recursive: true });
   root = await mkdtemp(join(base, 'lock-ended-'));
@@ -44,7 +44,7 @@ it.each(['zombie', 'collected', 'unreadable', 'malformed', 'reused', 'busy threa
       if (ended && state === 'collected') { collected = true; throw Object.assign(new Error('collected'), { code: 'ENOENT' }); }
       if (ended && state === 'unreadable') throw Object.assign(new Error('unreadable'), { code: 'EACCES' });
       if (ended && state === 'malformed') return ' Z' as never;
-      return `${pid} (pi) ${ended ? 'Z' : 'S'} ${'0 '.repeat(16)}${ended && state === 'busy thread' && busyReads-- > 0 ? 2 : 1} 0 123` as never;
+      return `${pid} (pi) ${ended && state !== 'running again' ? 'Z' : 'S'} ${'0 '.repeat(16)}${ended && state === 'busy thread' && busyReads-- > 0 ? 2 : 1} 0 123` as never;
     }
     return Reflect.apply(readFile, fs, args);
   });

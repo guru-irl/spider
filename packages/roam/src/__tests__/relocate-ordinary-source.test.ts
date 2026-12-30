@@ -14,7 +14,9 @@ import { contextMovingHome, inspectContextSource } from "../relocate/context-pla
 import { createHomeStore } from "../relocate/home";
 import { createRelocateAdapters } from "../relocate/adapters";
 import { createHomeSupervisor } from "../relocate/supervisor";
-import { inspectLocalSource } from "../relocate/local";
+import { inspectLocalSource, type LocalRuntime } from "../relocate/local";
+import { stopContextSource } from "../relocate/transfer";
+import * as sessionFiles from "../session-file";
 import { inspectLocalBackgroundJobs } from "../relocate/local-writers";
 import { createV0Runtime } from "../relocate/runtime";
 import { relocate } from "../relocate/relocate";
@@ -395,6 +397,17 @@ describe("ordinary Mac source", () => {
     vi.mocked(hcApi.invokeCli).mockResolvedValue({ terminals: [{ address: "pending", state: "live", pid: null }] });
     expect(await f.adapters.ports.stopSource(p, moving)).toMatchObject({ ok: false, refusal: { code: "stop-check-failed" } });
     pristine(f, p.sourcePlacement.stores[0]);
+  });
+  it("names the placement check when reading the conversation uses up the time", async () => {
+    const f = fixture(), { plan: p, moving } = await plan(f);
+    await f.homes.compareAndSwap(p.source, moving);
+    let left = 1_000;
+    const scan = sessionFiles.inspectSession;
+    vi.spyOn(sessionFiles, "inspectSession").mockImplementation(async (...args) => { const found = await scan(...args); left = 0; return found; });
+    const stop = vi.fn(async () => ({ ok: true as const, value: undefined }));
+    expect(await stopContextSource(p, f.options, { stop } as unknown as LocalRuntime, { signal: new AbortController().signal, remaining: () => left, close() {} }))
+      .toMatchObject({ ok: false, refusal: { code: "stop-timeout", message: expect.stringContaining("Last step: check-placement.") } });
+    expect(stop).not.toHaveBeenCalled();
   });
   it("does not capture or map when the moving home is not authoritative", async () => {
     const f = fixture(), { plan: p, moving } = await plan(f);

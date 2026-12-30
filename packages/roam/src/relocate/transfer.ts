@@ -102,14 +102,16 @@ export async function stopContextSource(plan: ContextRelocatePlan, options: Relo
   local: LocalRuntime = createLocalRuntime(options), deadline?: ReadinessDeadline): Promise<V0Result<void>> {
   const time = deadline ?? readinessDeadline(options.clock, options.limits.readyMs);
   const expired = () => time.signal.aborted || !time.remaining();
+  let step = "check-placement";
   try {
-    if (expired()) return relocationStopTimeout();
+    if (expired()) return relocationStopTimeout(step);
     return await withLocalMovePlacement(plan, "source", options, 0n, async () => {
       authorizeContextSource(plan, options);
       assertPinnedMoveLinks(plan, "source", options);
       const placement = plan.sourcePlacement;
       if ((await inspectSession(placement.file, placement.sessionId, undefined, options.limits)).cwd !== placement.cwd || realpathSync(placement.file) !== placement.file)
         return refusal("stop-check-failed", "The source transcript no longer matches the planned folder.");
+      if (expired()) return relocationStopTimeout(step);
       const stopped = await local.stop(plan.source.sessionId, contextMovingHome(plan), false, placement, {
         time,
         async verifySource() {
@@ -125,7 +127,8 @@ export async function stopContextSource(plan: ContextRelocatePlan, options: Relo
         } : undefined,
       });
       if (!stopped.ok) return stopped;
-      if (expired()) return relocationStopTimeout();
+      step = "save-placement";
+      if (expired()) return relocationStopTimeout(step);
       assertContextMoving(plan, options);
       writeLocalRecord(options.globalDb, "relocate-managed", placement.sessionId, placement);
       recordLocation(options.globalDb, { sessionId: placement.sessionId, stores: placement.stores, file: placement.file,
@@ -133,7 +136,7 @@ export async function stopContextSource(plan: ContextRelocatePlan, options: Relo
       return stopped;
     });
   } catch (error) {
-    if (expired()) return relocationStopTimeout();
+    if (expired()) return relocationStopTimeout(step);
     return error instanceof MoveRefusal ? refusal(error.code as V0RefusalCode, error.message)
       : refusal("stop-check-failed", "The source placement could not be verified and stopped.");
   } finally { if (!deadline) time.close(); }

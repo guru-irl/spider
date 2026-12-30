@@ -1,4 +1,6 @@
 import { afterEach, expect, test, vi } from 'vitest';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { rm } from 'node:fs/promises';
 import { createHerdrHarness } from './isolated.js';
 
@@ -25,4 +27,19 @@ test('a following harness starts after the prior removal failure', async () => {
   const h = await createHerdrHarness('fake');
   try { await h.start(); expect(h.owner).not.toBeNull(); }
   finally { await h.close(); }
+});
+
+test('a failed clean-up names the process that is left', async ({ onTestFinished }) => {
+  const h = await createHerdrHarness('fake');
+  const child = spawn(process.execPath, ['-e', "process.on('SIGTERM', () => {}); process.stdout.write('ready'); setInterval(() => {}, 1000)"], { stdio: ['ignore', 'pipe', 'ignore'] });
+  const exited = once(child, 'exit');
+  onTestFinished(async () => { child.kill('SIGKILL'); await exited; await h.close(); });
+  await once(child.stdout, 'data');
+  h.trackProcess(child.pid!, 'stubborn job');
+  await h.start();
+  expect((await h.remainingOwnedResources()).filter(item => item.pid).map(item => item.label)).toEqual(['stubborn job', 'local core', 'remote core']);
+  let tick = Date.now();
+  const clock = vi.spyOn(Date, 'now').mockImplementation(() => tick += 10_000);
+  try { await expect(h.close()).rejects.toThrow(new RegExp(`survived cleanup:.*"pid":${child.pid},"label":"stubborn job","state":"[A-Z]`)); }
+  finally { clock.mockRestore(); }
 });

@@ -16,7 +16,7 @@
 - With zero compactions, or no compaction records for the run, the usage line stays the same. Reload keeps the accounting and the compaction counts.
 - If a run finishes while another session is active, its usage is counted when the owning session is next active or makes its next spider call. It is never counted in the other session.
 - On hosts without usage entries attributed to a model, run usage attaches to the owner's next spider tool result, under tools and in summaries. With this fallback, usage can be lost if the host crashes before it saves the result.
-- Parallel dispatch defaults to a concurrency of `4`. Give tasks short names for the UI.
+- Give parallel tasks short names for the UI.
 - A chain passes `{previous}` to the next step. A waiting step holds the chain until it exits. A waiting pipeline stage does not hand off, and parallel siblings can still finish. An active chain or pipeline defers automatic reload, even while its current child is waiting. Manual `/reload` and quitting still work.
 - A chain sends one `spider.subagent_done` per finished step. The final step's notice carries the chain outcome and names any steps that did not start. There is no separate chain summary. Failure or cancellation stops the chain.
 - Earlier steps keep their own notices when a chain is cancelled. A kill from the owning session reports through the kill result and normally sends no notice for the cancelled step. It sends one if a steer was accepted but not confirmed, or its delivery is unknown. Other cancellations send the cancelled step's cause and stopped outcome. A shutdown cancellation queues that notice for the next turn; cancelled runs are not re-adopted.

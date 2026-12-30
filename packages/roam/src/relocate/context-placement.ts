@@ -16,6 +16,7 @@ import { claimMoveFolder, verifyNativeReturn, withProvedMoveFolder, type MoveTar
 import { readManagedHome, sameManagedHome } from "./home";
 import { incomingMoveAction, json, parseContextPlan, parseFolderIdentity, parseMoveTarget, parseNativeOrigin, parsePlacementV1, readLocalArrival, object } from "./journal";
 import { inspectLiveSession } from "./live-session";
+import { assertMovableToolLimits } from "./launch-environment";
 import { MoveRefusal, nativeLogicalPath, type FolderIdentity, type LogicalPath } from "./logical-path";
 import { assertMoveSpace, readMovePolicy, readMoveSpaceFloor, policyMissing, withPolicyWrite } from "./move-policy";
 import { convertedLegacyArrival, isConvertedLegacyPlacement, recoverBoxLegacyLogicalPath } from "./context-cutover";
@@ -93,6 +94,7 @@ export async function inspectContextSource(placement: PlacementV1, home: Settled
     if (origin !== placement.historyMachine || member?.epoch !== home.epoch || member.state !== (home.state === "stopped" ? "frozen" : "active"))
       throw conflict("The source session origin or capture membership does not match its home.");
   } finally { db.close(); }
+  await assertMovableToolLimits(options.root, home.sessionId, placement.file);
   return project;
 }
 

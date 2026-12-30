@@ -10,10 +10,11 @@ import { createHcClient, getTerminalRecord, invokeCli, observeCoreIdentity } fro
 import type { TerminalAddress } from '@spider/herdr';
 import { processStartIdentity } from '@spider/herdr/jobs/handoff';
 import { createProcessPresence, type PresenceRecord } from '@spider/herdr/sessions/presence';
+import { processRestrictionArguments } from '@spider/herdr/sessions/registry';
 import { bootIdChanged, inspectIdLock, localBootId } from '@spider/herdr/sessions/id-lock';
 import { createSessionLeases } from '@spider/herdr/sessions/lease';
 import { readSessionHeader } from '@spider/herdr/sessions/launcher';
-import { openDbReadOnly } from '@spider/db-core';
+import { isCredentialName, openDbReadOnly, scrubSecrets } from '@spider/db-core';
 import { IntercomClient } from '@spider/intercom/broker/client';
 import { getIntercomScopeId } from '@spider/intercom/config';
 import { readManagedHome } from './relocate/home';
@@ -741,12 +742,23 @@ export function agents(root: string, dir: string, alias: string, controller: str
         const { restart_env: own } = record;
         const install = ['PI_CODING_AGENT_DIR', 'SPIDER_GLOBAL_ROOT'].flatMap(key =>
           own[key] !== undefined || env[key] === undefined ? [] : [`${key}=${env[key]}`]);
-        record.argv = ['/usr/bin/env', `PATH=${env.PATH}`, ...install, process.env.SPIDER_ROAM_PI || join(dirname(process.execPath), 'pi'), ...p.extensionArguments, '--session', file];
+        const restrictions = await processRestrictionArguments(join(root, 'herdr'), { pid: p.pid, startIdentity: p.startIdentity,
+          sessionId: header.id, sessionFile: file, address });
+        record.argv = ['/usr/bin/env', `PATH=${env.PATH}`, ...install, process.env.SPIDER_ROAM_PI || join(dirname(process.execPath), 'pi'), ...p.extensionArguments, ...restrictions, '--session', file];
         record.cwd = header.cwd;
       } else {
+        if (record.argv.some(arg => /^(?:--system-prompt|--append-system-prompt)(?:=|$)/.test(arg)))
+          throw Error('A custom system prompt cannot be preserved safely. Resume manually.');
         record.argv = record.argv.filter((arg, i, argv) => !arg.startsWith('--session=') && arg !== '--session' && argv[i - 1] !== '--session');
         record.argv.push('--session', file);
       }
+      const credentialArgument = record.argv.some(arg => {
+        const name = arg.startsWith('--') ? arg.slice(2).split('=', 1)[0] : /^([A-Za-z_][A-Za-z0-9_]*)=/.exec(arg)?.[1];
+        return name !== undefined && isCredentialName(name);
+      });
+      const serialized = JSON.stringify(record);
+      if (credentialArgument || Object.keys(record.restart_env).some(isCredentialName) || scrubSecrets(serialized).text !== serialized)
+        throw Error('Cannot save a terminal launch containing credentials. Resume it manually without recording secrets.');
       saved.push({ address, file, record, session: header.id, name: (raw as { name?: unknown }).name === 'steamer' ? 'steamer' : undefined, ...(shell && { shell }) });
       captures.push({ agent: saved[saved.length - 1], session: header.id, pid: p.pid, birth: p.startIdentity });
     }

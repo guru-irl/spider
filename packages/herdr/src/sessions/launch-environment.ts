@@ -70,7 +70,7 @@ export function replayLaunchVariables(current: Readonly<NodeJS.ProcessEnv>, laun
 const OMIT_VALUE = new Set(['--session', '--session-id', '--fork', '--provider', '--model', '--thinking', '--name', '-n']);
 const OMIT_SWITCH = new Set(['--continue', '-c', '--resume', '-r', '--no-session']);
 const VALUE = new Set([
-  ...OMIT_VALUE, '--mode', '--export', '--api-key', '--models', '--system-prompt', '--append-system-prompt', '--session-dir',
+  ...OMIT_VALUE, '--mode', '--export', '--api-key', '--models', '--system-prompt', '--append-system-prompt', '--session-dir', '--agent-dir',
   '--tools', '-t', '--exclude-tools', '-xt', '--extension', '-e', '--skill', '--prompt-template', '--theme', '--use-theme', '--tui-mode',
 ]);
 export const launchFlagTakesValue = (flag: string): boolean => VALUE.has(flag);
@@ -79,6 +79,36 @@ const SWITCH = new Set([
   '--no-prompt-templates', '-np', '--no-themes', '--no-context-files', '-nc', '--verbose', '--approve', '-a', '--no-approve', '-na', '--offline',
 ]);
 const NONINTERACTIVE = new Set(['--print', '-p', '--export', '--list-models', '--help', '-h', '--version', '-v']);
+
+/** Only these flags may leave a private launch record for a deploy. */
+export function restrictionArguments(argv: readonly string[]): string[] {
+  const result: string[] = [];
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--') break;
+    const equals = arg.indexOf('=');
+    const flag = equals < 0 ? arg : arg.slice(0, equals);
+    if (['--tools', '-t', '--exclude-tools', '-xt', '--models'].includes(flag)) {
+      const value = equals < 0 ? argv[++i] : arg.slice(equals + 1);
+      if (value === undefined || !value || value.includes('\0')) throw new HerdrError('launch-record-invalid', 'Tool selection is unavailable');
+      result.push(flag, value);
+    } else if (['--no-tools', '-nt', '--no-builtin-tools', '-nbt', '--no-mcp', '--no-extensions', '-ne', '--no-approve', '-na',
+      '--no-context-files', '-nc', '--no-skills', '-ns', '--no-prompt-templates', '-np', '--offline'].includes(flag)) {
+      if (equals >= 0) throw new HerdrError('launch-record-invalid', 'Tool selection is unavailable');
+      result.push(flag);
+    } else if (flag === '--system-prompt' || flag === '--append-system-prompt') {
+      throw new HerdrError('launch-prompt-unsupported', 'A custom system prompt cannot be preserved safely. Resume manually.');
+    } else if (equals < 0 && VALUE.has(flag)) {
+      if (++i >= argv.length) throw new HerdrError('launch-record-invalid', 'Launch options are unavailable');
+    } else if (equals < 0 && (flag === '--resume' || flag === '-r' || flag === '--list-models' || flag === '--print' || flag === '-p')) {
+      const next = argv[i + 1];
+      if (next !== undefined && !next.startsWith('-') && !next.startsWith('@')) i++;
+    } else if (flag.startsWith('--') && (equals >= 0 || !SWITCH.has(flag) && !OMIT_SWITCH.has(flag) && !NONINTERACTIVE.has(flag))) {
+      throw new HerdrError('launch-option-unsupported', 'Custom launch options cannot be preserved safely. Resume manually.');
+    }
+  }
+  return result;
+}
 // Pi's utils/paths isLocalPath: these are package sources, not relative files.
 export function isLocalLaunchSource(value: string): boolean {
   return !/^(?:npm:|git:|github:|http:|https:|ssh:|builtin:)/.test(value.trim());

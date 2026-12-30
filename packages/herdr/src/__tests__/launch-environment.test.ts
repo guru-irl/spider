@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { tmpdir } from 'node:os';
 import type { Generation, Owner, SessionId, TerminalIdentity } from '../contracts.js';
-import { createTerminalRegistry, terminalIdentityKey, readRecordedLaunch } from '../sessions/registry.js';
+import { createTerminalRegistry, terminalIdentityKey, readRecordedLaunch, processRestrictionArguments } from '../sessions/registry.js';
 import { createProcessPresence } from '../sessions/presence.js';
 import { createSessionLeases, type ProcessInventoryPorts } from '../sessions/lease.js';
 import { launchSession, type PiSpawnRequest, type SessionLaunchPorts } from '../sessions/launcher.js';
@@ -17,7 +17,7 @@ import { offerResume, resumeOfferShell } from '../sessions/resume.js';
 import { registerHerdrSessions } from '../sessions/register.js';
 import type { RecordedLaunch } from '../sessions/launch-environment.js';
 
-const disk = vi.hoisted(() => ({ fail: '', failSync: '', events: [] as string[] }));
+const disk = vi.hoisted(() => ({ fail: '', failSync: '', events: [] as string[], beforeOpen: null as null | ((path: string) => Promise<void>) }));
 vi.mock('node:fs/promises', async original => {
   const actual = await original<typeof import('node:fs/promises')>();
   return { ...actual,
@@ -26,6 +26,7 @@ vi.mock('node:fs/promises', async original => {
       await actual.rename(from, to); disk.events.push('rename:' + to);
     },
     open: async (...args: Parameters<typeof actual.open>) => {
+      if (disk.beforeOpen) await disk.beforeOpen(String(args[0]));
       if (disk.fail && args[1] === 'wx' && String(args[0]).includes(disk.fail)) throw Object.assign(new Error('disk full'), { code: 'ENOSPC' });
       const handle = await actual.open(...args), sync = handle.sync.bind(handle);
       handle.sync = async () => { if (disk.failSync && String(args[0]) === disk.failSync) throw Object.assign(new Error('disk sync failed'), { code: 'EIO' }); await sync(); disk.events.push('sync:' + String(args[0])); };
@@ -53,7 +54,7 @@ async function record(snapshot: RecordedLaunch = launch()) {
 function offerPorts(auto: boolean) { return { registry: createTerminalRegistry(root), processInventory: inventory, coreStartedAt: async () => 20, ...(auto ? { autoResumeRoot: root } : {}) }; }
 function resumePorts() { return { ...ports, ...{ resume: { registry: createTerminalRegistry(root), terminal } } }; }
 beforeEach(async () => {
-  disk.fail = ''; disk.failSync = ''; disk.events = [];
+  disk.fail = ''; disk.failSync = ''; disk.events = []; disk.beforeOpen = null;
   root = await mkdtemp(join(await realpath(tmpdir()), 'lenv-')); file = join(root, 'session.jsonl'); agent = join(root, 'agent');
   terminal = { coreId: 'core', terminalId: 'terminal', address: 'terminal', socket: join(root, 'core.sock'), sessionNamespace: 'fixture' } as TerminalIdentity;
   owner = { sessionId: 'saved' as SessionId, generation: 'generation' as Generation, terminal, sessionFile: file, cwd: root, name: 'current name' };
@@ -68,6 +69,29 @@ beforeEach(async () => {
   ports = { leases: inventory.leases, processInventory: inventory, processIdentity: { pid: 101, startIdentity: 'launcher' }, env: { HC_TERMINAL_ID: 'current-terminal', TERM: 'current-term', TMPDIR: '/current-tmp', CURRENT_ONLY: 'keep', API_TOKEN: 'current-token' }, spawnPi: async value => { launches.push(value); return { pid: 102, startIdentity: 'resumed' }; } };
 });
 afterEach(async () => { vi.restoreAllMocks(); await rm(root, { recursive: true, force: true }); });
+
+it('refuses ambiguous launch records for the same running session', async () => {
+  await record(launch(['--tools', 'read']));
+  const other = { ...terminal, terminalId: 'other' } as TerminalIdentity;
+  await createTerminalRegistry(root).record({ ...mapping(), owner: { ...owner, terminal: other }, launch: launch([]) },
+    { pid: 2147483647, startIdentity: 'old' });
+  await expect(processRestrictionArguments(root, { pid: 2147483647, startIdentity: 'old', sessionId: 'saved', sessionFile: file, address: terminal.address }))
+    .rejects.toMatchObject({ code: 'launch-record-unavailable' });
+});
+
+it('refuses tool restrictions if the terminal mapping changes during the read', async () => {
+  await record(launch(['--tools', 'read']));
+  const privateFile = secretPath(), mappingFile = join(root, 'terminals', terminalIdentityKey(terminal) + '.json');
+  disk.beforeOpen = async path => {
+    if (path !== privateFile) return;
+    disk.beforeOpen = null;
+    const mapping = JSON.parse(await readFile(mappingFile, 'utf8'));
+    mapping.owner.sessionId = 'replacement';
+    await writeFile(mappingFile, JSON.stringify(mapping), { mode: 0o600 });
+  };
+  await expect(processRestrictionArguments(root, { pid: 2147483647, startIdentity: 'old', sessionId: 'saved', sessionFile: file, address: terminal.address }))
+    .rejects.toMatchObject({ code: 'launch-record-unavailable' });
+});
 
 it.each([false, true])('%s resume restores launch variables and tools without resetting session state', async auto => {
   await record();

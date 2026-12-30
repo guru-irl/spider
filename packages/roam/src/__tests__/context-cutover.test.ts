@@ -24,6 +24,7 @@ import { readLocalRecord } from "../relocate/local-records";
 import { createRelocateAdapters } from "../relocate/adapters";
 import { handleRelocateAgent } from "../relocate/remote";
 import { inspectContextSource } from "../relocate/context-placement";
+import * as launchEnvironment from "../relocate/launch-environment";
 import { createHomeStore, readManagedHome } from "../relocate/home";
 import { json, readLocalArrival } from "../relocate/journal";
 import { createLocalRuntime, type LocalIO } from "../relocate/local";
@@ -154,6 +155,9 @@ it("cuts over a verified stopped home and isolates an unconverted neighbor", asy
 });
 
 it("plans a return from a converted legacy box without sending the native folder proof", async () => {
+  // This isolates placement and transport: stopped sessions lack live launch proof and are refused in the separate safety tests.
+  const limitCheck = vi.spyOn(launchEnvironment, "assertMovableToolLimits").mockResolvedValue(undefined);
+  onTestFinished(() => limitCheck.mockRestore());
   const mac = fixture("hub", "native"), remote = fixture("box", "generated-checkout");
   const agent = join(remote.root, "agent"), sessions = join(agent, "sessions", "roaming");
   mkdirSync(sessions, { mode: 0o700, recursive: true });

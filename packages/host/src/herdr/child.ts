@@ -241,11 +241,11 @@ export function mountChildHerdr(pi: ExtensionAPI, options: HostHerdrOptions, job
   const localRouting: RoutingPorts = { ...routing, policy: makePolicy(false) };
   const guard: HerdrMount['guard'] = async event => {
     const on = event.input.on !== undefined;
-    if (on && await probeCore() === false) return { block: true, reason: "Herdr isn't answering right now, try again" };
+    if (on && await probeCore() === false) return { block: true, reason: coreLost ? HERDR_NOTICES.childCoreLost.text : "Herdr isn't answering right now, try again" };
     if (!coreLost && !remote && remoteUnavailableReason && on) return { block: true, reason: remoteUnavailableReason };
     if (!owner && on) return { block: true, reason: coreLost ? HERDR_NOTICES.childCoreLost.text : HERDR_NOTICES.remoteDisabled.text };
     const refusal = await guardHerdrToolCall(event, on ? routing : localRouting);
-    if (refusal && on && await probeCore() === false) return { block: true, reason: "Herdr isn't answering right now, try again" };
+    if (refusal && on && await probeCore() === false) return { block: true, reason: coreLost ? HERDR_NOTICES.childCoreLost.text : "Herdr isn't answering right now, try again" };
     if (coreLost) return on ? { block: true, reason: HERDR_NOTICES.childCoreLost.text } : undefined;
     return refusal;
   };

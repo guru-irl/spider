@@ -231,6 +231,19 @@ it('failed remote checks refuse temporarily without counting toward core loss', 
   } finally { await f.close(); }
 }, 30000);
 
+it('a core failure after a remote policy refusal stays temporary', async () => {
+  const f = await childFixture();
+  try {
+    const mount = f.mount(); await f.emit('session_start');
+    const owner = mount.owner(), remote = mount.execution().remote;
+    vi.spyOn(liveness, 'isCoreAvailable').mockResolvedValueOnce(true).mockResolvedValueOnce(false).mockResolvedValue(true);
+    const call = { toolName: 'spider', input: { action: 'exec', on: 'remote.invalid', language: 'shell', code: 'ssh managed.invalid true' } };
+    expect(await mount.guard(call)).toEqual({ block: true, reason: "Herdr isn't answering right now, try again" });
+    expect(mount.owner()).toBe(owner); expect(mount.execution().remote).toBe(remote);
+    expect(await mount.guard({ ...call, input: { ...call.input, code: 'true' } })).toBeUndefined();
+  } finally { await f.close(); }
+}, 30000);
+
 it('every successful check resets consecutive watch failures', async () => {
   const f = await childFixture();
   try {
@@ -264,6 +277,25 @@ it('a slow watch check counts only once even if another watch tick arrives', asy
     expect(mount.enabled()).toBe(true);
     await vi.advanceTimersByTimeAsync(2000); expect(mount.enabled()).toBe(true);
     await vi.advanceTimersByTimeAsync(2000);
+    await vi.waitFor(() => expect(mount.enabled()).toBe(false));
+  } finally { release?.(true); await f.close(); vi.useRealTimers(); }
+}, 30000);
+
+it('a remote call racing the third watch failure gets the final refusal', async () => {
+  const f = await childFixture();
+  let release: ((available: boolean) => void) | undefined;
+  try {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    const mount = f.mount(); await f.emit('session_start');
+    let started!: () => void;
+    const waiting = new Promise<void>(resolve => { started = resolve; });
+    vi.spyOn(liveness, 'isCoreAvailable').mockResolvedValueOnce(false).mockResolvedValueOnce(false)
+      .mockImplementationOnce(() => new Promise(resolve => { release = resolve; started(); }));
+    await vi.advanceTimersByTimeAsync(2000); await vi.advanceTimersByTimeAsync(2000);
+    await vi.advanceTimersByTimeAsync(2000); await waiting;
+    const call = mount.guard({ toolName: 'spider', input: { action: 'exec', on: 'remote.invalid', language: 'shell', code: 'true' } });
+    release!(false);
+    expect(await call).toEqual({ block: true, reason: "Herdr stopped responding while this subagent was running, so it can't run commands on other machines for the rest of this run. Finish without remote commands, or report back so the parent can start a new run." });
     await vi.waitFor(() => expect(mount.enabled()).toBe(false));
   } finally { release?.(true); await f.close(); vi.useRealTimers(); }
 }, 30000);

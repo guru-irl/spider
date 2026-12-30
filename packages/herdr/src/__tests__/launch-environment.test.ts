@@ -15,7 +15,7 @@ import { createSessionLeases, type ProcessInventoryPorts } from '../sessions/lea
 import { launchSession, type PiSpawnRequest, type SessionLaunchPorts } from '../sessions/launcher.js';
 import { offerResume, resumeOfferShell } from '../sessions/resume.js';
 import { registerHerdrSessions } from '../sessions/register.js';
-import type { RecordedLaunch } from '../sessions/launch-environment.js';
+import { restrictionArguments, type RecordedLaunch } from '../sessions/launch-environment.js';
 
 const disk = vi.hoisted(() => ({ fail: '', failSync: '', events: [] as string[], beforeOpen: null as null | ((path: string) => Promise<void>) }));
 vi.mock('node:fs/promises', async original => {
@@ -69,6 +69,25 @@ beforeEach(async () => {
   ports = { leases: inventory.leases, processInventory: inventory, processIdentity: { pid: 101, startIdentity: 'launcher' }, env: { HC_TERMINAL_ID: 'current-terminal', TERM: 'current-term', TMPDIR: '/current-tmp', CURRENT_ONLY: 'keep', API_TOKEN: 'current-token' }, spawnPi: async value => { launches.push(value); return { pid: 102, startIdentity: 'resumed' }; } };
 });
 afterEach(async () => { vi.restoreAllMocks(); await rm(root, { recursive: true, force: true }); });
+
+it.each([
+  { argv: ['--append-system-prompt', 'fixture', '--tools', 'read'], args: ['--tools', 'read'], limits: ['--tools'] },
+  { argv: ['--plan', '--tools', 'read'], args: ['--tools', 'read'], limits: ['--tools'] },
+  { argv: ['--tools', '-bash'], args: ['--tools', '-bash'], limits: ['--tools'] },
+  { argv: ['--tools', '+codemode'], args: ['--tools', '+codemode'], limits: [] },
+  { argv: ['--tools', ' +codemode,-bash'], args: ['--tools', ' +codemode,-bash'], limits: ['--tools'] },
+  { argv: ['--tools', '-bash', '-t', '+codemode'], args: ['--tools', '-bash', '-t', '+codemode'], limits: [] },
+  { argv: ['--exclude-tools', 'bash', '-xt', ''], args: ['--exclude-tools', 'bash', '-xt', ''], limits: [] },
+  { argv: ['--tools', ''], args: ['--tools', ''], limits: ['--tools'] },
+  { argv: ['--exclude-tools', '-bash'], args: ['--exclude-tools', '-bash'], limits: ['--exclude-tools'] },
+  { argv: ['--exclude-tools', ''], args: ['--exclude-tools', ''], limits: [] },
+  { argv: ['--agent-dir', '--tools', 'read'], args: ['--tools', 'read'], limits: ['--tools'] },
+  { argv: ['--tools=read', '--no-tools=ignored'], args: [], limits: [] },
+  { argv: ['--api-key', '--tools', '--tools', 'read'], args: ['--tools', 'read'], limits: ['--tools'] },
+  { argv: ['--tools', 'read', '--', '--no-tools'], args: ['--tools', 'read'], limits: ['--tools'] },
+])('selects restriction arguments from $argv', ({ argv, args, limits }) => {
+  expect(restrictionArguments(argv)).toEqual({ args, limits });
+});
 
 it('refuses ambiguous launch records for the same running session', async () => {
   await record(launch(['--tools', 'read']));

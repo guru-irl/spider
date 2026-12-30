@@ -81,28 +81,25 @@ const SWITCH = new Set([
 const NONINTERACTIVE = new Set(['--print', '-p', '--export', '--list-models', '--help', '-h', '--version', '-v']);
 
 /** Only these flags may leave a private launch record for a deploy. */
-export function restrictionArguments(argv: readonly string[]): { args: string[]; limits: string[]; warning: boolean } {
-  const args: string[] = [], limits: string[] = []; let warning = false;
+export function restrictionArguments(argv: readonly string[]): { args: string[]; limits: string[] } {
+  const args: string[] = [], limits: string[] = [];
   for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i]; if (arg === '--') break;
-    const equals = arg.indexOf('='), flag = equals < 0 ? arg : arg.slice(0, equals);
+    const flag = argv[i]; if (flag === '--') break;
     if (['--tools', '-t', '--exclude-tools', '-xt', '--models'].includes(flag)) {
-      const value = equals < 0 ? argv[++i] : arg.slice(equals + 1);
-      if (!value || value.startsWith('-')) { warning = true; continue; }
-      args.push(flag, value); if (flag !== '--models') limits.push(flag);
+      const value = argv[++i];
+      if (value === undefined) continue;
+      args.push(flag, value);
+      const tools = flag === '--tools' || flag === '-t', excluded = flag === '--exclude-tools' || flag === '-xt';
+      const previous = limits.findIndex(name => tools ? name === '--tools' || name === '-t' : excluded && (name === '--exclude-tools' || name === '-xt'));
+      if (previous !== -1) limits.splice(previous, 1);
+      const names = value.split(',').map(name => name.trim()).filter(Boolean);
+      if (tools ? !names[0]?.startsWith('+') || names.some(name => name.startsWith('-')) : excluded && names.length > 0) limits.push(flag);
     } else if (['--no-tools', '-nt', '--no-builtin-tools', '-nbt', '--no-mcp', '--no-extensions', '-ne', '--no-approve', '-na',
       '--no-context-files', '-nc', '--no-skills', '-ns', '--no-prompt-templates', '-np', '--offline'].includes(flag)) {
-      if (equals >= 0) { warning = true; continue; }
       args.push(flag); if (!['--no-context-files', '-nc', '--no-skills', '-ns', '--no-prompt-templates', '-np', '--offline'].includes(flag)) limits.push(flag);
-    } else if (VALUE.has(flag)) {
-      if (flag === '--system-prompt' || flag === '--append-system-prompt') warning = true;
-      if (equals < 0 && ++i >= argv.length) warning = true;
-    } else if (flag.startsWith('-') && (equals >= 0 || !SWITCH.has(flag) && !OMIT_SWITCH.has(flag) && !NONINTERACTIVE.has(flag))) {
-      warning = true;
-      if (equals < 0 && i + 1 < argv.length) i++; // The next argument may be this option's value.
-    }
+    } else if (VALUE.has(flag) && flag !== '--agent-dir') i++;
   }
-  return { args: warning ? [] : args, limits, warning };
+  return { args, limits };
 }
 // Pi's utils/paths isLocalPath: these are package sources, not relative files.
 export function isLocalLaunchSource(value: string): boolean {

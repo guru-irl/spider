@@ -108,7 +108,7 @@ async function registeredSource(f: ReturnType<typeof fixture>, argv: string[] | 
 }
 async function checkSource(f: ReturnType<typeof fixture>, p: ContextRelocatePlan) {
   vi.stubEnv("SPIDER_ROAM_PI", process.execPath);
-  f.options.config.peers.push({ machineId: box, alias: "box.invalid", node: "/node", pi: "/pi", cli: "/spider", core: "/core", globalRoot: "/root" });
+  f.options.config = { ...f.options.config, peers: [{ machineId: box, alias: "box.invalid", node: "/node", pi: "/pi", cli: "/spider", core: "/core", globalRoot: "/root" }] };
   f.options.transport.exec = async (_peer, _argv, options) => {
     const request = JSON.parse(options.stdin!.toString());
     const reply = request.kind === "hello"
@@ -254,7 +254,15 @@ describe("ordinary Mac source", () => {
     { argv: ["-na"], limited: true },
     { argv: ["--system-prompt", "fixture-prompt", "--no-tools"], limited: true },
     { argv: ["--custom-policy=restricted", "--no-tools"], limited: true },
-    { argv: ["--custom-policy", "--no-tools"], limited: false },
+    { argv: ["--custom-policy", "--no-tools"], limited: true },
+    { argv: ["--append-system-prompt", "fixture", "--tools", "read"], limited: true },
+    { argv: ["--plan", "--tools", "read"], limited: true },
+    { argv: ["--tools", "-bash"], limited: true },
+    { argv: ["--tools", "+codemode"], limited: false },
+    { argv: ["--tools", "+codemode,-bash"], limited: true },
+    { argv: ["--tools", "-bash", "-t", "+codemode"], limited: false },
+    { argv: ["--tools", ""], limited: true },
+    { argv: ["--exclude-tools", ""], limited: false },
     { argv: null, limited: false },
     { argv: ["--tools"], limited: false },
     { argv: ["--system-prompt", "fixture-prompt", "--models", "provider/model", "--no-skills", "--custom-policy=restricted"], limited: false },
@@ -265,7 +273,7 @@ describe("ordinary Mac source", () => {
     const result = await checkSource(f, p);
     if (limited) {
       expect(result).toMatchObject({ ok: false, refusal: { message: expect.stringMatching(/tool limits.*move would lose them.*nothing was stopped/i) } });
-      if (argv && !result.ok) expect(result.refusal.message).toContain(argv.includes("--no-tools") ? "--no-tools" : argv[0]);
+      if (argv && !result.ok) expect(argv.some(flag => result.refusal.message.includes(flag) && flag.startsWith("-"))).toBe(true);
     } else {
       expect(result).toMatchObject({ ok: false, refusal: { message: "Destination reached" } });
     }

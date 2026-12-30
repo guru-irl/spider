@@ -230,7 +230,16 @@ it.each([
   [['-np'], ['-np']],
   [['--offline'], ['--offline']],
   [['--models', 'provider/allowed-*'], ['--models', 'provider/allowed-*']],
-  [['--model=provider/example', '--tools=read'], ['--tools', 'read']],
+  [['--model=provider/example', '--tools=read'], []],
+  [['--append-system-prompt', 'fixture-private-prompt', '--tools', 'read'], ['--tools', 'read']],
+  [['--plan', '--tools', 'read'], ['--tools', 'read']],
+  [['--tools', '-bash'], ['--tools', '-bash']],
+  [['--tools', '+codemode'], ['--tools', '+codemode']],
+  [['--tools', ''], ['--tools', '']],
+  [['--exclude-tools', ''], ['--exclude-tools', '']],
+  [['--exclude-tools', '-bash'], ['--exclude-tools', '-bash']],
+  [['--agent-dir', '--tools', 'read'], ['--tools', 'read']],
+  [['--', '--tools', 'read'], []],
   [['--api-key', '--tools', '--name', '--no-tools', '--', '--tools', 'read'], []],
 ])('replays only restrictions from a shell launch', async (argv, expected) => {
   const f = await fixture({ shell: true });
@@ -243,16 +252,16 @@ it.each([
   expect(saved.record.argv.slice(at + 1)).toEqual([...expected, '--session', f.file]);
 });
 
-it.each([['--custom-policy=restricted'], ['--system-prompt', 'fixture-private-prompt']])('falls back for a shell launch with an unreplayed option', async (...argv) => {
+it.each([['--custom-policy=restricted'], ['--system-prompt', 'fixture-private-prompt']])('keeps shell limits despite an unreplayed option', async (...argv) => {
   const f = await fixture({ shell: true });
   await recordLaunch(f, ['--tools', 'read', ...argv]);
   await f.stop();
   const text = readFileSync(join(f.root, 'agents.json'), 'utf8');
   const [saved] = JSON.parse(text) as Agent[];
-  expect(saved.record.argv).not.toContain('--tools');
+  expect(saved.record.argv.slice(-4)).toEqual(['--tools', 'read', '--session', f.file]);
   expect(text).not.toContain('fixture-private-prompt');
   expect(f.kill.mock.calls).toEqual([[pid, 'SIGTERM']]);
-  expect(JSON.parse(readFileSync(join(f.root, 'stop-warnings.json'), 'utf8')).filter((s: string) => /tool limits/.test(s))).toHaveLength(1);
+  expect(JSON.parse(readFileSync(join(f.root, 'stop-warnings.json'), 'utf8')).filter((s: string) => /tool limits/.test(s))).toHaveLength(0);
 });
 
 it('replays a direct Pi with its original prompt and credential arguments', async () => {

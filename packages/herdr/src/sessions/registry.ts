@@ -157,7 +157,7 @@ export async function processRestrictionArguments(root: string, process: Process
     if (!launch || !current || current.activityId !== mapping.activityId || current.launchRecordId !== mapping.launchRecordId ||
         current.owner.sessionId !== process.sessionId || current.owner.sessionFile !== process.sessionFile ||
         latest?.version !== 1 || latest.pid !== process.pid || latest.startIdentity !== process.startIdentity) throw new Error('Launch changed');
-    return restrictionArguments(launch.argv);
+    return { ...restrictionArguments(launch.argv), warning: false };
   } catch { return { args: [], limits: [], warning }; }
 }
 

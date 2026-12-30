@@ -17,7 +17,7 @@ type FixtureHost = { [key]?: { kind?: string; preflightNativeReload?: (expected?
   platform: string; arch: string; versions: Record<string, string>; report: { excludeNetwork: boolean };
 };
 type FixtureCache = Record<string, { filename: string; loaded: boolean; exports: unknown }>;
-type FixtureReport = { sharedObjects?: string[]; reportThrows?: boolean; denyOpen?: (file: fs.PathLike) => boolean };
+type FixtureReport = { sharedObjects?: string[]; reportThrows?: boolean; denyOpen?: (file: fs.PathLike) => boolean; addonLoadError?: unknown };
 interface MacNativeFixture {
   shim: string;
   addon: string;
@@ -76,6 +76,7 @@ function nativeShimFixture(root: string, file: string, modules: string, shim: st
       // Simulate the report and cache changes that follow the two exact loads.
       // The real kernel suites use real native loading instead of this model.
       if (specifier === addon) {
+        if (raw.addonLoadError) throw raw.addonLoadError;
         raw.sharedObjects?.push(addon);
         if (agentDir) {
           const { dev, ino } = fs.statSync(addon, { bigint: true });

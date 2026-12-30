@@ -30,7 +30,6 @@ export function createAgentRoamActions(config, exec, log = message => globalThis
     async status(sessionId) {
       try {
         if (!token(sessionId)) return { kind: 'missing' };
-        // The session-scoped status reads only the global store; a full status inspects every project store.
         const result = await call(['status', sessionId], 10_000), reply = json(result.stdout);
         if (result.code !== 0 || !reply) return { kind: 'unavailable' };
         if (reply.enabled === false) return { kind: 'disabled' };

@@ -424,7 +424,7 @@ export function makeRunHandler(overrides: RunDeps = {}): (args: any, ctx: any) =
     if (parallel) {
       const prepared = parallel.map((task, index) => prepare(task, index));
       const tasks = prepared.map(item => item.launch);
-      const rows = await runParallel(runner, tasks, { concurrency: args.concurrency, context: args.context ?? "fresh", skill, async: true });
+      const rows = await runParallel(runner, tasks, { context: args.context ?? "fresh", skill });
       const cards = prepared.flatMap(({ launch, card }) => Array.from({ length: launch.count ?? 1 }, () => card));
       const list = rows.map((r: any) => `  • ${r.name ?? r.agent} — ${r.id} (${r.status})`).join("\n");
       return result(`parallel started: ${rows.length} run(s)\n${list}`, { runs: rows.map((row, i) => markStarted(row, cards[i])) });

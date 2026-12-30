@@ -348,7 +348,16 @@ function loadNativeSelection(proof: NativeProofV1, box?: BoxLaunchPinV1): Select
   if ([proof.addon, ...proof.wrapperFiles].some(file => load.cache[file.path])) {
     throw new ShimRefusal("SQLite dependencies were loaded without a native pin");
   }
-  const binding = load(proof.addon.path) as NativeExports;
+  let binding: NativeExports;
+  try { binding = load(proof.addon.path) as NativeExports; }
+  catch (error) {
+    const match = isNativeError(error) && (error as NodeJS.ErrnoException).code === "ERR_DLOPEN_FAILED"
+      ? /compiled against a different Node\.js version using\s+NODE_MODULE_VERSION (\d{1,6})\.\s+This version of Node\.js requires\s+NODE_MODULE_VERSION (\d{1,6})\./.exec(error.message) : null;
+    if (match && match[2] === process.versions.modules && match[1] !== match[2]) {
+      throw new ShimRefusal("SQLite addon was built for Node ABI " + match[1], { cause: error });
+    }
+    throw error;
+  }
   const wrapper = load(proof.wrapperEntry) as unknown;
   if (typeof binding?.Database !== "function" || typeof binding.setErrorConstructor !== "function" || typeof wrapper !== "function") {
     throw new ShimRefusal("unexpected SQLite exports");
@@ -500,7 +509,10 @@ function refuseActivation(pi: ExtensionAPI, error: unknown, prior: Selected | Re
     const message = reason === releaseChangedReason ? "The Spider release changed while Pi was starting." :
       event.reason === "startup" && !prior?.box && reason !== legacyMappingReason ? "Spider could not verify its database library; see the log." :
       "Spider update not loaded: " + reason + ".";
-    const notice = message + " Restart Pi to load this Spider release.";
+    const abi = /^SQLite addon was built for Node ABI (\d{1,6})$/.exec(reason);
+    const notice = abi ? "Spider's SQLite library was built for Node ABI " + abi[1] + ", but Pi runs Node " + process.versions.node +
+      " (ABI " + process.versions.modules + "). Start Pi with the Node version used to install Spider." :
+      message + " Restart Pi to load this Spider release.";
     if (ctx.hasUI) ctx.ui.notify(notice, "warning");
     else process.stderr.write(notice + "\n");
   });
@@ -568,7 +580,9 @@ export default async function spider(pi: ExtensionAPI): Promise<unknown> {
   let bundle: string;
   let pinnedUrl: string | undefined;
   try {
-    if (nativePin in pinHost && prior?.kind !== "selected") throw new ShimRefusal(unknownSqliteReason);
+    if (nativePin in pinHost && prior?.kind !== "selected") throw new ShimRefusal(
+      prior?.kind === "refused" && /^SQLite addon was built for Node ABI \d{1,6}$/.test(prior.reason) ? prior.reason : unknownSqliteReason,
+    );
     if (prior?.box) {
       const box = verifyBoxPin(prior, mapsPath, piVersion);
       bundle = box.bundle.path;

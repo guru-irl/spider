@@ -274,7 +274,7 @@ describe("thinking diagnostics on real runs with fixture registries", () => {
 });
 
 describe("checked runner", () => {
-  it.each(["model", "thinking", "catalog"])("refuses %s drift before starting a foreground copy", async drift => {
+  it.each(["model", "thinking", "catalog"])("refuses %s drift before starting a parallel copy", async drift => {
     const root = mkdtempSync(testScratchPath("checked-"));
     onTestFinished(() => rmSync(root, { recursive: true, force: true }));
     const dbPath = join(root, "project.db");

@@ -207,3 +207,40 @@ it('tries to stop a dropped foreground call that is cancelled while it is handed
   expect(h.kills).toEqual([result.remote.address]);
   expect((await createJobStore(h.f.root, h.owner.sessionId).read()).jobs[0]).toMatchObject({ detached: true, callerOwned: false });
 });
+
+it('tries to stop a dropped foreground call whose time limit passes while it is handed over', async () => {
+  const h = await monitorFixture(), bytes = Buffer.from('fixture runtime');
+  let now = 1000;
+  const hc = withRuntimeLocationProbe({ ...h.hc, fileRead: async () => bytes });
+  h.options.outputCollector.collect = async () => { throw new Error('connection dropped'); };
+  const monitor = h.monitor({ hc, clock: () => now });
+  const jobs = { ...monitor, detach: async (...args: Parameters<typeof monitor.detach>) => { now = 100_000; await monitor.detach(...args); } };
+  const result = await executeRemote({ on, owner: h.owner, timeout: 30_000, source: { kind: 'code', language: 'javascript', code: '0' } }, {
+    hc, jobs, prepare: program, environmentPolicy: env => env, clock: () => now,
+    target: async () => ({ on, cwd: null, directory: '/fixture/programs', commands: { javascript: ['node'] }, environment: {}, nodePath: 'node', runtimePath: '/fixture/runtime.mjs', runtimeSha256: sha256(bytes) }),
+    logSink: async () => ({ collect: async () => new Promise<never>(() => {}), dispose() {} }),
+  });
+  expect(result).toMatchObject({ outcome: 'unknown', exitCode: null, timedOut: true });
+  expect(h.kills).toEqual([result.remote.address]);
+  expect((await createJobStore(h.f.root, h.owner.sessionId).read()).jobs[0]).toMatchObject({ detached: true, callerOwned: false });
+});
+
+it('leaves the job list alone when a dropped call is handed over after a reload', async () => {
+  const h = await monitorFixture(), bytes = Buffer.from('fixture runtime');
+  const hc = withRuntimeLocationProbe({ ...h.hc, fileRead: async () => bytes });
+  h.options.outputCollector.collect = async () => { throw new Error('connection dropped'); };
+  const monitor = h.monitor({ hc }), store = createJobStore(h.f.root, h.owner.sessionId);
+  let saved: Awaited<ReturnType<typeof store.read>> | undefined;
+  const jobs = { ...monitor, detach: async (...args: Parameters<typeof monitor.detach>) => {
+    await monitor.shutdown('reload'); saved = await store.read();
+    await monitor.detach(...args);
+  } };
+  const result = await executeRemote({ on, owner: h.owner, source: { kind: 'code', language: 'javascript', code: '0' } }, {
+    hc, jobs, prepare: program, environmentPolicy: env => env, clock: Date.now,
+    target: async () => ({ on, cwd: null, directory: '/fixture/programs', commands: { javascript: ['node'] }, environment: {}, nodePath: 'node', runtimePath: '/fixture/runtime.mjs', runtimeSha256: sha256(bytes) }),
+    logSink: async () => ({ collect: async () => new Promise<never>(() => {}), dispose() {} }),
+  });
+  expect(result).toMatchObject({ outcome: 'unknown', exitCode: null });
+  expect(result.stderr).toMatch(/notice.*not guaranteed/i);
+  expect(saved?.jobs).toHaveLength(1); expect(await store.read()).toEqual(saved);
+});

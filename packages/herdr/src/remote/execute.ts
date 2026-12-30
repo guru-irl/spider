@@ -181,13 +181,14 @@ export async function executeRemote(request: RemoteExecuteRequest, ports: Remote
       }
       if (finish?.reason === 'disconnected') {
         if (checks.get(checkKey) === check) checks.delete(checkKey);
-        if (!timedOut && !request.background && request.timeout !== undefined && ports.clock() - startedAt >= request.timeout) {
+        const expired = () => !timedOut && !request.background && request.timeout !== undefined && ports.clock() - startedAt >= request.timeout;
+        if (expired()) {
           timedOut = true;
           try { await job.cancel('timeout'); } catch { /* A lost transport cannot prove the process stopped. */ }
         }
         let detached = true;
         try { await ports.jobs.detach(job.id, !timedOut); } catch { detached = false; }
-        if (request.signal?.aborted && !aborted) continue; // Cancelled meanwhile: try to stop it as usual.
+        if (request.signal?.aborted && !aborted || expired()) continue; // Cancelled or expired meanwhile: try to stop it as usual.
         const value = uncertainResult();
         value.stderr += `${value.stderr ? '\n' : ''}The connection dropped or output could not be read; the command may still be running. ${timedOut ? 'Its time limit passed, and Spider could not confirm that it stopped; a notice is not guaranteed.' : detached ? 'Wait for the spider.job_done notice.' : 'Detachment could not be confirmed; a notice is not guaranteed.'}`;
         return value;

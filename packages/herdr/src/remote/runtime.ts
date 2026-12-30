@@ -226,9 +226,10 @@ export async function runRemoteRuntime(requestFile: string): Promise<number> {
   let cancelWatcher: ReturnType<typeof setInterval> | undefined;
   let stopping: Promise<void> | undefined;
   let escalation: ReturnType<typeof setTimeout> | undefined;
+  let members: ReadonlyMap<number, string> = new Map();
   const running = () => child !== undefined && child.exitCode === null && child.signalCode === null;
   /** Signal the payload's process group, then kill what is left of it. The group is still ours while its leader runs or a member from before the signal is left. */
-  const stopGroup = (pid: number, signal: NodeJS.Signals, members: ReadonlyMap<number, string>) => {
+  const stopGroup = (pid: number, signal: NodeJS.Signals) => {
     const target = process.platform === 'win32' ? pid : -pid;
     try { process.kill(target, signal); } catch { /* Already exited. */ }
     stopping ??= new Promise(resolve => {
@@ -244,13 +245,13 @@ export async function runRemoteRuntime(requestFile: string): Promise<number> {
   const forward = (signal: NodeJS.Signals) => {
     cancellation = signal;
     if (!child?.pid) return;
-    let members = new Map<number, string>();
     if (running() && !stopping && process.platform !== 'win32') try { members = groupIdentities(child.pid); } catch { /* The signal matters more. */ }
-    stopGroup(child.pid, signal, members);
+    stopGroup(child.pid, signal);
   };
   const handlers = { SIGHUP: () => forward('SIGHUP'), SIGINT: () => forward('SIGINT'), SIGTERM: () => forward('SIGTERM') };
   for (const [signal, handler] of Object.entries(handlers)) process.on(signal, handler);
-  const removeHandlers = () => { for (const [signal, handler] of Object.entries(handlers)) process.off(signal, handler); if (escalation) clearTimeout(escalation); if (cancelWatcher) clearInterval(cancelWatcher); };
+  // A cancel ends everything the job started, even if the job itself fails first.
+  const removeHandlers = () => { for (const [signal, handler] of Object.entries(handlers)) process.off(signal, handler); if (escalation && !explicitCancel) clearTimeout(escalation); if (cancelWatcher) clearInterval(cancelWatcher); };
   const terminate = (signal: NodeJS.Signals): number => {
     removeHandlers(); process.kill(process.pid, signal);
     return 128 + (constants.signals[signal] ?? 0);
@@ -310,10 +311,11 @@ export async function runRemoteRuntime(requestFile: string): Promise<number> {
           const cancel = record(JSON.parse((await readBoundedFile(join(directory, 'cancel.json'), 1024)).toString()));
           if (cancel.nonce !== request.nonce || cancel.jobId !== request.jobId || !child?.pid || !running()) return;
           const pid = child.pid;
-          const members = process.platform === 'win32' ? new Map<number, string>() : groupIdentities(pid);
-          if (process.platform !== 'win32' && !members.has(pid)) return;
+          const current = process.platform === 'win32' ? new Map<number, string>() : groupIdentities(pid);
+          if (process.platform !== 'win32' && !current.has(pid)) return;
+          members = current;
           explicitCancel = true;
-          stopGroup(pid, 'SIGTERM', members);
+          stopGroup(pid, 'SIGTERM');
         } catch { /* Missing or incomplete cancellation publications are retried. */ }
         finally { checkingCancel = false; }
       })();

@@ -44,7 +44,7 @@ The buttons on the right open Reports, Sessions, Machines, Notifications, Decisi
 
 Give independent tasks to subagents and keep working. They run in the background and report back when they finish. You can run tasks in parallel, one after another, or as a pipeline where every stage starts with a fresh subagent. For larger work, ask a planner to write a plan first.
 
-Run `/agents` to see active runs, or `/agents <run-id>` to open a finished one. Select a run to read its transcript. While it's running, you can usually type a message to steer it. Transcripts need pi 1.5.2 or 1.6.0. See the [subagent guide](docs/guide/subagents.md).
+Run `/agents` to see active runs, or `/agents <run-id>` to open a finished one. Select a run to read its transcript. While it's running, you can usually type a message to steer it. Transcripts need pi 1.5.2, 1.6.0, 1.10.0 or 1.11.0. See the [subagent guide](docs/guide/subagents.md).
 
 ![The Agents table lists each subagent's role, name, turns, time, thinking level, and task](docs/assets/readme/agents-table.png)
 

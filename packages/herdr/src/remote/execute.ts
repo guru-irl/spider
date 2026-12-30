@@ -181,12 +181,14 @@ export async function executeRemote(request: RemoteExecuteRequest, ports: Remote
       }
       if (finish?.reason === 'disconnected') {
         if (checks.get(checkKey) === check) checks.delete(checkKey);
-        const expired = !request.background && request.timeout !== undefined && ports.clock() - startedAt >= request.timeout;
-        if (expired && !timedOut) try { await job.cancel('timeout'); } catch { /* A lost transport cannot prove the process stopped. */ }
+        if (!timedOut && !request.background && request.timeout !== undefined && ports.clock() - startedAt >= request.timeout) {
+          timedOut = true;
+          try { await job.cancel('timeout'); } catch { /* A lost transport cannot prove the process stopped. */ }
+        }
         let detached = true;
-        try { await ports.jobs.detach(job.id, !expired); } catch { detached = false; }
+        try { await ports.jobs.detach(job.id, !timedOut); } catch { detached = false; }
         const value = uncertainResult();
-        value.stderr += `${value.stderr ? '\n' : ''}The connection dropped or output could not be read; the command may still be running. ${detached ? 'Wait for the spider.job_done notice.' : 'Detachment could not be confirmed; a notice is not guaranteed.'}`;
+        value.stderr += `${value.stderr ? '\n' : ''}The connection dropped or output could not be read; the command may still be running. ${timedOut ? 'Its time limit passed, and Spider could not confirm that it stopped; a notice is not guaranteed.' : detached ? 'Wait for the spider.job_done notice.' : 'Detachment could not be confirmed; a notice is not guaranteed.'}`;
         return value;
       }
       if (outputUnreadable && finish) return acknowledge(unreadableResult(finish));

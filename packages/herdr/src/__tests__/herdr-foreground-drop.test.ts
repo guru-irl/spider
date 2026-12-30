@@ -185,7 +185,8 @@ it('tries to stop a dropped foreground call whose time limit has passed', async 
     target: async () => ({ on, cwd: null, directory: '/fixture/programs', commands: { javascript: ['node'] }, environment: {}, nodePath: 'node', runtimePath: '/fixture/runtime.mjs', runtimeSha256: sha256(bytes) }),
     logSink: async () => ({ collect: async () => new Promise<never>(() => {}), dispose() {} }),
   });
-  expect(result).toMatchObject({ outcome: 'unknown', exitCode: null });
+  expect(result).toMatchObject({ outcome: 'unknown', exitCode: null, timedOut: true });
+  expect(result.stderr).toMatch(/time limit.*notice is not guaranteed/i);
   expect(h.kills).toEqual([result.remote.address]);
   expect((await createJobStore(h.f.root, h.owner.sessionId).read()).jobs[0]).toMatchObject({ detached: true, callerOwned: false });
 });

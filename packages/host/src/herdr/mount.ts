@@ -671,7 +671,7 @@ export function mountHerdr(pi: ExtensionAPI, options: HostHerdrOptions, testTimi
     try { terminal = await hc.get(job.phase.address); }
     catch (error) {
       if (!(error instanceof HerdrError) || error.code !== 'not_found') throw error;
-      return job.terminalReleased && job.phase.kind === 'finished' && job.notice === 'observed' && job.output?.complete
+      return job.phase.kind === 'finished' && job.notice === 'observed' && job.output?.complete
         && job.owner.sessionId === current.sessionId && job.owner.terminal.coreId === current.terminal.coreId ? { ...job, owner: current } : null;
     }
     const labels = terminal.labels;

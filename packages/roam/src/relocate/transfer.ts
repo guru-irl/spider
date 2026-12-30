@@ -111,6 +111,7 @@ export async function stopContextSource(plan: ContextRelocatePlan, options: Relo
       const placement = plan.sourcePlacement;
       if ((await inspectSession(placement.file, placement.sessionId, undefined, options.limits)).cwd !== placement.cwd || realpathSync(placement.file) !== placement.file)
         return refusal("stop-check-failed", "The source transcript no longer matches the planned folder.");
+      if (expired()) return relocationStopTimeout(step);
       const stopped = await local.stop(plan.source.sessionId, contextMovingHome(plan), false, placement, {
         time,
         async verifySource() {

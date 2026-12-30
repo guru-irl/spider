@@ -104,3 +104,19 @@ it("scoped status reads only the requested session's bound project", async () =>
     homeEpoch: 1, homeState: "running", status: null })]);
   expect(reads.mock.calls.map(([file]) => file)).toEqual([files[1]]);
 });
+
+it.each(["session home", "peer observation"])("says the cached status is incomplete when a %s cannot be read", async kind => {
+  const root = mkdtempSync(join(dirname(scratchDbPath("quick-status")), "quick-status-")); roots.push(root);
+  vi.stubEnv("HOME", root); vi.stubEnv("SPIDER_GLOBAL_ROOT", root); vi.stubEnv("PATH", root);
+  writeEnabledConfig(root, { peers: [{ machineId: PEER, alias: "peer.invalid", node: "/fixture/node", pi: "/fixture/pi",
+    cli: "/fixture/spider", core: "/fixture/core", globalRoot: "/fixture/global" }] });
+  const global = openDb(join(root, "spider.db"));
+  try {
+    migrate(global, "global", { machineId: HUB, globalRoot: root });
+    if (kind === "peer observation") writeLocal(global, "sync-peer", PEER, { observation: { machineId: PEER, observedAt: "broken" } });
+    else global.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,move_id,updated_at,state,destination) VALUES ('session-a',?,3,NULL,100,'moving',?)").run(PEER, HUB);
+  } finally { global.close(); }
+  const out: string[] = [];
+  expect(await main(["roam", "status"], { out: text => out.push(text), err: text => out.push(text) })).toBe(0);
+  expect(out.join("")).toMatch(/Status is cached and incomplete or unavailable/);
+});

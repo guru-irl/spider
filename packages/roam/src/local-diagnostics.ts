@@ -959,6 +959,7 @@ export function runLocalStatus(input: { root: string; now?: number; sessionId?: 
     catch { journalAvailable = false; local.inventory.push({ severity, reason: "Cannot inspect the local operation journal.", repairCommand: null }); }
     const status = readStatus(local.config, { globalDb, stores: usable, journalDb: journal ?? null, now, observations,
       inventoryComplete: false, journalAvailable });
+    if (local.inventory.length) status.readFailed = true;
     status.diagnostics.push(...local.inventory);
     // Without roaming, doctor does not check every project store either.
     if (status.enabled) status.diagnostics.push({ severity: "info", repairCommand: "spider roam doctor",
@@ -972,7 +973,7 @@ export function runLocalStatus(input: { root: string; now?: number; sessionId?: 
         for (const row of rows) try {
           if (readManagedHome(globalDb, row.session_id)) sessions.push(readCachedSessionStatus(globalDb, row.session_id, now));
         } catch {
-          status.complete = false;
+          status.readFailed = true;
           const id = typeof row.session_id === "string" ? row.session_id.replace(/[\u0000-\u001f\u007f]/g, "?").slice(0, 256) : "unknown";
           status.diagnostics.push({ severity: "warning", repairCommand: "spider roam doctor", reason: `Cannot read cached status for session ${id}.` });
         }
@@ -984,7 +985,7 @@ export function runLocalStatus(input: { root: string; now?: number; sessionId?: 
           }
         }
       } catch {
-        status.complete = false;
+        status.readFailed = true;
         status.diagnostics.push({ severity: "warning", repairCommand: "spider roam doctor", reason: "Cannot read all managed session statuses." });
       }
       status.sessions = sessions;

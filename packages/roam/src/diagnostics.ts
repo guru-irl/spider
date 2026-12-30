@@ -235,6 +235,8 @@ export interface RoamStatus {
   incompleteOperations: Array<{ id: string; machineId: string; kind: string; expectedEpoch: number | null }> | null;
   sourceCleanups: Array<{ sessionId: string; sourceMachine: string; sourceCleanup: Extract<import('./contracts').SourceCleanup, { status: 'pending' }> }> | null;
   diagnostics: Diagnostic[];
+  /** Something this status tried to read could not be read. */
+  readFailed: boolean;
 }
 
 /** Read cached observations and committed rows. Unknown peer positions stay unknown. */
@@ -319,7 +321,8 @@ export function readStatus(config: RoamConfig, ports: StatusPorts): RoamStatus {
     }
   } catch { sourceCleanups = null; }
   const available = ports.globalDb !== null;
-  return { enabled: config.enabled, cached: true, available, complete: available && ports.inventoryComplete !== false && incompleteOperations !== null && sourceCleanups !== null && diagnostics.length === 0,
+  const readFailed = !available || incompleteOperations === null || sourceCleanups === null || diagnostics.length > 0;
+  return { enabled: config.enabled, cached: true, available, readFailed, complete: !readFailed && ports.inventoryComplete !== false,
     homes, homeConflicts, sessions: [], conversationFeeds: [], stores, peers, warnings, suspensions, incompleteOperations, sourceCleanups, diagnostics };
 }
 

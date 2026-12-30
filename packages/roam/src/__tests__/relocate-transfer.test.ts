@@ -208,7 +208,7 @@ describe("v0 real transfer",()=>{
   const failure = vi.fn();
   const time = { signal: new AbortController().signal, remaining: () => limit - f.clock.now(), close() {} };
   const stopped = await stopLocalSession(id, moving, f.io, f.clock, limit, undefined, failure, undefined, time);
-  expect(stopped).toMatchObject({ ok: false, refusal: { code: "stop-timeout" } });
+  expect(stopped).toMatchObject({ ok: false, refusal: { code: "stop-timeout", message: expect.stringContaining(`Last step: ${substep} (PID 42).`) } });
   expect(failure).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
    substep, code: "ETIMEDOUT", pid: 42, shutdown: { delivered: false }, fallback: "delivered",
   }));
@@ -423,6 +423,73 @@ describe("v0 transfer stop boundary",()=>{
 
   expect(await stopLocalSession(id, null, f.io, f.clock, 30)).toEqual({ok: true, value: undefined});
   expect(f.signals).toEqual([43, 42]);
+ });
+ it.each([["signal-children", 43], ["shutdown", 42]])("sends nothing when the time runs out just before %s", async (step, target) => {
+  const f = stopFixture();
+  const moving = { sessionId: id, machineId: hub, epoch: 2, state: "moving" as const, destination: box, moveId: "v0-test" as RelocateId, updatedAt: 1 };
+  const child = { pid: 43, startIdentity: "child-43", command: "tool" };
+  if (step === "signal-children") f.io.tree = async () => ({ descendants: [child], groups: [] });
+  const probe = f.io.probe;
+  f.io.probe = async pid => pid === child.pid ? { kind: "live", startIdentity: child.startIdentity, pi: false } : probe(pid);
+  const shutdown = vi.spyOn(f.io, "shutdown");
+  let left = 30;
+  const time = { signal: new AbortController().signal, remaining: () => left, close() {} };
+  const stopped = await stopLocalSession(id, moving, f.io, f.clock, 30, async () => { left = 0; return undefined; }, undefined, undefined, time);
+  expect(stopped).toMatchObject({ ok: false, refusal: { code: "stop-timeout", message: expect.stringContaining(`Last step: ${step} (PID ${target}).`) } });
+  expect(f.signals).toEqual([]);
+  expect(shutdown).not.toHaveBeenCalled();
+ });
+ it.each([["shutdown", 42], ["wait-exit", 43]])("names what Stop was waiting for when the time runs out in %s", async (step, target) => {
+  const f = stopFixture();
+  const moving = { sessionId: id, machineId: hub, epoch: 2, state: "moving" as const, destination: box, moveId: "v0-test" as RelocateId, updatedAt: 1 };
+  const child = { pid: 43, startIdentity: "child-43", command: "tool" };
+  f.io.tree = async () => ({ descendants: [child], groups: [] });
+  let left = 30, ended = false;
+  f.io.probe = async pid => pid === child.pid ? { kind: "live", startIdentity: child.startIdentity, pi: false }
+   : ended ? { kind: "absent" } : { kind: "live", startIdentity: "pi-42", pi: true };
+  f.io.shutdown = async () => { if (step === "shutdown") left = 0; else ended = true; return { delivered: ended }; };
+  f.io.pause = async () => { left = 0; };
+  const time = { signal: new AbortController().signal, remaining: () => left, close() {} };
+  const stopped = await stopLocalSession(id, moving, f.io, f.clock, 30, undefined, undefined, undefined, time);
+  expect(stopped).toMatchObject({ ok: false, refusal: { code: "stop-timeout", message: expect.stringContaining(`Last step: ${step} (PID ${target}).`) } });
+ });
+ it("still names the process of the terminal it waits for after Pi released its lock", async () => {
+  const f = stopFixture();
+  const moving = { sessionId: id, machineId: hub, epoch: 2, state: "moving" as const, destination: box, moveId: "v0-test" as RelocateId, updatedAt: 1 };
+  let left = 30, ended = false;
+  f.io.terminals = async () => [{ terminal: "t", state: "live", pid: 42, owned: true }];
+  f.io.inspect = async () => ended ? null : f.owner;
+  f.io.probe = async () => ended ? { kind: "absent" } : { kind: "live", startIdentity: "pi-42", pi: true };
+  f.io.shutdown = async () => { ended = true; return { delivered: true }; };
+  f.io.pause = async () => { left = 0; };
+  const time = { signal: new AbortController().signal, remaining: () => left, close() {} };
+  expect(await stopLocalSession(id, moving, f.io, f.clock, 30, undefined, undefined, undefined, time))
+   .toMatchObject({ ok: false, refusal: { code: "stop-timeout", message: expect.stringContaining("Last step: wait-terminal (PID 42).") } });
+ });
+ it("names no process when only another member of the process group is left", async () => {
+  const f = stopFixture();
+  const moving = { sessionId: id, machineId: hub, epoch: 2, state: "moving" as const, destination: box, moveId: "v0-test" as RelocateId, updatedAt: 1 };
+  let left = 30, ended = false;
+  f.io.tree = async () => ({ descendants: [], groups: [42] });
+  f.io.groupBlockers = async () => ["PID 99 (tool)"];
+  f.io.probe = async () => ended ? { kind: "absent" } : { kind: "live", startIdentity: "pi-42", pi: true };
+  f.io.shutdown = async () => { ended = true; return { delivered: true }; };
+  f.io.pause = async () => { left = 0; };
+  const time = { signal: new AbortController().signal, remaining: () => left, close() {} };
+  expect(await stopLocalSession(id, moving, f.io, f.clock, 30, undefined, undefined, undefined, time))
+   .toMatchObject({ ok: false, refusal: { code: "stop-timeout", message: expect.stringMatching(/Last step: wait-exit\.$/) } });
+ });
+ it("names the home check when reading the home uses up the time", async () => {
+  const f = transferFixture(), { io } = stopFixture();
+  const moving = await f.options.homes.read(id);
+  if (moving?.state !== "moving") throw new Error("fixture must have a moving home");
+  beginLocalMove(f.plan, f.options);
+  let left = 1_000;
+  const read = f.options.homes.read.bind(f.options.homes);
+  vi.spyOn(f.options.homes, "read").mockImplementation(async session => { const home = await read(session); left = 0; return home; });
+  const time = { signal: new AbortController().signal, remaining: () => left, close() {} };
+  expect(await createLocalRuntime(f.options, io).stop(id, moving, false, undefined, { time, async verifySource() {} }))
+   .toMatchObject({ ok: false, refusal: { code: "stop-timeout", message: expect.stringContaining("Last step: verify-home.") } });
  });
  it("does not signal a descendant that becomes unreadable after preflight", async () => {
   const f = stopFixture();

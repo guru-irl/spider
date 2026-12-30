@@ -144,8 +144,13 @@ remains session-scoped and uses the existing admission and seeding rules.
 Run `spider roam stores prune` on the affected machine to inspect candidates.
 The default is a dry run. Add `--confirm` only after confirming deletion. The
 command works while roaming is disabled. A candidate must have a missing leaf
-and an existing, readable, canonical parent directory. Missing parents and
+and an existing, readable, canonical parent directory. A worktree whose whole
+folder is gone is a candidate too, if Git no longer lists the worktree and
+another project of the same repository is still there. Other missing parents and
 symlinked paths are `unavailable`, with mount-or-restore advice, not candidates.
+Git keeps listing a worktree on a disk that isn't mounted until
+`git worktree prune` runs, or for about three months with Git's automatic
+clean-up. Lock the worktree to prevent both.
 Permission errors abort the transaction and report a bounded path and check.
 
 Confirmed pruning deletes missing project registrations, clears missing

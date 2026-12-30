@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import { afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { mkdtemp, mkdir, writeFile, readFile, rm, readdir, symlink, chmod, stat, access, appendFile, utimes } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import { resolve, join, dirname } from 'node:path';
@@ -289,6 +289,60 @@ describe('destination runtime', () => {
     expect(await job.started()).toBe(true); job.proc.kill('SIGHUP');
     expect((await job.finished).signal).toBe('SIGHUP');
     expect(await job.receipt()).toMatchObject({ outcome: 'signal', signal: 'SIGHUP', exitCode: null });
+  });
+  describe('a program the command started', () => {
+    const child = (onSignal: string, stdio: string) => {
+      const code = `for(const s of ['SIGHUP','SIGTERM'])process.on(s,()=>{${onSignal}});require('fs').writeFileSync('started',String(process.pid));setInterval(()=>{},1000)`;
+      return `require('child_process').spawn(process.execPath,['-e',${JSON.stringify(code)}],{stdio:'${stdio}'})`;
+    };
+    const start = async (command: string) => {
+      const job = await runtime(command); await job.ready(); await job.release();
+      await vi.waitFor(async () => expect(await readFile(join(job.root, 'started'), 'utf8')).not.toBe(''), { timeout: 10_000 });
+      const pid = Number(await readFile(join(job.root, 'started'), 'utf8'));
+      return { ...job, pid, ended: () => Promise.race([job.finished, new Promise<null>(resolve => setTimeout(() => resolve(null), 8_000))]),
+        cancel: () => writeFile(join(job.root, 'cancel.json'), JSON.stringify({ version: 1, jobId: 'job', nonce: job.nonce })) };
+    };
+    const kill = (pid: number) => { try { process.kill(pid, 'SIGKILL'); } catch { /* It has ended. */ } };
+    it('ends with the job when it ignores the signal and the command has gone', async () => {
+      const job = await start(`${child('', 'inherit')};setInterval(()=>{},1000)`);
+      try {
+        job.proc.kill('SIGTERM');
+        expect((await job.ended())?.signal).toBe('SIGTERM');
+        expect(() => process.kill(job.pid, 0)).toThrow(/ESRCH/);
+        expect(await job.receipt()).toMatchObject({ outcome: 'signal', signal: 'SIGTERM', exitCode: null });
+      } finally { kill(job.pid); }
+    });
+    it('keeps running after a signal when it has its own output', async () => {
+      const job = await start(`${child('', 'ignore')};setInterval(()=>{},1000)`);
+      try {
+        job.proc.kill('SIGTERM');
+        expect((await job.ended())?.signal).toBe('SIGTERM');
+        expect(() => process.kill(job.pid, 0)).not.toThrow();
+      } finally { kill(job.pid); }
+    });
+    it('ends after a cancel even when its last output cannot be stored', async () => {
+      const job = await start(`${child("process.stdout.on('error',()=>{});setInterval(()=>console.log('late'),300)", 'inherit')};setInterval(()=>{},1000)`);
+      try {
+        await mkdir(join(job.root, 'chunk-00000000.json')); await job.cancel();
+        expect((await job.ended())?.code).toBe(127);
+        expect(() => process.kill(job.pid, 0)).toThrow(/ESRCH/);
+      } finally { kill(job.pid); }
+    });
+    it('ends after a cancel that follows a signal sent while the process list was unavailable', async () => {
+      const bin = await mkdtemp(join(resolve('.spider/scratch/h'), 'ps-')); roots.push(bin);
+      await writeFile(join(bin, 'ps'), `#!/bin/sh\n[ -e '${bin}/broken' ] && { : > '${bin}/asked'; exit 1; }\nPATH='${process.env.PATH}' exec ps "$@"\n`, { mode: 0o755 });
+      await writeFile(join(bin, 'broken'), '');
+      vi.stubEnv('PATH', `${bin}:${process.env.PATH}`);
+      const job = await start(`process.on('SIGTERM',()=>setTimeout(()=>process.exit(),800));${child('', 'inherit')};setInterval(()=>{},1000)`).finally(() => vi.unstubAllEnvs());
+      try {
+        job.proc.kill('SIGTERM');
+        await vi.waitFor(() => stat(join(bin, 'asked')), { timeout: 5_000 });
+        await rm(join(bin, 'broken')); await job.cancel();
+        expect((await job.ended())?.code).toBe(137);
+        expect(() => process.kill(job.pid, 0)).toThrow(/ESRCH/);
+        expect(await job.receipt()).toMatchObject({ outcome: 'cancelled', exitCode: 137 });
+      } finally { kill(job.pid); }
+    });
   });
   it.each([
     ['source digest mismatch', { digest: '0'.repeat(64) }],

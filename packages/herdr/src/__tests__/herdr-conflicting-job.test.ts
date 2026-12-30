@@ -47,6 +47,24 @@ it('reports a conflict once even when output is incomplete', async () => {
   expect(h.notices[0].content).toContain('partial output');
 });
 
+it('does not mark an uncertain child conflict notice as delivered', async () => {
+  const h = await monitorFixture(); h.early();
+  h.options.outputCollector.collect = async job => ({ complete: true, summary: 'complete output',
+    receipt: { jobId: job.id, nonce: 'nonce', finish: { ...finish, exitCode: 25 } } });
+  const id = 'run-uncertain' as RunId;
+  const child = h.monitor({ child: { id, pid: process.pid, startIdentity: processStartIdentity(process.pid)! }, notifier: () => { throw new Error('notice submission failed'); } });
+  const handle = await child.start(program, h.owner, on, { background: true });
+  await handle.finished;
+  await expect(child.detach(handle.id)).rejects.toThrow('notice submission failed');
+  await child.shutdown('quit');
+  const parent = h.monitor({ closeAgentConsoles: async () => {} });
+  await parent.activate(h.owner); await parent.reconcile();
+  const journal = await createJobStore(h.f.root, h.owner.sessionId, id).read();
+  expect(journal.child?.settled).not.toBe(true);
+  expect(journal.jobs[0]).toMatchObject({ notice: 'submitted', noticeDelivered: false });
+  expect(h.notices).toEqual([]);
+});
+
 it('lets the parent finish a child journal after a conflict notice', async () => {
   const h = await monitorFixture(); h.early();
   h.options.outputCollector.collect = async job => ({ complete: true, summary: 'complete output',

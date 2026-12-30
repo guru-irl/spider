@@ -714,7 +714,7 @@ export function createJobMonitor(options: JobMonitorOptions, sharedCleanup?: Cle
       }).catch(report);
     });
     await waitForEvents(stream.ready, signal);
-    if (options.adoptedRunId) for (const job of journal.jobs) { if (job.callerOwned) job.detached = true; if (job.notice === 'submitted' && (!job.evidenceConflict || job.noticeDelivered)) { job.notice = 'observed'; job.noticeDelivered = true; } }
+    if (options.adoptedRunId) for (const job of journal.jobs) { if (job.callerOwned) job.detached = true; if (job.notice === 'submitted') { job.notice = 'observed'; job.noticeDelivered = true; } }
     // A resumed activation has no surviving tool waiters. Tool-consumed results were already marked observed.
     for (const job of journal.jobs) if (job.noticeMode === 'tool' && job.notice !== 'observed') job.noticeMode = 'async';
     await reconcileAll(signal);

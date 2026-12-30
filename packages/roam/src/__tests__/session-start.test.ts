@@ -329,10 +329,13 @@ it.for(["own subagent", "unreadable state", "stale child", "reused supervisor", 
       await idLock.claimIdLock(root, id, neighbor, async () => ({ kind: "absent" }), { bootId: async () => bootId });
     }
     const io = local.createLocalIO(f.targetRuntime.options);
+    const pause = vi.spyOn(io, "pause").mockImplementation(async ms => { f.advance(ms); });
     const leaving = await local.stopLocalSession(id, { ...f.stopped, state: "moving", destination: box, moveId }, io, f.clock, DEFAULT_LIMITS.readyMs);
     const description = kind === "own lock" || kind === "own subagent" ? "pi; this session" : "pi";
     const busy = { ok: false, refusal: { code: "session-busy", message: expect.stringContaining(`PID ${neighbor.pid} (${description})`) } };
     expect(leaving).toMatchObject(busy);
+    const waited = pause.mock.calls.reduce((sum, [ms]) => sum + ms, 0);
+    expect(waited).toBe(description === "pi" ? 10_000 : 0);
     expect(await f.runtime.startSession(f.request)).toMatchObject({ outcome: "pending", status: "starting" });
     const home = await f.targetRuntime.homes.read(id);
     if (!home || home.state !== "running") throw new Error("Expected a running home for Start");

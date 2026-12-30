@@ -181,9 +181,10 @@ export async function executeRemote(request: RemoteExecuteRequest, ports: Remote
       }
       if (finish?.reason === 'disconnected' || outputUnreadable && !finish && !timedOut && (request.timeout === undefined || ports.clock() - startedAt < request.timeout)) {
         if (checks.get(checkKey) === check) checks.delete(checkKey);
-        await ports.jobs.detach(job.id);
+        let detached = true;
+        try { await ports.jobs.detach(job.id); } catch { detached = false; }
         const value = uncertainResult();
-        value.stderr += `${value.stderr ? '\n' : ''}The connection dropped or output could not be read; the command may still be running. Wait for the spider.job_done notice.`;
+        value.stderr += `${value.stderr ? '\n' : ''}The connection dropped or output could not be read; the command may still be running. ${detached ? 'Wait for the spider.job_done notice.' : 'Detachment could not be saved; a notice is not guaranteed.'}`;
         return value;
       }
       if (outputUnreadable && finish) return acknowledge(unreadableResult(finish));

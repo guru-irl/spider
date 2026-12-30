@@ -27,6 +27,23 @@ it('returns an unknown outcome when the monitor shuts down during a log read', a
   } finally { stop.abort(); await executing.catch(() => {}); }
 });
 
+it('keeps the unknown result when detachment cannot be saved', async () => {
+  const h = await monitorFixture(), bytes = Buffer.from('fixture runtime');
+  const hc = withRuntimeLocationProbe({ ...h.hc, fileRead: async () => bytes });
+  h.options.outputCollector.collect = async () => { throw new Error('connection dropped'); };
+  const monitor = h.monitor({ hc });
+  const result = await bounded(executeRemote({ on, owner: h.owner, source: { kind: 'code', language: 'javascript', code: '0' } }, {
+    hc, jobs: { ...monitor, detach: async () => { throw new Error('journal unavailable'); } }, prepare: program, environmentPolicy: env => env, clock: Date.now,
+    target: async () => ({ on, cwd: null, directory: '/fixture/programs', commands: { javascript: ['node'] }, environment: {}, nodePath: 'node', runtimePath: '/fixture/runtime.mjs', runtimeSha256: sha256(bytes) }),
+    logSink: async () => ({ collect: async () => ({ stdout: '', stderr: '', stdoutBytes: 0, stderrBytes: 0, complete: false, capped: false, receipt: null }), dispose() {} }),
+  }), 1000);
+  expect(result).toMatchObject({ outcome: 'unknown', exitCode: null });
+  expect(result.stderr).toMatch(/may still be running/i);
+  expect(result.stderr).toMatch(/notice.*not guaranteed/i);
+  expect(result.backgroundJob?.id).toBe(result.remote.jobId);
+  expect(h.kills).toEqual([]); expect(h.terminals.size).toBe(1);
+});
+
 it.each(['offline', 'timeout', 'abort'] as const)('handles a failed foreground read while events are offline (%s)', async mode => {
   const h = await monitorFixture(), bytes = Buffer.from('fixture runtime');
   const reading = deferred(), fail = deferred(), stop = new AbortController();

@@ -145,7 +145,7 @@ async function prove(mode: 'fake' | 'hc', kind: 'conflict' | 'delayed-receipt' |
     expect(result).toMatchObject({ exitCode: null, outcome: 'unknown', evidenceConflict: true, stdout: 'conflict-output\n', exitEvidence: { native: { exitCode: 0, signal: null }, receipt: { exitCode: 23, signal: null } } });
     expect(result.stderr).toMatch(/uncertain.*native.*0.*receipt.*23/i);
     const journal = await store.read();
-    expect(journal.jobs[0]).toMatchObject({ evidenceConflict: true, phase: { kind: 'disconnected' }, exitEvidence: { native: { exitCode: 0 }, receipt: { exitCode: 23 } } });
+    expect(journal.jobs[0]).toMatchObject({ evidenceConflict: true, phase: { kind: 'finished', result: { reason: 'unknown', exitCode: null } }, exitEvidence: { native: { exitCode: 0 }, receipt: { exitCode: 23 } } });
     const dbPath = join(h.root, 'runs.db'), globalPath = join(h.root, 'global.db');
     seedFeedLedger(dbPath, h.owner!.sessionId); openDbAt(globalPath, 'global').close();
     source = createHerdrDataSource({ resolveRunDb: () => ({ db: openDbAt(dbPath, 'worktree'), dbPath }), openApprovalDbs: () => ({ global: openDbAt(globalPath, 'global'), repo: null }), runEvents: { on: () => () => {} },

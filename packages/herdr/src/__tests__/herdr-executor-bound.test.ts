@@ -40,7 +40,7 @@ it('renders a dropped connection without claiming the supervisor is gone', async
     environmentPolicy: env => env, clock: Date.now,
     logSink: async () => ({ collect: async () => ({ stdout: '', stderr: '', stdoutBytes: 0, stderrBytes: 0, complete: false, capped: false, receipt: null }), dispose() {} }),
   });
-  const result = await bounded(runExec({ on, language: 'shell', code: 'unused' }, { cwd: f.f.root, owner: f.owner, remote }), 1000);
+  const result = await runExec({ on, language: 'shell', code: 'unused' }, { cwd: f.f.root, owner: f.owner, remote });
   expect(result.text).toMatch(/may still be running/i);
   expect(result.text).toContain('spider.job_done');
   expect(result.text).toContain('outcome unknown');

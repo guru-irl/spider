@@ -50,7 +50,7 @@ async function fixture(mode: 'fake' | 'hc' = 'fake') {
   const ports: RemoteExecutionPorts = { hc, jobs: monitor, prepare: prepareRemoteProgram, environmentPolicy: env => env, clock: Date.now,
     target: async () => ({ on, ...config.machines[0].runtime, environment: {}, nodePath: h.nodeBinary, runtimePath: targetPath, runtimeSha256: runtime.sha256 }),
     logSink: async job => output.logReader(job.id) };
-  const execute = () => executeRemote({ on, owner: h.owner!, source: { kind: 'code', language: 'javascript', code: 'console.log("ok")' } }, ports);
+  const execute = (code = 'console.log("ok")') => executeRemote({ on, owner: h.owner!, source: { kind: 'code', language: 'javascript', code } }, ports);
   return { h, runtime, ports, execute, reads: () => reads, fail: (error?: Error) => { failure = error; }, path: (path: string) => { targetPath = path; } };
 }
 
@@ -122,16 +122,21 @@ it('invalidates the verified digest after an unknown result without a receipt', 
   let finished!: JobHandle['finished'];
   f.ports.jobs = { ...jobs, start: async (...args) => { const handle = await jobs.start(...args); finished = handle.finished; return handle; } };
   f.ports.logSink = async () => ({ collect: async () => { throw new Error('transport interrupted'); }, dispose() {} });
-  const unreadable = await f.execute();
-  expect(unreadable).toMatchObject({ outcome: 'unknown', exitCode: null });
-  expect(unreadable.stderr).toMatch(/may still be running/i);
-  expect(unreadable.stderr).toContain('spider.job_done');
-  expect(unreadable.backgroundJob?.id).toBe(unreadable.remote.jobId);
-  await expect(finished).resolves.toMatchObject({ reason: 'exited', exitCode: 0 });
-  expect(await readFile(unreadable.backgroundLogs!.stdout, 'utf8')).toBe('ok\n');
-  f.ports.logSink = reader; await writeFile(f.runtime.path, '// replaced runtime');
-  await expect(f.execute()).rejects.toMatchObject({ code: 'runtime-not-installed' });
-  expect(f.reads()).toBe(2);
+  const gate = join(f.h.directories.remote, 'finish-fixture');
+  const code = `const fs = require('node:fs'); let watcher, finished = false; function check() { if (!finished && fs.existsSync(${JSON.stringify(gate)})) { finished = true; watcher.close(); console.log('ok'); } } watcher = fs.watch(${JSON.stringify(f.h.directories.remote)}, check); check();`;
+  try {
+    const unreadable = await f.execute(code);
+    expect(unreadable).toMatchObject({ outcome: 'unknown', exitCode: null });
+    expect(unreadable.stderr).toMatch(/may still be running/i);
+    expect(unreadable.stderr).toContain('spider.job_done');
+    expect(unreadable.backgroundJob?.id).toBe(unreadable.remote.jobId);
+    await writeFile(gate, 'finish');
+    await expect(finished).resolves.toMatchObject({ reason: 'exited', exitCode: 0 });
+    expect(await readFile(unreadable.backgroundLogs!.stdout, 'utf8')).toBe('ok\n');
+    f.ports.logSink = reader; await writeFile(f.runtime.path, '// replaced runtime');
+    await expect(f.execute()).rejects.toMatchObject({ code: 'runtime-not-installed' });
+    expect(f.reads()).toBe(2);
+  } finally { await writeFile(gate, 'finish'); }
 }, 45000);
 
 it('does not tell users to rerun setup for a dead core or an unavailable machine', async () => {

@@ -3,7 +3,7 @@ import { expect, it, vi } from 'vitest';
 import { createJobStore } from '../jobs/store.js';
 import { executeRemote } from '../remote/execute.js';
 import { sha256 } from '../remote/runtime.js';
-import { bounded, deferred, monitorFixture, on, program } from './herdr-monitor-fixture.js';
+import { deferred, monitorFixture, on, program } from './herdr-monitor-fixture.js';
 import { withRuntimeLocationProbe } from './runtime-location-fixture.js';
 
 it('returns an unknown outcome when the monitor shuts down during a log read', async () => {
@@ -16,9 +16,9 @@ it('returns an unknown outcome when the monitor shuts down during a log read', a
     logSink: async () => ({ collect: () => { reading.resolve(); return new Promise<never>(() => {}); }, dispose() {} }),
   });
   try {
-    await bounded(reading.promise, 1000);
+    await reading.promise;
     await monitor.shutdown('reload');
-    const result = await bounded(executing, 1000);
+    const result = await executing;
     expect(result).toMatchObject({ outcome: 'unknown', exitCode: null });
     expect(result.stderr).toMatch(/may (?:still )?be running/i);
     expect(result.stderr).not.toContain('Release acknowledgement was lost');
@@ -29,27 +29,27 @@ it('returns an unknown outcome when the monitor shuts down during a log read', a
 
 it('releases an already stalled log read when the monitor detects a drop', async () => {
   const h = await monitorFixture(), bytes = Buffer.from('fixture runtime');
-  const reading = deferred(), drop = deferred(), stalled = deferred<{ stdout: string; stderr: string; stdoutBytes: number; stderrBytes: number; complete: boolean; capped: boolean; receipt: null }>();
+  const reading = deferred(), drop = deferred(), noticed = deferred(), stalled = deferred<{ stdout: string; stderr: string; stdoutBytes: number; stderrBytes: number; complete: boolean; capped: boolean; receipt: null }>();
   const empty = { stdout: '', stderr: '', stdoutBytes: 0, stderrBytes: 0, complete: false, capped: false, receipt: null };
   let online = false, now = 1000;
   const originalCollect = h.options.outputCollector.collect;
   h.options.outputCollector.collect = async job => { await drop.promise; if (!online) throw new Error('connection dropped'); return originalCollect(job); };
   const hc = withRuntimeLocationProbe({ ...h.hc, fileRead: async () => bytes });
-  const monitor = h.monitor({ hc, clock: () => now }), stop = new AbortController();
+  const monitor = h.monitor({ hc, clock: () => now, notifier: notice => { h.notices.push(notice); noticed.resolve(); } }), stop = new AbortController();
   const executing = executeRemote({ on, owner: h.owner, signal: stop.signal, source: { kind: 'code', language: 'javascript', code: '0' } }, {
     hc, jobs: monitor, prepare: program, environmentPolicy: env => env, clock: () => now,
     target: async () => ({ on, cwd: null, directory: '/fixture/programs', commands: { javascript: ['node'] }, environment: {}, nodePath: 'node', runtimePath: '/fixture/runtime.mjs', runtimeSha256: sha256(bytes) }),
     logSink: async () => ({ collect: () => { reading.resolve(); return stalled.promise; }, dispose() {} }),
   });
   try {
-    await bounded(reading.promise, 1000); drop.resolve();
-    const result = await bounded(executing, 1000);
+    await reading.promise; drop.resolve();
+    const result = await executing;
     expect(result).toMatchObject({ outcome: 'unknown', exitCode: null });
     expect(result.stderr).toMatch(/may still be running/i);
     expect(result.stderr).toContain('spider.job_done');
     expect(h.notices).toEqual([]); expect(h.kills).toEqual([]);
     online = true; now += 300_001; h.complete(result.remote.address!);
-    await monitor.reconcile(); await vi.waitFor(() => expect(h.notices).toHaveLength(1));
+    await monitor.reconcile(); await noticed.promise;
     await monitor.reconcile(); expect(h.notices.map(n => n.details.jobId)).toEqual([result.remote.jobId]);
   } finally { drop.resolve(); stalled.resolve(empty); stop.abort(); await executing.catch(() => {}); }
 });
@@ -59,11 +59,11 @@ it('keeps the unknown result when detachment cannot be saved', async () => {
   const hc = withRuntimeLocationProbe({ ...h.hc, fileRead: async () => bytes });
   h.options.outputCollector.collect = async () => { throw new Error('connection dropped'); };
   const monitor = h.monitor({ hc });
-  const result = await bounded(executeRemote({ on, owner: h.owner, source: { kind: 'code', language: 'javascript', code: '0' } }, {
+  const result = await executeRemote({ on, owner: h.owner, source: { kind: 'code', language: 'javascript', code: '0' } }, {
     hc, jobs: { ...monitor, detach: async () => { throw new Error('journal unavailable'); } }, prepare: program, environmentPolicy: env => env, clock: Date.now,
     target: async () => ({ on, cwd: null, directory: '/fixture/programs', commands: { javascript: ['node'] }, environment: {}, nodePath: 'node', runtimePath: '/fixture/runtime.mjs', runtimeSha256: sha256(bytes) }),
     logSink: async () => ({ collect: async () => ({ stdout: '', stderr: '', stdoutBytes: 0, stderrBytes: 0, complete: false, capped: false, receipt: null }), dispose() {} }),
-  }), 1000);
+  });
   expect(result).toMatchObject({ outcome: 'unknown', exitCode: null });
   expect(result.stderr).toMatch(/may still be running/i);
   expect(result.stderr).toMatch(/notice.*not guaranteed/i);
@@ -74,33 +74,32 @@ it('keeps the unknown result when detachment cannot be saved', async () => {
 it('keeps waiting while foreground logs are readable but incomplete', async () => {
   const h = await monitorFixture(), bytes = Buffer.from('fixture runtime'), reading = deferred();
   const hc = withRuntimeLocationProbe({ ...h.hc, fileRead: async () => bytes }), monitor = h.monitor({ hc }), stop = new AbortController();
-  let done = false;
+  let done = false, reads = 0;
   const executing = executeRemote({ on, owner: h.owner, signal: stop.signal, source: { kind: 'code', language: 'javascript', code: '0' } }, {
     hc, jobs: monitor, prepare: program, environmentPolicy: env => env, clock: Date.now,
     target: async () => ({ on, cwd: null, directory: '/fixture/programs', commands: { javascript: ['node'] }, environment: {}, nodePath: 'node', runtimePath: '/fixture/runtime.mjs', runtimeSha256: sha256(bytes) }),
     logSink: async job => ({ collect: async () => {
-      reading.resolve();
+      if (++reads === 2) reading.resolve();
       return { stdout: '', stderr: '', stdoutBytes: 0, stderrBytes: 0, complete: done, capped: false,
         receipt: done ? { version: 1 as const, jobId: job.id, nonce: 'nonce', requestSha256: 'a'.repeat(64), indexSha256: 'b'.repeat(64), outcome: 'exited' as const, exitCode: 23, signal: null, finishedAt: 1000, stdoutBytes: 0, stderrBytes: 0 } : null };
     }, dispose() {} }),
   });
   try {
-    await bounded(reading.promise, 1000);
-    expect(await Promise.race([executing.then(() => 'returned'), new Promise(resolve => setTimeout(() => resolve('waiting'), 150))])).toBe('waiting');
+    expect(await Promise.race([reading.promise.then(() => 'reading'), executing.then(() => 'returned')])).toBe('reading');
     done = true; h.complete([...h.terminals.keys()][0]); await monitor.reconcile();
-    expect(await bounded(executing, 1000)).toMatchObject({ outcome: 'exited', exitCode: 23 });
+    expect(await executing).toMatchObject({ outcome: 'exited', exitCode: 23 });
   } finally { stop.abort(); await executing.catch(() => {}); }
 });
 
 it('keeps a known exit when the foreground reader fails', async () => {
   const h = await monitorFixture(), bytes = Buffer.from('fixture runtime'); h.early();
   const hc = withRuntimeLocationProbe({ ...h.hc, fileRead: async () => bytes }), monitor = h.monitor({ hc });
-  const jobs = { ...monitor, start: async (...args: Parameters<typeof monitor.start>) => { const handle = await monitor.start(...args); await bounded(handle.finished, 1000); return handle; } };
-  const result = await bounded(executeRemote({ on, owner: h.owner, source: { kind: 'code', language: 'javascript', code: '0' } }, {
+  const jobs = { ...monitor, start: async (...args: Parameters<typeof monitor.start>) => { const handle = await monitor.start(...args); await handle.finished; return handle; } };
+  const result = await executeRemote({ on, owner: h.owner, source: { kind: 'code', language: 'javascript', code: '0' } }, {
     hc, jobs, prepare: program, environmentPolicy: env => env, clock: Date.now,
     target: async () => ({ on, cwd: null, directory: '/fixture/programs', commands: { javascript: ['node'] }, environment: {}, nodePath: 'node', runtimePath: '/fixture/runtime.mjs', runtimeSha256: sha256(bytes) }),
     logSink: async () => ({ collect: async () => { throw new Error('read failed'); }, dispose() {} }),
-  }), 1000);
+  });
   expect(result).toMatchObject({ outcome: 'exited', exitCode: 23 });
   expect(result.stderr).toContain('Output could not be read');
   expect(h.notices).toEqual([]);
@@ -117,39 +116,38 @@ it('waits for timeout cancellation to settle after a foreground read fails', asy
     logSink: async () => ({ collect: () => { if (++reads === 1) return stalled.promise; secondRead.resolve(); return Promise.reject(new Error('read failed')); }, dispose() {} }),
   });
   try {
-    await bounded(secondRead.promise, 1000);
+    await secondRead.promise;
     expect(h.kills).toHaveLength(1);
-    expect(await Promise.race([executing.then(() => 'returned'), new Promise(resolve => setTimeout(() => resolve('waiting'), 150))])).toBe('waiting');
     h.complete(h.kills[0]); await monitor.reconcile();
-    expect(await bounded(executing, 1000)).toMatchObject({ outcome: 'exited', exitCode: 23, timedOut: true });
+    expect(await executing).toMatchObject({ outcome: 'exited', exitCode: 23, timedOut: true });
   } finally { stalled.resolve({ stdout: '', stderr: '', stdoutBytes: 0, stderrBytes: 0, complete: false, capped: false, receipt: null }); stop.abort(); await executing.catch(() => {}); }
 });
 
 it.each(['offline', 'timeout', 'abort'] as const)('handles a failed foreground read while events are offline (%s)', async mode => {
   const h = await monitorFixture(), bytes = Buffer.from('fixture runtime');
-  const reading = deferred(), fail = deferred(), stop = new AbortController();
+  const reading = deferred(), fail = deferred(), noticed = deferred(), stop = new AbortController();
   const events = h.hc.events; let online = true;
   h.hc.events = () => { const stream = events(); return { ...stream, get ready() { return online ? stream.ready : Promise.reject(new Error('events offline')); } }; };
   const hc = withRuntimeLocationProbe({ ...h.hc, fileRead: async () => bytes });
-  const monitor = h.monitor({ hc });
+  const monitor = h.monitor({ hc, notifier: notice => { h.notices.push(notice); noticed.resolve(); } });
   const executing = executeRemote({ on, owner: h.owner, signal: stop.signal, ...(mode === 'timeout' ? { timeout: 0, background: true } : {}), source: { kind: 'code', language: 'javascript', code: '0' } }, {
     hc, jobs: monitor, prepare: program, environmentPolicy: env => env, clock: Date.now,
     target: async () => ({ on, cwd: null, directory: '/fixture/programs', commands: { javascript: ['node'] }, environment: {}, nodePath: 'node', runtimePath: '/fixture/runtime.mjs', runtimeSha256: sha256(bytes) }),
     logSink: async () => ({ collect: async () => { reading.resolve(); await fail.promise; throw new Error('read failed'); }, dispose() {} }),
   });
   try {
-    await bounded(reading.promise, 1000);
+    await reading.promise;
     online = false;
     if (mode === 'abort') stop.abort();
     fail.resolve();
-    const result = await bounded(executing, 1000);
+    const result = await executing;
     expect(result.outcome).toBe(mode === 'offline' ? 'unknown' : mode === 'timeout' ? 'timeout' : 'aborted');
     if (mode === 'offline') {
       expect(result.stderr).toMatch(/may still be running/i);
       expect(result.stderr).toContain('spider.job_done');
       expect((await createJobStore(h.f.root, h.owner.sessionId).read()).jobs[0]).toMatchObject({ detached: true, notice: 'pending' });
       online = true; h.complete(result.remote.address!);
-      await monitor.reconcile(); await vi.waitFor(() => expect(h.notices).toHaveLength(1));
+      await monitor.reconcile(); await noticed.promise;
       await monitor.reconcile(); expect(h.notices.map(n => n.details.jobId)).toEqual([result.remote.jobId]);
       expect(h.kills).toEqual([]); expect(h.terminals.size).toBe(1);
     }

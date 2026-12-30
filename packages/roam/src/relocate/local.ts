@@ -48,7 +48,7 @@ import type { ArrivalFinalizer, MovingHome, RelocateAdapterOptions, RelocateHome
 import { refusal } from "./remote";
 import { insideDirectory, isPiTitle, localProcessTree, localGroupBlockers, locklessPiInCheckout, processName, type SessionProcessTree, type StopTreeCheck } from "./local-process";
 import { contextWriterBlockers, localWriterBlockers } from "./local-writers";
-import { assertMovableToolLimits, piLaunchArgv, toolPath } from "./launch-environment";
+import { piLaunchArgv, toolPath } from "./launch-environment";
 
 class LaunchNotIssued extends Error {
   constructor(cause: unknown) { super("Native launch was not issued", { cause }); this.name = "LaunchNotIssued"; }
@@ -1345,22 +1345,12 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
       const homeMoved = async () => moving && !await currentMoving(moving)
         ? refusal("home-conflict", "The source moving home changed during Stop.") : undefined;
       const checkMoving = async () => await homeMoved() ?? (timeExpired(time) ? relocationStopTimeout(step) : undefined);
-      const authorizeMoveSignal = async () => {
-        const changed = await checkMoving(); if (changed) return changed;
-        if (contextStop && placement) {
-          try { await assertMovableToolLimits(options.root, id, placement.file); }
-          catch (error) {
-            if (error instanceof MoveRefusal) return refusal(error.code as V0RefusalCode, error.message);
-            return unverifiedStop();
-          }
-        }
-      };
       if (timeExpired(time)) return relocationStopTimeout(step);
       step = "verify-source";
       await contextStop?.verifySource();
       if (timeExpired(time)) return relocationStopTimeout(step);
       const stopped=await stopLocalSession(id,moving,io,options.clock,time.remaining(),
-        moving ? authorizeMoveSignal : checkGenericStop,onFailure,placement,time);if(!stopped.ok)return stopped;
+        moving ? homeMoved : checkGenericStop,onFailure,placement,time);if(!stopped.ok)return stopped;
       step = "freeze-membership";
       if (placement) {
         const changed = await checkMoving(); if (changed) return changed;

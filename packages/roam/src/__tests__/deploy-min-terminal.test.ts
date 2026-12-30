@@ -4,7 +4,7 @@ vi.mock('../relocate/local-process', async original => ({
 }));
 import { spawnSync } from 'node:child_process';
 import { createServer, type Server } from 'node:net';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import timers from 'node:timers/promises';
@@ -132,7 +132,7 @@ async function recordLaunch(f: Awaited<ReturnType<typeof fixture>>, argv: string
 it('restarts a Pi typed in a shell without relying on the core PATH', async () => {
   const extensions = ['--extension', '/fixture/extension with spaces.ts', '-e', '/fixture/second.ts'];
   const f = await fixture({ shell: true, extensionArguments: extensions });
-  await recordLaunch(f, []);
+  await recordLaunch(f, ['--tools', 'read']);
   const pi = join(f.root, 'pi');
   writeFileSync(pi, '#!/usr/bin/env node\nprocess.stdout.write(JSON.stringify(process.argv.slice(2)))\n', { mode: 0o700 });
   vi.stubEnv('SPIDER_ROAM_PI', pi);
@@ -142,7 +142,7 @@ it('restarts a Pi typed in a shell without relying on the core PATH', async () =
   const argv = saved.record.argv;
   const launched = spawnSync(argv[0], argv.slice(1), { env: { PATH: '/nonexistent' }, encoding: 'utf8' });
   expect({ status: launched.status, stderr: launched.stderr }).toEqual({ status: 0, stderr: '' });
-  expect(JSON.parse(launched.stdout)).toEqual([...extensions, '--session', f.file]);
+  expect(JSON.parse(launched.stdout)).toEqual([...extensions, '--tools', 'read', '--session', f.file]);
   expect(saved.record.cwd).toBe('/work');
 
   // On the next deploy the env wrapper has exec'd Pi in the terminal PID.
@@ -154,6 +154,47 @@ it('restarts a Pi typed in a shell without relying on the core PATH', async () =
   expect(again.record.argv).toEqual(argv);
   await replayTerminal(f.socket, 'core-a', again.record);
   expect(f.requests.filter(row => row.method === 'terminal.run')[0].params.argv).toEqual(argv);
+});
+
+it('continues a shell deploy without a launch record or a tool-limit warning', async () => {
+  const f = await fixture({ shell: true });
+  await f.stop();
+  expect(f.kill.mock.calls).toEqual([[pid, 'SIGTERM']]);
+  expect(JSON.parse(readFileSync(join(f.root, 'agents.json'), 'utf8'))).toHaveLength(1);
+  expect(readFileSync(join(f.root, 'stop-warnings.json'), 'utf8')).not.toMatch(/tool limits/);
+});
+
+it('continues a shell deploy with a broken launch record and one tool-limit warning', async () => {
+  const f = await fixture({ shell: true });
+  await recordLaunch(f, ['--tools', 'read']);
+  const directory = join(f.root, 'agent', 'spider', 'herdr', 'launch-environments');
+  writeFileSync(join(directory, readdirSync(directory)[0]), '{broken', { mode: 0o600 });
+  await f.stop();
+  expect(f.kill.mock.calls).toEqual([[pid, 'SIGTERM']]);
+  const [saved] = JSON.parse(readFileSync(join(f.root, 'agents.json'), 'utf8')) as Agent[];
+  expect(saved.record.argv).not.toContain('--tools');
+  expect(JSON.parse(readFileSync(join(f.root, 'stop-warnings.json'), 'utf8')).filter((s: string) => /tool limits/.test(s))).toHaveLength(1);
+});
+
+it('warns if another damaged mapping makes an existing launch unclear', async () => {
+  const f = await fixture({ shell: true });
+  await recordLaunch(f, ['--no-tools']);
+  writeFileSync(join(f.root, 'herdr', 'terminals', 'damaged.json'), '{broken', { mode: 0o600 });
+  await f.stop();
+  const [saved] = JSON.parse(readFileSync(join(f.root, 'agents.json'), 'utf8')) as Agent[];
+  expect(saved.record.argv).not.toContain('--no-tools');
+  expect(JSON.parse(readFileSync(join(f.root, 'stop-warnings.json'), 'utf8')).filter((s: string) => /tool limits/.test(s))).toHaveLength(1);
+  expect(f.kill.mock.calls).toEqual([[pid, 'SIGTERM']]);
+});
+
+it('does not replay a launch record belonging to a different process birth', async () => {
+  const f = await fixture({ shell: true });
+  await recordLaunch(f, ['--no-tools'], 'old-birth');
+  await f.stop();
+  const [saved] = JSON.parse(readFileSync(join(f.root, 'agents.json'), 'utf8')) as Agent[];
+  expect(saved.record.argv).not.toContain('--no-tools');
+  expect(JSON.parse(readFileSync(join(f.root, 'stop-warnings.json'), 'utf8')).filter((s: string) => /tool limits/.test(s))).toHaveLength(1);
+  expect(f.kill.mock.calls).toEqual([[pid, 'SIGTERM']]);
 });
 
 it('retains the shell Pi tool limits without copying its API key into deploy data', async () => {
@@ -189,6 +230,7 @@ it.each([
   [['-np'], ['-np']],
   [['--offline'], ['--offline']],
   [['--models', 'provider/allowed-*'], ['--models', 'provider/allowed-*']],
+  [['--model=provider/example', '--tools=read'], ['--tools', 'read']],
   [['--api-key', '--tools', '--name', '--no-tools', '--', '--tools', 'read'], []],
 ])('replays only restrictions from a shell launch', async (argv, expected) => {
   const f = await fixture({ shell: true });
@@ -201,76 +243,27 @@ it.each([
   expect(saved.record.argv.slice(at + 1)).toEqual([...expected, '--session', f.file]);
 });
 
-it.each(['missing', 'wrong birth', 'missing value'])('does not stop a shell Pi with %s launch data', async problem => {
+it.each([['--custom-policy=restricted'], ['--system-prompt', 'fixture-private-prompt']])('falls back for a shell launch with an unreplayed option', async (...argv) => {
   const f = await fixture({ shell: true });
-  if (problem === 'wrong birth') await recordLaunch(f, [], 'old-birth');
-  if (problem === 'missing value') await recordLaunch(f, ['--tools']);
-  await expect(f.stop()).rejects.toThrow(/launch.*(unavailable|verif)/i);
-  expect(f.kill).not.toHaveBeenCalled();
+  await recordLaunch(f, ['--tools', 'read', ...argv]);
+  await f.stop();
+  const text = readFileSync(join(f.root, 'agents.json'), 'utf8');
+  const [saved] = JSON.parse(text) as Agent[];
+  expect(saved.record.argv).not.toContain('--tools');
+  expect(text).not.toContain('fixture-private-prompt');
+  expect(f.kill.mock.calls).toEqual([[pid, 'SIGTERM']]);
+  expect(JSON.parse(readFileSync(join(f.root, 'stop-warnings.json'), 'utf8')).filter((s: string) => /tool limits/.test(s))).toHaveLength(1);
 });
 
-it.each(['--custom-read-only', '--custom-policy=restricted'])('does not stop a shell Pi with an unpreservable extension option', async flag => {
-  const f = await fixture({ shell: true });
-  await recordLaunch(f, [flag]);
-  await expect(f.stop()).rejects.toThrow(/custom launch options.*preserv/i);
-  expect(f.kill).not.toHaveBeenCalled();
-  expect(existsSync(join(f.root, 'agents.json'))).toBe(false);
-});
-
-it.each(['--system-prompt', '--append-system-prompt'])('does not copy a private %s on a shell deploy', async flag => {
-  const f = await fixture({ shell: true });
-  const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
-  await recordLaunch(f, [flag, 'fixture-private-prompt']);
-  await expect(f.stop()).rejects.toThrow(/prompt.*preserv/i);
-  expect(f.kill).not.toHaveBeenCalled();
-  expect(existsSync(join(f.root, 'agents.json'))).toBe(false);
-  expect(JSON.stringify(warning.mock.calls)).not.toContain('fixture-private-prompt');
-});
-
-it.each(['--system-prompt', '--append-system-prompt'])('does not save a direct Pi private %s', async flag => {
+it('replays a direct Pi with its original prompt and credential arguments', async () => {
   const f = await fixture();
-  f.terminal.mockResolvedValue({ pid, state: 'live', keep: true, argv: ['pi', flag, 'fixture-private-prompt'], cwd: '/work', labels: {}, restart_env: {} });
-  await expect(f.stop()).rejects.toThrow(/prompt.*preserv/i);
-  expect(f.kill).not.toHaveBeenCalled();
-  expect(existsSync(join(f.root, 'agents.json'))).toBe(false);
-});
-
-it('does not save or stop a direct Pi whose command contains an API key', async () => {
-  const f = await fixture();
-  const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
-  f.terminal.mockResolvedValue({ pid, state: 'live', keep: true, argv: ['pi', '--api-key', 'fixture-secret-value'], cwd: '/work', labels: {}, restart_env: {} });
-  await expect(f.stop()).rejects.toThrow(/credential/i);
-  expect(f.kill).not.toHaveBeenCalled();
-  expect(existsSync(join(f.root, 'agents.json'))).toBe(false);
-  expect(JSON.stringify(warning.mock.calls)).not.toContain('fixture-secret-value');
-});
-
-it.each(['', 'none'])('does not save a credential-named environment variable regardless of its value', async value => {
-  const f = await fixture();
-  f.terminal.mockResolvedValue({ pid, state: 'live', keep: true, argv: ['pi'], cwd: '/work', labels: {}, restart_env: { SERVICE_API_KEY: value } });
-  await expect(f.stop()).rejects.toThrow(/credential/i);
-  expect(f.kill).not.toHaveBeenCalled();
-  expect(existsSync(join(f.root, 'agents.json'))).toBe(false);
-});
-
-it.each(['environment', 'shell environment', 'env wrapper', 'extension option', 'extension URL'])('does not save a credential from %s', async location => {
-  const shell = location === 'shell environment';
-  const f = await fixture({ shell });
-  if (shell) await recordLaunch(f, []);
-  const secret = 'fixture-credential-value';
-  const argv = location === 'env wrapper' ? ['/usr/bin/env', `OPENAI_API_KEY=${secret}`, 'pi']
-    : location === 'extension option' ? ['pi', '--service-token', secret]
-    : location === 'extension URL' ? ['pi', '--extension', `https://fixture:${secret}@example.invalid/plugin`] : ['pi'];
-  const restart_env = location === 'environment' || shell ? { OPENAI_API_KEY: secret } : {};
-  f.terminal.mockResolvedValue({ pid: shell ? pid + 1 : pid, state: 'live', keep: true, argv: shell ? ['/bin/sh'] : argv, cwd: '/work', labels: {}, restart_env });
-  const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
-  let failure: unknown;
-  try { await f.stop(); } catch (error) { failure = error; }
-  expect(String(failure)).toMatch(/credential|secret|key/i);
-  expect(String(failure)).not.toContain(secret);
-  expect(JSON.stringify(warning.mock.calls)).not.toContain(secret);
-  expect(f.kill).not.toHaveBeenCalled();
-  expect(existsSync(join(f.root, 'agents.json'))).toBe(false);
+  const argv = ['pi', '--system-prompt', 'fixture-prompt', '--api-key', 'fixture-value'];
+  f.terminal.mockResolvedValue({ pid, state: 'live', keep: true, argv, cwd: '/work', labels: {}, restart_env: { SERVICE_TOKEN: 'fixture-value' } });
+  await f.stop();
+  const [saved] = JSON.parse(readFileSync(join(f.root, 'agents.json'), 'utf8')) as Agent[];
+  expect(saved.record.argv).toEqual([...argv, '--session', f.file]);
+  expect(saved.record.restart_env).toEqual({ SERVICE_TOKEN: 'fixture-value' });
+  expect(f.kill.mock.calls).toEqual([[pid, 'SIGTERM']]);
 });
 
 it('keeps direct Pi arguments while rewriting the session to the saved file', async () => {

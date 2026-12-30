@@ -28,7 +28,6 @@ import { createRelocateJournal } from "../../relocate/journal";
 import { nativeOriginRecord } from "../../relocate/ordinary-source";
 import type { NativeOrigin } from "../../relocate/folder-registry";
 import * as local from "../../relocate/local";
-import * as launchEnvironment from "../../relocate/launch-environment";
 import * as processes from "../../relocate/local-process";
 import { handleRelocateAgent, type RelocateAgentRequest } from "../../relocate/remote";
 import { createV0Runtime, runV0Agent, type V0Runtime } from "../../relocate/runtime";
@@ -293,8 +292,6 @@ export async function contextRelocateFixture({ stopped = false, baseline, native
   } else approve();
   // No real Pi or Herdr launches. The scenario drives the production control RPCs,
   // journal, row exchange and artifact transport with an in-process wire.
-  // Launch-record checks are exercised separately with real private records.
-  vi.spyOn(launchEnvironment, "assertMovableToolLimits").mockResolvedValue();
   vi.stubEnv("HOME", hubHome);
   vi.stubEnv("SPIDER_GLOBAL_ROOT", hub.root);
   vi.stubEnv("GIT_CEILING_DIRECTORIES", `${dirname(hubHome)}:${dirname(boxHome)}`);

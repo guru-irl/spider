@@ -10,28 +10,21 @@ import type { MachineId } from "@spider/db-core/roam/types";
 import { isMachineId } from "../machine-id";
 import type { SessionId } from "./types";
 
-/** A move cannot carry these options in the existing placement or protocol. */
+/** A move cannot carry tool limits in the existing placement or protocol. */
 export async function assertMovableToolLimits(root: string, sessionId: SessionId, file: string): Promise<void> {
   const lockRoot = join(root, "herdr");
-  let args: string[];
+  let limits: string[];
   try {
     const lock = await inspectIdLock(lockRoot, sessionId), boot = await localBootId();
     if (!lock || !boot || lock.bootId !== boot || lock.pendingOperationId !== null ||
-        processStartIdentity(lock.identity.pid) !== lock.identity.startIdentity) throw new Error("Unverified owner");
+        processStartIdentity(lock.identity.pid) !== lock.identity.startIdentity) return;
     const rows = (await createProcessPresence(lockRoot).list()).filter(row => row.pid === lock.identity.pid &&
       row.startIdentity === lock.identity.startIdentity && row.sessionId === String(sessionId) && row.sessionFile === file && row.kind === "top-level" && row.hcAddress);
-    if (rows.length !== 1 || !rows[0].hcAddress) throw new Error("Unverified presence");
-    args = await processRestrictionArguments(lockRoot, { ...lock.identity, sessionId, sessionFile: file, address: rows[0].hcAddress });
-    if (!isDeepStrictEqual(await inspectIdLock(lockRoot, sessionId), lock) || processStartIdentity(lock.identity.pid) !== lock.identity.startIdentity)
-      throw new Error("Owner changed");
-  } catch (error) {
-    if (error && typeof error === "object" && "code" in error && error.code === "launch-prompt-unsupported")
-      throw new MoveRefusal("unsupported-workspace", "A custom system prompt cannot be preserved safely. Nothing was stopped; resume manually with the same prompt.");
-    if (error && typeof error === "object" && "code" in error && error.code === "launch-option-unsupported")
-      throw new MoveRefusal("unsupported-workspace", "Custom launch options cannot be preserved safely. Nothing was stopped; resume manually with the same options.");
-    throw new MoveRefusal("home-unavailable", "The session launch options cannot be verified. Nothing was stopped; keep the session open and restore its launch record before retrying.");
-  }
-  if (args.length) throw new MoveRefusal("unsupported-workspace", "This session has launch restrictions, including possible tool limits, that cannot be preserved by a move. Nothing was stopped; keep it on this machine or resume it manually with the same limits.");
+    if (rows.length !== 1 || !rows[0].hcAddress) return;
+    ({ limits } = await processRestrictionArguments(lockRoot, { ...lock.identity, sessionId, sessionFile: file, address: rows[0].hcAddress }));
+    if (!isDeepStrictEqual(await inspectIdLock(lockRoot, sessionId), lock) || processStartIdentity(lock.identity.pid) !== lock.identity.startIdentity) return;
+  } catch { return; }
+  if (limits.length) throw new MoveRefusal("unsupported-workspace", `This session has tool limits (${limits.join(", ")}); a move would lose them. Nothing was stopped.`);
 }
 
 const launchKey = "SPIDER_ROAM_V0_LAUNCH";

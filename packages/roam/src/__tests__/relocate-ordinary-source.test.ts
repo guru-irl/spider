@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdirSync, readFileSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, readdirSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createReplica } from "@spider/db-core/testutil";
 import { openDbAt, paths, registerProject, setGlobalDbPathForTests, writeRoamMachineRole } from "@spider/db-core";
@@ -10,12 +10,11 @@ import { openJournal } from "../journal";
 import { enableMemoryCapture } from "@spider/db-core/roam/seed";
 import { verifyStoreLink } from "@spider/db-core/roam/store-links";
 import { bindNativeMoveSource, inspectNativeMoveSource, prepareNativeMoveSource } from "../relocate/ordinary-source";
-import * as nativeSource from "../relocate/ordinary-source";
 import { contextMovingHome, inspectContextSource } from "../relocate/context-placement";
 import { createHomeStore } from "../relocate/home";
 import { createRelocateAdapters } from "../relocate/adapters";
 import { createHomeSupervisor } from "../relocate/supervisor";
-import { createLocalIO, createLocalRuntime, inspectLocalSource, type LocalRuntime } from "../relocate/local";
+import { createLocalRuntime, inspectLocalSource, type LocalRuntime } from "../relocate/local";
 import { stopContextSource } from "../relocate/transfer";
 import * as sessionFiles from "../session-file";
 import { inspectLocalBackgroundJobs } from "../relocate/local-writers";
@@ -29,7 +28,7 @@ import { createProcessPresence } from "@spider/herdr/sessions/presence";
 import { createTerminalRegistry } from "@spider/herdr/sessions/registry";
 import * as identities from "@spider/herdr/jobs/handoff";
 import * as hcApi from "@spider/herdr/client/hc";
-import type { MovingHome, RelocateAdapterOptions, RelocateId, ContextRelocatePlan, RelocatePorts, RunningHome, SessionId } from "../relocate/types";
+import type { MovingHome, RelocateAdapterOptions, RelocateId, ContextRelocatePlan, RelocatePorts, SessionId } from "../relocate/types";
 
 const mac = "11111111-1111-4111-8111-111111111111", box = "22222222-2222-4222-8222-222222222222";
 const sid = "ordinary-session" as SessionId;
@@ -228,109 +227,77 @@ describe("ordinary Mac source", () => {
     expect(f.project.prepare("SELECT * FROM roam_sessions").all()).toEqual([]);
   });
   it.each([
-    { name: "tools", argv: ["--tools", "read"], limited: true },
-    { name: "short tools", argv: ["-t", "read"], limited: true },
-    { name: "excluded tools", argv: ["--exclude-tools", "write"], limited: true },
-    { name: "short excluded tools", argv: ["-xt", "write"], limited: true },
-    { name: "no tools", argv: ["--no-tools"], limited: true },
-    { name: "short no tools", argv: ["-nt"], limited: true },
-    { name: "no builtin tools", argv: ["--no-builtin-tools"], limited: true },
-    { name: "short no builtin tools", argv: ["-nbt"], limited: true },
-    { name: "no MCP", argv: ["--no-mcp"], limited: true },
-    { name: "no extensions", argv: ["--no-extensions"], limited: true },
-    { name: "short no extensions", argv: ["-ne"], limited: true },
-    { name: "no project approval", argv: ["--no-approve"], limited: true },
-    { name: "short no project approval", argv: ["-na"], limited: true },
-    { name: "no context files", argv: ["--no-context-files"], limited: true },
-    { name: "short no context files", argv: ["-nc"], limited: true },
-    { name: "no skills", argv: ["--no-skills"], limited: true },
-    { name: "short no skills", argv: ["-ns"], limited: true },
-    { name: "no templates", argv: ["--no-prompt-templates"], limited: true },
-    { name: "short no templates", argv: ["-np"], limited: true },
-    { name: "offline", argv: ["--offline"], limited: true },
-    { name: "model allowlist", argv: ["--models", "provider/allowed-*"], limited: true },
-    { name: "unknown", argv: null, limited: false },
-    { name: "unrestricted", argv: ["--api-key", "--tools", "--name", "--no-tools", "--", "--tools", "read"], limited: false },
-  ])("checks the $name source before stopping it", async ({ argv, limited }) => {
-    const f = fixture(), { plan: p } = await plan(f);
-    f.project.prepare("INSERT INTO roam_sessions(session_id,epoch,state) VALUES (?,1,'active')").run(sid);
+    { argv: ["--tools", "read"], limited: true },
+    { argv: ["-t", "read"], limited: true },
+    { argv: ["--exclude-tools", "write"], limited: true },
+    { argv: ["-xt", "write"], limited: true },
+    { argv: ["--no-tools"], limited: true },
+    { argv: ["-nt"], limited: true },
+    { argv: ["--no-builtin-tools"], limited: true },
+    { argv: ["-nbt"], limited: true },
+    { argv: ["--no-mcp"], limited: true },
+    { argv: ["--no-extensions"], limited: true },
+    { argv: ["-ne"], limited: true },
+    { argv: ["--no-approve"], limited: true },
+    { argv: ["-na"], limited: true },
+    { argv: ["--system-prompt", "fixture-prompt", "--no-tools"], limited: true },
+    { argv: ["--custom-policy=restricted", "--no-tools"], limited: true },
+    { argv: ["--custom-policy", "--no-tools"], limited: false },
+    { argv: null, limited: false },
+    { argv: ["--tools"], limited: false },
+    { argv: ["--system-prompt", "fixture-prompt", "--models", "provider/model", "--no-skills", "--custom-policy=restricted"], limited: false },
+    { argv: ["--api-key", "--tools", "--name", "--no-tools", "--", "--tools", "read"], limited: false },
+  ])("checks tool limits before Stop for $argv", async ({ argv, limited }) => {
+    const f = fixture(), { plan: p, moving } = await plan(f);
     const { lockRoot, identity } = await registeredSource(f, argv);
-    const home = await f.homes.read(sid);
-    const checking = inspectContextSource(p.sourcePlacement, p.source, f.options);
-    if (limited || argv === null) await expect(checking).rejects.toThrow(limited ? /tool limit/i : /launch.*(unavailable|verif)/i);
-    else await expect(checking).resolves.toMatchObject({ cwd: f.cwd });
-    expect(await f.homes.read(sid)).toEqual(home);
+    await f.homes.compareAndSwap(p.source, moving);
+    const local = createLocalRuntime(f.options);
+    const stop = vi.spyOn(local, "stop").mockResolvedValue({ ok: false, refusal: { code: "session-busy", message: "Stop reached", nextStep: "Retry." } });
+    const result = await stopContextSource(p, f.options, local);
+    if (limited) {
+      expect(stop).not.toHaveBeenCalled();
+      expect(result).toMatchObject({ ok: false, refusal: { message: expect.stringMatching(/tool limits.*move would lose them.*nothing was stopped/i) } });
+      if (argv && !result.ok) expect(result.refusal.message).toContain(argv.includes("--no-tools") ? "--no-tools" : argv[0]);
+    } else {
+      expect(stop).toHaveBeenCalledOnce();
+      expect(result).toMatchObject({ ok: false, refusal: { message: "Stop reached" } });
+    }
     expect(await inspectIdLock(lockRoot, sid)).toMatchObject({ identity });
   });
 
-  it.each(['--custom-read-only', '--custom-policy=restricted'])("refuses a move with an unpreservable extension option", async flag => {
-    const f = fixture(), { plan: p } = await plan(f);
-    f.project.prepare("INSERT INTO roam_sessions(session_id,epoch,state) VALUES (?,1,'active')").run(sid);
-    const { lockRoot, identity } = await registeredSource(f, [flag]);
-    await expect(inspectContextSource(p.sourcePlacement, p.source, f.options)).rejects.toThrow(/custom launch options.*preserv/i);
-    expect(await inspectIdLock(lockRoot, sid)).toMatchObject({ identity });
+  it("allows Stop to begin when a live session's launch record is unreadable", async () => {
+    const f = fixture(), { plan: p, moving } = await plan(f);
+    await registeredSource(f, ["--no-tools"]);
+    const directory = join(f.global.root, "agent", "spider", "herdr", "launch-environments");
+    writeFileSync(join(directory, readdirSync(directory)[0]), "{broken", { mode: 0o600 });
+    await f.homes.compareAndSwap(p.source, moving);
+    const local = createLocalRuntime(f.options);
+    const stop = vi.spyOn(local, "stop").mockResolvedValue({ ok: false, refusal: { code: "session-busy", message: "Stop reached", nextStep: "Retry." } });
+    expect(await stopContextSource(p, f.options, local)).toMatchObject({ ok: false, refusal: { message: "Stop reached" } });
+    expect(stop).toHaveBeenCalledOnce();
   });
 
-  it.each(['--system-prompt', '--append-system-prompt'])("refuses a move with a private %s", async flag => {
-    const f = fixture(), { plan: p } = await plan(f);
-    f.project.prepare("INSERT INTO roam_sessions(session_id,epoch,state) VALUES (?,1,'active')").run(sid);
-    const { lockRoot, identity } = await registeredSource(f, [flag, "fixture-private-prompt"]);
-    let failure: unknown;
-    try { await inspectContextSource(p.sourcePlacement, p.source, f.options); } catch (error) { failure = error; }
-    expect(String(failure)).toMatch(/prompt.*preserv/i);
-    expect(String(failure)).not.toContain('fixture-private-prompt');
-    expect(await inspectIdLock(lockRoot, sid)).toMatchObject({ identity });
-  });
-
-  it("refuses a stopped source when its original launch cannot be verified", async () => {
-    const f = fixture(), { plan: p } = await plan(f);
-    f.project.prepare("INSERT INTO roam_sessions(session_id,epoch,state) VALUES (?,1,'frozen')").run(sid);
-    await expect(inspectContextSource(p.sourcePlacement, { ...p.source, state: "stopped" }, f.options)).rejects.toThrow(/launch.*verif/i);
-  });
-
-  it("refuses if the source owner changes while checking its launch", async () => {
-    const f = fixture(), { plan: p } = await plan(f);
-    f.project.prepare("INSERT INTO roam_sessions(session_id,epoch,state) VALUES (?,1,'active')").run(sid);
-    await registeredSource(f, []);
+  it("does not refuse from a record when the source owner changes during inspection", async () => {
+    const f = fixture(), { plan: p, moving } = await plan(f);
+    await registeredSource(f, ["--no-tools"]);
+    await f.homes.compareAndSwap(p.source, moving);
     const inspect = idLocks.inspectIdLock;
     let reads = 0;
-    const spy = vi.spyOn(idLocks, "inspectIdLock").mockImplementation(async (...args) => {
+    vi.spyOn(idLocks, "inspectIdLock").mockImplementation(async (...args) => {
       const lock = await inspect(...args);
       return ++reads === 2 && lock ? { ...lock, identity: { ...lock.identity, startIdentity: "replacement" } } : lock;
     });
-    await expect(inspectContextSource(p.sourcePlacement, p.source, f.options)).rejects.toThrow(/launch.*verif/i);
-    expect(reads).toBe(2);
-    spy.mockRestore();
+    const local = createLocalRuntime(f.options);
+    const stop = vi.spyOn(local, "stop").mockResolvedValue({ ok: false, refusal: { code: "session-busy", message: "Stop reached", nextStep: "Retry." } });
+    expect(await stopContextSource(p, f.options, local)).toMatchObject({ ok: false, refusal: { message: "Stop reached" } });
+    expect(stop).toHaveBeenCalledOnce();
   });
 
-  it("rechecks changed tool limits before signalling the source", async () => {
-    const f = fixture(), { plan: p, moving } = await plan(f);
-    const identity = { pid: 987651, startIdentity: "fixture-birth" };
-    const readIdentity = identities.processStartIdentity;
-    vi.spyOn(identities, "processStartIdentity").mockImplementation(pid => pid === identity.pid ? identity.startIdentity : readIdentity(pid));
-    const { lockRoot } = await registeredSource(f, ["--no-tools"], identity);
-    await f.homes.compareAndSwap(p.source, moving);
-    const signal = vi.fn(async () => {}), shutdown = vi.fn(async () => { throw new Error("Unexpected shutdown"); });
-    const io = { ...createLocalIO(f.options), probe: async () => ({ kind: "live" as const, pi: true, startIdentity: identity.startIdentity }),
-      terminals: async () => [{ terminal: "terminal", state: "live" as const, pid: identity.pid, owned: true as const }],
-      tree: async () => ({ descendants: [], groups: [] }), groupBlockers: async () => [], writerBlockers: async () => [], signal, shutdown };
-    const result = await stopContextSource(p, f.options, createLocalRuntime(f.options, io));
-    expect(shutdown).not.toHaveBeenCalled();
-    expect(signal).not.toHaveBeenCalled();
-    expect(result).toMatchObject({ ok: false, refusal: { message: expect.stringMatching(/tool limit/i) } });
-    expect(await inspectIdLock(lockRoot, sid)).toMatchObject({ identity });
-  });
-
-  it("refuses an unverifiable first native launch before binding the source", async () => {
-    const f = fixture();
-    vi.stubEnv("SPIDER_ROAM_PI", process.execPath);
-    const source: RunningHome = { sessionId: sid, machineId: mac, epoch: 1, state: "running", destination: null, moveId: null, updatedAt: 0 };
-    const bind = vi.spyOn(nativeSource, "bindNativeMoveSource");
-    const result = await f.adapters.ports.check({ sessionId: sid, destinationMachine: mac }, source, "v0-move" as RelocateId);
-    expect(bind).not.toHaveBeenCalled();
-    expect(result).toMatchObject({ ok: false, refusal: { message: expect.stringMatching(/launch.*verif/i) } });
-    expect(f.global.db.prepare("SELECT * FROM roam_store_links").all()).toEqual([]);
-    expect(await f.homes.read(sid)).toBeNull();
+  it("allows source inspection when the running session has no launch record", async () => {
+    const f = fixture(), { plan: p } = await plan(f);
+    f.project.prepare("INSERT INTO roam_sessions(session_id,epoch,state) VALUES (?,1,'active')").run(sid);
+    await registeredSource(f, null);
+    await expect(inspectContextSource(p.sourcePlacement, p.source, f.options)).resolves.toMatchObject({ cwd: f.cwd });
   });
 
   it("discovers an ordinary session without enabling capture during check", async () => {

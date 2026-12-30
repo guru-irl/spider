@@ -144,28 +144,21 @@ export async function readRecordedLaunch(mapping: TerminalAssociation): Promise<
   } catch { throw invalidLaunchRecord(mapping); }
 }
 /** Do not return or report the other private launch arguments or environment. */
-export async function processRestrictionArguments(root: string, process: ProcessIdentity & { sessionId: string; sessionFile: string; address: string }): Promise<string[]> {
+export async function processRestrictionArguments(root: string, process: ProcessIdentity & { sessionId: string; sessionFile: string; address: string }): Promise<{ args: string[]; limits: string[]; warning: boolean }> {
+  let warning = false;
   try {
-    const registry = createTerminalRegistry(root);
-    const matches = (await registry.list()).filter(row => row.owner.sessionId === process.sessionId &&
-      row.owner.sessionFile === process.sessionFile && row.owner.terminal.address === process.address);
-    if (matches.length !== 1) throw new Error('No unique launch');
-    const mapping = matches[0];
-    if (!mapping.activityId || !mapping.launchRecorded) throw new Error('No launch identity');
-    const markerPath = join(root, 'resume-starts', terminalIdentityKey(mapping.owner.terminal), `live-${mapping.activityId}-${process.pid}`);
-    const launch = await readRecordedLaunch(mapping);
-    if (!launch) throw new Error('No launch');
-    const args = restrictionArguments(launch.argv);
-    const current = await registry.get(mapping.owner.terminal);
-    const latest = await readPrivateJson(markerPath) as { version?: unknown; pid?: unknown; startIdentity?: unknown } | null;
-    if (!current || current.activityId !== mapping.activityId || current.launchRecordId !== mapping.launchRecordId ||
+    const registry = createTerminalRegistry(root); let invalid = false;
+    const related = (await registry.list(() => { invalid = true; })).filter(row => row.owner.sessionId === process.sessionId && row.owner.sessionFile === process.sessionFile);
+    warning = related.some(row => row.launchRecorded === true);
+    const matches = related.filter(row => row.owner.terminal.address === process.address);
+    if (invalid || matches.length !== 1 || !matches[0].activityId || !matches[0].launchRecorded) throw new Error('No unique launch');
+    const mapping = matches[0], launch = await readRecordedLaunch(mapping), current = await registry.get(mapping.owner.terminal);
+    const latest = await readPrivateJson(join(root, 'resume-starts', terminalIdentityKey(mapping.owner.terminal), `live-${mapping.activityId}-${process.pid}`)) as { version?: unknown; pid?: unknown; startIdentity?: unknown } | null;
+    if (!launch || !current || current.activityId !== mapping.activityId || current.launchRecordId !== mapping.launchRecordId ||
         current.owner.sessionId !== process.sessionId || current.owner.sessionFile !== process.sessionFile ||
         latest?.version !== 1 || latest.pid !== process.pid || latest.startIdentity !== process.startIdentity) throw new Error('Launch changed');
-    return args;
-  } catch (error) {
-    if (error instanceof HerdrError && (error.code === 'launch-prompt-unsupported' || error.code === 'launch-option-unsupported')) throw error;
-    throw new HerdrError('launch-record-unavailable', 'The launch options cannot be verified.');
-  }
+    return restrictionArguments(launch.argv);
+  } catch { return { args: [], limits: [], warning }; }
 }
 
 async function removeRecordedLaunch(mapping: TerminalAssociation): Promise<void> {

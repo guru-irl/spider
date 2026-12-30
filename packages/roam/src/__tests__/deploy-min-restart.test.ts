@@ -19,7 +19,6 @@ import { localShellInspection } from '../relocate/restored-shell';
 import { claimIdLock } from '@spider/herdr/sessions/id-lock';
 import * as idLock from '@spider/herdr/sessions/id-lock';
 import { createProcessPresence, type PresenceRecord } from '@spider/herdr/sessions/presence';
-import { createTerminalRegistry } from '@spider/herdr/sessions/registry';
 import { CommittedRestartError, deployFleet, type Step } from '../deploy-min';
 import { committedSiteFailures } from '../deploy-min-owner';
 import { agents, captureRegistrations, classifyRestartHome, closeCapturedShell, createRestartIntercomCheck, findRunningTerminal, inspectRestartOwner, prepareRestartItems, restoreRestartMetadata, restartSaved, waitForService, type RestartPorts, type RestartItem } from '../deploy-min-agents';
@@ -527,16 +526,6 @@ it('does not need a signal journal when a saved agent has already exited', async
   expect(kill).not.toHaveBeenCalled();
 });
 
-async function recordPlainLaunch(root: string, file: string, pid: number, birth: string) {
-  await createTerminalRegistry(join(root, 'herdr')).record({
-    owner: { sessionId: 'saved', generation: 'generation', sessionFile: file, cwd: '/work', name: null,
-      terminal: { coreId: 'fixture', terminalId: 'old', address: 'old', socket: 'fixture', sessionNamespace: 'fixture' } } as any,
-    recordedAt: 10, coreStartedAt: 1, activityId: '0123456789abcdef0123456789abcdef',
-    environment: { agentDirectory: join(root, 'agent'), extensionArguments: [] },
-    launch: { program: '/fixture/pi', cwd: '/work', variables: {}, argv: [] },
-  }, { pid, startIdentity: birth });
-}
-
 it.each(['custom', 'defaults', 'captured', 'unset', 'agent-only', 'root-only', 'unrelated'] as const)('captures the %s install for a shell-hosted Pi without copying other environment', async install => {
   const base = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, 'shell-config-'));
   onTestFinished(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); rmSync(base, { recursive: true, force: true }); });
@@ -555,7 +544,6 @@ it.each(['custom', 'defaults', 'captured', 'unset', 'agent-only', 'root-only', '
   await createProcessPresence(join(root, 'herdr')).record({ sessionId: 'saved' as PresenceRecord['sessionId'],
     sessionFile: file, pid, startIdentity: 'birth', kind: 'top-level', sessionName: null,
     extensionArguments: ['-e', '/fixture/extension.ts'], hcAddress: 'old' as PresenceRecord['hcAddress'] });
-  await recordPlainLaunch(root, file, pid, 'birth');
   let stopped = false;
   vi.spyOn(handoff, 'processStartIdentity').mockImplementation(() => stopped ? null : 'birth');
   vi.spyOn(local, 'probeLocalProcess').mockResolvedValue({ kind: 'live', pi: true, startIdentity: 'birth' });
@@ -596,7 +584,6 @@ it.each(['darwin', 'linux'])('closes the captured idle shell through Herdr after
   const presence = createProcessPresence(join(root, 'herdr'));
   await presence.record({ sessionId: 'saved' as PresenceRecord['sessionId'], sessionFile: file, pid: oldPid,
     startIdentity: 'old-birth', kind: 'top-level', sessionName: null, hcAddress: 'old' as PresenceRecord['hcAddress'] });
-  await recordPlainLaunch(root, file, oldPid, 'old-birth');
   let stopped = false, started = false, time = 0;
   vi.stubEnv('HC_SESSION', 'fixture'); vi.stubEnv('HC_SOCKET', join(root, 'fixture.sock'));
   vi.spyOn(handoff, 'processStartIdentity').mockImplementation(pid => pid === oldPid ? stopped ? null : 'old-birth' : pid === newPid && started ? 'new-birth' : null);

@@ -81,33 +81,28 @@ const SWITCH = new Set([
 const NONINTERACTIVE = new Set(['--print', '-p', '--export', '--list-models', '--help', '-h', '--version', '-v']);
 
 /** Only these flags may leave a private launch record for a deploy. */
-export function restrictionArguments(argv: readonly string[]): string[] {
-  const result: string[] = [];
+export function restrictionArguments(argv: readonly string[]): { args: string[]; limits: string[]; warning: boolean } {
+  const args: string[] = [], limits: string[] = []; let warning = false;
   for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i];
-    if (arg === '--') break;
-    const equals = arg.indexOf('=');
-    const flag = equals < 0 ? arg : arg.slice(0, equals);
+    const arg = argv[i]; if (arg === '--') break;
+    const equals = arg.indexOf('='), flag = equals < 0 ? arg : arg.slice(0, equals);
     if (['--tools', '-t', '--exclude-tools', '-xt', '--models'].includes(flag)) {
       const value = equals < 0 ? argv[++i] : arg.slice(equals + 1);
-      if (value === undefined || !value || value.includes('\0')) throw new HerdrError('launch-record-invalid', 'Tool selection is unavailable');
-      result.push(flag, value);
+      if (!value || value.startsWith('-')) { warning = true; continue; }
+      args.push(flag, value); if (flag !== '--models') limits.push(flag);
     } else if (['--no-tools', '-nt', '--no-builtin-tools', '-nbt', '--no-mcp', '--no-extensions', '-ne', '--no-approve', '-na',
       '--no-context-files', '-nc', '--no-skills', '-ns', '--no-prompt-templates', '-np', '--offline'].includes(flag)) {
-      if (equals >= 0) throw new HerdrError('launch-record-invalid', 'Tool selection is unavailable');
-      result.push(flag);
-    } else if (flag === '--system-prompt' || flag === '--append-system-prompt') {
-      throw new HerdrError('launch-prompt-unsupported', 'A custom system prompt cannot be preserved safely. Resume manually.');
-    } else if (equals < 0 && VALUE.has(flag)) {
-      if (++i >= argv.length) throw new HerdrError('launch-record-invalid', 'Launch options are unavailable');
-    } else if (equals < 0 && (flag === '--resume' || flag === '-r' || flag === '--list-models' || flag === '--print' || flag === '-p')) {
-      const next = argv[i + 1];
-      if (next !== undefined && !next.startsWith('-') && !next.startsWith('@')) i++;
-    } else if (flag.startsWith('--') && (equals >= 0 || !SWITCH.has(flag) && !OMIT_SWITCH.has(flag) && !NONINTERACTIVE.has(flag))) {
-      throw new HerdrError('launch-option-unsupported', 'Custom launch options cannot be preserved safely. Resume manually.');
+      if (equals >= 0) { warning = true; continue; }
+      args.push(flag); if (!['--no-context-files', '-nc', '--no-skills', '-ns', '--no-prompt-templates', '-np', '--offline'].includes(flag)) limits.push(flag);
+    } else if (VALUE.has(flag)) {
+      if (flag === '--system-prompt' || flag === '--append-system-prompt') warning = true;
+      if (equals < 0 && ++i >= argv.length) warning = true;
+    } else if (flag.startsWith('-') && (equals >= 0 || !SWITCH.has(flag) && !OMIT_SWITCH.has(flag) && !NONINTERACTIVE.has(flag))) {
+      warning = true;
+      if (equals < 0 && i + 1 < argv.length) i++; // The next argument may be this option's value.
     }
   }
-  return result;
+  return { args: warning ? [] : args, limits, warning };
 }
 // Pi's utils/paths isLocalPath: these are package sources, not relative files.
 export function isLocalLaunchSource(value: string): boolean {

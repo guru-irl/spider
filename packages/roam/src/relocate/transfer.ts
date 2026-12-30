@@ -27,6 +27,7 @@ import { refusal } from "./remote";
 import { assertContextMoving, assertPinnedMoveLinks, authorizeContextSource, boxSessionFile, checkMoveSpace, contextArrivalHome, contextMovingHome, contextStoreLinks,
   moveMachineRole, withCommittedArrivalWrite, withLocalMovePlacement } from "./context-placement";
 import { MoveRefusal } from "./logical-path";
+import { assertMovableToolLimits } from "./launch-environment";
 import { readinessDeadline, transcriptWorkMs, type ReadinessDeadline } from "./local-stop";
 import { assertParkedGeneration, assertParkedRoute, capturePreparedDelta, parkedGeneration, rebuildPreparedArtifact, recordParkedDeparture } from "./prepared-transcript";
 import type { PreparedCaptureV1 } from "./types";
@@ -112,6 +113,7 @@ export async function stopContextSource(plan: ContextRelocatePlan, options: Relo
       if ((await inspectSession(placement.file, placement.sessionId, undefined, options.limits)).cwd !== placement.cwd || realpathSync(placement.file) !== placement.file)
         return refusal("stop-check-failed", "The source transcript no longer matches the planned folder.");
       if (expired()) return relocationStopTimeout(step);
+      await assertMovableToolLimits(options.root, plan.source.sessionId, placement.file);
       const stopped = await local.stop(plan.source.sessionId, contextMovingHome(plan), false, placement, {
         time,
         async verifySource() {

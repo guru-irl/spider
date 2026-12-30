@@ -76,7 +76,7 @@ it('refuses ambiguous launch records for the same running session', async () => 
   await createTerminalRegistry(root).record({ ...mapping(), owner: { ...owner, terminal: other }, launch: launch([]) },
     { pid: 2147483647, startIdentity: 'old' });
   await expect(processRestrictionArguments(root, { pid: 2147483647, startIdentity: 'old', sessionId: 'saved', sessionFile: file, address: terminal.address }))
-    .rejects.toMatchObject({ code: 'launch-record-unavailable' });
+    .resolves.toEqual({ args: [], limits: [], warning: true });
 });
 
 it('refuses tool restrictions if the terminal mapping changes during the read', async () => {
@@ -90,7 +90,7 @@ it('refuses tool restrictions if the terminal mapping changes during the read', 
     await writeFile(mappingFile, JSON.stringify(mapping), { mode: 0o600 });
   };
   await expect(processRestrictionArguments(root, { pid: 2147483647, startIdentity: 'old', sessionId: 'saved', sessionFile: file, address: terminal.address }))
-    .rejects.toMatchObject({ code: 'launch-record-unavailable' });
+    .resolves.toEqual({ args: [], limits: [], warning: true });
 });
 
 it.each([false, true])('%s resume restores launch variables and tools without resetting session state', async auto => {

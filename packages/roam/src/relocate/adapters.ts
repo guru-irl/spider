@@ -46,7 +46,6 @@ import { assertContextMoving, assertPinnedMoveLinks, contextMovingHome, contextS
 import { assertParkedGeneration, assertParkedRoute, hasParkedDeparture, preparedRoute, selectParkedBase } from "./prepared-transcript";
 import { expectedStartupProof, packStartupPages, prepareStartupIndex, prepareStartupRows } from "./startup-rows";
 import { MoveRefusal } from "./logical-path";
-import { assertMovableToolLimits } from "./launch-environment";
 import type { MoveTargetRequest } from "./folder-registry";
 import type { MoveSyncFence } from "../move-store-cuts";
 import { legacyRecordedHomeRefusal, readExactHome, sameManagedHome } from "./home";
@@ -344,7 +343,6 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
           placement = saved;
         } else {
           const native = await inspectNativeMoveSource(request.sessionId, options); if (!native.ok) return native;
-          await assertMovableToolLimits(options.root, source.sessionId, native.value.origin.file);
           placement = bindNativeMoveSource(native.value, source, options);
           verifiedHubProject = native.value.verifiedHubProject;
         }

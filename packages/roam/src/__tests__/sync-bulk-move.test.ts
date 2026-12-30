@@ -51,11 +51,15 @@ it("answers repeated scoped releases when cleanup wins between lookup and begin"
   const f = await contextRelocateFixture({ stopped: true });
   expect(await f.relocate()).toMatchObject({ ok: true });
   f.writeBoxMemory();
-  let first: unknown, second: unknown, removed = 0;
+  let first: unknown, second: unknown, missingAtomic: unknown, removed = 0;
   f.hooks(async (request, run) => {
     if (removed || request.kind !== "data" || !request.move || request.operation.kind !== "release-export") return run();
+    const journal = f.target.options.journal;
+    const capability = Object.getOwnPropertyDescriptor(journal, "beginRelease")!;
+    Reflect.deleteProperty(journal, "beginRelease");
+    try { missingAtomic = await f.boxCall(request); } finally { Object.defineProperty(journal, "beginRelease", capability); }
     expect(await run()).toMatchObject({ ok: true, value: { outcome: { code: 0 } } });
-    const exportId = request.operation.args.exportId as string, journal = f.target.options.journal;
+    const exportId = request.operation.args.exportId as string;
     const lookup = journal.lookupOperation!.bind(journal);
     const spy = vi.spyOn(journal, "lookupOperation").mockImplementation(id => {
       const result = lookup(id);
@@ -81,6 +85,7 @@ it("answers repeated scoped releases when cleanup wins between lookup and begin"
   });
   const result = await f.relocate(mac);
   expect(removed).toBe(2);
+  expect(missingAtomic).toMatchObject({ ok: true, value: { outcome: { code: 1 } } });
   for (const reply of [first, second]) expect(reply).toMatchObject({ ok: true, value: { outcome: { code: 0, value: { released: null } } } });
   expect(result).toMatchObject({ ok: true });
 });

@@ -1,6 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
+import nodeFs, { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { build } from 'vite';
 import * as core from "@spider/db-core";
@@ -41,6 +42,26 @@ it("same operation returns its durable result", () => {
     { action: "imported", result: { through: 7 } },
     { action: "done", result: { through: 7, digest: "abc" } },
   ]);
+});
+
+it("starts a release only against a completed export on the same machine", () => {
+  const { file } = fixture(), journal = openJournal(file), exportId = syncId(700);
+  const exported: Operation = { id: exportId, machineId: operation.machineId, expectedEpoch: null, kind: "export", args: {} };
+  const release: Operation = { id: `release-${exportId}`, machineId: operation.machineId, expectedEpoch: null, kind: "release-export", args: { exportId } };
+  expect(() => journal.beginRelease({ ...release, kind: "import" })).toThrow();
+  expect(() => journal.beginRelease({ ...release, args: { exportId: 7 } })).toThrow();
+  expect(journal.beginRelease(release)).toBeNull();
+  expect(journal.lookupOperation(release.id)).toBeNull();
+  journal.begin(exported);
+  expect(() => journal.beginRelease(release)).toThrow();
+  expect(journal.lookupOperation(release.id)).toBeNull();
+  journal.record(exportId, "done", {});
+  expect(() => journal.beginRelease({ ...release, machineId: syncId(701) })).toThrow();
+  expect(journal.lookupOperation(release.id)).toBeNull();
+  expect(journal.beginRelease(release)?.kind).toBe("new");
+  expect(journal.beginRelease(release)?.kind).toBe("pending");
+  journal.record(release.id, "done", { value: { released: exportId } });
+  expect(journal.beginRelease(release)).toEqual({ kind: "done", result: { value: { released: exportId } } });
 });
 
 it("stores the operation identity and expected epoch without raw arguments", () => {
@@ -507,6 +528,35 @@ it.each(["time", "bytes"] as const)("yields the journal transaction when its %s 
   expect(await pruneJournal(file, 1000, "hub", new Set(), () => false)).toBe(2);
 });
 
+it("ends a pass when the WAL grows past 64 MiB and resumes later", async () => {
+  const { file } = fixture(), journal = openJournal(file), first = `accept-${syncId(601)}`, seen = `accept-${syncId(600)}`;
+  completedSync(journal, first); ageAndRelease(file, [first]);
+  const others = [602, 603].map(n => `accept-${syncId(n)}`);
+  copyCompletedOperations(file, first, others);
+  completedSync(journal, seen); ageAndRelease(file, [seen], 1);
+  const reader = openDb(file, { checkpointOnClose: false });
+  reader.prepare("UPDATE roam_operations SET released=0 WHERE operation_id=?").run(seen);
+  reader.exec("BEGIN"); reader.prepare("SELECT count(*) FROM roam_operations").get();
+  let large = false, calls = 0;
+  const original = nodeFs.lstatSync;
+  const stat = vi.spyOn(nodeFs, "lstatSync").mockImplementation(((path, options) => {
+    const result = Reflect.apply(original, nodeFs, [path, options]);
+    if (large && path === `${file}-wal` && result) return Object.assign(Object.create(Object.getPrototypeOf(result)), result, { size: 64 * 1024 * 1024 + 1 });
+    return result;
+  }) as typeof nodeFs.lstatSync);
+  const time = vi.spyOn(performance, "now").mockImplementation(() => ++calls <= 2 ? 0 : 9);
+  syncBuiltinESMExports();
+  let count: number;
+  try { setImmediate(() => { large = true; }); count = await pruneJournal(file, 1000, "hub", new Set(), () => false); }
+  finally { stat.mockRestore(); syncBuiltinESMExports(); time.mockRestore(); reader.exec("ROLLBACK"); reader.close(); }
+  expect(count).toBe(1);
+  expect(others.map(id => journal.lookupOperation(id)?.state)).toEqual(["done", "done"]);
+  ageAndRelease(file, [seen], 1);
+  expect(await pruneJournal(file, 1000, "hub", new Set(), () => false)).toBe(2);
+  expect(journal.lookupOperation(seen)?.state).toBe("done");
+  expect(await pruneJournal(file, 1000, "hub", new Set(), () => false)).toBe(1);
+});
+
 it("never sweeps a journal through a symlinked parent", async () => {
   const { root, file } = fixture(), journal = openJournal(file), id = `accept-${syncId(30)}`;
   completedSync(journal, id); ageAndRelease(file, [id]);
@@ -523,7 +573,7 @@ it.each(["transaction", "open"] as const)("retries a busy %s and finishes the sa
   const original = core.openDb;
   const opening = where === "open" ? vi.spyOn(core, "openDb").mockImplementation((path, options) => {
     if (path === file && options?.busyTimeoutMs === 0) {
-      opening.mockRestore();
+      opening!.mockRestore();
       throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
     }
     return original(path, options);

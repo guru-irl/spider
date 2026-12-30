@@ -445,6 +445,10 @@ export async function pruneJournal(file: string, cutoff: number, role: RoamConfi
       if (progress && (!Number.isSafeInteger(progress.completed_at) || typeof progress.operation_id !== "string")) throw new Error("Invalid journal sweep cursor");
       let afterTime = progress?.completed_at ?? -1, afterId = progress?.operation_id ?? "";
       while (!stopped()) {
+        if ((lstatSync(`${file}-wal`, { throwIfNoEntry: false })?.size ?? 0) > 64 * 1024 * 1024) {
+          console.error("Roam journal cleanup stopped: WAL exceeds 64 MiB; continuing on the next pass.");
+          break;
+        }
         let exhausted = false, committed = 0;
         db.raw.transaction(() => {
           if (stopped()) return;

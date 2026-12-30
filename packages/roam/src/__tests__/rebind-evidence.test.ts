@@ -58,10 +58,10 @@ function inspectHub(f: Fixture) {
 }
 
 function savePull(f: Fixture, machineId: string, id = BATCH, schema = 15) {
-  const header: BatchHeader = { protocol: 1, schema, batchId: id, storeKey: "global", senderMachine: machineId,
+  const header: BatchHeader = { protocol: 1, schema: SCHEMA_VERSION, batchId: id, storeKey: "global", senderMachine: machineId,
     senderStream: STREAM, after: 4, through: 5, count: 1 };
   savePeerState(f.db, machineId, { failures: 0, pulled: false, targetBytes: 1024, pending: {
-    "pull:global": { id, key: "global", after: 4, targetBytes: 1024, batch: null, exported: { header: { ...header } } },
+    "pull:global": { id, key: "global", after: 4, targetBytes: 1024, batch: null, exported: { header: { ...header, schema } } },
   } });
   return header;
 }

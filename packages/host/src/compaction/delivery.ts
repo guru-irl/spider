@@ -131,7 +131,7 @@ export function installCompactionDelivery(pi: ExtensionAPI, admitted: () => bool
       for (const { role: _role, ...message } of messages) {
         if (!current(state)) return;
         const item: Pending = { kind: 'custom', args: [message, { triggerTurn: false }] };
-        if (!admitted() || blocked() || state.pending.length) { state.pending.push(item); ready(); }
+        if (!admitted() || blocked() || state.pending.length) { state.pending.push(item); if (state.phase === 'settling') settle(state); else ready(); }
         else {
           try { pi.sendMessage(...item.args); }
           catch { state.pending.push(item); ready(); }

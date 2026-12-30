@@ -314,6 +314,19 @@ test('a cleared notice waits for managed compaction without starting a turn', as
   expect(f.starts()).toBe(1);
 });
 
+test('a notice cleared while compaction settles is saved without another delivery', async () => {
+  const f = await runningSession();
+  f.gate.pi.sendMessage({ customType: 'spider.job_done', content: 'job', display: true }, { triggerTurn: true });
+  for (const type of ['session_before_compact', 'session_compact']) await f.session.extensionRunner!.emit({ type, reason: 'manual' } as any);
+  expect(f.gate.blocked()).toBe(true);
+  f.session.clearQueue();
+  const abort = f.session.abort();
+  f.finishTool.resolve();
+  await Promise.all([f.run, abort]);
+  await vi.waitFor(() => expect(entries(f.sm)).toEqual(['spider.job_done']));
+  expect(f.starts()).toBe(1);
+});
+
 test('a reload keeps a rescued notice only for the same session', async () => {
   const f = await runningSession();
   f.gate.pi.sendMessage({ customType: 'spider.job_done', content: 'job', display: true }, { triggerTurn: true });

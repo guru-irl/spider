@@ -147,11 +147,11 @@ export async function readRecordedLaunch(mapping: TerminalAssociation): Promise<
 export async function processRestrictionArguments(root: string, process: ProcessIdentity & { sessionId: string; sessionFile: string; address: string }): Promise<{ args: string[]; limits: string[]; warning: boolean }> {
   let warning = false;
   try {
-    const registry = createTerminalRegistry(root); let invalid = false;
-    const related = (await registry.list(() => { invalid = true; })).filter(row => row.owner.sessionId === process.sessionId && row.owner.sessionFile === process.sessionFile);
+    const registry = createTerminalRegistry(root);
+    const related = (await registry.list(() => {})).filter(row => row.owner.sessionId === process.sessionId && row.owner.sessionFile === process.sessionFile);
     warning = related.some(row => row.launchRecorded === true);
     const matches = related.filter(row => row.owner.terminal.address === process.address);
-    if (invalid || matches.length !== 1 || !matches[0].activityId || !matches[0].launchRecorded) throw new Error('No unique launch');
+    if (matches.length !== 1 || !matches[0].activityId || !matches[0].launchRecorded) throw new Error('No unique launch');
     const mapping = matches[0], launch = await readRecordedLaunch(mapping), current = await registry.get(mapping.owner.terminal);
     const latest = await readPrivateJson(join(root, 'resume-starts', terminalIdentityKey(mapping.owner.terminal), `live-${mapping.activityId}-${process.pid}`)) as { version?: unknown; pid?: unknown; startIdentity?: unknown } | null;
     if (!launch || !current || current.activityId !== mapping.activityId || current.launchRecordId !== mapping.launchRecordId ||

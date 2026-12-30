@@ -176,14 +176,14 @@ it('continues a shell deploy with a broken launch record and one tool-limit warn
   expect(JSON.parse(readFileSync(join(f.root, 'stop-warnings.json'), 'utf8')).filter((s: string) => /tool limits/.test(s))).toHaveLength(1);
 });
 
-it('warns if another damaged mapping makes an existing launch unclear', async () => {
+it('keeps shell limits despite an unrelated damaged mapping', async () => {
   const f = await fixture({ shell: true });
   await recordLaunch(f, ['--no-tools']);
   writeFileSync(join(f.root, 'herdr', 'terminals', 'damaged.json'), '{broken', { mode: 0o600 });
   await f.stop();
   const [saved] = JSON.parse(readFileSync(join(f.root, 'agents.json'), 'utf8')) as Agent[];
-  expect(saved.record.argv).not.toContain('--no-tools');
-  expect(JSON.parse(readFileSync(join(f.root, 'stop-warnings.json'), 'utf8')).filter((s: string) => /tool limits/.test(s))).toHaveLength(1);
+  expect(saved.record.argv).toContain('--no-tools');
+  expect(JSON.parse(readFileSync(join(f.root, 'stop-warnings.json'), 'utf8')).filter((s: string) => /tool limits/.test(s))).toHaveLength(0);
   expect(f.kill.mock.calls).toEqual([[pid, 'SIGTERM']]);
 });
 

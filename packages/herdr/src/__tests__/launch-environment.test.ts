@@ -89,6 +89,13 @@ it.each([
   expect(restrictionArguments(argv)).toEqual({ args, limits });
 });
 
+it('finds a verified launch despite an unrelated damaged terminal record', async () => {
+  await record(launch(['--tools', 'read']));
+  await writeFile(join(root, 'terminals', 'damaged.json'), '{broken', { mode: 0o600 });
+  await expect(processRestrictionArguments(root, { pid: 2147483647, startIdentity: 'old', sessionId: 'saved', sessionFile: file, address: terminal.address }))
+    .resolves.toEqual({ args: ['--tools', 'read'], limits: ['--tools'], warning: false });
+});
+
 it('refuses ambiguous launch records for the same running session', async () => {
   await record(launch(['--tools', 'read']));
   const other = { ...terminal, terminalId: 'other' } as TerminalIdentity;

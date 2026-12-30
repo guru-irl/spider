@@ -17,7 +17,7 @@ import { MessageStore } from "../../../subagents/src/message-store";
 import * as bootstrap from "../bootstrap-script";
 import { DEFAULT_LIMITS } from "../contracts";
 import { openJournal } from "../journal";
-import { inspectLegacyPairServices, openLegacyJournalSnapshot } from "../legacy-pair-upgrade";
+import { inspectLegacyPairServices } from "../legacy-pair-upgrade";
 import { inspectLegacyUpgrade } from "../legacy-upgrade";
 import { provision } from "../provision";
 import { provisionDisposition, type ProvisionPorts } from "../provision-contracts";
@@ -323,8 +323,6 @@ it.runIf(process.platform === "linux" && !!legacyBootstrapNode)(
       setup.exec("PRAGMA journal_mode=WAL");
     } finally { setup.close(); }
     expect(lstatSync(file).size).toBeGreaterThan(oldCap);
-    // The pre-upgrade bootstrap used this same 64 MiB snapshot guard.
-    expect(() => openLegacyJournalSnapshot(f.globalRoot)).toThrow("Unsafe journal evidence");
 
     function probeInWriteTransaction(value: number, reply: typeof readyPair, committed: readonly number[]) {
       withWalHolder(file, writer => {

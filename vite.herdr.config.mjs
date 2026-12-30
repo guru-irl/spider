@@ -36,11 +36,11 @@ export default defineConfig(({ mode }) => {
       target: 'node22', outDir: 'dist/herdr', emptyOutDir: mode === 'cli',
       minify: false, sourcemap: false, ssr: entry,
       rollupOptions: {
-        external: id => builtins.has(id) || (id !== '@earendil-works/pi-tui' || mode !== 'cli') && peers.some(peer => id === peer || id.startsWith(`${peer}/`)),
+        external: id => builtins.has(id) || (id !== '@earendil-works/pi-tui/dist/keys.js' || mode !== 'cli') && peers.some(peer => id === peer || id.startsWith(`${peer}/`)),
         // These CLI-only unused exports otherwise pull UI initialization and
         // schemas into short commands. The key matcher is bundled for doctor.
         treeshake: { moduleSideEffects: id => mode !== 'cli' || (
-          id !== 'typebox/value' && !id.includes('/node_modules/@earendil-works/pi-tui/') && ![
+          id !== 'typebox/value' && id !== '@earendil-works/pi-tui' && !id.includes('/node_modules/@earendil-works/pi-tui/') && ![
             '/packages/host/src/compaction/legacy.ts', '/packages/subagents/src/durable-adoption.ts',
             '/packages/subagents/src/schemas.ts', '/packages/ui/src/components/hinge.ts',
             '/packages/ui/src/components/intro-web.ts', '/packages/ui/src/components/intro-updates.ts',

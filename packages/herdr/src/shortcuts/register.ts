@@ -1,4 +1,4 @@
-import { matchesKey, type KeyId } from '@earendil-works/pi-tui';
+import { matchesKey, type KeyId } from '@earendil-works/pi-tui/dist/keys.js';
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import type { Disposable, HerdrViews } from '../contracts.js';
 import { HERDR_NOTICES, herdrErrorNotice } from '../notices.js';

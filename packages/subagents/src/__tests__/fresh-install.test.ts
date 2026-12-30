@@ -1,6 +1,6 @@
 import { expect, test } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { buildFixture } from '../../../../scripts/test-bundle';
@@ -8,11 +8,13 @@ import { RunStore } from '../run-store';
 import { readSupervisorState, supervisorIsAlive } from '../durable-child';
 import { freshDb } from './helpers/testutil';
 
-test('a parent and child finish through the packaged supervisor without Pi peers', async () => {
-  const root = mkdtempSync(join(dirname(resolve('.')), 'fresh-subagent-'));
+async function runFreshInstall(open: typeof freshDb = freshDb, parent = dirname(resolve('.'))) {
+  const root = mkdtempSync(join(parent, 'fresh-subagent-'));
   const directory = join(root, 'run'), dist = join(root, 'dist', 'herdr');
-  const db = freshDb(), store = new RunStore(db);
+  let db: ReturnType<typeof freshDb> | undefined;
   try {
+    db = open();
+    const store = new RunStore(db);
     const probe = createRequire(join(root, 'probe.cjs'));
     for (const name of ['typebox', '@earendil-works/pi-tui']) expect(() => probe.resolve(name)).toThrow();
     mkdirSync(dist, { recursive: true }); mkdirSync(join(root, 'node_modules'));
@@ -53,6 +55,16 @@ test('a parent and child finish through the packaged supervisor without Pi peers
   } finally {
     const state = readSupervisorState(directory);
     if (state && supervisorIsAlive(state)) process.kill(state.supervisorPid, 'SIGTERM');
-    db.close(); rmSync(root, { recursive: true, force: true });
+    db?.close(); rmSync(root, { recursive: true, force: true });
   }
-}, 30000);
+}
+
+test('a parent and child finish through the packaged supervisor without Pi peers', () => runFreshInstall(), 30000);
+
+test('a database initialization failure removes the fresh fixture', async () => {
+  const parent = mkdtempSync(resolve('.spider/scratch/tmp/fresh-db-failure-'));
+  try {
+    await expect(runFreshInstall(() => { throw new Error('fixture database failed'); }, parent)).rejects.toThrow('fixture database failed');
+    expect(readdirSync(parent)).toEqual([]);
+  } finally { rmSync(parent, { recursive: true, force: true }); }
+});

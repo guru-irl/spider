@@ -12,5 +12,10 @@ export function probeProcess(pid: number): { kind: 'live'; startIdentity: string
 }
 function hasEnded(pid: number): boolean {
   if (process.platform !== 'linux') return false;
-  try { const stat = readFileSync(`/proc/${pid}/stat`, 'utf8'); return stat.slice(stat.lastIndexOf(')')).startsWith(') Z '); } catch { return false; }
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const [state, ...rest] = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+    // The state is the main thread's. Another thread may still be finishing a write.
+    return state === 'Z' && rest[16] === '1';
+  } catch { return false; }
 }

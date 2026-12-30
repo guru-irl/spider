@@ -235,6 +235,8 @@ export interface RoamStatus {
   incompleteOperations: Array<{ id: string; machineId: string; kind: string; expectedEpoch: number | null }> | null;
   sourceCleanups: Array<{ sessionId: string; sourceMachine: string; sourceCleanup: Extract<import('./contracts').SourceCleanup, { status: 'pending' }> }> | null;
   diagnostics: Diagnostic[];
+  /** Something this status tried to read could not be read. */
+  readFailed: boolean;
 }
 
 /** Read cached observations and committed rows. Unknown peer positions stay unknown. */
@@ -275,6 +277,7 @@ export function readStatus(config: RoamConfig, ports: StatusPorts): RoamStatus {
       lastSyncAt: observation?.lastSyncAt ?? null, observationAgeMs, backlog, failure: observation?.failure ?? null };
   });
   const diagnostics: Diagnostic[] = [];
+  let unread = false;
   if (ports.globalDb) try {
     for (const warning of readHostingWarnings(ports.globalDb)) diagnostics.push(hostingWarningDiagnostic(warning.sessionId, warning));
     for (const peer of config.peers) {
@@ -292,20 +295,21 @@ export function readStatus(config: RoamConfig, ports: StatusPorts): RoamStatus {
       const operation = /^[A-Za-z0-9._-]{1,256}$/.test(key) ? `${key}: ` : "";
       diagnostics.push({ severity: "warning", reason: `Move recovery pending: ${operation}${reason}. ${LEGACY_MOVE_UPGRADE_ADVICE}`, repairCommand: null });
     }
-  } catch { diagnostics.push({ severity: "warning", reason: `Move recovery diagnostics are unavailable. ${LEGACY_MOVE_UPGRADE_ADVICE}`, repairCommand: null }); }
+  } catch { unread = true; diagnostics.push({ severity: "warning", reason: `Move recovery diagnostics are unavailable. ${LEGACY_MOVE_UPGRADE_ADVICE}`, repairCommand: null }); }
   let sourceCleanups: RoamStatus['sourceCleanups'] = ports.journalAvailable === false ? null : [];
   let incompleteOperations: RoamStatus["incompleteOperations"] = ports.journalAvailable === false ? null : [];
   if (ports.journalDb) try {
     incompleteOperations = (ports.journalDb.prepare(
-      "SELECT operation_id,machine_id,kind,expected_epoch FROM roam_operations WHERE result_json IS NULL ORDER BY operation_id",
+      // completed_at lets the retention index find the few open rows in a large journal.
+      "SELECT operation_id,machine_id,kind,expected_epoch FROM roam_operations WHERE completed_at IS NULL AND result_json IS NULL ORDER BY operation_id",
     ).all() as { operation_id: string; machine_id: string; kind: string; expected_epoch: number | null }[])
       .filter(row => row.kind !== "provision-cli" || !verifiedHistoricalProvision(ports.journalDb!, row.operation_id))
       .map(row => ({ id: row.operation_id, machineId: row.machine_id, kind: row.kind, expectedEpoch: row.expected_epoch }));
   } catch { incompleteOperations = null; }
   if (ports.journalDb) try {
     const seen = new Set<string>();
-    for (const item of ports.journalDb.prepare(`SELECT a.result_json FROM roam_operation_actions a JOIN roam_operations o ON o.operation_id=a.operation_id
-      WHERE o.kind='move' AND o.result_json IS NULL AND a.action='move-source-cleanup-pending' ORDER BY a.seq DESC`).all() as { result_json: string }[]) {
+    for (const item of ports.journalDb.prepare(`SELECT a.result_json FROM roam_operations o CROSS JOIN roam_operation_actions a ON a.operation_id=o.operation_id
+      WHERE o.completed_at IS NULL AND o.kind='move' AND o.result_json IS NULL AND a.action='move-source-cleanup-pending' ORDER BY a.seq DESC`).all() as { result_json: string }[]) {
       try {
         const row = JSON.parse(item.result_json), sourceCleanup = parseSourceCleanup(row.sourceCleanup);
         if (typeof row.sessionId !== 'string' || typeof row.sourceMachine !== 'string') throw new Error('Invalid source cleanup identity');
@@ -313,12 +317,14 @@ export function readStatus(config: RoamConfig, ports: StatusPorts): RoamStatus {
           seen.add(row.sessionId); sourceCleanups?.push({ sessionId: row.sessionId, sourceMachine: row.sourceMachine, sourceCleanup });
         }
       } catch {
+        unread = true;
         if (!diagnostics.length) diagnostics.push({ severity: "warning", reason: "Source cleanup evidence is invalid.", repairCommand: null });
       }
     }
   } catch { sourceCleanups = null; }
   const available = ports.globalDb !== null;
-  return { enabled: config.enabled, cached: true, available, complete: available && ports.inventoryComplete !== false && incompleteOperations !== null && sourceCleanups !== null && diagnostics.length === 0,
+  const readFailed = !available || incompleteOperations === null || sourceCleanups === null || unread;
+  return { enabled: config.enabled, cached: true, available, readFailed, complete: !readFailed && ports.inventoryComplete !== false && diagnostics.length === 0,
     homes, homeConflicts, sessions: [], conversationFeeds: [], stores, peers, warnings, suspensions, incompleteOperations, sourceCleanups, diagnostics };
 }
 

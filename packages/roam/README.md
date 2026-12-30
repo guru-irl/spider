@@ -167,6 +167,8 @@ Full rows cross the link even when the box already has a matching copy. Turning 
 
 `spider roam status [session]` reports cached conversation coverage: `syncing`, `ready`, `blocked`, or `not shared`. Search still returns available matches while the feed is behind or blocked. A conflicting row blocks its page and leaves the cursor at the last committed range. This can happen if a rebuilt hub index gives an existing row a different sequence. The box keeps its rows unchanged; the feed needs manual repair. Status shows the blocked range without printing either row.
 
+Status reports store statistics for the global store only. It reports total peer backlog as unknown because it does not inspect every project store. JSON status marks `complete` as `false`. Run `spider roam doctor` to check project stores. A session-scoped status may read the project bound to that session.
+
 ## Intercom pair ID reuse
 
 `intercom-registry.ts` permits a different endpoint identity pair to reuse a

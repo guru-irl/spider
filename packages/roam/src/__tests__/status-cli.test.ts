@@ -62,23 +62,18 @@ it("reports real cached status and leaves stores, sidecars, journal and config u
     journal.begin({ id: "op-1", machineId: BOX, expectedEpoch: null, kind: "sync", args: {} });
     journal.begin({ id: "op-2", machineId: BOX, expectedEpoch: null, kind: "sync", args: {} });
     journal.record("op-2", "done", { ok: true });
-    const allocated = (table: string) => {
-      const names = new Set((project.prepare("SELECT name FROM sqlite_master WHERE tbl_name=?").all(table) as { name: string }[]).map(row => row.name));
-      return (project.prepare("SELECT name,pgsize FROM dbstat").all() as { name: string; pgsize: number }[])
-        .filter(row => names.has(row.name)).reduce((total, row) => total + row.pgsize, 0);
-    };
-    const expectedLogBytes = allocated("roam_changes"), expectedVersionBytes = allocated("roam_versions");
     const before = snapshot(root), out: string[] = [], err: string[] = [];
     const exit = await main(["roam", "status", "--json"], { out: text => out.push(text), err: text => err.push(text) });
     expect(exit).toBe(0); expect(err).toEqual([]);
     const status = JSON.parse(out.join(""));
     expect(status).toMatchObject({ enabled: true, role: "hub", hubMachineId: HUB, cached: true, homes: [{ sessionId: "session-a", machineId: BOX, epoch: 3 }],
       homeConflicts: ["conflict"], incompleteOperations: [expect.objectContaining({ id: "op-1", machineId: BOX })] });
-    expect(status.peers[0]).toMatchObject({ machineId: BOX, connected: true, backlog: 1 });
+    expect(status.peers[0]).toMatchObject({ machineId: BOX, connected: true, backlog: null });
     expect(status.peers[0].lastSyncAt).toBeGreaterThan(0);
     expect(status.peers[0].observationAgeMs).toBeGreaterThanOrEqual(4_000);
-    expect(status.stores).toContainEqual(expect.objectContaining({ key, changes: head,
-      logBytes: expectedLogBytes, versionBytes: expectedVersionBytes }));
+    expect(status.stores.map((row: { key: string }) => row.key)).toEqual(["global"]);
+    expect(status).toMatchObject({ complete: false, reason: "status-incomplete" });
+    expect(status.diagnostics).toContainEqual(expect.objectContaining({ reason: expect.stringMatching(/project stores.*doctor/i) }));
     expect(status.warnings).toContainEqual({ machineId: BOX, kind: "unreachable" });
     expect(status.suspensions).toContainEqual({ machineId: BOX, sessionId: "session-a", epoch: 3 });
     out.length = 0;
@@ -161,7 +156,7 @@ it("shows the last local supervisor refusal without treating it as a current fai
   expect(out.join("")).toContain(reason);
 });
 
-it("includes verified unmapped replicas in doctor and status without touching their files", async () => {
+it("checks verified unmapped replicas in doctor without status opening them", async () => {
   const root = fixture(), directory = join(root, "roam", "stores"), replicaKey = "repo:fixture-repo";
   configure(root);
   mkdirSync(directory, { recursive: true, mode: 0o700 });
@@ -180,12 +175,12 @@ it("includes verified unmapped replicas in doctor and status without touching th
     expect(snapshot(root)).toEqual(before);
     out.length = 0;
     expect(await main(["roam", "status", "--json"], { out: text => out.push(text), err: text => err.push(text) })).toBe(0);
-    expect(JSON.parse(out.join("")).stores).toContainEqual(expect.objectContaining({ key: replicaKey }));
+    expect(JSON.parse(out.join("")).stores.map((row: { key: string }) => row.key)).toEqual(["global"]);
     expect(snapshot(root)).toEqual(before);
   } finally { repo.close(); global.close(); }
 });
 
-it("includes mapped worktrees through the original catalog path", async () => {
+it("doctor checks mapped worktrees through the original catalog path", async () => {
   const root = fixture(), checkout = join(root, "checkout"), directory = join(checkout, ".spider");
   configure(root);
   mkdirSync(directory, { recursive: true, mode: 0o700 });
@@ -203,7 +198,7 @@ it("includes mapped worktrees through the original catalog path", async () => {
     expect(err).toEqual([]); expect(snapshot(root)).toEqual(before);
     out.length = 0;
     expect(await main(["roam", "status", "--json"], { out: text => out.push(text), err: text => err.push(text) })).toBe(0);
-    expect(JSON.parse(out.join("")).stores).toContainEqual(expect.objectContaining({ key }));
+    expect(JSON.parse(out.join("")).stores.map((row: { key: string }) => row.key)).toEqual(["global"]);
     expect(snapshot(root)).toEqual(before);
   } finally { project.close(); global.close(); }
 });
@@ -230,7 +225,7 @@ it("doctor inspects a redirected mapped store and reports a cached peer failure"
   } finally { project.close(); global.close(); }
 });
 
-it("does not hide an unverifiable replica from status or doctor", async () => {
+it("doctor reports an unverifiable replica while status says it is unchecked", async () => {
   const root = fixture(), directory = join(root, "roam", "stores"), replicaKey = "repo:fixture-repo";
   configure(root);
   mkdirSync(directory, { recursive: true, mode: 0o700 });
@@ -244,7 +239,7 @@ it("does not hide an unverifiable replica from status or doctor", async () => {
     const before = snapshot(root), out: string[] = [], err: string[] = [];
     expect(await main(["roam", "status", "--json"], { out: text => out.push(text), err: text => err.push(text) })).toBe(0);
     expect(JSON.parse(out.join(""))).toMatchObject({ cached: true, complete: false,
-      diagnostics: [expect.objectContaining({ severity: "warning", reason: expect.stringMatching(/cannot inspect.*store.*WAL index is missing.*opening or closing/i) })] });
+      diagnostics: [expect.objectContaining({ reason: expect.stringMatching(/project stores.*doctor/i) })] });
     expect(snapshot(root)).toEqual(before);
     out.length = 0;
     expect(await main(["roam", "doctor"], { out: text => out.push(text), err: text => err.push(text) })).toBe(1);
@@ -264,7 +259,7 @@ it("does not report a complete inventory when a mapped store is unavailable", as
     const before = snapshot(root), out: string[] = [], err: string[] = [];
     expect(await main(["roam", "status", "--json"], { out: text => out.push(text), err: text => err.push(text) })).toBe(0);
     expect(JSON.parse(out.join(""))).toMatchObject({ cached: true, available: true, complete: false,
-      diagnostics: [expect.objectContaining({ reason: expect.stringMatching(/cannot inspect/i) })] });
+      diagnostics: [expect.objectContaining({ reason: expect.stringMatching(/project stores.*doctor/i) })] });
     expect(snapshot(root)).toEqual(before);
     out.length = 0;
     expect(await main(["roam", "doctor"], { out: text => out.push(text), err: text => err.push(text) })).toBe(1);
@@ -273,7 +268,7 @@ it("does not report a complete inventory when a mapped store is unavailable", as
   } finally { global.close(); }
 });
 
-it("status reports a missing mapped store as an ungathered warning", async () => {
+it("status defers a missing mapped store to doctor", async () => {
   const root = fixture(), global = openDb(join(root, "spider.db")); configure(root);
   try {
     migrate(global, "global", { machineId: HUB, globalRoot: root });
@@ -281,8 +276,13 @@ it("status reports a missing mapped store as an ungathered warning", async () =>
     const before = snapshot(root), out: string[] = [], err: string[] = [];
     expect(await main(["roam", "status", "--json"], { out: text => out.push(text), err: text => err.push(text) })).toBe(0);
     expect(JSON.parse(out.join(""))).toMatchObject({ cached: true, available: true, complete: false, diagnostics: [
-      expect.objectContaining({ severity: "warning", reason: expect.stringMatching(/^store-missing:worktree:enoent:/), repairCommand: expect.stringContaining("Restore or mount") }),
+      expect.objectContaining({ reason: expect.stringMatching(/project stores.*doctor/i) }),
     ] });
+    expect(snapshot(root)).toEqual(before); expect(err).toEqual([]);
+    out.length = 0;
+    await main(["roam", "doctor", "--json"], { out: text => out.push(text), err: text => err.push(text) });
+    expect(JSON.parse(out.join("")).value.diagnostics).toContainEqual(expect.objectContaining({ severity: "warning",
+      reason: expect.stringMatching(/^store-missing:worktree:enoent:/), repairCommand: expect.stringContaining("Restore or mount") }));
     expect(snapshot(root)).toEqual(before); expect(err).toEqual([]);
   } finally { global.close(); }
 });
@@ -316,7 +316,7 @@ it("does not present malformed cached observations as a healthy connection", asy
     expect(await main(["roam", "status", "--json"], { out: text => out.push(text), err: text => err.push(text) })).toBe(0);
     expect(JSON.parse(out.join(""))).toMatchObject({ complete: false,
       peers: [expect.objectContaining({ machineId: BOX, connected: null, backlog: null, observationAgeMs: null })],
-      diagnostics: [expect.objectContaining({ reason: expect.stringMatching(/observation.*invalid/i) })] });
+      diagnostics: expect.arrayContaining([expect.objectContaining({ reason: expect.stringMatching(/observation.*invalid/i) })]) });
     expect(err).toEqual([]); expect(snapshot(root)).toEqual(before);
   } finally { global.close(); }
 });
@@ -586,7 +586,9 @@ it("a session status reads only the global store and that one session", async ()
   };
   const full = await run(["roam", "status", "--json"]);
   expect(full.exit).toBe(0);
-  expect(JSON.stringify(full.reply.diagnostics)).toContain("broken-project");
+  expect(JSON.stringify(full.reply.diagnostics)).not.toContain("broken-project");
+  const doctor = await run(["roam", "doctor", "--json"]);
+  expect(JSON.stringify(doctor.reply.value.diagnostics)).toContain("broken-project");
   expect(full.reply.sessions.map((row: { sessionId: string }) => row.sessionId).sort()).toEqual(["session-a", "session-b"]);
   const scoped = await run(["roam", "status", "session-a", "--json"]);
   expect(scoped.exit).toBe(0); expect(scoped.err).toEqual([]);

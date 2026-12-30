@@ -5,7 +5,7 @@ import { basename } from 'node:path';
 import type { Owner } from '../contracts.js';
 import type { PresenceRecord } from '../sessions/presence.js';
 import type { ProcessProbe } from '../sessions/lease.js';
-import { processStartTime } from '../../../subagents/src/process-identity.js';
+import { probeProcess } from '../../../subagents/src/process-probe.js';
 
 export function ownerPresence(owner: Owner, records: readonly PresenceRecord[]): PresenceRecord[] {
   return records.filter(p => p.kind === 'top-level' && p.sessionId === owner.sessionId &&
@@ -42,15 +42,7 @@ export function processTree(): ProcessTree | null {
   } catch { return null; }
 }
 
-export async function probeOwnerProcess(pid: number): Promise<ProcessProbe> {
-  try { process.kill(pid, 0); } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === 'ESRCH') return { kind: 'absent' };
-    if (code !== 'EPERM') return { kind: 'unknown' };
-  }
-  const startIdentity = processStartTime(pid);
-  return startIdentity ? { kind: 'live', startIdentity } : { kind: 'unknown' };
-}
+export async function probeOwnerProcess(pid: number): Promise<ProcessProbe> { return probeProcess(pid); }
 
 export async function liveOwnerPresence(terminalPid: number, records: readonly PresenceRecord[],
   probe: (pid: number) => Promise<ProcessProbe>,

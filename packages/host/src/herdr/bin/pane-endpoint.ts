@@ -13,7 +13,7 @@ import { encodeRemotePaneReply, paneId, parsePaneTerminal, parseRemotePaneReques
 import { createProcessPresence } from '../../../../herdr/src/sessions/presence.js';
 import { createTerminalRegistry, readPrivateJson } from '../../../../herdr/src/sessions/registry.js';
 import { parseFeed } from '../../../../herdr/assets/shared/feed.js';
-import { processStartTime } from '../../../../subagents/src/process-identity.js';
+import { probeProcess } from '../../../../subagents/src/process-probe.js';
 import { createPaneSourceEffects } from '../pane-source.js';
 import { handleRemotePaneRequest, probePaneProcesses, readPaneSourceInventory, resolvePaneSourceOwner, type PaneEndpointPorts, type PaneSourceInventoryPorts } from '../pane-endpoint.js';
 
@@ -61,8 +61,7 @@ export function createProductionPaneEndpointPorts(buildDigest: string, env: Read
       },
       identity, listPresence: () => presence.list(), listMappings: () => registry.list(),
       async probe(pid) {
-        try { process.kill(pid, 0); } catch (error) { return (error as NodeJS.ErrnoException).code === 'ESRCH' ? { kind: 'absent' as const } : { kind: 'unknown' as const }; }
-        const startIdentity = processStartTime(pid); return startIdentity ? { kind: 'live' as const, startIdentity } : { kind: 'unknown' as const };
+        return probeProcess(pid);
       },
       ...(process.platform === 'darwin' ? { probeMany: probePaneProcesses } : {}),
       async readFeed(sessionId) {

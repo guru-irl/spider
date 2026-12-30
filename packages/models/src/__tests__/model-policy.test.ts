@@ -224,7 +224,8 @@ describe("real pi built-in provider fallbacks", () => {
       }
       reviewModel = selected![1];
     }
-    const wanted = { worker, planner: worker, researcher: worker, oracle: reviewModel, reviewer: reviewModel, scout: basic, digest: basic, self_name: basic, upstream_watch: basic };
+    const workerModel = provider === "anthropic" && models.some(m => m.id === "claude-sonnet-5-6") ? "claude-sonnet-5-6" : worker;
+    const wanted = { worker: workerModel, planner: workerModel, researcher: workerModel, oracle: reviewModel, reviewer: reviewModel, scout: basic, digest: basic, self_name: basic, upstream_watch: basic };
     for (const [role, modelId] of Object.entries(wanted)) {
       const thinking = role === "oracle" ? "medium" : ["scout", "digest", "self_name", "upstream_watch"].includes(role) ? "low" : "high";
       expect(defaults[role]).toBe(`${provider}/${modelId}:${thinking}`);
@@ -234,8 +235,8 @@ describe("real pi built-in provider fallbacks", () => {
   });
 
   it.each([
-    ["claude-opus-5", ["claude-opus-5-5"]],
-    ["claude-opus-4-8", ["claude-opus-5-5", "claude-opus-5"]],
+    ["claude-opus-5", ["claude-opus-5-6", "claude-opus-5-5"]],
+    ["claude-opus-4-8", ["claude-opus-5-6", "claude-opus-5-5", "claude-opus-5"]],
   ] as const)("selects newest remaining Anthropic Opus %s independently of catalog order", (expected, removed) => {
     const models = builtinCatalog("anthropic").filter(m => !(removed as readonly string[]).includes(m.id));
     expect(pick(models, { role: "reviewer" }).entry.id).toBe(expected);
@@ -243,7 +244,7 @@ describe("real pi built-in provider fallbacks", () => {
   });
 
   it("uses the newest remaining Sonnet when Sonnet 5 is unavailable", () => {
-    const models = builtinCatalog("anthropic").filter(m => m.id !== "claude-sonnet-5");
+    const models = builtinCatalog("anthropic").filter(m => m.id !== "claude-sonnet-5" && m.id !== "claude-sonnet-5-6");
     expect(pick(models, { role: "worker" }).entry.id).toBe("claude-sonnet-4-6");
   });
 

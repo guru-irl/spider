@@ -107,6 +107,7 @@ it.each([
   const instance = Object.assign(Object.create(Mode.prototype), {
     renderer: tui, ui: tui, documentContainer: chat, chatContainer: chat,
     pendingMessagesContainer: new Container(), statusContainer: new Container(),
+    headerContainer: new Container(), loadedResourcesContainer: new Container(),
     widgetContainerAbove: new Container(), widgetContainerBelow: new Container(),
     extensionWidgetsAbove: new Map(), extensionWidgetsBelow: new Map(),
     editorContainer: new Container(), footerContainer: new Container(), footer,

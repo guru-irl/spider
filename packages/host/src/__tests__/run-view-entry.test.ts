@@ -100,8 +100,11 @@ test.each([
   await f.send('!'); expect(f.editor.getText()).toBe('unsent parent dra!ft');
 });
 
-test.each(['fullscreen', 'regular'] as const)('Pi 1.10 opens Run View in %s mode', async mode => {
-  const f = fixture(mode, { version: '1.10.0' });
+test.each([
+  ['fullscreen', '1.10.0'], ['regular', '1.10.0'],
+  ['fullscreen', '1.11.0'], ['regular', '1.11.0'],
+] as const)('Pi %s mode opens Run View on %s', async (mode, version) => {
+  const f = fixture(mode, { version });
   await f.direct();
   expect(f.screen()).toContain('Saved child output.');
   await f.send(esc);
@@ -353,7 +356,7 @@ test.each([
   expect(notify).not.toHaveBeenCalled();
 });
 
-test.each(['1.2.0', '1.11.0'])('unsupported Pi %s keeps the table available and leaves focus there', async version => {
+test.each(['1.2.0', '1.12.0'])('unsupported Pi %s keeps the table available and leaves focus there', async version => {
   const f = fixture('regular', { version });
   await f.table();
   const focus = f.tui.getFocusedComponent();

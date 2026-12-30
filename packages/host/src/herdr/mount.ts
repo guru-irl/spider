@@ -38,6 +38,7 @@ import { registerAgentConsoleLifecycle } from '@spider/herdr/remote/console';
 import { createViewerLauncher, registerHerdrViewers } from '@spider/herdr/viewers/register';
 import { hasLiveMappedAncestor, registerHerdrSessions } from '@spider/herdr/sessions/register';
 import { runtimeInstallPath, standardHerdrConfigPath as installedHerdrConfigPath } from '@spider/herdr/setup/installer';
+import { localNodePath } from '@spider/herdr/setup/local-node';
 import { createTerminalRegistry } from '@spider/herdr/sessions/registry';
 import { captureLaunch } from '@spider/herdr/sessions/launch-environment';
 import { moveOwnedSession } from '@spider/herdr/spaces/move';
@@ -614,7 +615,7 @@ export function mountHerdr(pi: ExtensionAPI, options: HostHerdrOptions, testTimi
       cache = createMachineCache({ hc, identity: terminal, directory: join(config.globalRoot, 'herdr/ssh'), aliases, reportFailure: report }); await cache.ready;
       policy = createTransportPolicy(createSshPolicy(cache), () => env);
       const shimDirectory = sshShimDirectory(cache.descriptor);
-      const shimOptions = { shimDirectory, realSshBinary: await resolveRealSshBinary(env, shimDirectory), cacheDescriptor: cache.descriptor, shimProgram: join(options.packageRoot, 'dist/herdr/cli.mjs'), reportDisabled: report };
+      const shimOptions = { shimDirectory, nodePath: localNodePath(config.globalRoot), realSshBinary: await resolveRealSshBinary(env, shimDirectory), cacheDescriptor: cache.descriptor, shimProgram: join(options.packageRoot, 'dist/herdr/cli.mjs'), reportDisabled: report };
       await installSshShim(shimOptions); environment = createExecutionEnvironmentPolicy(shimOptions);
       remoteFiles = createRemoteFileResolver(hc, config.machines, { manager: ctx.sessionManager ?? ctx, id: owner.sessionId });
       output = createHostHerdrPorts({ hc, config, runtimeBytes: Buffer.alloc(0), runtimePath: on => runtimePath(on) });

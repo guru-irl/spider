@@ -73,7 +73,7 @@ The organism (spider's background learning process) drains its work before compa
 
 In a child process (`PI_SUBAGENT_CHILD=1`), configured thresholds trigger draft compaction at completed `turn_end` boundaries that have tool results. Children use their own model, thinking level and pi reserves, not the parent summary settings. They never call `ctx.compact()` and never compact at `agent_end`.
 
-In a child, compaction keeps recent context, merges the previous summary and appends one compaction draft. It skips pending context edits, spans too small to summarize and existing draft compactions. Each diagnostic reason is reported once. After a failed summary, the child waits for `keepRecentTokens` of token growth before it retries. If the token count is unknown, the back-off stays active. A failure does not change the history. Spider's copy of pi's cut-point and file-operation logic is verified against pi 1.2.0 and 1.5.2. On any other unverified version, spider warns that the differential fuzz tests must be rerun.
+In a child, compaction keeps recent context, merges the previous summary and appends one compaction draft. It skips pending context edits, spans too small to summarize and existing draft compactions. Each diagnostic reason is reported once. After a failed summary, the child waits for `keepRecentTokens` of token growth before it retries. If the token count is unknown, the back-off stays active. A failure does not change the history. Spider's copy of pi's cut-point and file-operation logic is verified against pi 1.2.0, 1.5.2, 1.6.0, 1.10.0 and 1.11.0. On any other unverified version, spider warns that the differential fuzz tests must be rerun.
 
 ## Migrate from the standalone plugin
 

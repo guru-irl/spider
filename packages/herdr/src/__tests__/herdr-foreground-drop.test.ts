@@ -158,7 +158,7 @@ it.each([false, true])('reports a dropped foreground call once (log read pending
   });
   expect(result).toMatchObject({ outcome: 'unknown', exitCode: null });
   const store = createJobStore(h.f.root, h.owner.sessionId);
-  expect((await store.read()).jobs[0]).toMatchObject({ detached: true, notice: 'pending' });
+  expect((await store.read()).jobs[0]).toMatchObject({ detached: true, callerOwned: true, notice: 'pending' });
   expect(result.stderr).toMatch(/connection.*(?:drop|lost)/i);
   expect(result.stderr).toMatch(/may still be running/i);
   expect(result.stderr).toContain('spider.job_done');
@@ -172,4 +172,20 @@ it.each([false, true])('reports a dropped foreground call once (log read pending
   await monitor.reconcile();
   expect(h.notices).toHaveLength(1);
   expect(h.terminals.size).toBe(1);
+});
+
+it('tries to stop a dropped foreground call whose time limit has passed', async () => {
+  const h = await monitorFixture(), bytes = Buffer.from('fixture runtime');
+  let now = 1000;
+  const hc = withRuntimeLocationProbe({ ...h.hc, fileRead: async () => bytes });
+  h.options.outputCollector.collect = async () => { now += 60_000; throw new Error('connection dropped'); };
+  const monitor = h.monitor({ hc, clock: () => now });
+  const result = await executeRemote({ on, owner: h.owner, timeout: 30_000, source: { kind: 'code', language: 'javascript', code: '0' } }, {
+    hc, jobs: monitor, prepare: program, environmentPolicy: env => env, clock: () => now,
+    target: async () => ({ on, cwd: null, directory: '/fixture/programs', commands: { javascript: ['node'] }, environment: {}, nodePath: 'node', runtimePath: '/fixture/runtime.mjs', runtimeSha256: sha256(bytes) }),
+    logSink: async () => ({ collect: async () => new Promise<never>(() => {}), dispose() {} }),
+  });
+  expect(result).toMatchObject({ outcome: 'unknown', exitCode: null });
+  expect(h.kills).toEqual([result.remote.address]);
+  expect((await createJobStore(h.f.root, h.owner.sessionId).read()).jobs[0]).toMatchObject({ detached: true, callerOwned: false });
 });

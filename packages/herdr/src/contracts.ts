@@ -235,7 +235,8 @@ export interface JobRecord {
 export interface JobPort extends Disposable {
 	start(prepare: () => Promise<PreparedProgram>, owner: Owner, on: MachineName,
 		options: { background?: boolean; signal?: AbortSignal; kind?: JobRecord['kind'] }): Promise<JobHandle>;
-	detach(jobId: JobId): Promise<void>;
+	/** `keepRunning` leaves the job alive if its caller crashes, like a background job. */
+	detach(jobId: JobId, keepRunning?: boolean): Promise<void>;
 	toolReturned(jobId: JobId): Promise<void>;
 	consumeNotice(jobId: JobId): Promise<void>;
 }

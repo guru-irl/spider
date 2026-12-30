@@ -933,7 +933,7 @@ export function createJobMonitor(options: JobMonitorOptions, sharedCleanup?: Cle
         }).catch(report); });
       }
     },
-    detach: async id => { await serial(async () => { const job = tracked(id); job.detached = true; job.noticeMode = 'async'; await persist(); await collect(job); }); const collection = collections.get(id); if (collection?.readSettled()) { await collection.task; await collection.done; } },
+    detach: async (id, keepRunning) => { await serial(async () => { const job = tracked(id); job.detached = true; if (keepRunning) job.callerOwned = true; job.noticeMode = 'async'; await persist(); await collect(job); }); const collection = collections.get(id); if (collection?.readSettled()) { await collection.task; await collection.done; } },
     toolReturned: (id: JobId) => serial(async () => {
       const job = journal.jobs.find(value => value.id === id); if (!job) return;
       if (unreturned.delete(id)) { job.updatedAt = options.clock(); await persist(); }

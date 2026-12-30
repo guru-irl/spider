@@ -88,7 +88,7 @@ async function runningSession(child = false, holdSecondTool = false) {
     } };
 }
 
-const notices = ['spider.job_done', 'spider.subagent_done', 'spider.message_delivered'];
+const notices = ['spider.job_done', 'spider.subagent_done', 'spider.message_delivered', 'spider.escalation'];
 const kinds = [...notices, 'intercom_message'];
 const entries = (sm: ReturnType<typeof pi.SessionManager.inMemory>) => sm.getBranch()
   .filter(entry => entry.type === 'custom_message' && kinds.includes(entry.customType))

@@ -16,7 +16,7 @@ const host = globalThis as typeof globalThis & { [key]?: WeakMap<ExtensionContex
 // Preserve only Spider notices; leave Pi's text queues and other extensions alone.
 type Notice = Parameters<ExtensionAPI['sendMessage']>[0] & { role: 'custom' };
 type NoticeReceiver = (messages: Notice[]) => void;
-const noticeTypes: ReadonlySet<string> = new Set(['spider.job_done', 'spider.subagent_done', 'spider.message_delivered']);
+const noticeTypes: ReadonlySet<string> = new Set(['spider.job_done', 'spider.subagent_done', 'spider.message_delivered', 'spider.escalation']);
 const clearKey = Symbol.for('spider.notice.clear-queue.v1');
 type ClearPrototype = typeof AgentSession.prototype & { [clearKey]?: WeakMap<object, NoticeReceiver> };
 function noticeReceivers(): WeakMap<object, NoticeReceiver> {

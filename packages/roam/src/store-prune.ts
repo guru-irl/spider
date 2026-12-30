@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { accessSync, constants, lstatSync, realpathSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { accessSync, constants, lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import type { Db } from "@spider/db-core";
 import { listStoreLinks, verifyStoreLink } from "@spider/db-core/roam/store-links";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
@@ -16,8 +16,18 @@ export class StorePruneError extends Error {
   }
 }
 
-/** A missing ancestor or a crossed symlink is not evidence of deletion. */
-function availability(path: string, storeFolder?: ".spider" | "spider"): "present" | "candidate" | "unavailable" {
+/** Git keeps listing a worktree whose disk is not mounted. Null means it cannot say. */
+function listedWorktrees(gitDir: string): string[] | null {
+  try {
+    if (!lstatSync(join(gitDir, "HEAD")).isFile()) return null;
+    const folder = join(gitDir, "worktrees");
+    const names = readdirSync(gitDir).includes("worktrees") ? readdirSync(folder) : [];
+    return names.map(name => dirname(resolve(folder, name, readFileSync(join(folder, name, "gitdir"), "utf8").trim())));
+  } catch { return null; }
+}
+
+/** A missing ancestor or a crossed symlink is not evidence of deletion, unless Git no longer lists the worktree. */
+function availability(path: string, storeFolder?: ".spider" | "spider", removed?: () => boolean): "present" | "candidate" | "unavailable" {
   try { return lstatSync(path).isSymbolicLink() ? "unavailable" : "present"; }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOTDIR") return "unavailable";
@@ -36,7 +46,7 @@ function availability(path: string, storeFolder?: ".spider" | "spider"): "presen
     accessSync(parent, constants.R_OK | constants.X_OK);
     return "candidate";
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return "unavailable";
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return removed?.() ? "candidate" : "unavailable";
     throw new StorePruneError(path, error);
   }
 }
@@ -60,9 +70,14 @@ export function pruneMissingStores(db: Db, confirm = false): PruneResult {
       }
     }
     const audit: Array<PruneEntry & { table: string; row: Row; redirect: unknown }> = [];
-    const candidate = (entry: PruneEntry, storeFolder?: ".spider" | "spider"): boolean => {
+    const worktrees = new Map<string, string[] | null>();
+    const removedWorktree = (folder: string, gitDir: string): boolean => {
+      if (!worktrees.has(gitDir)) worktrees.set(gitDir, listedWorktrees(gitDir));
+      return worktrees.get(gitDir)?.every(listed => folder !== listed && !folder.startsWith(listed + sep)) ?? false;
+    };
+    const candidate = (entry: PruneEntry, storeFolder?: ".spider" | "spider", removed?: () => boolean): boolean => {
       if (linkedPaths.has(entry.path) || linkedKeys.has(entry.key)) return false;
-      const state = availability(entry.path, storeFolder);
+      const state = availability(entry.path, storeFolder, removed);
       if (state === "unavailable") result.unavailable.push({ ...entry, check: "path-unavailable", repair: "Mount or restore the path, then inspect again. Nothing was pruned." });
       if (state === "candidate") result.candidates.push(entry);
       return state === "candidate";
@@ -72,7 +87,7 @@ export function pruneMissingStores(db: Db, confirm = false): PruneResult {
     };
     for (const row of db.prepare("SELECT * FROM projects ORDER BY rowid").all() as Row[]) {
       const project = { key: `project:${row.project_key}`, path: String(row.db_path) };
-      if (candidate(project, ".spider")) {
+      if (candidate(project, ".spider", () => row.git_common_dir !== null && removedWorktree(String(row.real_path), String(row.git_common_dir)))) {
         if (!confirm) continue;
         db.prepare("DELETE FROM projects WHERE project_key=?").run(row.project_key);
         remember(project, "projects", row);

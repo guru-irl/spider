@@ -1,6 +1,7 @@
 import { afterEach, expect, it } from "vitest";
+import { execFileSync } from "node:child_process";
 import { lstatSync, renameSync, chmodSync, existsSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { createReplica } from "@spider/db-core/testutil";
 import { localEntries, readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { linkVerifiedStore, readStoreLink } from "@spider/db-core/roam/store-links";
@@ -36,6 +37,30 @@ it.each(["project", "repository"] as const)("lists and prunes a deleted %s store
   ]);
   if (kind === "project") expect(f.db.prepare("SELECT project_key FROM projects").all()).toEqual([]);
   else expect(f.db.prepare("SELECT git_common_dir FROM projects").get()).toEqual({ git_common_dir: null });
+});
+
+it.each([
+  { name: "removed with Git", state: "candidate" },
+  { name: "whose folder is missing but that Git still lists", state: "unavailable" },
+  { name: "whose repository is missing too", state: "unavailable" },
+] as const)("treats a worktree $name as $state", ({ name, state }) => {
+  const f = fixture(), main = join(f.root, "main"), worktree = join(f.root, "volume", "tree"), other = join(f.root, "volume", "tree-2");
+  const git = (...args: string[]) => execFileSync("git", ["-C", main, "-c", "user.name=t", "-c", "user.email=t@t.invalid", ...args], { stdio: "pipe" });
+  mkdirSync(main); git("init", "-q"); git("commit", "-q", "--allow-empty", "-m", "first");
+  mkdirSync(join(main, ".git", "spider")); writeFileSync(join(main, ".git", "spider", "repo.db"), "");
+  for (const path of [worktree, other]) git("worktree", "add", "-q", "--detach", path);
+  if (name === "removed with Git") git("worktree", "remove", worktree);
+  else rmSync(dirname(worktree), { recursive: true });
+  if (name === "whose repository is missing too") rmSync(main, { recursive: true });
+  const folders = [worktree, join(worktree, "packages", "one")];
+  for (const folder of folders) f.db.prepare("INSERT INTO projects(project_key,real_path,db_path,git_common_dir,created_at,last_seen_at) VALUES (?,?,?,?,1,1)")
+    .run(folder, folder, join(folder, ".spider", "project.db"), join(main, ".git"));
+  const paths = folders.map(folder => join(folder, ".spider", "project.db"));
+  const result = pruneMissingStores(f.db, true);
+  expect(result.candidates.map(entry => entry.path)).toEqual(state === "candidate" ? paths : []);
+  expect(result.removed.map(entry => entry.path)).toEqual(state === "candidate" ? paths : []);
+  expect(result.unavailable.filter(entry => entry.key.startsWith("project:")).map(entry => entry.path)).toEqual(state === "candidate" ? [] : paths);
+  expect(f.db.prepare("SELECT count(*) AS n FROM projects").get()).toEqual({ n: state === "candidate" ? 0 : 2 });
 });
 
 it.each(["missing-container", "symlink-folder", "dangling-folder", "symlink-container", "symlink-ancestor"] as const)("keeps a project with an unsafe %s", mode => {

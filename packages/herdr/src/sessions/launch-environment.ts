@@ -95,8 +95,8 @@ export function restrictionArguments(argv: readonly string[]): { args: string[];
       const names = value.split(',').map(name => name.trim()).filter(Boolean);
       if (tools ? !names[0]?.startsWith('+') || names.some(name => name.startsWith('-')) : excluded && names.length > 0) limits.push(flag);
     } else if (['--no-tools', '-nt', '--no-builtin-tools', '-nbt', '--no-mcp', '--no-extensions', '-ne', '--no-approve', '-na',
-      '--no-context-files', '-nc', '--no-skills', '-ns', '--no-prompt-templates', '-np', '--offline'].includes(flag)) {
-      args.push(flag); if (!['--no-context-files', '-nc', '--no-skills', '-ns', '--no-prompt-templates', '-np', '--offline'].includes(flag)) limits.push(flag);
+      '--no-context-files', '-nc', '--offline'].includes(flag)) {
+      args.push(flag); if (!['--no-context-files', '-nc', '--offline'].includes(flag)) limits.push(flag);
     } else if (VALUE.has(flag) && flag !== '--agent-dir') i++;
   }
   return { args, limits };

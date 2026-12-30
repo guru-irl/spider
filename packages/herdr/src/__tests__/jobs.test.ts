@@ -191,9 +191,9 @@ describe('in-process jobs', () => {
     const h = await fixture(); const jobs = h.monitor(); const handle = await jobs.start(program, h.owner, 'remote.invalid' as never, {});
     h.setOutput({ complete: true, summary: 'conflict', receipt: { jobId: handle.id, nonce: 'private-nonce', finish: { ...finish, exitCode: 25 } } });
     await jobs.detach(handle.id); await jobs.reconcile(); await jobs.reconcile();
-    expect(h.notices).toEqual([]);
+    expect(h.notices.map(n => n.details)).toEqual([expect.objectContaining({ jobId: handle.id, reason: 'unknown', exitCode: null })]);
     const journal = JSON.parse(await readFile(join(h.f.root, 'sessions/session-one/jobs.json'), 'utf8'));
-    expect(journal.jobs[0].phase.kind).toBe('disconnected');
+    expect(journal.jobs[0]).toMatchObject({ evidenceConflict: true, phase: { kind: 'finished', result: { reason: 'unknown', exitCode: null } } });
   });
 
   it('withholds a fast finish until synchronous consumption and never posts it after reload', async () => {

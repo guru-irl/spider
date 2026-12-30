@@ -467,7 +467,7 @@ export function createJobMonitor(options: JobMonitorOptions, sharedCleanup?: Cle
     if (job.outputLost) { await deliver(job); return; }
     const probeOnce = needsOldOutputProbe(job);
     if (!probeOnce && journal.writer?.crashJobs?.includes(job.id)) return;
-    if (job.evidenceConflict && job.output?.complete) return;
+    if (job.evidenceConflict && job.phase.kind === 'finished') { await deliver(job); return; }
     if (job.settledMarked && job.phase.kind === 'finished' && job.output?.complete) { await deliver(job); return; }
     const address = addressOf(job); if (!address || !job.nonce) return;
     if (stopping || closed || outputCoolingDown(job) || collections.has(job.id)) return;
@@ -571,10 +571,15 @@ export function createJobMonitor(options: JobMonitorOptions, sharedCleanup?: Cle
     // Preparation failures have wrapper exit codes; no payload exit exists yet.
     const nativeExitCode = receipt.finish.reason === 'spawn-error' ? 127 : receipt.finish.reason === 'release-timeout' ? 124 : receipt.finish.exitCode;
     if (job.evidenceConflict || (job.originalFinish && !job.uncertain && hasExitData(job.originalFinish) && (job.originalFinish.exitCode !== nativeExitCode || job.originalFinish.signal !== receipt.finish.signal))) {
-      job.phase = { kind: 'disconnected', address, lastSeq: 0 }; job.evidenceConflict = true;
+      job.evidenceConflict = true;
       if (job.originalFinish) job.exitEvidence ??= { native: { ...job.originalFinish }, receipt: { ...receipt.finish } };
+      const evidence = job.exitEvidence;
+      const result: TerminalFinish = { exitCode: null, reason: 'unknown', signal: null, finishedAt: options.clock() };
+      job.phase = { kind: 'finished', address, result }; job.updatedAt = result.finishedAt;
+      job.output.summary = `Conflicting exit records: native exit ${evidence?.native.exitCode ?? 'unknown'}, signal ${evidence?.native.signal ?? 'none'}; receipt exit ${evidence?.receipt.exitCode ?? 'unknown'}, signal ${evidence?.receipt.signal ?? 'none'}.\n${output.summary}`;
       await persist();
-      waiter(job.id).resolve({ exitCode: null, reason: 'unknown', signal: null, finishedAt: options.clock(), evidenceConflict: true, ...(job.exitEvidence ? { exitEvidence: job.exitEvidence } : {}) }); return;
+      waiter(job.id).resolve({ ...result, evidenceConflict: true, ...(evidence ? { exitEvidence: evidence } : {}) });
+      await deliver(job); return;
     }
     // Only the accepted receipt supplies both times. Never subtract a host
     // observation, journal update, or notice delivery time from a remote time.
@@ -591,7 +596,7 @@ export function createJobMonitor(options: JobMonitorOptions, sharedCleanup?: Cle
   async function reconcileJob(job: JournalJob, signal?: AbortSignal): Promise<void> {
     if (job.phase.kind === 'launch-failed') { queueFailedCleanup(job); return; }
     const awaitingNativeFinish = job.handoffCancelled && !job.uncertain && !job.originalFinish && !job.terminalExpired;
-    if (job.outputLost || job.settledMarked || job.phase.kind === 'finished' && job.output?.complete && !awaitingNativeFinish) { await deliver(job); queueRelease(job); return; }
+    if (job.outputLost || job.settledMarked || job.phase.kind === 'finished' && (job.evidenceConflict || job.output?.complete && !awaitingNativeFinish)) { await deliver(job); queueRelease(job); return; }
     if (outputCoolingDown(job) || needsOldOutputProbe(job) && collections.has(job.id)) return;
     let address = addressOf(job);
     if (!address && discovered.has(job.id)) { address = discovered.get(job.id)!; job.phase = { kind: 'disconnected', address, lastSeq: 0 }; await persist(); }

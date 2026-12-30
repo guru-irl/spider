@@ -195,6 +195,8 @@ export async function reconcileJobRecovery(journal: JobJournal, options: {
   }
 }
 
+const conflictFinished = (job: JournalJob) => job.evidenceConflict && job.phase.kind === 'finished' && Boolean(job.exitEvidence);
+
 /** A signal acknowledgement alone is not evidence that foreground effects have stopped. */
 export async function foregroundJobsStopped(journal: JobJournal, hc: HcClient): Promise<boolean> {
   if (journal.writer?.crashJobs?.length) return false;
@@ -234,7 +236,7 @@ export function createJobHandoff(options: {
     closedConsoles.add(id);
   };
   // Launch failures are returned by the tool call, so no result remains unread.
-  const settled = (journal: JobJournal) => journal.jobs.every(job => (job.settledMarked || job.outputLost) && job.notice !== 'pending' || job.phase.kind === 'launch-failed' && !needsFailedCleanup(job));
+  const settled = (journal: JobJournal) => journal.jobs.every(job => (job.settledMarked || job.outputLost || conflictFinished(job)) && job.notice !== 'pending' || job.phase.kind === 'launch-failed' && !needsFailedCleanup(job));
   const markSettled = async (journal: JobJournal) => {
     journal.child = { ...journal.child!, ended: true, settled: true };
     journal.revision++;
@@ -268,7 +270,7 @@ export function createJobHandoff(options: {
       await closeConsoles(child.id);
     }
     // A loss notice is submitted at most once and needs no acknowledgement for release.
-    if (!settled(latest) || latest.jobs.some(job => job.notice === 'submitted' && !job.outputLost)) return;
+    if (!settled(latest) || latest.jobs.some(job => job.notice === 'submitted' && !job.outputLost && !conflictFinished(job))) return;
     await monitor.finishCleanup?.();
     await monitor.shutdown('reload');
     const completed = await createJobStore(options.root, options.owner.sessionId, child.id).read();

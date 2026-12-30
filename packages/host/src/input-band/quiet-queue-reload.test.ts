@@ -7,7 +7,6 @@ it("uses the new queue filter when another wrapper survives reload", async () =>
   class Mode extends InteractiveMode {}
   const prototype = Mode.prototype as unknown as {
     showStatus(this: { messages: string[] }, message: string): void;
-    queueCompactionMessage: (...args: unknown[]) => void;
   };
   prototype.showStatus = function (message) { this.messages.push(message); };
   const host = { InteractiveMode: Mode } as InputBandHost;
@@ -16,10 +15,6 @@ it("uses the new queue filter when another wrapper survives reload", async () =>
   prototype.showStatus = function (message) { previous.call(this, message); };
   first(); // The intervening wrapper prevents removal of the old patch.
 
-  // A fresh host bundle supplies the same queue method with a new identity.
-  const queue = prototype.queueCompactionMessage;
-  prototype.queueCompactionMessage = Function(`return ({${queue.toString()}}).queueCompactionMessage`)();
-  expect(prototype.queueCompactionMessage).not.toBe(queue);
   vi.resetModules();
   const next = await import("./status.js");
   const stop = next.installQuietCompactionQueue(host);

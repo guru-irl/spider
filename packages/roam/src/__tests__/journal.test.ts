@@ -557,6 +557,21 @@ it("ends a pass when the WAL grows past 64 MiB and resumes later", async () => {
   expect(await pruneJournal(file, 1000, "hub", new Set(), () => false)).toBe(1);
 });
 
+it("shrinks a large idle WAL file instead of skipping every pass", async () => {
+  const { file } = fixture(), journal = openJournal(file), id = `accept-${syncId(610)}`;
+  completedSync(journal, id); ageAndRelease(file, [id]);
+  // The hub keeps a connection open, so SQLite never shrinks the file by itself.
+  const idle = openDb(file, { checkpointOnClose: false });
+  try {
+    idle.pragma("wal_autocheckpoint = 0");
+    idle.exec("CREATE TABLE filler(value BLOB)"); idle.prepare("INSERT INTO filler VALUES (zeroblob(?))").run(65 * 1024 * 1024);
+    expect(lstatSync(`${file}-wal`).size).toBeGreaterThan(64 * 1024 * 1024);
+    expect(await pruneJournal(file, 1000, "hub", new Set(), () => false)).toBe(1);
+    expect(lstatSync(`${file}-wal`).size).toBeLessThan(1024 * 1024);
+  } finally { idle.close(); }
+  expect(journal.lookupOperation(id)).toBeNull();
+});
+
 it("never sweeps a journal through a symlinked parent", async () => {
   const { root, file } = fixture(), journal = openJournal(file), id = `accept-${syncId(30)}`;
   completedSync(journal, id); ageAndRelease(file, [id]);

@@ -444,8 +444,11 @@ export async function pruneJournal(file: string, cutoff: number, role: RoamConfi
       const progress = db.prepare("SELECT completed_at,operation_id FROM roam_journal_sweep WHERE id=1").get() as { completed_at: number; operation_id: string } | undefined;
       if (progress && (!Number.isSafeInteger(progress.completed_at) || typeof progress.operation_id !== "string")) throw new Error("Invalid journal sweep cursor");
       let afterTime = progress?.completed_at ?? -1, afterId = progress?.operation_id ?? "";
+      const walTooLarge = () => (lstatSync(`${file}-wal`, { throwIfNoEntry: false })?.size ?? 0) > 64 * 1024 * 1024;
       while (!stopped()) {
-        if ((lstatSync(`${file}-wal`, { throwIfNoEntry: false })?.size ?? 0) > 64 * 1024 * 1024) {
+        // An open connection keeps the file at its largest size, so shrink it before giving up.
+        if (walTooLarge()) db.pragma("wal_checkpoint(TRUNCATE)");
+        if (walTooLarge()) {
           console.error("Roam journal cleanup stopped: WAL exceeds 64 MiB; continuing on the next pass.");
           break;
         }

@@ -18,7 +18,6 @@ type Mode = { showStatusIndicator: (indicator: Indicator) => void; statusContain
 const QUEUE_PATCH = Symbol.for("spider.status.quiet-compaction-queue");
 const QUEUED_STATUS = "Queued message for after compaction";
 type QueueMode = {
-  queueCompactionMessage: (text: string, mode: string) => void;
   showStatus: (message: string) => void;
   [QUEUE_PATCH]?: QueueSlot;
 };
@@ -27,23 +26,10 @@ type QueueSlot = {
   current?: { filter: (mode: QueueMode, message: string) => boolean };
 };
 
-// Pi has no hook for this transcript line. Filter it only for the known
-// queue method shape, leaving all other status messages to Pi.
+// Pi has no hook for this transcript line. Leave all other status messages to Pi.
 export function installQuietCompactionQueue(host: InputBandHost): () => void {
   const prototype = host.InteractiveMode?.prototype as unknown as QueueMode | undefined;
-  if (!prototype || typeof prototype.queueCompactionMessage !== "function" || typeof prototype.showStatus !== "function") return () => {};
-  const queue = prototype.queueCompactionMessage;
-  const shape = Function.prototype.toString.call(queue).replace(/\s+/gu, " ").trim();
-  const knownShape = [
-    "queueCompactionMessage(text, mode) {",
-    "this.compactionQueuedMessages.push({ text, mode });",
-    "this.editor.addToHistory?.(text);",
-    'this.editor.setText("");',
-    "this.updatePendingMessagesDisplay();",
-    `this.showStatus("${QUEUED_STATUS}");`,
-    "}",
-  ].join(" ");
-  if (shape !== knownShape) return () => {};
+  if (!prototype || typeof prototype.showStatus !== "function") return () => {};
   if (!Object.hasOwn(prototype, QUEUE_PATCH)) Object.defineProperty(prototype, QUEUE_PATCH, { value: {}, configurable: true });
   const slot = prototype[QUEUE_PATCH]!;
   if (!slot.installed) {
@@ -58,7 +44,7 @@ export function installQuietCompactionQueue(host: InputBandHost): () => void {
     prototype.showStatus = slot.wrapped;
     slot.installed = true;
   }
-  const current = { filter: (mode: QueueMode, message: string) => mode.queueCompactionMessage === queue && message === QUEUED_STATUS };
+  const current = { filter: (_mode: QueueMode, message: string) => message === QUEUED_STATUS };
   slot.current = current;
   return () => {
     if (slot.current !== current) return;

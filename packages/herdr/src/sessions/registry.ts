@@ -147,8 +147,7 @@ export async function readRecordedLaunch(mapping: TerminalAssociation): Promise<
 export async function processRestrictionArguments(root: string, process: ProcessIdentity & { sessionId: string; sessionFile: string; address: string }): Promise<{ args: string[]; limits: string[]; warning: boolean }> {
   let warning = false;
   try {
-    const registry = createTerminalRegistry(root);
-    const related = (await registry.list(() => {})).filter(row => row.owner.sessionId === process.sessionId && row.owner.sessionFile === process.sessionFile);
+    const registry = createTerminalRegistry(root), related = (await registry.list(() => {})).filter(row => row.owner.sessionId === process.sessionId && row.owner.sessionFile === process.sessionFile);
     warning = related.some(row => row.launchRecorded === true);
     const matches = related.filter(row => row.owner.terminal.address === process.address);
     if (matches.length !== 1 || !matches[0].activityId || !matches[0].launchRecorded) throw new Error('No unique launch');

@@ -25,7 +25,7 @@ import * as localRuntime from "../relocate/local";
 
 type MoveFixture = Awaited<ReturnType<typeof contextRelocateFixture>>;
 const herdrConfig = (f: MoveFixture) => join(f.box.root, "herdr", "config.json");
-async function recordLimitedSource(f: MoveFixture, box: boolean) {
+async function recordLimitedSource(f: MoveFixture, box: boolean, argv = ["--tools", "read"]) {
   const root = join(box ? f.box.root : f.hub.root, "herdr"), file = box ? f.boxTranscript : f.file;
   const cwd = box ? f.arrival : f.cwd, agentDirectory = box ? f.boxAgent : join(f.hub.root, "agent");
   const identity = { pid: process.pid, startIdentity: "context-fixture-process" };
@@ -37,7 +37,7 @@ async function recordLimitedSource(f: MoveFixture, box: boolean) {
       terminal: { coreId: "fixture", terminalId: "fixture-terminal", address: "fixture-terminal", socket: join(root, "fixture.sock"), sessionNamespace: "fixture" } } as any,
     recordedAt: 10, coreStartedAt: 1, activityId: "0123456789abcdef0123456789abcdef",
     environment: { agentDirectory, extensionArguments: [] },
-    launch: { program: "/fixture/pi", cwd, variables: {}, argv: ["--tools", "read"] },
+    launch: { program: "/fixture/pi", cwd, variables: {}, argv },
   }, identity);
   return () => lock.release();
 }
@@ -51,6 +51,15 @@ it.each([false, true])("refuses a limited %s source before changing its home", a
   const result = await f.relocate(box ? mac : destination);
   expect(result).toMatchObject({ ok: false, step: "check", refusal: { code: "unsupported-workspace", message: expect.stringMatching(/tool limits.*nothing was stopped/i) } });
   expect(await f.runtime.homes.read(id)).toEqual(before);
+});
+
+it("moves a source whose only launch option is no-approve", async () => {
+  const f = await contextRelocateFixture();
+  await f.runtime.homes.initialize(id, mac);
+  const release = await recordLimitedSource(f, false, ["--no-approve"]);
+  f.hooks(async (input, run) => { if (input.kind === "destination") await release(); return run(); });
+  const result = await f.relocate();
+  expect(result, JSON.stringify(result)).toMatchObject({ ok: true, value: { home: { machineId: destination, state: "running" } } });
 });
 
 it.each(["finish", "undo"] as const)("can %s an open move with a limited source", async action => {

@@ -80,15 +80,13 @@ const SWITCH = new Set([
 ]);
 const NONINTERACTIVE = new Set(['--print', '-p', '--export', '--list-models', '--help', '-h', '--version', '-v']);
 
-/** Only these flags may leave a private launch record for a deploy. */
+/** Select deploy arguments using Pi 1.11's option boundaries. */
 export function restrictionArguments(argv: readonly string[]): { args: string[]; limits: string[] } {
   const args: string[] = [], limits: string[] = []; let trust = -1;
   for (let i = 0; i < argv.length; i++) {
     const flag = argv[i]; if (flag === '--') break;
     if (['--tools', '-t', '--exclude-tools', '-xt', '--models'].includes(flag)) {
-      const value = argv[++i];
-      if (value === undefined) continue;
-      args.push(flag, value);
+      const value = argv[++i]; if (value === undefined) continue; args.push(flag, value);
       const tools = flag === '--tools' || flag === '-t', excluded = flag === '--exclude-tools' || flag === '-xt';
       const previous = limits.findIndex(name => tools ? name === '--tools' || name === '-t' : excluded && (name === '--exclude-tools' || name === '-xt'));
       if (previous !== -1) limits.splice(previous, 1);

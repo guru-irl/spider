@@ -9,15 +9,15 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { tmpdir } from 'node:os';
 import type { Generation, Owner, SessionId, TerminalIdentity } from '../contracts.js';
-import { createTerminalRegistry, terminalIdentityKey, readRecordedLaunch } from '../sessions/registry.js';
+import { createTerminalRegistry, terminalIdentityKey, readRecordedLaunch, processRestrictionArguments } from '../sessions/registry.js';
 import { createProcessPresence } from '../sessions/presence.js';
 import { createSessionLeases, type ProcessInventoryPorts } from '../sessions/lease.js';
 import { launchSession, type PiSpawnRequest, type SessionLaunchPorts } from '../sessions/launcher.js';
 import { offerResume, resumeOfferShell } from '../sessions/resume.js';
 import { registerHerdrSessions } from '../sessions/register.js';
-import type { RecordedLaunch } from '../sessions/launch-environment.js';
+import { restrictionArguments, type RecordedLaunch } from '../sessions/launch-environment.js';
 
-const disk = vi.hoisted(() => ({ fail: '', failSync: '', events: [] as string[] }));
+const disk = vi.hoisted(() => ({ fail: '', failSync: '', events: [] as string[], beforeOpen: null as null | ((path: string) => Promise<void>) }));
 vi.mock('node:fs/promises', async original => {
   const actual = await original<typeof import('node:fs/promises')>();
   return { ...actual,
@@ -26,6 +26,7 @@ vi.mock('node:fs/promises', async original => {
       await actual.rename(from, to); disk.events.push('rename:' + to);
     },
     open: async (...args: Parameters<typeof actual.open>) => {
+      if (disk.beforeOpen) await disk.beforeOpen(String(args[0]));
       if (disk.fail && args[1] === 'wx' && String(args[0]).includes(disk.fail)) throw Object.assign(new Error('disk full'), { code: 'ENOSPC' });
       const handle = await actual.open(...args), sync = handle.sync.bind(handle);
       handle.sync = async () => { if (disk.failSync && String(args[0]) === disk.failSync) throw Object.assign(new Error('disk sync failed'), { code: 'EIO' }); await sync(); disk.events.push('sync:' + String(args[0])); };
@@ -53,7 +54,7 @@ async function record(snapshot: RecordedLaunch = launch()) {
 function offerPorts(auto: boolean) { return { registry: createTerminalRegistry(root), processInventory: inventory, coreStartedAt: async () => 20, ...(auto ? { autoResumeRoot: root } : {}) }; }
 function resumePorts() { return { ...ports, ...{ resume: { registry: createTerminalRegistry(root), terminal } } }; }
 beforeEach(async () => {
-  disk.fail = ''; disk.failSync = ''; disk.events = [];
+  disk.fail = ''; disk.failSync = ''; disk.events = []; disk.beforeOpen = null;
   root = await mkdtemp(join(await realpath(tmpdir()), 'lenv-')); file = join(root, 'session.jsonl'); agent = join(root, 'agent');
   terminal = { coreId: 'core', terminalId: 'terminal', address: 'terminal', socket: join(root, 'core.sock'), sessionNamespace: 'fixture' } as TerminalIdentity;
   owner = { sessionId: 'saved' as SessionId, generation: 'generation' as Generation, terminal, sessionFile: file, cwd: root, name: 'current name' };
@@ -68,6 +69,66 @@ beforeEach(async () => {
   ports = { leases: inventory.leases, processInventory: inventory, processIdentity: { pid: 101, startIdentity: 'launcher' }, env: { HC_TERMINAL_ID: 'current-terminal', TERM: 'current-term', TMPDIR: '/current-tmp', CURRENT_ONLY: 'keep', API_TOKEN: 'current-token' }, spawnPi: async value => { launches.push(value); return { pid: 102, startIdentity: 'resumed' }; } };
 });
 afterEach(async () => { vi.restoreAllMocks(); await rm(root, { recursive: true, force: true }); });
+
+it.each([
+  { argv: ['--append-system-prompt', 'fixture', '--tools', 'read'], args: ['--tools', 'read'], limits: ['--tools'] },
+  { argv: ['--plan', '--tools', 'read'], args: ['--tools', 'read'], limits: ['--tools'] },
+  { argv: ['--no-approve'], args: ['--no-approve'], limits: [] },
+  { argv: ['--no-approve', '--tools', 'read', '-a'], args: ['--tools', 'read', '-a'], limits: ['--tools'] },
+  { argv: ['-a', '--tools', 'read', '-na'], args: ['--tools', 'read', '-na'], limits: ['--tools'] },
+  { argv: ['--tools', '-bash'], args: ['--tools', '-bash'], limits: ['--tools'] },
+  { argv: ['--tools', '+codemode'], args: ['--tools', '+codemode'], limits: [] },
+  { argv: ['--tools', ' +codemode,-bash'], args: ['--tools', ' +codemode,-bash'], limits: ['--tools'] },
+  { argv: ['--tools', '-bash,+bash'], args: ['--tools', '-bash,+bash'], limits: ['--tools'] },
+  { argv: ['--tools', '+codemode,-bash,+bash'], args: ['--tools', '+codemode,-bash,+bash'], limits: ['--tools'] },
+  { argv: ['--tools', '-bash', '-t', '+codemode'], args: ['--tools', '-bash', '-t', '+codemode'], limits: [] },
+  { argv: ['--exclude-tools', 'bash', '-xt', ''], args: ['--exclude-tools', 'bash', '-xt', ''], limits: [] },
+  { argv: ['--tools', ''], args: ['--tools', ''], limits: ['--tools'] },
+  { argv: ['--exclude-tools', '-bash'], args: ['--exclude-tools', '-bash'], limits: ['--exclude-tools'] },
+  { argv: ['--exclude-tools', ''], args: ['--exclude-tools', ''], limits: [] },
+  { argv: ['--agent-dir', '--tools', 'read'], args: [], limits: [] },
+  { argv: ['--agent-dir', '/fixture/agent', '--tools', 'read'], args: ['--tools', 'read'], limits: ['--tools'] },
+  { argv: ['--tools', '--agent-dir', '/fixture/agent', 'read'], args: ['--tools', 'read'], limits: ['--tools'] },
+  { argv: ['--api-key', '--agent-dir', '/fixture/agent', '--tools', 'read'], args: [], limits: [] },
+  { argv: ['--name', '--', '--tools', '--agent-dir'], args: ['--tools', ' --agent-dir'], limits: ['--tools'] },
+  { argv: ['--name', '--', '--exclude-tools', '--agent-dir'], args: ['--exclude-tools', ' --agent-dir'], limits: ['--exclude-tools'] },
+  { argv: ['--name', '--', '--models', '--agent-dir'], args: ['--models', ' --agent-dir'], limits: [] },
+  { argv: ['--tools=read', '--no-tools=ignored'], args: [], limits: [] },
+  { argv: ['--api-key', '--tools', '--tools', 'read'], args: ['--tools', 'read'], limits: ['--tools'] },
+  { argv: ['--tools', 'read', '--', '--no-tools'], args: ['--tools', 'read'], limits: ['--tools'] },
+])('selects restriction arguments from $argv', ({ argv, args, limits }) => {
+  expect(restrictionArguments(argv)).toEqual({ args, limits });
+});
+
+it('finds a verified launch despite an unrelated damaged terminal record', async () => {
+  await record(launch(['--tools', 'read']));
+  await writeFile(join(root, 'terminals', 'damaged.json'), '{broken', { mode: 0o600 });
+  await expect(processRestrictionArguments(root, { pid: 2147483647, startIdentity: 'old', sessionId: 'saved', sessionFile: file, address: terminal.address }))
+    .resolves.toEqual({ args: ['--tools', 'read'], limits: ['--tools'], warning: false });
+});
+
+it('refuses ambiguous launch records for the same running session', async () => {
+  await record(launch(['--tools', 'read']));
+  const other = { ...terminal, terminalId: 'other' } as TerminalIdentity;
+  await createTerminalRegistry(root).record({ ...mapping(), owner: { ...owner, terminal: other }, launch: launch([]) },
+    { pid: 2147483647, startIdentity: 'old' });
+  await expect(processRestrictionArguments(root, { pid: 2147483647, startIdentity: 'old', sessionId: 'saved', sessionFile: file, address: terminal.address }))
+    .resolves.toEqual({ args: [], limits: [], warning: true });
+});
+
+it('refuses tool restrictions if the terminal mapping changes during the read', async () => {
+  await record(launch(['--tools', 'read']));
+  const privateFile = secretPath(), mappingFile = join(root, 'terminals', terminalIdentityKey(terminal) + '.json');
+  disk.beforeOpen = async path => {
+    if (path !== privateFile) return;
+    disk.beforeOpen = null;
+    const mapping = JSON.parse(await readFile(mappingFile, 'utf8'));
+    mapping.owner.sessionId = 'replacement';
+    await writeFile(mappingFile, JSON.stringify(mapping), { mode: 0o600 });
+  };
+  await expect(processRestrictionArguments(root, { pid: 2147483647, startIdentity: 'old', sessionId: 'saved', sessionFile: file, address: terminal.address }))
+    .resolves.toEqual({ args: [], limits: [], warning: true });
+});
 
 it.each([false, true])('%s resume restores launch variables and tools without resetting session state', async auto => {
   await record();

@@ -201,13 +201,21 @@ export function spawnDurableChild(spec: ChildSpawnSpec): ChildHandle {
   const logPath = join(launch.directory, 'supervisor.log');
   const log = openSync(logPath, 'a', 0o600);
   try {
-    const launcherSource = `import {spawn} from 'node:child_process';
+    const failureSource = `const dir=dirname(process.argv[2]),starting=join(dir,'starting.json'),exit=join(dir,'exit.json'),logPath=join(dir,'supervisor.log');
+const report=reason=>{if(!existsSync(starting))try{writeFileSync(exit,JSON.stringify({exitCode:1,result:'Subagent supervisor '+reason+'. See '+logPath}),{mode:0o600,flag:'wx'});}catch(error){if(error.code!=='EEXIST')console.error(error);}};`;
+    const launcherSource = `import {spawn} from 'node:child_process';import{existsSync,watch,writeFileSync}from'node:fs';import{dirname,join}from'node:path';
+${failureSource}
+let watcher;try{watcher=watch(dir,()=>{if(existsSync(starting))release()});}catch(error){report('could not watch startup: '+error.message);process.exit(1);}
 const child=spawn(process.execPath,[process.argv[1],process.argv[2],String(process.pid)],{detached:true,stdio:'inherit',windowsHide:true});
-child.on('error',error=>{console.error(error);process.exitCode=1});child.unref();`;
-    const hostedSource = `import {spawn} from 'node:child_process';import{openSync,closeSync}from'node:fs';import{dirname}from'node:path';
+function release(){watcher.close();child.unref();}
+child.on('error',error=>{report('could not be started: '+error.message);release();process.exitCode=1});
+child.on('exit',(code,signal)=>{report(signal?'exited on '+signal:'exited with code '+code);release();});
+if(existsSync(starting))release();`;
+    const hostedSource = `import {spawn} from 'node:child_process';import{existsSync,openSync,closeSync,writeFileSync}from'node:fs';import{dirname,join}from'node:path';
+${failureSource}
 const log=openSync(process.argv[3],'a',0o600);
-const child=spawn(process.execPath,[process.argv[1],process.argv[2]],{detached:true,stdio:['ignore',log,log],windowsHide:true,env:{...process.env,TMPDIR:dirname(process.argv[2])}});closeSync(log);
-child.on('error',error=>{console.error(error);process.exitCode=1});child.on('close',code=>{process.exitCode=code??1});`;
+const child=spawn(process.execPath,[process.argv[1],process.argv[2]],{detached:true,stdio:['ignore',log,log],windowsHide:true,env:{...process.env,TMPDIR:dir}});closeSync(log);
+child.on('error',error=>{report('could not be started: '+error.message);console.error(error);process.exitCode=1});child.on('close',(code,signal)=>{report(signal?'exited on '+signal:'exited with code '+code);process.exitCode=code??1});`;
     const entry = launch.entry ?? supervisorEntry();
     const env: NodeJS.ProcessEnv = { ...process.env, TMPDIR: launch.directory };
     // Herdr also signals processes carrying the closing terminal's HC_SCOPE, even after setsid.

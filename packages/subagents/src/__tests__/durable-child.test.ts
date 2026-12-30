@@ -4,6 +4,7 @@ import { spawn, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync, existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { createConnection } from 'node:net';
 import * as adoption from '../durable-adoption';
@@ -25,6 +26,11 @@ const parentEntry = testScratchPath('durable-parent.mjs');
 const childEntry = testScratchPath('durable-fake-pi.mjs');
 const slowEntry = testScratchPath('durable-slow-supervisor.mjs');
 const heldEntry = testScratchPath('durable-held-supervisor.mjs');
+const brokenEntry = testScratchPath('durable-broken-supervisor.mjs');
+const earlyExitEntry = testScratchPath('durable-early-exit-supervisor.mjs');
+const delayedFailureEntry = testScratchPath('durable-delayed-failure-supervisor.mjs');
+const fakeHc = testScratchPath('durable-fake-hc.mjs');
+const failSpawn = testScratchPath('durable-fail-spawn.mjs');
 const cleanups: (() => Promise<unknown> | unknown)[] = [];
 async function until<T>(probe: () => T | Promise<T>, check: (value: T) => boolean, timeout = 10000): Promise<T> {
   const end = Date.now() + timeout;
@@ -53,12 +59,24 @@ function fixture(longPath = false, existingDb?: Db) {
 
 beforeAll(async () => {
   await build({ configFile: resolve('vite.herdr.config.mjs'), mode: 'subagent-supervisor', logLevel: 'silent' });
-  writeFileSync(slowEntry, `import {writeFileSync,readFileSync,existsSync} from 'node:fs';import{dirname,join}from'node:path';import{setTimeout as delay}from'node:timers/promises';
-const dir=dirname(process.argv[2]);writeFileSync(join(dir,'launched.json'),JSON.stringify({pid:process.pid}));
+  writeFileSync(slowEntry, `import {appendFileSync,writeFileSync,readFileSync,existsSync} from 'node:fs';import{dirname,join}from'node:path';import{setTimeout as delay}from'node:timers/promises';
+const dir=dirname(process.argv[2]);appendFileSync(join(dir,'launch-count'),'start\\n');writeFileSync(join(dir,'launched.json'),JSON.stringify({pid:process.pid,launcherPid:process.ppid}));
 while(!existsSync(join(dir,'start')))await delay(10);
 writeFileSync(join(dir,'starting.json'),JSON.stringify({version:1,supervisorPid:process.pid,startedAt:Date.now(),supervisorStartTime:JSON.parse(readFileSync(join(dir,'identity.json'),'utf8'))}));
 while(!existsSync(join(dir,'continue')))await delay(10);
 await import(${JSON.stringify(runtime)});`);
+  writeFileSync(brokenEntry, "import 'missing-supervisor-fixture';\n");
+  writeFileSync(delayedFailureEntry, `import{existsSync,writeFileSync}from'node:fs';import{dirname,join}from'node:path';import{setTimeout as delay}from'node:timers/promises';
+const dir=dirname(process.argv[2]);writeFileSync(join(dir,'launched.json'),JSON.stringify({pid:process.pid}));while(!existsSync(join(dir,'start')))await delay(10);await import(${JSON.stringify(brokenEntry)});`);
+  writeFileSync(failSpawn, `import childProcess from 'node:child_process';import{syncBuiltinESMExports}from'node:module';import{EventEmitter}from'node:events';
+if(process.argv[1]===${JSON.stringify(brokenEntry)}){childProcess.spawn=()=>{const child=new EventEmitter();child.unref=()=>{};queueMicrotask(()=>{child.emit('error',Object.assign(new Error('fixture spawn failure'),{code:'EAGAIN'}));child.emit('close',-1,null)});return child};syncBuiltinESMExports()}`);
+  writeFileSync(earlyExitEntry, `import {readFileSync,writeFileSync} from 'node:fs';import{dirname,join}from'node:path';
+const dir=dirname(process.argv[2]),env=JSON.parse(readFileSync(process.argv[2],'utf8')).env;writeFileSync(join(dir,'launched.json'),JSON.stringify({pid:process.pid,launcherPid:process.ppid}));
+if(env.EARLY_STARTING)writeFileSync(join(dir,'starting.json'),'{}');
+if(env.EARLY_RECEIPT)writeFileSync(join(dir,'exit.json'),JSON.stringify({exitCode:0,result:'saved result'}));`);
+  writeFileSync(fakeHc, `#!${process.execPath}\nimport{spawn}from'node:child_process';
+const args=process.argv.slice(2), i=args.indexOf('--');
+if(i<0)process.exit(2);const child=spawn(args[i+1],args.slice(i+2),{detached:true,stdio:'ignore'});child.unref();\n`, { mode: 0o700 });
   // Hold the real supervisor at its listener callback, after the child has started.
   writeFileSync(heldEntry, `import {Server} from 'node:net';import {writeFileSync,existsSync} from 'node:fs';import {dirname,join} from 'node:path';import {setTimeout as delay} from 'node:timers/promises';
 const dir=dirname(process.argv[2]),listen=Server.prototype.listen;
@@ -89,6 +107,170 @@ function slowFixture() {
   cleanups.push(() => { const pid = json(join(f.directory, 'launched.json'))?.pid; if (pid && isProcessAlive(pid)) process.kill(pid, 'SIGKILL'); });
   return f;
 }
+
+test.each(['normal', 'hosted'] as const)('a %s launcher reports a supervisor that cannot load', async kind => {
+  const f = fixture();
+  const spec = { ...f.spec, supervisor: { ...f.spec.supervisor, entry: brokenEntry, ...(kind === 'hosted' ? { hcBinary: fakeHc } : {}) } };
+  const handle = defaultSpawner(spec); handle.detach();
+  try {
+    const saved = await until<{ exitCode: number; result: string }>(() => json(join(f.directory, 'exit.json')), Boolean, 2000);
+    expect(saved).toMatchObject({ exitCode: 1, result: expect.stringContaining(join(f.directory, 'supervisor.log')) });
+    expect(saved.result).toMatch(/exit.*(?:1|code)/i);
+    expect(await handle.wait()).toEqual(saved);
+    expect(readFileSync(join(f.directory, 'supervisor.log'), 'utf8')).toContain('missing-supervisor-fixture');
+  } finally { handle.release?.(); }
+}, 30000);
+
+test.each(['normal', 'hosted'] as const)('a %s launcher reports a supervisor spawn failure', async kind => {
+  vi.stubEnv('NODE_OPTIONS', `--import=${pathToFileURL(failSpawn).href}`);
+  cleanups.push(() => vi.unstubAllEnvs());
+  const f = fixture();
+  const spec = { ...f.spec, supervisor: { ...f.spec.supervisor, entry: brokenEntry, ...(kind === 'hosted' ? { hcBinary: fakeHc } : {}) } };
+  const handle = defaultSpawner(spec); handle.detach();
+  try {
+    const saved = await until<{ exitCode: number; result: string }>(() => json(join(f.directory, 'exit.json')), Boolean, 2000);
+    expect(saved).toMatchObject({ exitCode: 1, result: expect.stringContaining('fixture spawn failure') });
+    expect(saved.result).toContain(join(f.directory, 'supervisor.log'));
+    expect(await handle.wait()).toEqual(saved);
+  } finally { handle.release?.(); }
+}, 30000);
+
+test.each([
+  ['normal', 'before'], ['normal', 'after'], ['hosted', 'before'], ['hosted', 'after'],
+] as const)('a %s launcher reports a failure %s same-process reload adoption', async (kind, timing) => {
+  const f = slowFixture();
+  const spec = { ...f.spec, supervisor: { ...f.spec.supervisor, entry: delayedFailureEntry, ...(kind === 'hosted' ? { hcBinary: fakeHc } : {}) } };
+  const handle = defaultSpawner(spec); handle.detach();
+  registerShared({ sessionId: 'planner', runId: f.id, dbPath: f.spec.supervisor.dbPath, handle, mode: 'rpc', survivable: true });
+  registerChild('planner', f.id, handle);
+  await until(() => json(join(f.directory, 'launched.json')), Boolean);
+  const hooks = new Map<string, Function>();
+  registerSubagentActions({ registerAction() {} }, { on: (name: string, handler: Function) => hooks.set(name, handler) });
+  await hooks.get('session_shutdown')!({ reason: 'reload' }, { sessionManager: { getSessionId: () => 'planner' } });
+  if (timing === 'before') { writeFileSync(join(f.directory, 'start'), ''); await handle.wait(); }
+  const notices: any[] = [];
+  const adopted = adoptReloadedChildren({ db: f.db, sessionId: 'planner', cwd: resolve('.'), runDbPath: f.spec.supervisor.dbPath,
+    pi: { sendMessage: (message: any) => notices.push(message) } });
+  expect(adopted.adopted).toContain(f.id);
+  if (timing === 'after') writeFileSync(join(f.directory, 'start'), '');
+  await until(() => notices.length, count => count === 1);
+  const saved = f.store.get(f.id)!;
+  expect(saved).toMatchObject({ status: 'failed', result: expect.stringContaining(join(f.directory, 'supervisor.log')) });
+  expect(notices[0].customType).toBe('spider.subagent_done');
+  expect(notices[0].details.output).toContain(join(f.directory, 'supervisor.log'));
+  expect(existsSync(f.spec.env.FAKE_STATE)).toBe(false);
+}, 30000);
+
+test.each(['normal', 'hosted'] as const)('a %s pending launcher cannot start the same run twice', async kind => {
+  const f = slowFixture();
+  const spec = { ...f.spec, supervisor: { ...f.spec.supervisor, ...(kind === 'hosted' ? { hcBinary: fakeHc } : {}) } };
+  const handle = defaultSpawner(spec); handle.detach();
+  const launched = await until<{ pid: number }>(() => json(join(f.directory, 'launched.json')), Boolean);
+  try {
+    expect(() => defaultSpawner(spec)).toThrow();
+    writeFileSync(join(f.directory, 'identity.json'), JSON.stringify(processStartTime(launched.pid)));
+    writeFileSync(join(f.directory, 'start'), ''); writeFileSync(join(f.directory, 'continue'), '');
+    expect(await handle.steer!('finish once')).toMatchObject({ delivered: true });
+    expect(await handle.wait()).toMatchObject({ exitCode: 0 });
+    expect(readFileSync(join(f.directory, 'launch-count'), 'utf8')).toBe('start\n');
+  } finally { handle.release?.(); }
+}, 30000);
+
+test.each(['normal', 'hosted'] as const)('a %s launcher reports a clean exit before startup', async kind => {
+  const f = fixture();
+  const spec = { ...f.spec, supervisor: { ...f.spec.supervisor, entry: earlyExitEntry, ...(kind === 'hosted' ? { hcBinary: fakeHc } : {}) } };
+  const handle = defaultSpawner(spec); handle.detach();
+  try {
+    expect(await handle.wait()).toMatchObject({ exitCode: 1, result: expect.stringContaining('exited with code 0') });
+    expect(json(join(f.directory, 'exit.json')).result).toContain(join(f.directory, 'supervisor.log'));
+  } finally { handle.release?.(); }
+}, 30000);
+
+test.each(['normal', 'hosted'] as const)('a %s launcher preserves an early saved outcome and ignores a started supervisor', async kind => {
+  for (const [starting, receipt] of [[false, true], [true, false]] as const) {
+    const f = fixture();
+    const spec = { ...f.spec, env: { ...f.spec.env, ...(starting ? { EARLY_STARTING: '1' } : {}), ...(receipt ? { EARLY_RECEIPT: '1' } : {}) },
+      supervisor: { ...f.spec.supervisor, entry: earlyExitEntry, ...(kind === 'hosted' ? { hcBinary: fakeHc } : {}) } };
+    const handle = defaultSpawner(spec); handle.detach();
+    try {
+      const launched = await until<{ pid: number; launcherPid: number }>(() => json(join(f.directory, 'launched.json')), Boolean);
+      await until(() => isProcessAlive(launched.pid), alive => !alive, 2000);
+      await until(() => isProcessAlive(launched.launcherPid), alive => !alive, 2000);
+      expect(json(join(f.directory, 'exit.json'))).toEqual(receipt ? { exitCode: 0, result: 'saved result' } : null);
+      if (receipt) expect(await handle.wait()).toEqual({ exitCode: 0, result: 'saved result' });
+    } finally { handle.release?.(); }
+  }
+}, 30000);
+
+test.each(['normal', 'hosted'] as const)('a %s launcher survives parent loss before a slow supervisor starts', async kind => {
+  const f = slowFixture();
+  const spec = { ...f.spec, supervisor: { ...f.spec.supervisor, ...(kind === 'hosted' ? { hcBinary: fakeHc } : {}) } };
+  const input = join(f.directory, 'parent.json'), ready = join(f.directory, 'parent-ready.json');
+  writeFileSync(input, JSON.stringify({ spec, ready, result: join(f.directory, 'old-result.json') }));
+  const parent = spawn(process.execPath, [parentEntry, input], { stdio: 'ignore' });
+  cleanups.push(() => { try { parent.kill('SIGKILL'); } catch {} });
+  await until(() => json(ready), Boolean);
+  const launched = await until<{ pid: number; launcherPid: number }>(() => json(join(f.directory, 'launched.json')), Boolean);
+  expect(launched.launcherPid).toBeGreaterThan(1);
+  expect(isProcessAlive(launched.launcherPid)).toBe(true);
+  const stopped = once(parent, 'exit'); parent.kill('SIGHUP'); await stopped;
+  const resumed = connectDurableChild(f.directory); resumed.detach();
+  try {
+    expect(json(join(f.directory, 'exit.json'))).toBeNull();
+    writeFileSync(join(f.directory, 'identity.json'), JSON.stringify(processStartTime(launched.pid)));
+    writeFileSync(join(f.directory, 'start'), ''); writeFileSync(join(f.directory, 'continue'), '');
+    expect(await resumed.steer!('finish after parent loss')).toMatchObject({ delivered: true });
+    expect(await resumed.wait()).toMatchObject({ exitCode: 0 });
+    await until(() => isProcessAlive(launched.pid), alive => !alive, 2000);
+    await until(() => isProcessAlive(launched.launcherPid), alive => !alive, 2000);
+  } finally { resumed.release?.(); }
+}, 30000);
+
+test.each(['normal', 'hosted'] as const)('a %s launcher survives reload before a slow supervisor starts', async kind => {
+  const f = slowFixture();
+  const spec = { ...f.spec, supervisor: { ...f.spec.supervisor, ...(kind === 'hosted' ? { hcBinary: fakeHc } : {}) } };
+  const first = defaultSpawner(spec); first.detach();
+  const launched = await until<{ pid: number; launcherPid: number }>(() => json(join(f.directory, 'launched.json')), Boolean);
+  expect(launched.launcherPid).toBeGreaterThan(1);
+  first.release?.();
+  const resumed = connectDurableChild(f.directory); resumed.detach();
+  try {
+    expect(json(join(f.directory, 'exit.json'))).toBeNull();
+    writeFileSync(join(f.directory, 'identity.json'), JSON.stringify(processStartTime(launched.pid)));
+    writeFileSync(join(f.directory, 'start'), ''); writeFileSync(join(f.directory, 'continue'), '');
+    expect(await resumed.steer!('finish after reload')).toMatchObject({ delivered: true });
+    expect(await resumed.wait()).toMatchObject({ exitCode: 0 });
+    await until(() => isProcessAlive(launched.pid), alive => !alive, 2000);
+    await until(() => isProcessAlive(launched.launcherPid), alive => !alive, 2000);
+  } finally { resumed.release?.(); }
+}, 30000);
+
+test.each(['normal', 'hosted'] as const)('a %s supervisor result survives parent loss after its database event', async kind => {
+  const f = fixture();
+  const spec = { ...f.spec, supervisor: { ...f.spec.supervisor, ...(kind === 'hosted' ? { hcBinary: fakeHc } : {}) } };
+  const input = join(f.directory, 'parent.json'), ready = join(f.directory, 'parent-ready.json');
+  writeFileSync(input, JSON.stringify({ spec, ready, result: join(f.directory, 'old-result.json') }));
+  const parent = spawn(process.execPath, [parentEntry, input], { stdio: 'ignore' });
+  cleanups.push(() => { try { parent.kill('SIGKILL'); } catch {} });
+  await until(() => json(ready), Boolean);
+  await until(() => json(f.spec.env.FAKE_STATE), Boolean);
+  expect(f.db.prepare("SELECT 1 FROM run_events WHERE run_id=? AND type='child_supervisor'").get(f.id)).toBeDefined();
+  const stopped = once(parent, 'exit'); parent.kill('SIGHUP'); await stopped;
+  const resumed = connectDurableChild(f.directory); resumed.detach();
+  expect(await resumed.steer!('recover after event')).toMatchObject({ delivered: true });
+  resumed.release?.();
+  await until(() => f.store.get(f.id)?.status, status => status === 'done');
+  await until(() => json(join(f.directory, 'exit.json')), Boolean);
+  const notices: any[] = [];
+  const ctx = { db: f.db, sessionId: 'planner', cwd: resolve('.'), runDbPath: f.spec.supervisor.dbPath,
+    pi: { sendMessage: (message: any) => notices.push(message) } };
+  adoptReloadedChildren(ctx);
+  await until(() => notices.length, count => count === 1);
+  expect(f.store.get(f.id)).toMatchObject({ status: 'done', result: 'Finished recover after event\n\n1 steer(s) delivered.' });
+  expect(notices[0].details.output).toContain('Finished recover after event');
+  adoptReloadedChildren(ctx);
+  expect(notices).toHaveLength(1);
+}, 30000);
 
 test('waiting for the supervisor to launch does not consume its startup deadline', async () => {
   const f = slowFixture(), h = defaultSpawner(f.spec); h.detach();

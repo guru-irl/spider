@@ -18,9 +18,59 @@ import { inspectSession } from "../session-file";
 import * as priority from "../relocate/box-departure-priority";
 import * as coreRuntime from "../runtime";
 import { boxSessionFile } from "../relocate/context-placement";
+import { claimIdLock, localBootId } from "@spider/herdr/sessions/id-lock";
+import { createProcessPresence } from "@spider/herdr/sessions/presence";
+import { createTerminalRegistry } from "@spider/herdr/sessions/registry";
+import * as localRuntime from "../relocate/local";
 
 type MoveFixture = Awaited<ReturnType<typeof contextRelocateFixture>>;
 const herdrConfig = (f: MoveFixture) => join(f.box.root, "herdr", "config.json");
+async function recordLimitedSource(f: MoveFixture, box: boolean) {
+  const root = join(box ? f.box.root : f.hub.root, "herdr"), file = box ? f.boxTranscript : f.file;
+  const cwd = box ? f.arrival : f.cwd, agentDirectory = box ? f.boxAgent : join(f.hub.root, "agent");
+  const identity = { pid: process.pid, startIdentity: "context-fixture-process" };
+  const lock = await claimIdLock(root, id, identity, async () => ({ kind: "live", startIdentity: identity.startIdentity }), { bootId: localBootId });
+  f.onClose(() => lock.release());
+  await createProcessPresence(root).record({ ...identity, sessionId: id as any, sessionFile: file, sessionName: null, kind: "top-level", hcAddress: "fixture-terminal" as any });
+  await createTerminalRegistry(root).record({
+    owner: { sessionId: id, generation: "fixture", sessionFile: file, cwd, name: null,
+      terminal: { coreId: "fixture", terminalId: "fixture-terminal", address: "fixture-terminal", socket: join(root, "fixture.sock"), sessionNamespace: "fixture" } } as any,
+    recordedAt: 10, coreStartedAt: 1, activityId: "0123456789abcdef0123456789abcdef",
+    environment: { agentDirectory, extensionArguments: [] },
+    launch: { program: "/fixture/pi", cwd, variables: {}, argv: ["--tools", "read"] },
+  }, identity);
+  return () => lock.release();
+}
+
+it.each([false, true])("refuses a limited %s source before changing its home", async box => {
+  const f = await contextRelocateFixture();
+  if (box) expect(await f.relocate()).toMatchObject({ ok: true });
+  else await f.runtime.homes.initialize(id, mac);
+  const before = await f.runtime.homes.read(id);
+  await recordLimitedSource(f, box);
+  const result = await f.relocate(box ? mac : destination);
+  expect(result).toMatchObject({ ok: false, step: "check", refusal: { code: "unsupported-workspace", message: expect.stringMatching(/tool limits.*nothing was stopped/i) } });
+  expect(await f.runtime.homes.read(id)).toEqual(before);
+});
+
+it.each(["finish", "undo"] as const)("can %s an open move with a limited source", async action => {
+  const f = await contextRelocateFixture();
+  expect(await f.relocate()).toMatchObject({ ok: true });
+  f.hooks(async (input, run) => input.kind === "stop"
+    ? { ok: false, refusal: { code: "source-unreachable", message: "Fixture interruption", nextStep: "Retry." } } : run());
+  expect(await f.relocate(mac)).toMatchObject({ ok: false, step: "stop-source", home: { state: "moving", machineId: destination } });
+  f.hooks(undefined);
+  const release = await recordLimitedSource(f, true);
+  const create = vi.mocked(localRuntime.createLocalRuntime).getMockImplementation()!;
+  vi.mocked(localRuntime.createLocalRuntime).mockImplementation((options, io) => {
+    const runtime = create(options, io);
+    if (options.config.machineId !== destination) return runtime;
+    return { ...runtime, async stop(...args) { await release(); return runtime.stop(...args); } };
+  });
+  const target = action === "finish" ? mac : destination;
+  const result = await f.relocate(target);
+  expect(result, JSON.stringify(result)).toMatchObject({ ok: true, value: { disposition: action === "finish" ? "relocated" : "undone", home: { machineId: target, state: "running" } } });
+});
 function recordBoxAgent(f: MoveFixture, agentDirectory: string) {
   const file = herdrConfig(f), config = JSON.parse(readFileSync(file, "utf8"));
   writeFileSync(`${file}.new`, JSON.stringify({ ...config, agentDirectory }), { mode: 0o600, flag: "wx" });

@@ -14,7 +14,7 @@ import { contextMovingHome, inspectContextSource } from "../relocate/context-pla
 import { createHomeStore } from "../relocate/home";
 import { createRelocateAdapters } from "../relocate/adapters";
 import { createHomeSupervisor } from "../relocate/supervisor";
-import { createLocalRuntime, inspectLocalSource, type LocalRuntime } from "../relocate/local";
+import { inspectLocalSource, type LocalRuntime } from "../relocate/local";
 import { stopContextSource } from "../relocate/transfer";
 import * as sessionFiles from "../session-file";
 import { inspectLocalBackgroundJobs } from "../relocate/local-writers";
@@ -105,6 +105,18 @@ async function registeredSource(f: ReturnType<typeof fixture>, argv: string[] | 
     launch: { program: "/fixture/pi", cwd: f.cwd, variables: {}, argv },
   }, identity);
   return { lockRoot, identity };
+}
+async function checkSource(f: ReturnType<typeof fixture>, p: ContextRelocatePlan) {
+  vi.stubEnv("SPIDER_ROAM_PI", process.execPath);
+  f.options.config.peers.push({ machineId: box, alias: "box.invalid", node: "/node", pi: "/pi", cli: "/spider", core: "/core", globalRoot: "/root" });
+  f.options.transport.exec = async (_peer, _argv, options) => {
+    const request = JSON.parse(options.stdin!.toString());
+    const reply = request.kind === "hello"
+      ? { ok: true, value: { version: 1, machineId: box, pi: true, spider: true, contextOnlyMove: 1, repoMemoryStartV1: true, boxOrigin: 1 } }
+      : { ok: false, refusal: { code: "destination-not-provisioned", message: "Destination reached", nextStep: "Retry." } };
+    return Buffer.from(JSON.stringify(reply));
+  };
+  return f.adapters.ports.check({ sessionId: sid, destinationMachine: box }, p.source, p.moveId);
 }
 describe("ordinary Mac source", () => {
   it.each(["running", "starting"] as const)("restarts the local home with its own %s background job", async state => {
@@ -248,49 +260,37 @@ describe("ordinary Mac source", () => {
     { argv: ["--system-prompt", "fixture-prompt", "--models", "provider/model", "--no-skills", "--custom-policy=restricted"], limited: false },
     { argv: ["--api-key", "--tools", "--name", "--no-tools", "--", "--tools", "read"], limited: false },
   ])("checks tool limits before Stop for $argv", async ({ argv, limited }) => {
-    const f = fixture(), { plan: p, moving } = await plan(f);
+    const f = fixture(), { plan: p } = await plan(f);
     const { lockRoot, identity } = await registeredSource(f, argv);
-    await f.homes.compareAndSwap(p.source, moving);
-    const local = createLocalRuntime(f.options);
-    const stop = vi.spyOn(local, "stop").mockResolvedValue({ ok: false, refusal: { code: "session-busy", message: "Stop reached", nextStep: "Retry." } });
-    const result = await stopContextSource(p, f.options, local);
+    const result = await checkSource(f, p);
     if (limited) {
-      expect(stop).not.toHaveBeenCalled();
       expect(result).toMatchObject({ ok: false, refusal: { message: expect.stringMatching(/tool limits.*move would lose them.*nothing was stopped/i) } });
       if (argv && !result.ok) expect(result.refusal.message).toContain(argv.includes("--no-tools") ? "--no-tools" : argv[0]);
     } else {
-      expect(stop).toHaveBeenCalledOnce();
-      expect(result).toMatchObject({ ok: false, refusal: { message: "Stop reached" } });
+      expect(result).toMatchObject({ ok: false, refusal: { message: "Destination reached" } });
     }
+    expect(await f.homes.read(sid)).toEqual(p.source);
     expect(await inspectIdLock(lockRoot, sid)).toMatchObject({ identity });
   });
 
-  it("allows Stop to begin when a live session's launch record is unreadable", async () => {
-    const f = fixture(), { plan: p, moving } = await plan(f);
+  it("allows the check to continue when a live session's launch record is unreadable", async () => {
+    const f = fixture(), { plan: p } = await plan(f);
     await registeredSource(f, ["--no-tools"]);
     const directory = join(f.global.root, "agent", "spider", "herdr", "launch-environments");
     writeFileSync(join(directory, readdirSync(directory)[0]), "{broken", { mode: 0o600 });
-    await f.homes.compareAndSwap(p.source, moving);
-    const local = createLocalRuntime(f.options);
-    const stop = vi.spyOn(local, "stop").mockResolvedValue({ ok: false, refusal: { code: "session-busy", message: "Stop reached", nextStep: "Retry." } });
-    expect(await stopContextSource(p, f.options, local)).toMatchObject({ ok: false, refusal: { message: "Stop reached" } });
-    expect(stop).toHaveBeenCalledOnce();
+    expect(await checkSource(f, p)).toMatchObject({ ok: false, refusal: { message: "Destination reached" } });
   });
 
   it("does not refuse from a record when the source owner changes during inspection", async () => {
-    const f = fixture(), { plan: p, moving } = await plan(f);
+    const f = fixture(), { plan: p } = await plan(f);
     await registeredSource(f, ["--no-tools"]);
-    await f.homes.compareAndSwap(p.source, moving);
     const inspect = idLocks.inspectIdLock;
     let reads = 0;
     vi.spyOn(idLocks, "inspectIdLock").mockImplementation(async (...args) => {
       const lock = await inspect(...args);
       return ++reads === 2 && lock ? { ...lock, identity: { ...lock.identity, startIdentity: "replacement" } } : lock;
     });
-    const local = createLocalRuntime(f.options);
-    const stop = vi.spyOn(local, "stop").mockResolvedValue({ ok: false, refusal: { code: "session-busy", message: "Stop reached", nextStep: "Retry." } });
-    expect(await stopContextSource(p, f.options, local)).toMatchObject({ ok: false, refusal: { message: "Stop reached" } });
-    expect(stop).toHaveBeenCalledOnce();
+    expect(await checkSource(f, p)).toMatchObject({ ok: false, refusal: { message: "Destination reached" } });
   });
 
   it("allows source inspection when the running session has no launch record", async () => {

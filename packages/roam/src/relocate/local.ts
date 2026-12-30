@@ -485,6 +485,7 @@ export async function stopLocalSession(sessionId: SessionId, moving: MovingHome 
         { const blocked = await beforeStep(); if (blocked) return blocked; }
         const operation: Operation = {id:`${moving.moveId}-shutdown`,machineId:moving.machineId,expectedEpoch:moving.epoch,kind:"session-shutdown",args:{sessionId,moveId:moving.moveId,v0:true}};
         trace.shutdown = time ? await io.shutdown(operation, time.remaining()) : await io.shutdown(operation);
+        if (expired()) return timedOut();
       }
       substep = "fallback-signal";
       if (!trace.shutdown?.delivered && (await io.probe(pid)).kind !== "absent") {
@@ -508,14 +509,14 @@ export async function stopLocalSession(sessionId: SessionId, moving: MovingHome 
         const held = await io.inspect(sessionId);
         if (held && !expectedLock(held)) return busy([`PID ${held.identity.pid} (pi)`]);
         const alive: string[] = [];
-        let rootGone = false;
+        let rootGone = false, survivor = root;
         for (const member of [root,...children]) {
           target = member;
           const state = await io.probe(member.pid);
-          if (state.kind === "unknown" || state.kind === "live" && state.startIdentity === member.startIdentity) alive.push(processName(member));
+          if (state.kind === "unknown" || state.kind === "live" && state.startIdentity === member.startIdentity) { if (!alive.length) survivor = member; alive.push(processName(member)); }
           else if (member === root) rootGone = true;
         }
-        target = root;
+        target = survivor;
         if (!alive.length || clock.now() >= deadline) alive.push(...await io.groupBlockers(groups));
         if (!alive.length) break;
         if (clock.now() >= deadline) return busy(alive);
@@ -1332,6 +1333,8 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
     try {
       if (timeExpired(time)) return relocationStopTimeout(step);
       return await withSessionState(id,async()=>{
+      if (timeExpired(time)) return relocationStopTimeout(step);
+      step = "verify-home";
       if (moving) {
         if (!await currentMoving(moving))
           return refusal("home-conflict","The source moving home changed before shutdown.");

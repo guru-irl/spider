@@ -4,7 +4,7 @@ import { chmodSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, wri
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { expect, onTestFinished, test } from 'vitest';
-import { localNodePath } from '../setup/local-node.js';
+import { localNodePath, resumeLaunchEnvironment } from '../setup/local-node.js';
 import { usePlatform } from './fake-platform.js';
 
 function fixture() {
@@ -54,5 +54,13 @@ test.each(['broken', 'directory', 'non-executable', 'unprivate'] as const)('a %s
     symlinkSync(first, link);
   }
   expect(localNodePath(root)).toBe(process.execPath);
+  expect(() => localNodePath(root, true)).toThrow(/node-bin/);
+});
+
+test('a folder that PATH cannot hold is never added to it', () => {
+  const base = fixture(), root = join(base.root, 'with:colon'); usePlatform('darwin');
+  mkdirSync(root, { mode: 0o700 }); symlinkSync(base.first, join(root, 'node-bin'));
+  expect(localNodePath(root)).toBe(process.execPath);
+  expect(resumeLaunchEnvironment({ PATH: '/usr/bin' }, root)).toEqual({ PATH: '/usr/bin' });
   expect(() => localNodePath(root, true)).toThrow(/node-bin/);
 });

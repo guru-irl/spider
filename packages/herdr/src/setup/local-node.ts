@@ -15,7 +15,7 @@ export function localNodePath(globalRoot: string, strict = false): string {
   const root = resolve(globalRoot), link = join(root, 'node-bin'), node = join(link, 'node');
   try {
     const stat = lstatSync(link), directory = lstatSync(root), uid = process.getuid?.();
-    if (!directory.isDirectory() || (directory.mode & 0o077) !== 0 || !stat.isSymbolicLink() ||
+    if (link.includes(delimiter) || !directory.isDirectory() || (directory.mode & 0o077) !== 0 || !stat.isSymbolicLink() ||
         uid !== undefined && (directory.uid !== uid || stat.uid !== uid) || !statSync(node).isFile()) throw new Error('unsafe link');
     accessSync(node, constants.X_OK);
     if (strict && realpathSync(node) !== realpathSync(process.execPath)) throw new Error('different Node');

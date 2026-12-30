@@ -3,8 +3,29 @@ import { expect, it, vi } from 'vitest';
 import { createJobStore } from '../jobs/store.js';
 import { executeRemote } from '../remote/execute.js';
 import { sha256 } from '../remote/runtime.js';
-import { monitorFixture, on, program } from './herdr-monitor-fixture.js';
+import { bounded, deferred, monitorFixture, on, program } from './herdr-monitor-fixture.js';
 import { withRuntimeLocationProbe } from './runtime-location-fixture.js';
+
+it('returns an unknown outcome when the monitor shuts down during a log read', async () => {
+  const h = await monitorFixture(), bytes = Buffer.from('fixture runtime'), reading = deferred();
+  const hc = withRuntimeLocationProbe({ ...h.hc, fileRead: async () => bytes });
+  const monitor = h.monitor(), stop = new AbortController();
+  const executing = executeRemote({ on, owner: h.owner, signal: stop.signal, source: { kind: 'code', language: 'javascript', code: '0' } }, {
+    hc, jobs: monitor, prepare: program, environmentPolicy: env => env, clock: Date.now,
+    target: async () => ({ on, cwd: null, directory: '/fixture/programs', commands: { javascript: ['node'] }, environment: {}, nodePath: 'node', runtimePath: '/fixture/runtime.mjs', runtimeSha256: sha256(bytes) }),
+    logSink: async () => ({ collect: () => { reading.resolve(); return new Promise<never>(() => {}); }, dispose() {} }),
+  });
+  try {
+    await bounded(reading.promise, 1000);
+    await monitor.shutdown('reload');
+    const result = await bounded(executing, 1000);
+    expect(result).toMatchObject({ outcome: 'unknown', exitCode: null });
+    expect(result.stderr).toMatch(/may (?:still )?be running/i);
+    expect(result.stderr).not.toContain('Release acknowledgement was lost');
+    expect(h.kills).toEqual([]);
+    expect((await createJobStore(h.f.root, h.owner.sessionId).read()).jobs[0].phase.kind).toBe('running');
+  } finally { stop.abort(); await executing.catch(() => {}); }
+});
 
 it.each([false, true])('reports a dropped foreground call once (log read pending: %s)', async pending => {
   const h = await monitorFixture(), bytes = Buffer.from('fixture runtime');

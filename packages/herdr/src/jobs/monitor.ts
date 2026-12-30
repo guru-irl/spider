@@ -770,7 +770,11 @@ export function createJobMonitor(options: JobMonitorOptions, sharedCleanup?: Cle
         if (journal?.child && options.child && reason !== 'reload') journal.child.ended = true;
         if (journal?.writer && !options.adoptedRunId) journal.writer.shutdown = reason;
         if (owner) await attempt(persist);
-      } finally { closed = true; await attempt(() => stream?.dispose()); }
+      } finally {
+        closed = true;
+        for (const pending of waiters.values()) pending.resolve({ exitCode: null, reason: 'release-uncertain', signal: null, finishedAt: options.clock() });
+        await attempt(() => stream?.dispose());
+      }
     })();
   }
   return {

@@ -176,7 +176,7 @@ export async function executeRemote(request: RemoteExecuteRequest, ports: Remote
       }
       if (finish?.reason === 'release-uncertain') {
         const value = uncertainResult();
-        value.stderr += `${value.stderr ? '\n' : ''}Release acknowledgement was lost; the command may be running.`;
+        value.stderr += `${value.stderr ? '\n' : ''}Release or monitoring could not be confirmed; the command may be running.`;
         return value;
       }
       if (finish?.reason === 'disconnected') {

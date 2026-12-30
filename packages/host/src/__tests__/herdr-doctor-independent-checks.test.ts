@@ -110,7 +110,7 @@ test('generated navigation keeps native remote actions until a snapshot is avail
   const rewrittenPicker = rewriteImportPrefix(pickerSource, '../shared/', './shared/', pickerPath).source;
   expect(files.find(file => file.path === pickerPath)!.bytes.toString('utf8')).toBe(rewrittenPicker);
   const navigationBytes = files.find(file => file.path === join(f.appHome, 'mods/spider-agents/shared/navigation.js'))!.bytes;
-  for (const name of ['panel', 'picker']) expect(files.find(file => file.path === join(f.appHome, `mods/spider-${name}/shared/navigation.js`))!.bytes).toEqual(navigationBytes);
+  expect(files.find(file => file.path === join(f.appHome, 'mods/spider-picker/shared/navigation.js'))!.bytes).toEqual(navigationBytes);
   const source = navigationBytes.toString('utf8').replace(/^(?:\/\* spider-look:[a-z0-9-]+ \*\/)*import .*;\s*$/gm, '').replaceAll('export function ', 'function ');
   const project = new Function('filterTopLevelAgents', 'projectAgentChildren', 'agentDisplayName', 'FEED_DISCONNECT_MS', 'projectPanePresentations', `${source}; return projectNavigation;`)(children.filterTopLevelAgents, children.projectAgentChildren, agentDisplayName, FEED_DISCONNECT_MS, projectPanePresentations);
   const id = 'parked-one', generation = 'gen-one', address = 'box-1.invalid/owner';
@@ -142,7 +142,7 @@ test.each(['0.1.21'])('%s staging configures the pane service for all navigation
   const files = await setup.stageLook(f.request, context, 'export');
   const picker = JSON.parse(files.find(file => file.path === join(f.appHome, 'mods/spider-picker/config.json'))!.bytes.toString());
   expect.soft(picker.paneServiceConfigured).toBe(true);
-  for (const name of ['agents', 'panel', 'picker']) {
+  for (const name of ['agents', 'picker']) {
     expect.soft(files.some(file => file.path === join(f.appHome, `mods/spider-${name}/shared/pane-service-state.js`))).toBe(true);
   }
   const layout = JSON.parse(files.find(file => file.path === join(f.appHome, 'layouts/Spider.json'))!.bytes.toString());

@@ -112,7 +112,7 @@ describe.sequential('published Herdr artifact', () => {
       'packages/herdr/assets/mods/spider-panel/main.js',
       ...['main.js', 'backend.js', 'mod.json'].map(name => `packages/herdr/assets/mods/spider-reports/${name}`),
       'packages/herdr/assets/mods/spider-rail/main.js', 'packages/herdr/assets/mods/spider-rail/mod.json',
-      'packages/herdr/assets/agents/children.js', 'packages/herdr/assets/agents/move.js', 'packages/herdr/assets/agents/move-menu.js', 'packages/herdr/assets/agents/bot.svg', 'packages/herdr/assets/agents/list.svg', 'packages/herdr/assets/agents/bell.svg', 'packages/herdr/assets/agents/chevron-up.svg',
+      'packages/herdr/assets/agents/children.js', 'packages/herdr/assets/agents/move.js', 'packages/herdr/assets/agents/move-menu.js', 'packages/herdr/assets/agents/bot.svg', 'packages/herdr/assets/agents/list.svg', 'packages/herdr/assets/agents/chevron-up.svg',
       'packages/herdr/assets/look/layout-edits.json', 'packages/herdr/assets/shared/pane-service-state.js',
       ...['agents', 'spaces', 'pane', 'tabs', 'chrome', 'menu', 'new-menu'].flatMap(name => [`packages/herdr/assets/mods/spider-${name}/main.js`, `packages/herdr/assets/mods/spider-${name}/mod.json`]),
       'packages/herdr/assets/keys.json', 'packages/herdr/assets/templates/role.md',

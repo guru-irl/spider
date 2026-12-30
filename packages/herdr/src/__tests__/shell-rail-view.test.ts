@@ -49,7 +49,7 @@ function mount(overrides?: typeof entries, readTextFile: (path: string) => strin
 it('keeps the existing rail when there are no registrations', () => {
   const { view } = mount();
   expect(view.render().items.map((item: any) => item.styles.id[0])).toEqual([
-    'rail-reports', 'rail-sessions', 'rail-machines', 'rail-divider', 'rail-all', 'rail-decisions', 'rail-status',
+    'rail-reports', 'rail-machines', 'rail-all',
   ]);
 });
 
@@ -71,10 +71,10 @@ it('shows current decisions on the next rail refresh after a reader is replaced'
   });
   onTestFinished(() => rail.view.close());
   await rail.drain();
-  expect(rail.count('decisions')).toBe('1');
+  expect(rail.count('all')).toBe('1');
   generation++; decisions = 2;
   rail.timers.find(timer => timer.ms === 5000)!.tick(); await rail.drain();
-  expect(rail.count('decisions')).toBe('2');
+  expect(rail.count('all')).toBe('1');
 });
 
 it('recovers rail counts when a read and its timer are lost', async ({ onTestFinished }) => {
@@ -105,16 +105,16 @@ it('recovers rail counts when a read and its timer are lost', async ({ onTestFin
   rail.timers.find(timer => timer.ms === 5000)!.tick(); await flush();
   expect(requests).toBe(2);
   old(response(1)); await flush();
-  expect(rail.count('decisions')).toBeUndefined();
+  expect(rail.count('all')).toBeUndefined();
   expect(rail.view.feedLoad.ready()).toBe(false);
   expect(closes).not.toContain(42002);
   fresh(response(2)); await flush();
-  expect(rail.count('decisions')).toBe('2');
+  expect(rail.count('all')).toBe('1');
 });
 
-it('opens Reports from Sessions and hides it on a second press', async () => {
+it('opens Reports from Notifications and hides it on a second press', async () => {
   const { byId, panel, body, drain } = mount(); await drain();
-  byId('rail-sessions').events.on_click();
+  byId('rail-all').events.on_click();
   const reports = byId('rail-reports');
   expect(reports.items[0].svgPath).toBe('mods/spider-chrome/file-text.svg');
   reports.events.on_click();
@@ -124,10 +124,10 @@ it('opens Reports from Sessions and hides it on a second press', async () => {
   expect(panel.hidden).toBe(true);
 });
 
-it('renders Machines after Sessions with a server icon and tooltip', () => {
+it('renders Machines after Reports with a server icon and tooltip', () => {
   const { view, byId } = mount();
   const ids = view.render().items.map((item: any) => item.styles.id[0]);
-  expect(ids.indexOf('rail-machines')).toBe(ids.indexOf('rail-sessions') + 1);
+  expect(ids.indexOf('rail-machines')).toBe(ids.indexOf('rail-reports') + 1);
   const machines = byId('rail-machines');
   expect(machines.styles.tooltip).toEqual(['Machines']);
   expect(machines.styles.accessibility_label).toEqual(['Machines']);
@@ -142,10 +142,10 @@ it('shows Machines pressed only while its stored view is visible', () => {
   expect(panel.hidden).toBe(false);
   expect(body.active).toBe('spider');
   expect(pressed('machines')).toBe(true);
-  expect(pressed('sessions')).toBe(false);
-  byId('rail-sessions').events.on_click();
+  expect(pressed('all')).toBe(false);
+  byId('rail-all').events.on_click();
   expect(pressed('machines')).toBe(false);
-  expect(pressed('sessions')).toBe(true);
+  expect(pressed('all')).toBe(true);
   byId('rail-machines').events.on_click();
   expect(pressed('machines')).toBe(true);
   byId('rail-machines').events.on_click();
@@ -153,11 +153,13 @@ it('shows Machines pressed only while its stored view is visible', () => {
   expect(pressed('machines')).toBe(false);
 });
 
-it('renders registered icons between Machines and the divider and follows the stack', () => {
-  const { view, byId, panel, body } = mount(entries);
-  expect(view.render().items.map((item: any) => item.styles.id[0]).slice(1, 6)).toEqual([
-    'rail-sessions', 'rail-machines', 'rail-ext-notes-panel', 'rail-ext-reading-panel', 'rail-divider',
+it('keeps registered icons and a badge between Machines and the bell', async () => {
+  const { view, byId, panel, body, count, drain } = mount(entries, path => path.endsWith('notes.json') ? '{\"count\":20}' : null);
+  await drain();
+  expect(view.render().items.map((item: any) => item.styles.id[0])).toEqual([
+    'rail-reports', 'rail-machines', 'rail-ext-notes-panel', 'rail-ext-reading-panel', 'rail-all',
   ]);
+  expect(count('ext-notes-panel')).toBe('20');
   const id = 'rail-ext-notes-panel';
   const notes = byId(id);
   expect(notes.items[0].svgPath).toBe('mods/notes-panel/notes.svg');
@@ -166,7 +168,7 @@ it('renders registered icons between Machines and the divider and follows the st
   notes.events.on_click();
   expect(panel.hidden).toBe(false); expect(body.active).toBe('ext-notes-panel');
   expect(byId(id).items.map((item: any) => item.styles.id?.[0])).toContain(`${id}-pressed`);
-  expect(byId(id).styles.accessibility_label).toEqual(['Notes']);
+  expect(byId(id).styles.accessibility_label).toEqual(['Notes: 20']);
   byId(id).events.on_key_down({ key: 'enter' }, { stop_propagation() {} });
   expect(panel.hidden).toBe(true);
   expect(byId(id).items.map((item: any) => item.styles.id?.[0])).not.toContain(`${id}-pressed`);

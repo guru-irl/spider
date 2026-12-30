@@ -5,18 +5,16 @@ import { v_flex } from 'gpui-base';
 import { exec, home, layout, panes, props, readTextFile, run, setShared, shared, spaces, terminals, theme } from 'herdr';
 import * as herdr from 'herdr';
 import { createFeedLoad, createFeedReader, FEED_REFRESH_MS } from './shared/feed.js';
-import { dockPressedButton, ownerReadOptions, panelConfigProblem, pressDockButton, projectSpaceNotifications, readDockSelection, SPACE_NOTIFICATION_DISMISSED_KEY, spaceNotificationDismissals } from './data.js';
+import { dockPressedButton, ownerReadOptions, panelConfigProblem, pressDockButton, projectSpaceNotifications, readDockSelection, selectedSpace, SPACE_NOTIFICATION_DISMISSED_KEY, spaceNotificationDismissals } from './data.js';
 
 const RAIL_WIDTH = 44, CELL_HEIGHT = 40, ICON_SIZE = 15, COUNT_SIZE = 9;
-const EDGE = '#58585b', MUTED = '#b4b4b5', SELECTED = '#ececed', PRESSED = '#ffffff1a';
+const MUTED = '#b4b4b5', SELECTED = '#ececed', PRESSED = '#ffffff1a';
 const NAVIGATION = [
-  ['reports', 'Reports', 'mods/spider-chrome/file-text.svg'], ['sessions', 'Sessions', 'terminal'], ['machines', 'Machines', 'dns'],
+  ['reports', 'Reports', 'mods/spider-chrome/file-text.svg'], ['machines', 'Machines', 'dns'],
 ];
-const FILTERS = [
-  ['all', 'Notifications', 'notifications', 'item'], ['decisions', 'Decisions', 'balance', 'open decision'], ['status', 'Status updates', 'route', 'status update'],
-];
+const BELL = ['all', 'Notifications', 'notifications', 'item'];
 
-const activeSpace = () => spaces().find(space => space.active) ?? null;
+const activeSpace = () => selectedSpace(spaces());
 
 async function readBadge(path) {
   try {
@@ -88,7 +86,7 @@ export default class SpiderRail extends View {
   }
   button([id, name, icon, unit], on, model) {
     const external = id.startsWith('ext-');
-    const t = theme(), total = external ? this.badges.get(id) ?? 0 : unit ? model.counts[id] : 0;
+    const t = theme(), total = external ? this.badges.get(id) ?? 0 : unit ? model.rows.length : 0;
     const health = unit ? model.health : 'ready';
     const summary = unit && (total || health === 'ready') ? `${name}: ${total} ${unit}${total === 1 ? '' : 's'}` : external && total ? `${name}: ${total}` : name;
     const note = health === 'pending' ? 'loading' : health === 'stale' ? 'some notifications are stale' : health === 'failed' ? 'some notifications are unavailable' : '';
@@ -114,15 +112,14 @@ export default class SpiderRail extends View {
         .font_family('CaskaydiaCove Nerd Font').font_semibold().text_size(COUNT_SIZE).line_height(1).child(badge)));
   }
   render() {
-    const space = activeSpace(), pressed = dockPressedButton(layout(), readDockSelection(space?.id ?? null, shared));
+    const allSpaces = spaces(), space = selectedSpace(allSpaces), pressed = dockPressedButton(layout(), readDockSelection(space?.id ?? null, shared));
     const model = projectSpaceNotifications({ feeds: this.feeds, space, now: Date.now(), read: this.read, errors: this.errors,
       dismissed: spaceNotificationDismissals(shared(SPACE_NOTIFICATION_DISMISSED_KEY)),
-      scope: { spaces: space ? [space] : [], panes: panes(), terminals: terminals(), liveOwners: this.liveOwners } });
+      scope: { spaces: allSpaces.filter(item => item.id === space?.id), panes: panes(), terminals: terminals(), liveOwners: this.liveOwners } });
     const row = item => this.button(item, item[0] === pressed, model);
     return v_flex().id('notification-rail').relative().size_full().overflow_hidden().bg('#1212145c')
       .children(NAVIGATION.map(row))
       .when(this.entries.length > 0, el => el.children(this.entries.map(({ id, name, icon }) => row([id, name, icon]))))
-      .child(div().id('rail-divider').flex_none().h(1).mx(9).my(5).bg(EDGE))
-      .children(FILTERS.map(row));
+      .child(row(BELL));
   }
 }

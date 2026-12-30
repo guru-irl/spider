@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { expect } from 'vitest';
-import { readFile, writeFile, mkdir, rename, readdir } from 'node:fs/promises';
+import { readFile, writeFile, rename, readdir } from 'node:fs/promises';
 import { identityAlive } from '../harness/resources.js';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -32,14 +32,12 @@ async function nativeGate(suite: Suite): Promise<void> {
     if (suite.options.tier === 'app')
         await (await suite.app()).uiSnapshot();
 }
-const text = (ui: {
-    nodes: readonly {
-        text: string;
-    }[];
-}) => ui.nodes.map(n => n.text).join('\n');
 const child = (name: string) => ({ agent: 'worker', name, model: 'e2e-fixture/scripted', thinking: 'off', task: `[[e2e:${name}]] Work inline. Do not start children.` });
 // The panel re-reads feed snapshots (`node -e <reader> <feed root>`) whenever a session feed changes, so a click's count leaves those out.
-const actionCommands = (panel: { commands: readonly { argv: readonly string[] }[] }) => panel.commands.filter(command => command.argv[0] !== '-e');
+const decision = (title: string) => ({ action: 'ask', op: 'post', title, waiting: false,
+    why: 'The fixture needs a decision to check the notification panel.', question: 'Which option should the fixture use?',
+    options: [{ label: 'First', effect: 'Use the first option for this fixture.' }, { label: 'Second', effect: 'Use the second option for this fixture.' }] });
+const decisionRow = (sessionId: string, id: string | null) => `notification-[${JSON.stringify('decision')},${JSON.stringify(sessionId)},${JSON.stringify(id)}]`;
 async function budgetCase(outer: Suite, threshold: '80' | '100'): Promise<void> {
     const { createSuite } = await import('../harness/suite.js');
     const suite = await createSuite({ tier: 'headless', story: storyId(`S41-${threshold}`) });
@@ -59,7 +57,7 @@ async function budgetCase(outer: Suite, threshold: '80' | '100'): Promise<void> 
         await tools(f, parent, `budget-config-${threshold}`, [{ action: 'control', command: 'config', op: 'set', scope: 'global', key: 'usage.monthlyBudget', value: 100 }]);
         const panel = await mountPanel(f, 'spider-panel');
         try {
-            await panel.host.waitForUi('panel subscribed before budget input', ui => ui.nodes.some(n => n.id === `session-${parent.sessionId}`), 20000);
+            await panel.host.waitForUi('Notifications mounted before budget input', ui => ui.nodes.some(n => n.id === 'notifications-list'), 20000);
             expect(panel.posts).toEqual([]);
             const second = await startPanelParent(f, 'budget-second');
             await tools(f, second, `budget-second-config-${threshold}`, [{ action: 'control', command: 'config', op: 'set', scope: 'global', key: 'usage.monthlyBudget', value: 100 }]);
@@ -73,17 +71,18 @@ async function budgetCase(outer: Suite, threshold: '80' | '100'): Promise<void> 
             const stable = `budget:${feed.pace.periodStart}:${threshold}`;
             expect(feed.notifications.filter(n => n.kind === 'budget')).toEqual([]);
             expect(secondFeed.notifications.filter(n => n.kind === 'budget')).toEqual([]);
-            // Pace shows in the panel's bar; a budget crossing never posts a toast.
+            // Budget crossings remain in the feed but do not produce panel notices or toasts.
             await panel.refresh();
-            await panel.host.waitForUi('panel reads the crossed budget', ui => ui.nodes.some(n => n.id === 'spider-pace'), 15000);
+            const budgetUi = await panel.host.waitForUi('Notifications remains available after budget input', ui => ui.nodes.some(n => n.id === 'notifications-list'), 15000);
+            expect(budgetUi.nodes.some(n => n.id === 'spider-pace')).toBe(false);
             expect(panel.posts.filter(p => p.action?.name?.includes(encodeURIComponent(stable)))).toEqual([]);
             expect(panel.posts).toEqual([]);
             expect(panel.actions.filter(a => a.name === 'pane.focus')).toEqual([]);
             await panel.close();
             const reloaded = await mountPanel(f, 'spider-panel');
             try {
-                await reloaded.host.waitForUi('mod reload reads the selected native-space budget owner', ui => ui.nodes.some(n => n.id === `session-${second.sessionId}`), 20000);
-                expect((await reloaded.host.uiSnapshot()).nodes.some(n => n.id === `session-${parent.sessionId}`)).toBe(false);
+                await reloaded.host.waitForUi('mod reload shows Notifications', ui => ui.nodes.some(n => n.id === 'notifications-list'), 20000);
+                expect((await reloaded.host.uiSnapshot()).nodes.some(n => n.id === 'spider-pace')).toBe(false);
                 expect(reloaded.posts).toEqual([]);
             }
             finally {
@@ -106,70 +105,36 @@ async function budgetCase(outer: Suite, threshold: '80' | '100'): Promise<void> 
     }
 }
 export const scenarios: readonly ScenarioDefinition[] = [
-    { id: storyId('S39'), title: 'real tools supply owned panel rows and unavailable account usage', tiers: ['headless', 'app'], async run(suite) {
+    { id: storyId('S39'), title: 'Notifications follows the active space and can show all spaces', tiers: ['headless', 'app'], async run(suite) {
             await nativeGate(suite);
-            const f = await installPanelFixture(suite), parent = await startPanelParent(f);
-            const triggerAt = new Date(Date.now() + 1800000).toISOString();
-            const results = await tools(f, parent, 'panel-data', [
-                { action: 'ledger', op: 'add', goal: 'Review the fixture output', doneWhen: 'The fixture output is checked', next: 'Inspect the output' },
-                { action: 'schedule', name: 'fixture-future', at: triggerAt, prompt: 'Review fixture output' },
-                { action: 'run', ...child('panel-child') },
-                { action: 'remember', content: 'Fixture convention for this repository', category: 'convention', justification: 'Durable fixture convention for repository agents', auto: true },
-                { action: 'remember', scope: 'global', content: 'Fixture convention shared by all fixture repositories', category: 'convention', justification: 'Durable fixture convention for every repository', auto: true },
-            ], { 'panel-child': [{ steps: [{ text: 'real child work marker' }, { gate: 'panel-child-held' }] }, { steps: [{ text: 'real child result' }] }] });
-            const gates = await suite.gates();
-            await gates.ready('panel-child-held', deadline(30000));
-            const second = await startPanelParent(f, 'panel-second'); await f.app.command('pane.focus',{terminal:parent.placement.terminal});
+            const f = await installPanelFixture(suite), parent = await startPanelParent(f, 'panel-first');
+            await tools(f, parent, 'first-decision', [decision('First fixture decision')]);
+            const first = await waitFeed(parent, 'first real decision in feed', feed => Boolean(feed.needs?.decision && feed.needs.openDecisions));
+            const second = await startPanelParent(f, 'panel-second');
+            await tools(f, second, 'second-decision', [decision('Second fixture decision')]);
+            const other = await waitFeed(second, 'second real decision in feed', feed => Boolean(feed.needs?.decision && feed.needs.openDecisions));
+            const firstRow = decisionRow(parent.sessionId, first.needs!.decision!.id), otherRow = decisionRow(second.sessionId, other.needs!.decision!.id);
+            await f.app.command('pane.focus', { terminal: parent.pi.terminal });
             const panel = await mountPanel(f, 'spider-panel');
             try {
-                const feed = await waitFeed(parent, 'tools reached the public panel feed', feed => feed.ledger.ready && feed.ledger.rows.some(row => row.goal === 'Review the fixture output') && feed.triggers.some((t: any) => t.name === 'fixture-future') && feed.runs.rows.some((r: any) => r.name === 'panel-child') && feed.approvals.length >= 2);
-                await panel.host.waitForUi('owned session summary rendered', ui => ui.nodes.some(n => n.id === `session-${parent.sessionId}`), 20000);
-                await panel.host.activate(`session-head-${parent.sessionId}`);
-                const ui = await panel.host.waitForUi('actual tool summaries, Ledger and trigger rendered', ui => text(ui).includes('Review the fixture output') && text(ui).includes('fixture-future') && ui.nodes.some(node => JSON.stringify(node.attributes?.tooltip) === JSON.stringify(['1 live subagent'])), 20000);
-                if (!feed.ledger.ready) throw new Error('Ledger summary is unavailable');
-                expect(feed.ledger.rows).toHaveLength(1);
-                expect(feed.ledger.rows[0]).toMatchObject({ sessionId: parent.sessionId, state: 'Next', goal: 'Review the fixture output', next: 'Inspect the output' });
-                expect(feed.ledger.active).toBe(1);
-                expect(feed.ledger.total).toBe(1);
-                expect(feed.runs.total).toBe(1);
-                expect(feed.runs.rows.filter((r: any) => r.status === 'running')).toHaveLength(1);
-                expect(feed.runs.rows[0].id).toBe(results[2].run.id);
-                expect(feed.triggers).toHaveLength(1);
-                expect(feed.triggers[0]).toMatchObject({ name: 'fixture-future', nextAt: Date.parse(triggerAt), prompt: 'Review fixture output' });
-                const shared = feed.approvals.find(row => row.scope === 'global')!;
-                expect(shared).toBeDefined();
-                const secondFeed = await waitFeed(second, 'shared global approval reaches the second actual feed', value => value.approvals.some(row => row.scope === shared.scope && row.repoKey === shared.repoKey && row.uuid === shared.uuid));
-                expect(feed.owner.sessionId).toBe(parent.sessionId);
-                expect(secondFeed.owner.sessionId).toBe(second.sessionId);
-                expect(feed.owner.terminal.address).toBe(parent.pi.terminal);
-                expect(secondFeed.owner.terminal.address).toBe(second.pi.terminal);
-                expect(ui.nodes.some(node => node.id === `session-${second.sessionId}`)).toBe(false);
-                const approvals = await panel.host.waitForUi('aggregate memory review count rendered once', value => value.nodes.some(node => node.id === 'need-memory' && node.text.trim() === `${feed.approvals.length} memories to review`), 20000);
-                expect(approvals.nodes.filter(node => node.id === 'need-memory')).toHaveLength(1);
+                const current = await panel.host.waitForUi('only the current space decision is shown', ui => ui.nodes.some(n => n.id === firstRow), 20000);
+                expect(current.nodes.some(n => n.id === otherRow)).toBe(false);
+                expect(current.nodes.some(n => n.id === `session-${parent.sessionId}` || n.id === 'need-memory')).toBe(false);
+                await panel.host.activate('notifications-all');
+                const all = await panel.host.waitForUi('all spaces includes both decisions', ui => ui.nodes.some(n => n.id === firstRow) && ui.nodes.some(n => n.id === otherRow), 20000);
+                await panel.host.activate('notifications-current');
                 await f.app.command('pane.focus', { terminal: second.pi.terminal }); await panel.refresh();
-                const otherSpace = await panel.host.waitForUi('selected space owns only its own session row', value => value.nodes.some(node => node.id === `session-${second.sessionId}`) && !value.nodes.some(node => node.id === `session-${parent.sessionId}`), 20000);
+                const switched = await panel.host.waitForUi('switching spaces shows the second owner', ui => ui.nodes.some(n => n.id === otherRow) && !ui.nodes.some(n => n.id === firstRow), 20000);
                 await f.app.command('pane.focus', { terminal: parent.pi.terminal }); await panel.refresh();
-                await panel.host.waitForUi('returning to first space restores only its owner', value => value.nodes.some(node => node.id === `session-${parent.sessionId}`) && !value.nodes.some(node => node.id === `session-${second.sessionId}`), 20000);
-                await suite.evidence('panel-scope-and-approvals.json', { feed, secondFeed, approvals, otherSpace, retired: [
-                    { control: 'individual memory controls', reason: 'The panel uses one aggregate memory-review action' },
-                    { control: 'multi-space grouping', reason: 'The panel uses the selected space, and both directions are checked' },
-                ] });
-                expect(feed.pace.used).toBeNull();
-                expect(ui.nodes.find(node => node.id === 'spider-pace')?.text).toBe('Usage unavailable');
-                expect(new Set(feed.approvals.map((a: any) => `${a.scope}:${a.repoKey}:${a.uuid}`)).size).toBe(feed.approvals.length);
-                await suite.evidence('panel-data-and-render.json', { results, feed, ui });
-            }
-            finally {
-                gates.release('panel-child-held');
-                await panel.close();
-            }
+                await panel.host.waitForUi('returning shows the first owner', ui => ui.nodes.some(n => n.id === firstRow) && !ui.nodes.some(n => n.id === otherRow), 20000);
+                await suite.evidence('panel-space-filter.json', { first, other, current, all, switched });
+            } finally { await panel.close(); }
         } },
     { id: storyId('S40'), title: 'panel controls call real views without touching the owned draft', tiers: ['headless', 'app'], async run(suite) {
             await nativeGate(suite);
             const f = await installPanelFixture(suite), parent = await startPanelParent(f), panel = await mountPanel(f, 'spider-panel'), sidebar = await mountPanel(f, 'spider-agents'), gates = await suite.gates();
             try {
-                await panel.host.waitForUi('real owner row', ui => ui.nodes.some(n => n.id === `session-${parent.sessionId}`), 20000);
-                await panel.host.activate(`session-head-${parent.sessionId}`);
+                await panel.host.waitForUi('Notifications mounted', ui => ui.nodes.some(n => n.id === 'notifications-list'), 20000);
                 const [created] = await tools(f, parent, 'view-run', [{ action: 'run', ...child('view-child') }], { 'view-child': [{ steps: [{ text: 'view child work' }, { gate: 'view-child-held' }] }, { steps: [{ text: 'view child result' }] }] });
                 await gates.ready('view-child-held', deadline(30000));
                 const feed = await waitFeed(parent, 'real view action run', feed => feed.runs.rows.some(row => row.id === created.run.id));
@@ -188,36 +153,26 @@ export const scenarios: readonly ScenarioDefinition[] = [
                 expect(viewers(beforeRun)).toHaveLength(1);
                 expect(viewers(afterRun)).toEqual(viewers(beforeRun));
                 await suite.evidence('run-action-reuse.json', { run, beforeRun, afterRun, commands: sidebar.commands });
+                await tools(f, parent, 'view-decision', [decision('Draft fixture decision')]);
+                const decisionFeed = await waitFeed(parent, 'real decision for open action', value => Boolean(value.needs?.decision && value.needs.openDecisions));
+                const row = decisionRow(parent.sessionId, decisionFeed.needs!.decision!.id);
+                await panel.refresh();
+                await panel.host.waitForUi('decision row rendered', ui => ui.nodes.some(node => node.id === row), 20000);
                 await parent.pi.key('draft 界🙂');
                 await parent.pi.key('\x1b[D');
-                const draft = await parent.pi.draft();
-                const offset = (await parent.pi.rawOutput()).length;
-                const link = (await panel.host.uiSnapshot()).nodes.find(node => node.id === `view-${parent.sessionId}-ledger`);
-                expect(link?.text.trim()).toBe('Ledger, runs and usage');
-                const beforeEnabledClick = actionCommands(panel).length;
-                await panel.host.activate(`view-${parent.sessionId}-ledger`);
-                // The link opens the in-panel session view; nothing is asked of pi.
-                await panel.host.waitForUi('single panel link opens the in-panel session view', ui => ui.nodes.some(node => node.id === 'session-view-ledger') && ui.nodes.some(node => node.id === 'session-back'), 15000);
-                expect(actionCommands(panel)).toHaveLength(beforeEnabledClick);
-                expect((await parent.pi.rawOutput()).length).toBe(offset);
-                await panel.host.activate('session-back');
-                await panel.host.waitForUi('back returns to the session list', ui => ui.nodes.some(node => node.id === `view-${parent.sessionId}-ledger`), 15000);
+                const draft = await parent.pi.draft(), before = panel.commands.length;
+                await panel.host.activate(`notification-body-${row.slice('notification-'.length)}`);
+                const opened = await waitFor('decision IPC completed', () => panel.commands.slice(before).find(command => {
+                    const index = command.argv.indexOf('--request');
+                    return index >= 0 && JSON.parse(command.argv[index + 1]).op === 'openDecisions';
+                }), Boolean, deadline(20000), { reconcileMs: 250 });
+                expect(opened?.exitCode).toBe(0);
+                expect(panel.actions.some(action => action.name === 'pane.focus' && action.args?.terminal === parent.pi.terminal)).toBe(true);
                 expect(await parent.pi.draft()).toBe(draft);
-                await parent.pi.key('\x1b[27u');
+                await parent.pi.key('\x1b');
                 await parent.pi.key('X');
                 expect(await waitFor('typed character proves the preserved multibyte cursor', () => parent.pi.draft(), value => value === 'draft 界X🙂', deadline(10000))).toBe('draft 界X🙂');
-                await parent.pi.close();
-                const retained = await panel.host.waitForUi('retained owner keeps its feed-backed view link', ui => ui.nodes.some(node => node.id === `view-${parent.sessionId}-ledger`) && ui.nodes.some(node => JSON.stringify(node.attributes?.tooltip) === JSON.stringify(['closed: owner unavailable'])), 20000);
-                const beforeClosedClick = actionCommands(panel).length, before = panel.actions.length;
-                await panel.host.activate(`view-${parent.sessionId}-ledger`);
-                await panel.host.waitForUi('closed owner data still opens in the panel', ui => ui.nodes.some(node => node.id === 'session-view-ledger'), 15000);
-                expect(actionCommands(panel)).toHaveLength(beforeClosedClick);
-                expect(panel.actions).toHaveLength(before);
-                await suite.evidence('retained-owner-view.json', { retained, beforeClosedClick, beforeActions: before, beforeEnabledClick });
-                await suite.evidence('panel-actions.json', { ui: await panel.host.uiSnapshot(), actions: panel.actions, run, retired: [
-                    { control: 'panel run buttons', reason: 'Run actions are in Agents, where viewer reuse is checked' },
-                    { control: 'separate agents/ledger/usage/memory/triggers links', reason: 'The panel exposes one Ledger, runs and usage link, and checks its view and draft preservation' },
-                ] });
+                await suite.evidence('panel-actions.json', { actions: panel.actions, commands: panel.commands.slice(before), run, decisionFeed });
             }
             finally {
                 gates.release('view-child-held');
@@ -233,7 +188,7 @@ export const scenarios: readonly ScenarioDefinition[] = [
             const panel = await mountPanel(f, 'spider-panel');
             let noticeHeld = false;
             try {
-                await panel.host.waitForUi('notifications subscribed before child starts', ui => ui.nodes.some(n => n.id === `session-${parent.sessionId}`), 20000);
+                await panel.host.waitForUi('Notifications mounted before child starts', ui => ui.nodes.some(n => n.id === 'notifications-list'), 20000);
                 expect(panel.posts).toEqual([]);
                 await tools(f, parent, 'notice-child', [{ action: 'run', ...child('notice-work') }], { 'notice-work': [{ steps: [{ text: 'ESCALATION[warning]: fixture escalation\n' }, { gate: 'notice-held' }, { text: 'fixture child completed' }] }] });
                 await gates.ready('notice-held', deadline(30000)); noticeHeld = true;
@@ -251,7 +206,7 @@ export const scenarios: readonly ScenarioDefinition[] = [
                 await panel.close();
                 const reloaded = await mountPanel(f, 'spider-panel');
                 try {
-                    await reloaded.host.waitForUi('reloaded panel reads owner', ui => ui.nodes.some(n => n.id === `session-${parent.sessionId}`), 20000);
+                    await reloaded.host.waitForUi('reloaded panel shows Notifications', ui => ui.nodes.some(n => n.id === 'notifications-list'), 20000);
                     expect(reloaded.posts).toEqual([]);
                 }
                 finally {

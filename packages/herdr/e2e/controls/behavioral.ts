@@ -21,7 +21,7 @@ async function runtimeProbe(suite: Suite, packed: string): Promise<void> {
 }
 async function helperImports(suite: Suite, packed: string): Promise<void> {
   const module = join(packed, 'packages/herdr/assets/mods/spider-panel/data.js');
-  const code = `const m=await import(${JSON.stringify(module)}); if(typeof m.projectSpiderPanel!=='function')throw new Error('missing export'); console.log('helper-loaded');`;
+  const code = `const m=await import(${JSON.stringify(module)}); if(typeof m.projectSpaceNotifications!=='function')throw new Error('missing export'); console.log('helper-loaded');`;
   const result = await suite.invoke(process.execPath, ['--input-type=module', '-e', code]);
   if (result.exitCode !== 0 || result.stdout !== 'helper-loaded\n') {
     const bounded = (text: string) => text.length > 2000 ? `${text.slice(0, 1000)}...(${text.length - 2000} characters omitted)...${text.slice(-1000)}` : text;

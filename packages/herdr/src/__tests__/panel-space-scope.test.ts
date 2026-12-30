@@ -10,7 +10,7 @@ import { claimFeedWriter } from '../feed/writer.js';
 import { createProcessPresence } from '../sessions/presence.js';
 import { createTerminalRegistry } from '../sessions/registry.js';
 import { processStartTime } from '../../../subagents/src/process-identity.js';
-import { projectSpacePanel } from '../../assets/mods/spider-panel/data.js';
+import { projectSpaceNotifications } from '../../assets/mods/spider-panel/data.js';
 import { createFeedReader } from '../../assets/shared/feed.js';
 
 const now = Date.now();
@@ -23,22 +23,15 @@ function feed(id: string): SessionFeed {
     notifications: [{ id: 'notice', createdAt: now, title: id, body: 'Choose', scope: 'session', kind: 'intentional', sessionId, ownerAddress: owner.terminal.address, urgency: 'attention', runId: null, action: { kind: 'focus-owner', sessionId, address: owner.terminal.address } }], ipc: null, errors: [] };
 }
 
-it('projects only live owners in the selected space, including their child notices', () => {
+it('projects only verified live owners in their visible spaces', () => {
   const a = feed('a'), b = feed('b'), shell = feed('shell'), finished = feed('finished'), removed = feed('removed');
-  a.runs = { rows: [{ id: 'child' as never, ownerSessionId: a.sessionId, name: 'child', status: 'running', childMode: 'rpc', canSteer: true, startedAt: now, finishedAt: null, viewer: null, result: null }], total: 1, truncated: false };
-  a.notifications.push({ ...a.notifications[0], id: 'child-notice', runId: 'child' as never, action: { kind: 'open-run', sessionId: a.sessionId, runId: 'child' as never } } as SessionFeed['notifications'][number]);
+  for (const item of [a, b, shell, finished, removed]) item.needs = { openDecisions: 1, waiting: true };
   const spaces = [{ id: 'one', name: 'One', active: true, tabs: [{ id: 'tab-one' }] }, { id: 'two', name: 'Two', active: false, tabs: [{ id: 'tab-two' }] }];
   const panes = [{ terminal: 'a', tab: 'tab-one' }, { terminal: 'b', tab: 'tab-two' }, { terminal: 'shell', tab: 'tab-one' }, { terminal: 'finished', tab: 'tab-one' }, { terminal: 'removed', tab: 'tab-one' }];
   const terminals = [{ address: 'a', state: 'live', labels: {} }, { address: 'b', state: 'live', labels: {} }, { address: 'shell', state: 'live', labels: {} }, { address: 'finished', state: 'finished', labels: {} }];
   const scope = { spaces, panes, terminals, liveOwners: new Set(['a', 'b', 'finished', 'removed']) };
-  const first = projectSpacePanel([a, b, shell, finished, removed], { id: 'one', name: 'One' }, now, { scope });
-  expect(first.sessions.map(row => row.id)).toEqual(['a']);
-  expect(first.sessions[0].live).toBe(1);
-  expect(first.notifications.map(row => row.key)).toEqual(['intentional:a:child-notice', 'intentional:a:notice']);
-  const second = projectSpacePanel([a, b, shell, finished, removed], { id: 'two', name: 'Two' }, now, { scope });
-  expect(second.sessions.map(row => row.id)).toEqual(['b']);
-  expect(second.notifications.map(row => row.key)).toEqual(['intentional:b:notice']);
-  expect(projectSpacePanel([a, b], null, now, { scope }).sessions).toEqual([]);
+  const result = projectSpaceNotifications({ feeds: [a, b, shell, finished, removed], space: spaces[0], scope, now, read: 'ready', errors: [] });
+  expect(result.rows.map(row => [row.sessionId, row.spaceId, row.focusTerminal])).toEqual([['a', 'one', 'a'], ['b', 'two', 'b']]);
 });
 
 it('accepts verified top-level presence in the terminal when writer provenance is unavailable', async () => {

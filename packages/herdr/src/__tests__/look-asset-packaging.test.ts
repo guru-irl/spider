@@ -51,10 +51,11 @@ it('packs the finished look assets and the space icons', () => {
     'packages/herdr/assets/mods/spider-rail/main.js',
     'packages/herdr/assets/mods/spider-rail/mod.json',
     'packages/herdr/assets/mods/spider-rail/LICENSE-APACHE-2.0.txt',
-    ...['folder_open', 'compare_arrows', 'terminal', 'dns', 'notifications', 'balance', 'route']
+    ...['dns', 'notifications', 'balance', 'route']
       .map(icon => `packages/herdr/assets/mods/spider-rail/icons/${icon}.svg`),
   ];
   expect(required.filter(path => !files.includes(path))).toEqual([]);
+  for (const path of ['packages/herdr/assets/agents/bell.svg', ...['folder_open', 'compare_arrows', 'terminal'].map(name => `packages/herdr/assets/mods/spider-rail/icons/${name}.svg`)]) expect(files).not.toContain(path);
   expect(files.filter(path => path.startsWith(`${spaceIcons}icons/`) && path.endsWith('.svg'))).toHaveLength(200);
   expect(files.filter(path => path.startsWith(spaceIcons) && path.endsWith('.d.ts'))).toEqual([]);
 });

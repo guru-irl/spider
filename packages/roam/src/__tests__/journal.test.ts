@@ -1,4 +1,4 @@
-import { afterEach, expect, it, onTestFinished, vi } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -6,7 +6,7 @@ import { build } from 'vite';
 import { openDb } from "@spider/db-core";
 import { scratchDbPath } from "@spider/db-core/testutil";
 import type { Operation } from "../contracts";
-import { openFreezeJournal, openJournal } from "../journal";
+import { migratePeerReservationTables, openFreezeJournal, openJournal, pruneJournal, relocateStopCheckFailed } from "../journal";
 
 const roots: string[] = [];
 function fixture(): { root: string; file: string } {
@@ -122,14 +122,14 @@ it.each<[string, NonNullable<Parameters<typeof seedLegacyProvision>[1]>]>([
   expect(reopened.read("trial")).toEqual(before);
 });
 
-it("keeps an install receipt while the matching outer provision is still open", () => {
+it("keeps an install receipt while the matching outer provision is still open", async () => {
   const { file } = fixture(), journal = openJournal(file);
   const outer = { id: "trial", machineId: operation.machineId, expectedEpoch: null, kind: "provision-cli", args: {} };
   journal.begin(outer);
   journal.begin({ ...outer, id: "trial-install", kind: "provision" });
   journal.record("trial-install", "done", { code: 0, reason: "installed", operationId: "trial-install",
     value: { hostingReady: true }, home: null, epoch: null, repairCommand: null });
-  expect(journal.prune(Date.now() + 2_000, 1_000)).toEqual([]);
+  expect(await pruneJournal(file, Date.now() + 1_000, "hub", new Set(), () => false)).toBe(0);
   expect(journal.lookupOperation("trial-install")?.state).toBe("done");
 });
 
@@ -254,7 +254,7 @@ it("checks artifact references without reading unrelated overflow pages", () => 
 });
 
 it.each(["export", "artifact-transfer", "artifact-pull", "sync-accept", "import", "move", "session-start"])(
-  "%s protects and releases references from arguments, actions and results", kind => {
+  "%s protects and releases references from arguments, actions and results", async kind => {
     const { file } = fixture(), journal = openJournal(file);
     for (const [id, args, action, result] of [
       ["args", { artifactId: "args-file" }, {}, {}],
@@ -267,7 +267,7 @@ it.each(["export", "artifact-transfer", "artifact-pull", "sync-accept", "import"
     }
     journal.begin({ ...operation, id: "pending", kind, args: { artifactId: "pending-file" } });
     for (const value of ["args-file", "action-file", "result-file", "pending-file"]) expect(journal.referenceCheck()(value)).toBe(true);
-    expect(journal.prune(Date.now() + 2000, 1000)).toEqual([]);
+    expect(await pruneJournal(file, Date.now() + 1000, "hub", new Set(), () => false)).toBe(0);
     journal.releaseArtifact("pending-file");
     expect(journal.referenceCheck()("pending-file")).toBe(true);
     journal.releaseArtifact("args-file");
@@ -279,7 +279,8 @@ it.each(["export", "artifact-transfer", "artifact-pull", "sync-accept", "import"
     expect(journal.referenceCheck()("result-file")).toBe(true);
     journal.releaseArtifact("result-file");
     expect(journal.referenceCheck()("result-file")).toBe(false);
-    expect(journal.prune(Date.now() + 2000, 1000).sort()).toEqual(["action", "args", "result"]);
+    expect(await pruneJournal(file, Date.now() + 1000, "hub", new Set(), () => false)).toBe(0);
+    for (const id of ["action", "args", "result"]) expect(journal.lookupOperation(id)?.state).toBe("done");
     expect(journal.referenceCheck()("pending-file")).toBe(true);
   },
 );
@@ -340,16 +341,17 @@ it("artifact references match exact parsed identifiers rather than substrings", 
   expect(journal.hasArtifactReference("artifact-extra")).toBe(true);
   expect(journal.hasArtifactReference("/fixture/artifact-extra.ndjson")).toBe(true);
 });
-it("retention prunes released operations and actions but preserves pending recovery", () => {
+it("retention prunes released sync operations and actions but preserves pending recovery", async () => {
   const { file } = fixture(), journal = openJournal(file);
-  journal.begin(operation); journal.record(operation.id, "staged", { artifactId: "artifact-1" });
-  journal.record(operation.id, "done", { artifactId: "artifact-1" });
+  const completed = { ...operation, id: "accept-00000000-0000-4000-8000-000000000099", kind: "sync-accept", expectedEpoch: null };
+  journal.begin(completed); journal.record(completed.id, "staged", { artifactId: "artifact-1" });
+  journal.record(completed.id, "done", { artifactId: "artifact-1" });
   journal.begin({ ...operation, id: "pending", args: { artifactId: "pending-artifact" } });
-  expect(journal.prune(Date.now() + 2000, 1000)).toEqual([]);
+  expect(await pruneJournal(file, Date.now() + 1000, "hub", new Set(), () => false)).toBe(0);
   journal.releaseArtifact("artifact-1");
   expect(journal.hasArtifactReference("artifact-1")).toBe(false);
-  expect(journal.prune(Date.now() + 2000, 1000)).toEqual([operation.id]);
-  expect(journal.read(operation.id)).toEqual([]);
+  expect(await pruneJournal(file, Date.now() + 1000, "hub", new Set(), () => false)).toBe(1);
+  expect(journal.read(completed.id)).toEqual([]);
   expect(journal.begin({ ...operation, id: "pending", args: { artifactId: "pending-artifact" } }).kind).toBe("pending");
 });
 it("cancelling a superseded operation releases pending evidence but never replaces a committed result", () => {
@@ -379,29 +381,179 @@ function copyCompletedOperations(file: string, template: string, ids: readonly s
   } finally { db.close(); }
 }
 
-it("journal pruning is bounded and respects retained sync references", () => {
+const syncId = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+function completedSync(journal: ReturnType<typeof openJournal>, id: string, kind = "sync-accept", actions: string[] = []) {
+  journal.begin({ id, machineId: operation.machineId, expectedEpoch: null, kind, args: {} });
+  for (const action of actions) journal.record(id, action, {});
+  journal.record(id, "done", {});
+}
+function ageAndRelease(file: string, ids: readonly string[], completedAt = 2) {
+  const db = openDb(file);
+  try { const update = db.prepare("UPDATE roam_operations SET completed_at=?,released=1 WHERE operation_id=?");
+    db.raw.transaction(() => { for (const id of ids) update.run(completedAt, id); }).immediate();
+  } finally { db.close(); }
+}
+
+it("retains pending, pinned and inconsistent sync evidence and one proof across repeated sweeps", async () => {
+  const { file } = fixture(), journal = openJournal(file);
+  const good = `accept-${syncId(1)}`, pinned = `accept-${syncId(2)}`, mismatch = `accept-${syncId(3)}`;
+  const unknown = `accept-${syncId(4)}`, unreleased = `accept-${syncId(5)}`, proofs = [syncId(6), syncId(7)];
+  for (const id of [good, pinned, mismatch, unknown, unreleased]) completedSync(journal, id, "sync-accept", [id === unknown ? "workspace" : "staged"]);
+  for (const id of proofs) completedSync(journal, id, "ledger-proof");
+  const badProof = syncId(99);
+  completedSync(journal, badProof, "ledger-proof"); ageAndRelease(file, [badProof]);
+  const corrupt = openDb(file);
+  try { corrupt.prepare("UPDATE roam_operations SET released=2 WHERE operation_id=?").run(badProof); } finally { corrupt.close(); }
+  const pending = syncId(8);
+  journal.begin({ id: pending, machineId: operation.machineId, expectedEpoch: null, kind: "ledger-proof", args: {} });
+  ageAndRelease(file, [good, pinned, mismatch, unknown, ...proofs]);
+  const db = openDb(file);
+  try { db.prepare("UPDATE roam_operation_actions SET result_json=? WHERE operation_id=? AND action='done'").run('{"mismatch":true}', mismatch); }
+  finally { db.close(); }
+  expect(await pruneJournal(file, 1000, "hub", new Set([syncId(2)]), () => false)).toBe(2);
+  expect(journal.lookupOperation(good)).toBeNull();
+  for (const id of [pinned, mismatch, unknown, unreleased]) expect(journal.lookupOperation(id)?.state).toBe("done");
+  expect(proofs.filter(id => journal.lookupOperation(id)?.state === "done")).toHaveLength(1);
+  expect(journal.lookupOperation(pending)?.state).toBe("pending");
+  expect(journal.lookupOperation(badProof)?.state).toBe("done");
+  await pruneJournal(file, 1000, "hub", new Set([syncId(2)]), () => false);
+  expect(proofs.filter(id => journal.lookupOperation(id)?.state === "done")).toHaveLength(1);
+});
+
+it.each(["id", "machine", "epoch", "digest", "released", "pending", "missing-done", "duplicate-done", "wrong-done", "invalid-result", "invalid-action", "invalid-refs", "invalid-ref-values"] as const)(
+  "keeps an expired sync receipt with %s evidence", async fault => {
+    const { file } = fixture(), journal = openJournal(file), id = fault === "id" ? "accept-not-a-uuid" : `accept-${syncId(100)}`;
+    completedSync(journal, id, "sync-accept", ["staged"]); ageAndRelease(file, [id]);
+    const db = openDb(file);
+    try {
+      if (fault === "machine") db.prepare("UPDATE roam_operations SET machine_id='invalid' WHERE operation_id=?").run(id);
+      if (fault === "epoch") db.prepare("UPDATE roam_operations SET expected_epoch=1 WHERE operation_id=?").run(id);
+      if (fault === "digest") db.prepare("UPDATE roam_operations SET digest='invalid' WHERE operation_id=?").run(id);
+      if (fault === "released") db.prepare("UPDATE roam_operations SET released=0 WHERE operation_id=?").run(id);
+      if (fault === "pending") db.prepare("UPDATE roam_operations SET result_json=NULL WHERE operation_id=?").run(id);
+      if (fault === "missing-done") db.prepare("DELETE FROM roam_operation_actions WHERE operation_id=? AND action='done'").run(id);
+      if (fault === "duplicate-done") db.prepare("INSERT INTO roam_operation_actions(operation_id,action,result_json) VALUES (?,'done','{}')").run(id);
+      if (fault === "wrong-done") db.prepare("UPDATE roam_operation_actions SET result_json='{\"other\":1}' WHERE operation_id=? AND action='done'").run(id);
+      if (fault === "invalid-result") {
+        db.prepare("UPDATE roam_operations SET result_json='{{' WHERE operation_id=?").run(id);
+        db.prepare("UPDATE roam_operation_actions SET result_json='{{' WHERE operation_id=? AND action='done'").run(id);
+      }
+      if (fault === "invalid-action") db.prepare("UPDATE roam_operation_actions SET result_json='{{' WHERE operation_id=? AND action='staged'").run(id);
+      if (fault === "invalid-refs") db.prepare("UPDATE roam_operations SET references_json='[' WHERE operation_id=?").run(id);
+      if (fault === "invalid-ref-values") db.prepare("UPDATE roam_operations SET references_json='[1]' WHERE operation_id=?").run(id);
+    } finally { db.close(); }
+    expect(await pruneJournal(file, 1000, "hub", new Set(), () => false)).toBe(0);
+    const check = openDb(file);
+    try { expect(check.prepare("SELECT count(*) FROM roam_operations WHERE operation_id=?").pluck().get(id)).toBe(1); }
+    finally { check.close(); }
+  },
+);
+
+it("ages out stop diagnostics even when no journal operations exist", async () => {
+  const { file } = fixture(), journal = openJournal(file);
+  journal.record("move", relocateStopCheckFailed, { reason: "fixture" });
+  const db = openDb(file);
+  try { db.prepare("UPDATE roam_relocate_stop_checks SET recorded_at=1").run(); } finally { db.close(); }
+  await pruneJournal(file, 1000, "hub", new Set(), () => false);
+  const check = openDb(file);
+  try { expect(check.prepare("SELECT count(*) FROM roam_relocate_stop_checks").pluck().get()).toBe(0); }
+  finally { check.close(); }
+});
+
+it("expires equally timed sync receipts across multiple pages without skipping any", async () => {
+  const { file } = fixture(), journal = openJournal(file), first = `accept-${syncId(200)}`;
+  completedSync(journal, first); ageAndRelease(file, [first]);
+  const ids = Array.from({ length: 259 }, (_, i) => `accept-${syncId(201 + i)}`);
+  copyCompletedOperations(file, first, ids);
+  expect(await pruneJournal(file, 1000, "hub", new Set([syncId(250)]), () => false)).toBe(259);
+  expect(journal.lookupOperation(`accept-${syncId(250)}`)?.state).toBe("done");
+  for (const id of [first, ...ids].filter(id => id !== `accept-${syncId(250)}`)) expect(journal.lookupOperation(id)).toBeNull();
+});
+
+it("resumes after a protected page and a shutdown without wrapping", async () => {
+  const { file } = fixture(), journal = openJournal(file), template = "protected-000";
+  completedSync(journal, template, "enable-capture");
+  copyCompletedOperations(file, template, Array.from({ length: 129 }, (_, i) => `protected-${String(i + 1).padStart(3, "0")}`));
+  const eligible = `accept-${syncId(9)}`;
+  completedSync(journal, eligible);
+  ageAndRelease(file, [eligible], 2);
+  const db = openDb(file);
+  try { db.prepare("UPDATE roam_operations SET completed_at=1 WHERE kind='enable-capture'").run(); } finally { db.close(); }
+  let stopped = false;
+  setImmediate(() => { stopped = true; });
+  expect(await pruneJournal(file, 1000, "hub", new Set(), () => stopped)).toBe(0);
+  expect(journal.lookupOperation(eligible)?.state).toBe("done");
+  expect(await pruneJournal(file, 1000, "hub", new Set(), () => false)).toBe(1);
+  expect(journal.lookupOperation(eligible)).toBeNull();
+  expect(journal.lookupOperation(template)?.state).toBe("done");
+});
+
+it.each(["time", "bytes"] as const)("yields the journal transaction when its %s budget is spent", async limit => {
+  const { file } = fixture(), journal = openJournal(file), first = `accept-${syncId(500)}`;
+  journal.begin({ id: first, machineId: operation.machineId, expectedEpoch: null, kind: "sync-accept", args: {} });
+  journal.record(first, "done", limit === "bytes" ? { value: "x".repeat(700 * 1024) } : {});
+  ageAndRelease(file, [first]);
+  const others = [syncId(501), syncId(502)].map(id => `accept-${id}`);
+  copyCompletedOperations(file, first, others);
+  let stopped = false, calls = 0;
+  const clock = vi.spyOn(performance, "now").mockImplementation(() => limit === "time" ? ++calls * 9 : 0);
+  setImmediate(() => { stopped = true; });
+  let removed = -1;
+  try { removed = await pruneJournal(file, 1000, "hub", new Set(), () => stopped); }
+  finally { clock.mockRestore(); }
+  expect(removed).toBe(1);
+  expect(others.map(id => journal.lookupOperation(id)?.state)).toEqual(["done", "done"]);
+  expect(await pruneJournal(file, 1000, "hub", new Set(), () => false)).toBe(2);
+});
+
+it("never sweeps a journal through a symlinked parent", async () => {
+  const { root, file } = fixture(), journal = openJournal(file), id = `accept-${syncId(30)}`;
+  completedSync(journal, id); ageAndRelease(file, [id]);
+  const link = join(root, "redirect");
+  symlinkSync(dirname(file), link);
+  await expect(pruneJournal(join(link, "journal.db"), 1000, "hub", new Set(), () => false)).rejects.toThrow();
+  expect(journal.lookupOperation(id)?.state).toBe("done");
+});
+
+it("stops on a busy writer and resumes after it releases the database", async () => {
+  const { file } = fixture(), journal = openJournal(file), eligible = `accept-${syncId(10)}`;
+  completedSync(journal, eligible); ageAndRelease(file, [eligible]);
+  const writer = openDb(file, { busyTimeoutMs: 0, checkpointOnClose: false });
+  writer.exec("BEGIN IMMEDIATE");
+  try { expect(await pruneJournal(file, 1000, "hub", new Set(), () => false)).toBe(0); }
+  finally { writer.exec("ROLLBACK"); writer.close(); }
+  expect(journal.lookupOperation(eligible)?.state).toBe("done");
+  expect(await pruneJournal(file, 1000, "hub", new Set(), () => false)).toBe(1);
+});
+
+it("keeps oversized or excessively long action histories and reservation-linked operations", async () => {
+  const { file } = fixture(), journal = openJournal(file), many = `accept-${syncId(11)}`, big = `accept-${syncId(12)}`, reserved = `accept-${syncId(13)}`, bigAction = `accept-${syncId(14)}`, aggregate = `accept-${syncId(15)}`;
+  completedSync(journal, many, "sync-accept", Array.from({ length: 256 }, () => "staged"));
+  journal.begin({ id: big, machineId: operation.machineId, expectedEpoch: null, kind: "sync-accept", args: {} });
+  journal.record(big, "done", { value: "x".repeat(1024 * 1024) });
+  journal.begin({ id: bigAction, machineId: operation.machineId, expectedEpoch: null, kind: "sync-accept", args: {} });
+  journal.record(bigAction, "staged", { value: "x".repeat(1024 * 1024) }); journal.record(bigAction, "done", {});
+  journal.begin({ id: aggregate, machineId: operation.machineId, expectedEpoch: null, kind: "sync-accept", args: {} });
+  for (let i = 0; i < 3; i++) journal.record(aggregate, "staged", { value: "x".repeat(800 * 1024) });
+  journal.record(aggregate, "done", {});
+  completedSync(journal, reserved); ageAndRelease(file, [many, big, bigAction, aggregate, reserved]);
+  const db = openDb(file);
+  try {
+    migratePeerReservationTables(db);
+    db.prepare("INSERT INTO roam_peer_reservations(alias_key,machine_id,operation_id,reservation_json) VALUES ('fixture',?,?, '{}')")
+      .run(operation.machineId, `${reserved}-install`);
+  } finally { db.close(); }
+  expect(await pruneJournal(file, 1000, "hub", new Set(), () => false)).toBe(0);
+  for (const id of [many, big, bigAction, aggregate, reserved]) expect(journal.lookupOperation(id)?.state).toBe("done");
+});
+
+it("keeps unknown completed operations across multiple retention pages", async () => {
   const { file } = fixture(), journal = openJournal(file);
   journal.begin({ ...operation, id: "read-0", kind: "cursor", args: {} });
   journal.record("read-0", "done", { value: { lastSeq: 0 } });
   copyCompletedOperations(file, "read-0", Array.from({ length: 259 }, (_, i) => `read-${i + 1}`));
-  const old = Date.now() + 2000;
-  expect(journal.prune(old, 1000, id => id === "read-0")).toHaveLength(255);
-  expect(journal.prune(old, 1000, id => id === "read-0")).toHaveLength(4);
-  expect(journal.read("read-0")).toHaveLength(1);
-});
-it("bounded journal sweeps advance past retained artifacts after reopening", () => {
-  const { file } = fixture(), journal = openJournal(file);
-  const clock = vi.spyOn(Date, "now").mockReturnValue(1_000);
-  onTestFinished(() => { clock.mockRestore(); });
-  const template = "held-000";
-  journal.begin({ ...operation, id: template }); journal.record(template, "done", { artifactId: "retained-artifact" });
-  copyCompletedOperations(file, template, Array.from({ length: 255 }, (_, i) => `held-${String(i + 1).padStart(3, "0")}`));
-  clock.mockReturnValue(2_000); // The control is after the retained page even if setup runs in one tick.
-  journal.begin({ ...operation, id: "completed-control", kind: "enable-capture", args: { storeKey: "global" } });
-  journal.record("completed-control", "done", { value: { enabled: true } });
-  expect(journal.prune(4_000, 1_000)).toEqual([]);
-  expect(openJournal(file).prune(4_000, 1_000)).toEqual(["completed-control"]);
-  expect(journal.read("held-000")).toHaveLength(1);
+  expect(await pruneJournal(file, Date.now() + 1000, "hub", new Set(), () => false)).toBe(0);
+  for (let i = 0; i < 260; i++) expect(journal.lookupOperation(`read-${i}`)?.state).toBe("done");
 });
 it("changed arguments under one ID refuse before effect", () => {
   const { file } = fixture();

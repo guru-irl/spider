@@ -188,7 +188,7 @@ export function readAuthoritativeHubMoveReceipt(
   }
 }
 
-function readPendingSync(db: Db, localMachineId: string) {
+export function readPendingSync(db: Db, localMachineId: string): { acceptPeers: Map<string, string>; pendingPeers: Set<string>; batchIds: Set<string> } {
   const acceptPeers = new Map<string, string>();
   const pendingPeers = new Set<string>();
   const peers = new Set<string>();
@@ -214,7 +214,7 @@ function readPendingSync(db: Db, localMachineId: string) {
       if (pull && header.count > 0) acceptPeers.set(`accept-${id}`, peer);
     }
   }
-  return { acceptPeers, pendingPeers };
+  return { acceptPeers, pendingPeers, batchIds };
 }
 
 function hasUnboundMirror(global: Db, journal: Db, localMachineId: string): boolean {

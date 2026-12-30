@@ -59,7 +59,6 @@ export function openLocalRuntime(root: string): LocalRuntime {
             sweepStoreArtifacts(stores, core.config, { now, root: join(root, "roam", "staging"), referenced, active: () => false,
               onProblem: (entry, error) => writeLocal(core.db, "artifact-sweep-problem", entry,
                 { reason: error instanceof Error ? error.message : "Artifact sweep failed" }) });
-            journal.prune(now, core.config.limits.retentionMs);
             writeLocal(core.db, "artifact-sweep", "last", now);
           } catch (error) { writeLocal(core.db, "artifact-sweep-problem", root, { reason: error instanceof Error ? error.message : "Artifact sweep unavailable" }); }
         }

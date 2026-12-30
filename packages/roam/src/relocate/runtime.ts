@@ -723,7 +723,7 @@ async function startLockedV0Hub(root: string, overrides: V0RuntimeOverrides): Pr
       cancelConfigCheck = runtime.options.clock.later(1_000, checkConfig);
     };
     checkConfig();
-    const stopMoveCleanup = scheduleOldMoveCopies(root, runtime.options.config, runtime.options.clock);
+    const stopMoveCleanup = scheduleOldMoveCopies(root, runtime.options.config, runtime.options.clock, runtime.options.globalDb);
     let stopping:Promise<void>|undefined;
     return { intercomLinks, stop(){return stopping ??= (async()=>{
       cancelConfigCheck?.(); runtime.sync.stop();
@@ -738,7 +738,7 @@ export async function startV0Supervisor(root: string, overrides: V0RuntimeOverri
       pauseGeneration: () => readPauseGeneration(root) };
     const supervisor = createHomeSupervisor(ports);
     supervisor.start();
-    const stopMoveCleanup = scheduleOldMoveCopies(root, runtime.options.config, runtime.options.clock);
+    const stopMoveCleanup = scheduleOldMoveCopies(root, runtime.options.config, runtime.options.clock, runtime.options.globalDb);
     let stopping:Promise<void>|undefined;
     return {stop(){return stopping ??= (async()=>{try{await supervisor.stop();}finally{try{await stopMoveCleanup();}finally{await runtime.close();}}})()}};
   } catch(error) {await runtime.close();throw error;}

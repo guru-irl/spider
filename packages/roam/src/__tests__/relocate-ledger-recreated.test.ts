@@ -4,7 +4,7 @@ import { backupBeforeMigration } from "@spider/db-core";
 import { createReplica as legacyReplica } from "../../../db-core/src/__tests__/roam-v14-replica";
 import { createReplica } from "@spider/db-core/testutil";
 import { expect, it, onTestFinished } from "vitest";
-import { openJournal } from "../journal";
+import { openJournal, pruneJournal } from "../journal";
 import { assignInitialHome } from "../homes";
 import { createLedgerGate, withLedgerOperation } from "../relocate/ledger-gate";
 import { request, sessionId } from "./relocate-fakes";
@@ -26,6 +26,22 @@ it.each(["global", "worktree"] as const)("holds a recreated hub with a surviving
     expect(await gate(request, null, "enter")).toMatchObject({ ok: false, refusal: { code: "home-unavailable" } });
     expect(db.prepare("SELECT * FROM session_homes").all()).toEqual([]);
   });
+});
+
+it("still refuses a recreated global after repeated proof retention", async () => {
+  const { root, db, close } = createReplica("global", hub);
+  onTestFinished(close);
+  const file = join(root, "roam", "journal.db"), journal = openJournal(file);
+  const ids = ["00000000-0000-4000-8000-000000000101", "00000000-0000-4000-8000-000000000102"];
+  for (const id of ids) {
+    journal.begin({ id, machineId: hub, expectedEpoch: null, kind: "ledger-proof", args: {} });
+    journal.record(id, "done", {});
+  }
+  await pruneJournal(file, Date.now() + 1_000, "hub", new Set(), () => false);
+  await pruneJournal(file, Date.now() + 1_000, "hub", new Set(), () => false);
+  expect(ids.filter(id => journal.lookupOperation(id)?.state === "done")).toHaveLength(1);
+  expect(() => assignInitialHome(db, sessionId, hub, hub)).toThrow();
+  expect(db.prepare("SELECT * FROM session_homes").all()).toEqual([]);
 });
 
 it("holds a fresh global when the machine journal retains a Ledger proof exchange", async () => {

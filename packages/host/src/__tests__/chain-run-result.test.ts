@@ -1,4 +1,5 @@
 import { expect, it, onTestFinished } from "vitest";
+import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -125,7 +126,7 @@ it("renders the actual started chain rather than an empty card", async () => {
   expect(card).toMatch(/ 2  check/u);
 });
 
-it("shows an outage before truncation without hiding overrides, warnings or thinking adjustments", async () => {
+it("shows an unavailable route on its pending step without hiding overrides or thinking adjustments", async () => {
   const f = fixture();
   const routine = { provider: "github-copilot", id: "gpt-6.1-terra", reasoning: true, thinkingLevelMap: { xhigh: "xhigh" } };
   const manual = { provider: "other", id: "manual", reasoning: false };
@@ -143,28 +144,134 @@ it("shows an outage before truncation without hiding overrides, warnings or thin
   for (const expanded of [false, true]) {
     const lines = renderSpiderResult({ details: result.details, content: [{ type: "text", text: result.content }] },
       { expanded }, {}, { args: { action: "run", chain } }).render(80);
-    expect(lines[0]).toMatch(/routing fallback.*3.*routine.*unavailable/i);
-    expect(lines.join("\n")).toMatch(/override.*[\s\S]*thinking is off/i);
-    expect(lines.join("\n")).not.toContain("worker fallback");
+    const text = lines.join("\n");
+    expect(lines.find(line => line.includes(" 3 "))).toContain("no answer, routine →");
+    expect(text).toMatch(/override.*[\s\S]*thinking is off/i);
+    expect(text).not.toContain("Routing fallback");
+    expect(text).not.toContain("worker fallback");
   }
 });
 
-it("shows a timeout once per item, not once per copy, ahead of automatic choices", () => {
-  const details = {
-    runs: [{ agent: "worker", name: "first" }, ...Array.from({ length: 3 }, (_, i) => ({ agent: "worker", name: `copy-${i}` }))],
-    routeDiagnostics: [
-      { item: 1, slot: "integration", reason: "classified", copies: 1 },
-      { item: 2, slot: "routine", reason: "timeout", copies: 3 },
-    ],
-  };
+// Break: the choice list is rendered separately instead of on the selected run.
+it.each([
+  ["classified", "routine", "routine →"], ["planner", "architecture", "architecture →"],
+  ["uncertain", "routine", "not sure, routine →"], ["insufficient", "routine", "not sure, routine →"],
+  ["unavailable", "routine", "no answer, routine →"], ["timeout", "routine", "no answer, routine →"],
+  ["error", "routine", "no answer, routine →"], ["malformed", "routine", "no answer, routine →"],
+])("shows %s on its own run line", (reason, slot, label) => {
+  const agent = reason === "planner" ? "planner" : "worker";
+  const model = reason === "planner" ? "gpt-6.3-astra" : "gpt-6.1-terra";
+  const thinking = reason === "planner" ? "medium" : "xhigh";
+  const details = { run: { name: "stock", agent, model: `github-copilot/${model}`, thinking },
+    routeDiagnostics: [{ item: 1, slot, reason, copies: 1 }] };
+  const lines = renderSpiderResult({ details }, {}, {}, { args: { action: "run", agent } }).render(100);
+  expect(lines).toHaveLength(1);
+  expect(lines[0]).toContain(`stock · ${agent}`);
+  expect(lines[0]).toContain(`${label} ${model} · ${thinking}`);
+});
+
+// Break: copies of a manual item shift the choice to the wrong worker.
+it("matches parallel copies and leaves manual and other-role runs unchanged", () => {
+  const tasks = [{ agent: "worker", model: "other/manual", count: 2 }, { agent: "worker", count: 3 }, { agent: "reviewer" }, { agent: "worker" }];
+  const runs = ["manual-1", "manual-2", "copy-1", "copy-2", "copy-3", "review", "last"].map((name, i) => ({
+    name, agent: i === 5 ? "reviewer" : "worker", model: i < 2 ? "other/manual" : "github-copilot/gpt-6.1-terra", thinking: "high",
+  }));
+  const details = { runs, routeDiagnostics: [
+    { item: 2, slot: "integration", reason: "classified", copies: 3 },
+    { item: 4, slot: "routine", reason: "timeout", copies: 1 },
+  ] };
   for (const expanded of [false, true]) {
-    const lines = renderSpiderResult({ details }, { expanded }, {}, { args: { action: "run" } }).render(80);
-    expect(lines[0]).toMatch(/routing fallback.*2.*routine.*timeout.*3 copies/i);
-    const text = lines.join("\n");
-    expect(text.match(/timeout/g)).toHaveLength(1);
-    expect(text).toMatch(/automatic.*1.*integration/i);
-    expect(text).toContain("copy-2");
+    const lines = renderSpiderResult({ details }, { expanded }, {}, { args: { action: "run", tasks } }).render(100);
+    const row = (name: string) => lines.find(line => line.includes(name))!;
+    for (const name of ["manual-1", "manual-2", "review"]) expect(row(name)).not.toContain(" → ");
+    for (const name of ["copy-1", "copy-2", "copy-3"]) expect(row(name)).toContain("integration → gpt-6.1-terra · high");
+    expect(row("last")).toContain("no answer, routine → gpt-6.1-terra · high");
+    expect(lines.join("\n")).not.toMatch(/Automatic:|Routing fallback/);
   }
+});
+
+// Break: the result from a real dispatch shifts an automatic choice past manual copies.
+it("renders the actual parallel dispatch after manual copies", async () => {
+  const f = fixture();
+  const models = [{ provider: "github-copilot", id: "gpt-6.1-terra", reasoning: true, thinkingLevelMap: { xhigh: "xhigh" } },
+    { provider: "other", id: "manual", reasoning: false }];
+  const modelRegistry = { getProvider: () => ({}), getProviderAuthStatus: () => ({ configured: true }),
+    getAvailable: () => models, find: (provider: string, id: string) => models.find(m => m.provider === provider && m.id === id) };
+  const tasks = [{ name: "manual", task: "Manual work", model: "other/manual", count: 2 },
+    { name: "automatic", task: "Automatic work", count: 3 }];
+  const result = await f.handler({ tasks }, { ...f.ctx, parentModel: "github-copilot/parent", modelRegistry,
+    workerPolicy: { kind: "on", routes: { routine: "github-copilot/gpt-6.1-terra:xhigh" }, premiumLimit: 8 } });
+  const lines = renderSpiderResult({ details: result.details }, {}, {}, { args: { action: "run", tasks } }).render(100);
+  expect(lines.filter(line => line.includes("manual"))).toHaveLength(2);
+  expect(lines.filter(line => line.includes("manual")).every(line => !line.includes(" → "))).toBe(true);
+  const automatic = lines.filter(line => line.includes("automatic"));
+  expect(automatic).toHaveLength(3);
+  expect(automatic.every(line => line.includes("no answer, routine → gpt-6.1-terra · xhigh"))).toBe(true);
+});
+
+// Break: a pending step is labelled from the wrong item or from unused tasks, or a hidden step leaks onto the card.
+it.each(["chain", "pipeline"] as const)("matches the shown prefix of a %s", mode => {
+  const items = [{ name: "first", agent: "worker" }, { name: "manual", agent: "worker", profile: "regular" }, { name: "later", agent: "worker" }];
+  const routes = [{ item: 1, slot: "routine", reason: "classified", copies: 1 }, { item: 3, slot: "difficult", reason: "uncertain", copies: 1 }];
+  const runs = items.map((item, i) => ({ name: item.name, agent: item.agent, status: i ? "pending" : "running", model: "p/model", thinking: "high" }));
+  const render = (rows: typeof runs) => renderSpiderResult({ details: { runs: rows, routeDiagnostics: routes } }, {}, {},
+    { args: { action: "run", [mode]: items, tasks: [{ count: 2 }, {}] } }).render(100);
+  const lines = render(runs);
+  expect(lines.find(line => line.includes("first"))).toContain("routine → model · high");
+  expect(lines.find(line => line.includes("manual"))).not.toContain(" → ");
+  expect(lines.find(line => line.includes("later"))).toContain("not sure, difficult → model · high");
+  expect(render(runs.slice(0, 1)).join("\n")).not.toContain("difficult");
+});
+
+// Break: an incomplete or inconsistent saved card is assigned a guessed route.
+it("leaves unmatched and old cards unchanged", () => {
+  const run = { name: "manual", agent: "worker", model: "p/model", thinking: "high" };
+  const render = (details: object, args: object) => renderSpiderResult({ details }, {}, {}, { args: { action: "run", ...args } }).render(100);
+  const old = render({ runs: [run] }, { tasks: [{ model: "p/model" }] });
+  const routeDiagnostics = [{ item: 2, slot: "routine", reason: "classified", copies: 1 }];
+  expect(render({ runs: [run], routeDiagnostics }, {})).toEqual(old);
+  expect(render({ runs: [run], routeDiagnostics }, { tasks: [{ count: 2 }, {}] })).toEqual(old);
+});
+
+// Break: a narrow card loses the hint before the kind, crowds out existing details, or wraps.
+it.each([["uncertain", "not sure"], ["timeout", "no answer"], ["classified", ""]] as const)("shortens the route for %s to its hint, then drops it, before existing details at every width", (reason, hint) => {
+  const full = hint ? `${hint}, routine →` : "routine →", short = hint ? `${hint} →` : full;
+  const run = { name: "stock", agent: "worker", status: "done", token_count: 1000, model: "github-copilot/gpt-6.1-terra", thinking: "xhigh" };
+  const routeDiagnostics = [{ item: 1, slot: "routine", reason, copies: 1 }];
+  const render = (routed: boolean, width: number, expanded: boolean) => renderSpiderResult(
+    { details: { run, ...(routed ? { routeDiagnostics } : {}) } }, { expanded }, {}, { args: { action: "run" }, iconStyle: "text" }).render(width);
+  const wide = render(true, 100, false)[0];
+  expect(wide).toContain(`${full} gpt-6.1-terra · xhigh`);
+  const widths = Array.from({ length: 111 }, (_, i) => i + 20);
+  const rows = widths.map(width => ({ width, routed: render(true, width, false), old: render(false, width, false) }));
+  expect(rows.some(({ routed }) => routed[0].includes(short))).toBe(true);
+  expect(rows.some(({ routed, old }) => routed[0] === old[0])).toBe(true);
+  for (const expanded of [false, true]) for (const width of widths) {
+    const routed = render(true, width, expanded), old = render(false, width, expanded);
+    expect(routed).toHaveLength(old.length);
+    for (const line of routed) expect(visibleWidth(line), `width ${width}`).toBeLessThanOrEqual(width);
+    if (!routed[0].includes(" → ")) expect(routed).toEqual(old);
+    else {
+      expect(routed[0].includes(full) || routed[0].includes(short)).toBe(true);
+      expect(routed.join("\n")).toContain("xhigh");
+      expect(routed.join("\n")).toContain("1.0k");
+    }
+  }
+});
+
+// Break: uncertain routes are painted as warnings or plain icons omit the arrow.
+it("uses ordinary text for the kind and dim text for the prefix and arrow", () => {
+  const codes: Record<string, string> = { toolOutput: "31", text: "31", dim: "32", muted: "34", warning: "33" };
+  const theme = { fg: (token: string, value: string) => `\x1b[${codes[token] ?? "37"}m${value}\x1b[0m` };
+  const details = { run: { agent: "worker", name: "stock", model: "p/model", thinking: "high" },
+    routeDiagnostics: [{ item: 1, slot: "routine", reason: "uncertain", copies: 1 }] };
+  const [line] = renderSpiderResult({ details }, {}, theme, { args: { action: "run" }, iconStyle: "text" }).render(100);
+  expect(stripTerminalSequences(line)).toContain("not sure, routine → model · high");
+  expect(line).toContain("\x1b[32mnot sure, ");
+  expect(line).toContain("\x1b[31mroutine");
+  expect(line).toContain("\x1b[32m → ");
+  expect(line).toContain("\x1b[34mmodel");
+  expect(line).not.toContain("\x1b[33m");
 });
 
 it("shows local routing readiness and the planning flow separately from manual defaults", () => {

@@ -470,7 +470,7 @@ async function renderFrames(paneColumns = { herdr: [40, 40], roaming: [46, 46], 
     const statusText = plain(featureStatus.rows), ledgerText = plain(ledger(featureWidth, 25).rows), routingText = plain(routing.rows);
     for (const text of ['Ship low-stock alerts', 'Done when', '2 links', 'Review alert coverage', 'Paused 1']) assert.ok(ledgerText.includes(text), text);
     for (const text of ['Blocked', 'Ongoing', 'Delivered', 'decision', 'Release the stock API']) assert.ok(statusText.toLowerCase().includes(text.toLowerCase()), text);
-    for (const text of ['Automatic: #1 routine', 'Automatic: #2 integration', 'Automatic: #3 architecture', 'xhigh', 'medium']) assert.ok(routingText.includes(text), text);
+    for (const text of ['routine → gpt-6.1-terra', 'integration → gpt-6.2-sol', 'architecture → gpt-6.3-astra', 'xhigh', 'medium']) assert.ok(routingText.includes(text), text);
     assert.match(plain(featureDecision.rows), /recommended/);
     function sessionFrame(columns, children, { age, paint = theme, showWorker = false, cursor = false, usageSample = {} }) {
       const store = makeStore(showWorker ? runs.filter(run => run.name === worker.name) : []);

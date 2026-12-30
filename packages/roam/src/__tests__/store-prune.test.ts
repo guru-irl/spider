@@ -58,14 +58,14 @@ const removedWorktrees: Array<[name: string, pruned: boolean, change: (w: Worktr
 it.each(removedWorktrees)("a worktree %s: pruned %s", (_name, pruned, change, { gitDir, alone } = {}) => {
   const f = fixture(), main = join(f.root, "main"), volume = join(f.root, "volume"), tree = join(volume, "tr\u00e9"), other = join(volume, "other");
   const git = (...args: string[]) => { execFileSync("git", ["-C", main, "-c", "user.name=t", "-c", "user.email=t@t.invalid", ...args], { stdio: "pipe" }); };
-  const add = (folder: string) => f.db.prepare("INSERT INTO projects(project_key,real_path,db_path,git_common_dir,created_at,last_seen_at) VALUES (?,?,?,?,1,1)")
-    .run(folder, folder, join(folder, ".spider", "project.db"), gitDir ? join(f.root, gitDir) : join(main, ".git"));
+  const add = (folder: string, lastUsed = folder) => f.db.prepare("INSERT INTO projects(project_key,real_path,db_path,git_common_dir,created_at,last_seen_at) VALUES (?,?,?,?,1,1)")
+    .run(folder, lastUsed, join(folder, ".spider", "project.db"), gitDir ? join(f.root, gitDir) : join(main, ".git"));
   mkdirSync(join(main, ".spider"), { recursive: true }); writeFileSync(join(main, ".spider", "project.db"), "");
   git("init", "-q"); git("commit", "-q", "--allow-empty", "-m", "first");
   mkdirSync(join(main, ".git", "spider")); writeFileSync(join(main, ".git", "spider", "repo.db"), "");
   for (const path of [tree, other]) git("worktree", "add", "-q", "--detach", path);
-  if (!alone) add(main);
-  const folders = [tree, join(tree, "packages", "one")]; folders.forEach(add);
+  if (!alone) add(main, join(main, "packages", "one"));
+  const folders = [tree, join(tree, "packages", "one")]; for (const folder of folders) add(folder);
   change({ git, gitDir: join(main, ".git"), tree, other, volume, main });
   const result = pruneMissingStores(f.db, true), keys = folders.map(folder => `project:${folder}`);
   expect(result.removed.map(entry => entry.key).filter(key => keys.includes(key))).toEqual(pruned ? keys : []);

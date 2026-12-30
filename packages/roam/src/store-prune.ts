@@ -79,7 +79,7 @@ export function pruneMissingStores(db: Db, confirm = false): PruneResult {
     const removedWorktree = (folder: string, gitDir: string): boolean => {
       // The main checkout has to be there. Without it, a missing folder could be the main checkout itself on another disk.
       // Sync also finds a repository's shared memory through its projects, so one of them has to stay.
-      if (!worktrees.has(gitDir)) worktrees.set(gitDir, projects.some(row => row.git_common_dir === gitDir && join(String(row.real_path), ".git") === gitDir && existsSync(String(row.db_path))) ? listedWorktrees(gitDir) : null);
+      if (!worktrees.has(gitDir)) worktrees.set(gitDir, projects.some(row => row.git_common_dir === gitDir && join(String(row.project_key), ".git") === gitDir && existsSync(String(row.db_path))) ? listedWorktrees(gitDir) : null);
       return worktrees.get(gitDir)?.every(listed => !`${comparable(folder)}${sep}`.startsWith(listed + sep)) ?? false;
     };
     const candidate = (entry: PruneEntry, storeFolder?: ".spider" | "spider", removed?: () => boolean): boolean => {

@@ -4,10 +4,10 @@ import { isIntercomIntakeFence } from "../../intercom/src/broker/protocol";
 import { closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, parse, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { assertTestConfigPath, openDb, openDbReadOnly, withRetry } from "@spider/db-core";
+import { assertTestConfigPath, openDb, openDbReadOnly, SCHEMA_VERSION, withRetry } from "@spider/db-core";
 import type { Db } from "@spider/db-core";
 import { enforcePrivateSqliteMode, reserveSqliteFile } from "@spider/db-core/roam/sqlite-file";
-import type { JsonObject, StoreKey } from "@spider/db-core/roam/types";
+import type { BatchHeader, JsonObject, StoreKey } from "@spider/db-core/roam/types";
 import { assertBatchHeader, storeScope } from "@spider/db-core/roam/codec";
 import type { Journal, JournalOperationState, Operation, RoamConfig } from "./contracts";
 import { isMachineId } from "./machine-id";
@@ -373,10 +373,15 @@ function retentionBatchId(kind: string, id: string): string | null {
 function retentionObject(value: unknown): value is JsonObject {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
+export function assertStoredBatchHeader(value: unknown): asserts value is BatchHeader {
+  if (!retentionObject(value) || typeof value.schema !== "number" || !Number.isInteger(value.schema) ||
+      value.schema < 1 || value.schema > SCHEMA_VERSION) throw new Error("Invalid stored batch schema");
+  assertBatchHeader({ ...value, schema: SCHEMA_VERSION });
+}
 function retentionExport(evidence: RetentionEvidence, id: string): { empty: boolean; sha256: string | null } | null {
   const value = evidence.result.value;
   if (!retentionObject(value)) return null;
-  try { assertBatchHeader(value.header); } catch { return null; }
+  try { assertStoredBatchHeader(value.header); } catch { return null; }
   const header = value.header;
   if (header.batchId !== id || header.senderMachine !== evidence.row.machine_id) return null;
   const artifact = value.artifact;

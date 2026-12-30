@@ -1,14 +1,14 @@
 import { contextRelocateFixture, destination, id as stoppedSessionId, mac } from "./fixtures/stopped-relocate";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { openDb, type Db } from "@spider/db-core";
+import { openDb, SCHEMA_VERSION, type Db } from "@spider/db-core";
 import { writeLocal } from "@spider/db-core/roam/local-state";
 import type { BatchHeader } from "@spider/db-core/roam/types";
 import { createReplica, type ReplicaFixture } from "@spider/db-core/testutil";
 import { openDiagnosticSnapshot } from "../diagnostic-snapshot";
-import { openFreezeJournal, openJournal } from "../journal";
+import { openFreezeJournal, openJournal, pruneJournal } from "../journal";
 import { savePeerState } from "../peer-state";
-import { inspectRebindEvidence, readAuthoritativeHubMoveReceipt, type AuthoritativeHubMoveReceipt } from "../rebind-evidence";
+import { inspectRebindEvidence, readAuthoritativeHubMoveReceipt, readPendingSync, type AuthoritativeHubMoveReceipt } from "../rebind-evidence";
 import { createRelocateJournal, json, recordInstalledSession, steps } from "../relocate/journal";
 import { createSessionStopStore } from "../relocate/session-stop-store";
 import type { StopObservation } from "../relocate/session-stop-types";
@@ -57,8 +57,8 @@ function inspectHub(f: Fixture) {
   return f.read(snapshots => inspectRebindEvidence({ snapshots, oldMachineId: OLD, hubMachineId: HUB, scope: "hub" }));
 }
 
-function savePull(f: Fixture, machineId: string, id = BATCH) {
-  const header: BatchHeader = { protocol: 1, schema: 15, batchId: id, storeKey: "global", senderMachine: machineId,
+function savePull(f: Fixture, machineId: string, id = BATCH, schema = 15) {
+  const header: BatchHeader = { protocol: 1, schema, batchId: id, storeKey: "global", senderMachine: machineId,
     senderStream: STREAM, after: 4, through: 5, count: 1 };
   savePeerState(f.db, machineId, { failures: 0, pulled: false, targetBytes: 1024, pending: {
     "pull:global": { id, key: "global", after: 4, targetBytes: 1024, batch: null, exported: { header: { ...header } } },
@@ -208,6 +208,29 @@ describe("hub retirement evidence", () => {
     f.journal.begin({ id: "legacy-move", kind: "move", machineId: HUB, expectedEpoch: null,
       args: { sessionId: SESSION, destinationMachine: OTHER } });
     expect(inspectHub(f)).toEqual(inFlight);
+  });
+
+  it("pins a schema 14 pending batch while cleaning other settled receipts", async () => {
+    const f = fixture();
+    savePull(f, OLD, BATCH, 14);
+    const pinned = `accept-${BATCH}`, other = `accept-${STREAM}`;
+    for (const id of [pinned, other]) {
+      f.journal.begin({ id, machineId: HUB, kind: "sync-accept", expectedEpoch: null, args: {} });
+      f.journal.record(id, "done", {});
+    }
+    f.mutateJournal(db => db.prepare("UPDATE roam_operations SET completed_at=1,released=1 WHERE operation_id IN (?,?)").run(pinned, other));
+    const { batchIds } = readPendingSync(f.db, HUB);
+    expect(batchIds.has(BATCH)).toBe(true);
+    expect(await pruneJournal(f.journalFile, 1000, "hub", batchIds, () => false)).toBe(1);
+    expect(f.journal.lookupOperation(pinned)?.state).toBe("done");
+    expect(f.journal.lookupOperation(other)).toBeNull();
+    expect(inspectHub(f)).toEqual(incomplete);
+  });
+
+  it.each([0, 1.5, "14", SCHEMA_VERSION + 1])("rejects pending schema %s", schema => {
+    const f = fixture();
+    savePull(f, OLD, BATCH, schema as number);
+    expect(() => readPendingSync(f.db, HUB)).toThrow();
   });
 
   it("blocks a pending sync batch on the old UUID without a journal operation", () => {

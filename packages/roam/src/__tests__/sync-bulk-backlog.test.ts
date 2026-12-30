@@ -3,7 +3,7 @@ import nodeFs, { existsSync, mkdirSync, readFileSync, unlinkSync, utimesSync, wr
 import { syncBuiltinESMExports } from "node:module";
 import { join, sep } from "node:path";
 import { performance } from "node:perf_hooks";
-import { openDb, type Db } from "@spider/db-core";
+import { openDb, SCHEMA_VERSION, type Db } from "@spider/db-core";
 import { writeLocal } from "@spider/db-core/roam/local-state";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { expect, it, onTestFinished, vi } from "vitest";
@@ -305,6 +305,55 @@ it("keeps a hub export and release when their recorded hashes disagree", async (
   const journal = f.journal as ArtifactJournal;
   expect(journal.lookupOperation(id)?.state).toBe("done");
   expect(journal.lookupOperation(`release-${id}`)?.state).toBe("done");
+});
+
+it.each(["hub", "box"] as const)("expires schema 14 exports on the %s but keeps invalid schema versions", async role => {
+  const { f, remote, sync } = fixture();
+  remote.global.db.prepare(insert).run("schema-row", "fixture");
+  expect((await sync.sync(BOX)).filter(row => row.code)).toEqual([]);
+  const root = role === "hub" ? f.global.root : remote.global.root;
+  const journal = (role === "hub" ? f.journal : remote.ports.journal) as ArtifactJournal;
+  const file = join(root, "roam", "journal.db"), db = openDb(file, { fileMustExist: true });
+  const ids: string[] = [];
+  try {
+    const source = db.prepare("SELECT * FROM roam_operations WHERE kind='export' AND json_extract(result_json,'$.value.artifact') IS NOT NULL").get() as Record<string, unknown>;
+    expect(source).toBeDefined();
+    const actions = db.prepare("SELECT action,result_json FROM roam_operation_actions WHERE operation_id=? ORDER BY seq").all(source.operation_id) as { action: string; result_json: string }[];
+    const release = db.prepare("SELECT * FROM roam_operations WHERE operation_id=?").get(`release-${source.operation_id}`) as Record<string, unknown>;
+    expect(release).toBeDefined();
+    for (const [i, schema] of [14, 0, 1.5, "14", SCHEMA_VERSION + 1].entries()) {
+      const id = `00000000-0000-4000-8000-${String(i + 100).padStart(12, "0")}`;
+      ids.push(id);
+      const exported = JSON.parse(source.result_json as string);
+      exported.value.header.batchId = id; exported.value.header.schema = schema; exported.value.artifact.id = id;
+      const result = JSON.stringify(exported);
+      db.prepare(`INSERT INTO roam_operations(operation_id,machine_id,expected_epoch,kind,digest,result_json,references_json,released,completed_at)
+        VALUES (?,?,?,?,?,?,?,?,1)`).run(id, source.machine_id, source.expected_epoch, source.kind, source.digest, result, source.references_json, 1);
+      for (const action of actions) {
+        const value = JSON.parse(action.result_json);
+        if (action.action === "export-snapshot") { value.header.batchId = id; value.header.schema = schema; }
+        db.prepare("INSERT INTO roam_operation_actions(operation_id,action,result_json) VALUES (?,?,?)")
+          .run(id, action.action, action.action === "done" ? result : JSON.stringify(value));
+      }
+      const released = JSON.parse(release.result_json as string);
+      if (released.value.released !== null) released.value.released = id;
+      const releaseResult = JSON.stringify(released), releaseId = `release-${id}`;
+      db.prepare(`INSERT INTO roam_operations(operation_id,machine_id,expected_epoch,kind,digest,result_json,references_json,released,completed_at)
+        VALUES (?,?,?,?,?,?,?,?,1)`).run(releaseId, release.machine_id, release.expected_epoch, release.kind, release.digest, releaseResult, release.references_json, release.released);
+      db.prepare("INSERT INTO roam_operation_actions(operation_id,action,result_json) VALUES (?,'done',?)").run(releaseId, releaseResult);
+    }
+  } finally { db.close(); }
+  let fire!: () => void, finished!: () => void;
+  const done = new Promise<void>(resolve => { finished = resolve; });
+  const clock = { now: () => Date.now(), later(ms: number, fn: () => void) { if (ms === 0) fire = fn; else finished(); return () => {}; } };
+  const stop = scheduleOldMoveCopies(root, role === "hub" ? f.config : remote.ports.config, clock, role === "hub" ? f.global.db : remote.global.db);
+  fire(); await done; await stop();
+  expect(journal.lookupOperation(ids[0])).toBeNull();
+  expect(journal.lookupOperation(`release-${ids[0]}`)).toBeNull();
+  for (const id of ids.slice(1)) {
+    expect(journal.lookupOperation(id)?.state).toBe("done");
+    expect(journal.lookupOperation(`release-${id}`)?.state).toBe("done");
+  }
 });
 
 it("preserves every journal ID belonging to an in-flight pull", async () => {

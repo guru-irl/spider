@@ -488,7 +488,7 @@ export async function dispatchRelocateAgent(r: RelocateAgentRequest, options: Re
     return refusal("invalid-arguments", "The private v0 operation is unsupported.");
   } catch (error) {
     if (stopTime && (stopTime.signal.aborted || !stopTime.remaining() || (error as { code?: string } | null)?.code === "lock-occupied"))
-      return relocationStopTimeout();
+      return relocationStopTimeout("machine-lock");
     return error instanceof MoveRefusal ? refusal(error.code as V0RefusalCode,error.message) : refusal("invalid-arguments","The private v0 operation could not be completed safely.");
   } finally { stopTime?.close(); }
 }

@@ -350,8 +350,8 @@ export async function checkMacSourceWriters(id: SessionId, options: RelocateAdap
     return blockers.length ? busy(blockers, "set-home --force") : {ok:true,value:undefined};
   } catch { return unverifiedStop("set-home --force"); }
 }
-export function relocationStopTimeout(): Extract<V0Result<void>, { ok: false }> {
-  return refusal("stop-timeout", "The source did not stop within the readiness deadline.", "Retry Stop to continue from its saved checkpoint.");
+export function relocationStopTimeout(step: string, pid?: number | null): Extract<V0Result<void>, { ok: false }> {
+  return refusal("stop-timeout", `The source did not stop within the readiness deadline. Last step: ${step}${pid ? ` (PID ${pid})` : ""}.`, "Retry Stop to continue from its saved checkpoint.");
 }
 const terminalName = (t: LocalTerminal): string => t.pid === null ? `terminal ${t.terminal} (PID unavailable)` : `PID ${t.pid} (pi)`;
 
@@ -370,10 +370,11 @@ export async function stopLocalSession(sessionId: SessionId, moving: MovingHome 
     } catch { /* Diagnostics cannot replace the original refusal. */ }
   }
   function timedOut() {
-    const result = relocationStopTimeout();
+    const result = relocationStopTimeout(substep, target?.pid);
     report(Object.assign(new Error(result.refusal.message), { code: "ETIMEDOUT" }));
     return result;
   }
+  const beforeStep = async () => await beforeSignal?.() ?? (expired() ? timedOut() : undefined);
   try {
     const deadline = clock.now() + timeoutMs;
     if (expired()) return timedOut();
@@ -471,8 +472,7 @@ export async function stopLocalSession(sessionId: SessionId, moving: MovingHome 
         if (member.kind === "unknown") return busy([processName(child)]);
         if (member.kind !== "live" || member.startIdentity !== child.startIdentity) continue;
         if (time && !await stillOwned()) return busy([processName(root)]);
-        if (beforeSignal) { const blocked = await beforeSignal(); if (blocked) return blocked; }
-        if (expired()) return timedOut();
+        { const blocked = await beforeStep(); if (blocked) return blocked; }
         try {
           await io.signal(child.pid,"SIGTERM");
           if (moving && safePid(child.pid) && !member.pi && !isPiTitle(child.command)) canEscalate.push(child);
@@ -482,14 +482,13 @@ export async function stopLocalSession(sessionId: SessionId, moving: MovingHome 
       if (observed && moving) {
         substep = "shutdown";
         if (time && !await stillOwned()) return busy([processName(root)]);
-        if (beforeSignal) { const blocked = await beforeSignal(); if (blocked) return blocked; }
-        if (expired()) return timedOut();
+        { const blocked = await beforeStep(); if (blocked) return blocked; }
         const operation: Operation = {id:`${moving.moveId}-shutdown`,machineId:moving.machineId,expectedEpoch:moving.epoch,kind:"session-shutdown",args:{sessionId,moveId:moving.moveId,v0:true}};
         trace.shutdown = time ? await io.shutdown(operation, time.remaining()) : await io.shutdown(operation);
       }
       substep = "fallback-signal";
       if (!trace.shutdown?.delivered && (await io.probe(pid)).kind !== "absent") {
-        if (beforeSignal) { const blocked = await beforeSignal(); if (blocked) return blocked; }
+        { const blocked = await beforeStep(); if (blocked) return blocked; }
         try {
           const result = await terminateLocalPi(pid, root.startIdentity, io, authorized, expired);
           if (result === "drift") return busy([processName(root)]);
@@ -523,7 +522,7 @@ export async function stopLocalSession(sessionId: SessionId, moving: MovingHome 
         if (rootGone && canEscalate.length && clock.now() >= softDeadline) {
           for (const child of canEscalate.splice(0)) {
             target = child;
-            if (beforeSignal) { const blocked = await beforeSignal(); if (blocked) return blocked; }
+            { const blocked = await beforeStep(); if (blocked) return blocked; }
             const current = await io.inspect(sessionId);
             if (current && !expectedLock(current)) return busy([`PID ${current.identity.pid} (pi)`]);
             const state = await io.probe(child.pid);
@@ -1310,6 +1309,7 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
     // Share the readiness budget between waiting for an in-flight launch
     // and stopping the source. Context Stop may already have started it.
     const time = contextStop?.time ?? readinessDeadline(options.clock, options.limits.readyMs);
+    let step = "session-lock";
     async function checkGenericStop(): Promise<V0Result<void> | undefined> {
       const current = await options.homes.read(id).catch(() => null);
       if (!current) return refusal("home-unavailable", "There is no verified away home; the supervisor did not stop Pi.");
@@ -1330,7 +1330,7 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
       catch { /* Diagnostics cannot replace the original refusal. */ }
     } : undefined;
     try {
-      if (timeExpired(time)) return relocationStopTimeout();
+      if (timeExpired(time)) return relocationStopTimeout(step);
       return await withSessionState(id,async()=>{
       if (moving) {
         if (!await currentMoving(moving))
@@ -1338,15 +1338,16 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
       } else {
         const blocked = await checkGenericStop(); if (blocked) return blocked;
       }
-      const checkMoving = async () => {
-        if (moving && !await currentMoving(moving)) return refusal("home-conflict", "The source moving home changed during Stop.");
-        if (timeExpired(time)) return relocationStopTimeout();
-      };
-      if (timeExpired(time)) return relocationStopTimeout();
+      const homeMoved = async () => moving && !await currentMoving(moving)
+        ? refusal("home-conflict", "The source moving home changed during Stop.") : undefined;
+      const checkMoving = async () => await homeMoved() ?? (timeExpired(time) ? relocationStopTimeout(step) : undefined);
+      if (timeExpired(time)) return relocationStopTimeout(step);
+      step = "verify-source";
       await contextStop?.verifySource();
-      if (timeExpired(time)) return relocationStopTimeout();
+      if (timeExpired(time)) return relocationStopTimeout(step);
       const stopped=await stopLocalSession(id,moving,io,options.clock,time.remaining(),
-        moving ? checkMoving : checkGenericStop,onFailure,placement,time);if(!stopped.ok)return stopped;
+        moving ? homeMoved : checkGenericStop,onFailure,placement,time);if(!stopped.ok)return stopped;
+      step = "freeze-membership";
       if (placement) {
         const changed = await checkMoving(); if (changed) return changed;
         const { links } = contextStoreLinks(placement, options);
@@ -1373,10 +1374,10 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
       finally {stores.close();}
       return stopped;
     }, time.signal, time.remaining()); } catch (error) {
-      if (timeExpired(time)) return relocationStopTimeout();
+      if (timeExpired(time)) return relocationStopTimeout(step);
       if (error instanceof MoveRefusal) return refusal(error.code as V0RefusalCode, error.message);
       if (error instanceof SessionSeedBusy) return seedBusyRefusal(error);
-      if ((error as {code?:string}|null)?.code === "lock-occupied") return relocationStopTimeout();
+      if ((error as {code?:string}|null)?.code === "lock-occupied") return relocationStopTimeout(step);
       try {
         onFailure?.({ substep: "freeze-membership", at: options.clock.now(), pid: null, startIdentity: null, ...errorDiagnostic(error) });
       } catch { /* Diagnostics cannot replace the original refusal. */ }

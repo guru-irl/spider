@@ -208,7 +208,7 @@ describe("v0 real transfer",()=>{
   const failure = vi.fn();
   const time = { signal: new AbortController().signal, remaining: () => limit - f.clock.now(), close() {} };
   const stopped = await stopLocalSession(id, moving, f.io, f.clock, limit, undefined, failure, undefined, time);
-  expect(stopped).toMatchObject({ ok: false, refusal: { code: "stop-timeout" } });
+  expect(stopped).toMatchObject({ ok: false, refusal: { code: "stop-timeout", message: expect.stringContaining(`Last step: ${substep} (PID 42).`) } });
   expect(failure).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
    substep, code: "ETIMEDOUT", pid: 42, shutdown: { delivered: false }, fallback: "delivered",
   }));

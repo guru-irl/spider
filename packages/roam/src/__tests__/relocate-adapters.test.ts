@@ -87,7 +87,7 @@ it.each(["release", "expire", "supersede"] as const)(
         expect(f.launches).toEqual([receiver, origin]);
       } else {
         expect(result).toMatchObject({ ok: false, step: "stop-source", home: moving,
-          refusal: { code: action === "expire" ? "stop-timeout" : "home-conflict" } });
+          refusal: action === "expire" ? { code: "stop-timeout", message: expect.stringContaining("Last step: session-lock.") } : { code: "home-conflict" } });
         expect(f.stops).toEqual([]);
         expect(f.launches).toEqual([receiver]);
         expect(f.membership(true)).toEqual({ epoch: original.epoch + 2, state: "active" });

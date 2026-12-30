@@ -1486,7 +1486,7 @@ describe("v0 local runtime",()=>{
     expect(await stopped).toEqual({ok:true,value:undefined});
    } else {
     await vi.advanceTimersByTimeAsync(readyMs - 5_000);
-    expect(await stopped).toMatchObject({ok:false,refusal:{code:"stop-timeout",nextStep:expect.stringMatching(/Retry Stop/)}});
+    expect(await stopped).toMatchObject({ok:false,refusal:{code:"stop-timeout",message:expect.stringContaining("Last step: session-lock."),nextStep:expect.stringMatching(/Retry Stop/)}});
    }
   } finally {
    finish.resolve(); await Promise.all([started, stopped]); vi.useRealTimers();

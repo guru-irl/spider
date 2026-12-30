@@ -384,12 +384,14 @@ ${options.orphanBeforeCut || options.parentRunBeforeCut ? `{
     return { kind: "residentFence", sessionId: request.sessionId, fenceId: request.fenceId, ok };
   });
   type Owner = { machine: string; pid: number; file: string; cwd: string; epoch: number };
+  // Stop rejects its own PID. Keep these fake owners above it and the fixed test PIDs.
+  let fixturePid = process.pid + 100_000;
   const owners = new Map<string, Owner[]>([
-    [PARENT, [{ machine: HUB, pid: 83001, cwd: hubProject, epoch: 1,
+    [PARENT, [{ machine: HUB, pid: ++fixturePid, cwd: hubProject, epoch: 1,
       file: join(f.root, "sessions", "project", "2026-01-01T00-00-00-000Z_parent.jsonl") }]],
-    [OLD, [{ machine: HUB, pid: 83002, cwd: hubProject, epoch: 1, file: oldTranscript }]],
-    [LOCAL, [{ machine: HUB, pid: 83003, cwd: nativeHub.project, epoch: 1, file: nativeHub.transcript }]],
-    [REMOTE, [{ machine: BOX, pid: 83004, cwd: nativeBox.project, epoch: 1, file: nativeBox.transcript }]],
+    [OLD, [{ machine: HUB, pid: ++fixturePid, cwd: hubProject, epoch: 1, file: oldTranscript }]],
+    [LOCAL, [{ machine: HUB, pid: ++fixturePid, cwd: nativeHub.project, epoch: 1, file: nativeHub.transcript }]],
+    [REMOTE, [{ machine: BOX, pid: ++fixturePid, cwd: nativeBox.project, epoch: 1, file: nativeBox.transcript }]],
   ]);
   // The fixture owns its process inventory; unrelated host processes are not fixture writers.
   vi.spyOn(localProcesses, "locklessPiInCheckout").mockImplementation(async (checkout, scope) =>
@@ -431,7 +433,7 @@ ${options.orphanBeforeCut || options.parentRunBeforeCut ? `{
         await guard?.();
         const id = home.sessionId;
         expect(owners.get(id) ?? []).toEqual([]);
-        owners.set(id, [...owners.get(id) ?? [], { machine, pid: 83010 + launches.length, file: placement.file,
+        owners.set(id, [...owners.get(id) ?? [], { machine, pid: ++fixturePid, file: placement.file,
           cwd: placement.cwd, epoch: home.epoch }]);
         launches.push({ id, machine });
         return { terminal: "fixture-terminal" };
@@ -523,7 +525,7 @@ ${options.orphanBeforeCut || options.parentRunBeforeCut ? `{
         goal: "sibling work", doneWhen: "Verified", next: "Check" });
     } finally { db.close(); }
     const file = transcript(SIBLING, nativeHub.project);
-    owners.set(SIBLING, [{ machine: HUB, pid: 83006, cwd: nativeHub.project, file, epoch: 1 }]);
+    owners.set(SIBLING, [{ machine: HUB, pid: ++fixturePid, cwd: nativeHub.project, file, epoch: 1 }]);
     return file;
   }
   function freshFolder(name = "after-upgrade", parent = "workspaces") {
@@ -542,7 +544,7 @@ ${options.orphanBeforeCut || options.parentRunBeforeCut ? `{
       .run(project, project, projectFile);
     hub.options.globalDb.prepare("INSERT INTO session_bindings VALUES (?,?,1)").run(id, project);
     const file = transcript(id, project);
-    owners.set(id, [{ machine: HUB, pid: 83005, cwd: project, file, epoch: 1 }]);
+    owners.set(id, [{ machine: HUB, pid: ++fixturePid, cwd: project, file, epoch: 1 }]);
     return { id, project, projectFile, transcript: file };
   }
   return { f, get hub() { return hub; }, runtimes, calls, dataCalls, joinCalls, offline, stores, owners, stops, launches, nativeHub, nativeBox, oldTranscript, addOldWork, addSibling, freshFolder,

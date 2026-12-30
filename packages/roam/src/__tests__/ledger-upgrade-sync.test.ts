@@ -344,6 +344,93 @@ it("proves hub-only stores without dispatching to any peer", async () => {
   expect(resolved).not.toHaveBeenCalled();
 });
 
+function proofResult(root: string, operation: string): string | null {
+  const journal = openDb(join(root, "roam", "journal.db"));
+  try {
+    return (journal.prepare("SELECT result_json FROM roam_operations WHERE operation_id=?").get(operation) as { result_json: string | null }).result_json;
+  } finally { journal.close(); }
+}
+
+// Model a completion written by the previous version, including both copies.
+function saveLegacyProof(root: string, operation: string, value: unknown): void {
+  const journal = openDb(join(root, "roam", "journal.db"));
+  try {
+    const result = canonicalScopedJson({ value });
+    journal.raw.transaction(() => {
+      journal.prepare("UPDATE roam_operations SET result_json=? WHERE operation_id=?").run(result, operation);
+      journal.prepare("UPDATE roam_operation_actions SET result_json=? WHERE operation_id=? AND action='done'").run(result, operation);
+    }).immediate();
+  } finally { journal.close(); }
+}
+
+it.each(["hub", "box"] as const)("keeps the %s proof completion small while returning the verified reply", async side => {
+  const { f, db, box, key, receiver, sender, step, sync } = fixture();
+  const value = completion(receiver, "proof-home"); home(db, value);
+  const request: ProofStep = { ...step(), kind: "verify", results: [value], cuts: [cut(sender)] };
+  const reply = await sync().exchangeSeed(f.peers[0], key, request);
+  expect(reply).toMatchObject({ kind: "verify", ack: { entries: [{ root: value.root, kind: "verified" }] } });
+  const journal = side === "hub" ? f.journal : box.ports.journal;
+  const root = side === "hub" ? f.global.root : box.global.root;
+  expect(journal.read(request.operation)).toEqual([{ action: "done", result: {} }]);
+  expect(proofResult(root, request.operation)).toBe("{}");
+});
+
+it.each(["hub", "box"] as const)("retries a lost reply with a legacy %s record beside a compact record", async legacy => {
+  const { f, db, box, key, receiver, sender, step, op, sync } = fixture();
+  const value = completion(receiver, "proof-home"); home(db, value);
+  const request: ProofStep = { ...step(), kind: "verify", results: [value], cuts: [cut(sender)] };
+  const service = sync();
+  const verify = () => service.exchangeSeed(f.peers[0], key, request);
+  let original: unknown;
+  f.replyHook((_peer, operation, bytes) => {
+    if (operation.id !== request.operation || original !== undefined) return bytes;
+    original = JSON.parse(bytes.toString()).value;
+    return Buffer.from("lost");
+  });
+  await expect(verify()).rejects.toThrow();
+  expect(f.journal.begin(op(request)).kind).toBe("pending");
+  expect(box.ports.journal.read(request.operation).at(-1)).toEqual({ action: "done", result: {} });
+  if (legacy === "box") saveLegacyProof(box.global.root, request.operation, original);
+  f.replyHook(null);
+  const reply = await verify();
+  expect(reply).toMatchObject({ kind: "verify", ack: { entries: [{ root: value.root, kind: "verified" }] } });
+  if (legacy === "hub") saveLegacyProof(f.global.root, request.operation, original);
+  const expectedOld = canonicalScopedJson({ value: original });
+  expect(proofResult(f.global.root, request.operation)).toBe(legacy === "hub" ? expectedOld : "{}");
+  expect(proofResult(box.global.root, request.operation)).toBe(legacy === "box" ? expectedOld : "{}");
+  await expect(verify()).resolves.toEqual(reply);
+  expect(proofResult(f.global.root, request.operation)).toBe(legacy === "hub" ? expectedOld : "{}");
+  expect(proofResult(box.global.root, request.operation)).toBe(legacy === "box" ? expectedOld : "{}");
+  const changed: ProofStep = { ...step(), operation: request.operation };
+  const fresh = { ...changed, operation: randomUUID() };
+  await expect(service.exchangeSeed(f.peers[0], key, fresh)).resolves.toMatchObject({ kind: "expect" });
+  expect(f.journal.read(fresh.operation)).toEqual([{ action: "done", result: {} }]);
+  expect(box.ports.journal.read(fresh.operation)).toEqual([{ action: "done", result: {} }]);
+  expect(proofResult(legacy === "hub" ? f.global.root : box.global.root, request.operation)).toBe(expectedOld);
+  await expect(service.exchangeSeed(f.peers[0], key, changed)).rejects.toThrow(/different arguments/i);
+  expect((await handleAgentOperation(op(changed), box.ports)).code).not.toBe(0);
+  put(box.global.db, ["store"], { ...readUpgrade(box.global.db), binding: { ...readBinding(box.global.db), generation: sha("replacement") } });
+  await expect(verify()).rejects.toThrow();
+});
+
+it.each(["compact", "legacy"] as const)("recomputes a proof reply with %s journal records", async format => {
+  const { f, db, box, key, receiver, step, sync } = fixture();
+  const first = completion(receiver, "first"); home(db, first);
+  const request = step(), service = sync();
+  const exchange = () => service.exchangeSeed(f.peers[0], key, request);
+  const oldReply = await exchange();
+  expect(oldReply).toMatchObject({ kind: "expect", homes: [first] });
+  if (format === "legacy") {
+    saveLegacyProof(f.global.root, request.operation, oldReply);
+    saveLegacyProof(box.global.root, request.operation, oldReply);
+  }
+  const saved = format === "legacy" ? canonicalScopedJson({ value: oldReply }) : "{}";
+  const second = completion(receiver, "second"); home(db, second);
+  await expect(exchange()).resolves.toMatchObject({ kind: "expect", homes: [first, second] });
+  expect(proofResult(f.global.root, request.operation)).toBe(saved);
+  expect(proofResult(box.global.root, request.operation)).toBe(saved);
+});
+
 it("requires fresh capability and revocation checks before an offer", async () => {
   const { f, globalDb, key, step } = fixture();
   const revocationDb = openDb(join(f.global.root, "roam", "journal.db"));

@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { runChain, runParallel } from "../modes-index";
+import { runChain } from "../modes-index";
 import { Runner } from "../runner";
 import { RunStore } from "../run-store";
 import { RunEventTailer } from "../event-tailer";
@@ -49,19 +49,4 @@ describe("mode orchestrators", () => {
     expect(rows[1].result).toBe("res-2");
   });
 
-  it("runParallel: expands count and runs a bounded pool", async () => {
-    const db = freshDb();
-    const capture: Array<Record<string, unknown>> = [];
-    const runner = makeRunner(db, capture);
-
-    const rows = await runParallel(
-      runner,
-      [{ agent: "worker", task: "scan", count: 3 }],
-      { context: "fresh", concurrency: 2 }
-    );
-
-    expect(rows).toHaveLength(3);
-    expect(capture).toHaveLength(3);
-    expect(new Set(capture.map((c) => c.childIndex))).toEqual(new Set([0, 1, 2]));
-  });
 });

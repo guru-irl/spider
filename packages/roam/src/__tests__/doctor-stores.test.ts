@@ -106,8 +106,8 @@ it.each([
   if (registered) {
     const status = await invoke("status");
     expect(status.code).toBe(0);
-    expect(status.report.diagnostics).toContainEqual({ severity, repairCommand: null,
-      reason: `${label}: cannot report cached status for this store schema.` });
+    expect(status.report.diagnostics).toEqual([{ severity: "info", repairCommand: "spider roam doctor",
+      reason: expect.stringMatching(/project stores are not checked here/i) }]);
     expect(status.report.complete).toBe(false);
   }
 });

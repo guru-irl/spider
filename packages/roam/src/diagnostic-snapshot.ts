@@ -51,7 +51,6 @@ function reuseKey(file: string, source = reuseStamps(file)): string | undefined 
 type OpenSnapshot = (file: string) => Db | undefined;
 interface DiagnosticSnapshotReader {
   open: OpenSnapshot;
-  unchanged(file: string, db: Db): boolean;
   memo<T>(inspect: (db: Db) => T): ((file: string, read?: OpenSnapshot) => T | undefined) & { remember(file: string, db: Db): void };
 }
 
@@ -74,10 +73,6 @@ export function createDiagnosticSnapshotReader(): DiagnosticSnapshotReader {
   };
   return {
     open,
-    unchanged(file: string, db: Db): boolean {
-      const key = keys.get(db);
-      return key !== undefined && reuseKey(file) === key;
-    },
     memo<T>(inspect: (db: Db) => T) {
       const observations = new Map<string, { key: string; value: T }>();
       const remember = (file: string, db: Db, value: T) => {

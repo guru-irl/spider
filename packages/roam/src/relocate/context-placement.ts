@@ -250,6 +250,8 @@ export async function selectBoxSource(hubMachineId: MachineId, moveId: RelocateI
       throw conflict("The box has not observed the exact source home.");
     const candidate = await inspectBoxOrigin(source.sessionId, options);
     if (!candidate || candidate.stopped) throw conflict("The box cannot prove the initial running session.");
+    // Refuse before the placement is saved: it marks the session as managed.
+    await assertMovableToolLimits(options.root, source.sessionId, candidate.placement.file);
     const selected = { ...candidate.placement, logicalPath: logicalPath ?? candidate.placement.logicalPath };
     options.globalDb.raw.transaction(() => {
       const current = localContextPlacement(source.sessionId, options);

@@ -36,7 +36,7 @@ See the [full install, update, and removal instructions](docs/reference.md#insta
 
 [Herdr](docs/guide/herdr.md) is an optional terminal workspace for your pi sessions. The sidebar lists live sessions with their subagents, consoles, and running commands. Open a running subagent to read along or send it a correction. The run continues when you close its viewer.
 
-The buttons on the right open Reports, Sessions, Machines, Notifications, Decisions, and Status updates. To set up Herdr, run `/herdr-setup` in pi and follow the [Herdr setup guide](docs/guide/herdr.md#set-up-the-integration).
+The buttons on the right open Reports, Machines, and Notifications. Notifications lists the decisions waiting for you and the latest status updates. To set up Herdr, run `/herdr-setup` in pi and follow the [Herdr setup guide](docs/guide/herdr.md#set-up-the-integration).
 
 ![Herdr shows a chat and the Ledger in side-by-side panes, with sessions and a worker in the sidebar](docs/assets/readme/herdr.png)
 
@@ -54,15 +54,9 @@ Run `/agents` to see active runs, or `/agents <run-id>` to open a finished one. 
 
 A small edit doesn't need the same model as an open-ended design. If your session uses a GitHub Copilot model and you don't name one for the worker, spider sorts the task into one of five kinds and picks the model and thinking level for it:
 
-| Kind of task | Model and thinking level |
-| --- | --- |
-| Routine: a small edit or a focused test | `gpt-6.1-terra`, xhigh |
-| Intensive: a lot of work that follows a known pattern | `gpt-6.1-terra`, max |
-| Integration: a feature or fix that uses known interfaces | `gpt-6.2-sol`, high |
-| Difficult: a diagnosis, or constraints that affect each other | `gpt-6.2-sol`, xhigh |
-| Architecture: an open-ended design with conflicting constraints | `gpt-6.3-astra`, medium |
+![A decision tree. If you name a model, spider uses yours. If not, a decision model scores five kinds of task. If it is at least 75% sure and one kind is 20 points ahead, that kind decides the model: routine with gpt-6.1-terra at xhigh, intensive with gpt-6.1-terra at max, integration with gpt-6.2-sol at high, difficult with gpt-6.2-sol at xhigh, or architecture with gpt-6.3-astra at medium. If no kind is clearly ahead, spider takes routine.](docs/assets/readme/routing-tree.png)
 
-The launch card shows every pick. If spider isn't sure, it says so and uses the routine pick. If your account can't use the picked model, the launch stops with an error. To choose yourself, name a `model`, a `thinking` level, or a `profile`. To turn routing off, set `"models.workerRouting": false` in your global config.
+The launch card shows the kind of task next to each worker's model. If spider isn't sure, it says so and uses the routine pick. If your account can't use the picked model, the launch stops with an error. To choose yourself, name a `model`, a `thinking` level, or a `profile`. To turn routing off, set `"models.workerRouting": false` in your global config.
 
 A planner that writes a plan with the `writing-plans` skill gets the architecture pick without sorting. To sort a worker's task, spider sends up to the first 2,048 characters of its text to a Copilot classifier. That text can include names and paths. See [automatic worker routing](docs/guide/subagents.md#automatic-worker-routing).
 
@@ -78,11 +72,11 @@ When a session hands a step to a subagent, spider attaches the result to that st
 
 ### Catch up with Status
 
-Read one page instead of the whole chat. A separate reporter usually writes the report from the Ledger, and spider checks the draft against the Ledger before publishing it. Blocked work comes first, then ongoing and next work, then recent deliveries.
+Read one page instead of the whole chat. A separate reporter usually writes the report from the Ledger, and spider checks the draft against the Ledger before publishing it. Decisions waiting for you come first, then blocked work, work in progress, and recent deliveries.
 
 Open `/status` to read the latest report. Press `h` for earlier reports or `r` to ask for a new one. You can also tell a session how to write its reports, or have it add a summary table. See [customize reports](docs/guide/using-spider.md#customize-reports-for-one-session).
 
-![Status shows a blocked release first, then ongoing work, a delivery, and one decision waiting for you](docs/assets/readme/status.png)
+![Status lists one decision waiting for you, then a blocked release, alerts in progress, and a delivery](docs/assets/readme/status.png)
 
 ### Answer questions when you're ready
 

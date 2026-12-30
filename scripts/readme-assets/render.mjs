@@ -14,6 +14,7 @@ import { chromium } from 'playwright';
 import { createServer } from 'vite';
 import * as panelData from '../../packages/herdr/assets/mods/spider-panel/data.js';
 import { cleanModule, loadSidebar, modExport } from './herdr-look.mjs';
+import { routingSize, routingTree } from './routing.mjs';
 import { duskWallpaper } from './wallpaper.mjs';
 import { captureUsage } from './usage.mjs';
 import { createUiModules } from '../../packages/herdr/src/__tests__/strict-mod-api.mjs';
@@ -189,7 +190,7 @@ async function renderFrames(paneColumns = { herdr: [40, 40], roaming: [46, 46], 
   const load = path => vite.ssrLoadModule(`/${path}`);
   let unmount;
   try {
-    const [cards, bands, editor, footer, viewer, agentFooter, agentStore, agentTheme, decisionUI, statusUI, ageUI, highlight, introUI, tableUI, accents, palette, ledgerUI] = await Promise.all([
+    const [cards, bands, editor, footer, viewer, agentFooter, agentStore, agentTheme, decisionUI, statusUI, ageUI, highlight, introUI, tableUI, accents, palette, ledgerUI, workerPolicy] = await Promise.all([
       load('packages/host/src/render-result.ts'), load('packages/host/src/input-band/transcript.ts'),
       load('packages/host/src/input-band/editor.ts'), load('packages/host/src/usage/footer.ts'),
       load('packages/herdr/src/viewers/pi-app.ts'), load('packages/ui/src/agents/footer.ts'),
@@ -198,7 +199,7 @@ async function renderFrames(paneColumns = { herdr: [40, 40], roaming: [46, 46], 
       load('packages/ui/src/screens/age.ts'), load('packages/ui/src/highlight.ts'),
       load('packages/ui/src/components/intro-header.ts'), hasAgentTable ? load(agentTablePath) : null,
       load('packages/host/src/accent/theme.ts'), load('packages/host/src/accent/palette.ts'),
-      load('packages/ui/src/screens/ledger-view.ts'),
+      load('packages/ui/src/screens/ledger-view.ts'), load('packages/subagents/src/worker-policy.ts'),
     ]);
     unmount = bands.installTranscriptBands({ ...pi, ...tui }, {
       inputBand: true, theme: () => theme, iconStyle: () => 'nerd', live: {}, timestamp: () => undefined,
@@ -445,13 +446,14 @@ async function renderFrames(paneColumns = { herdr: [40, 40], roaming: [46, 46], 
     const ledgerPage = { owner, kind: 'active', counts: { active: 4, paused: 1, ended: 1, due: 0 }, staleReport: false,
       now: clock, incomplete: false, hiddenBefore: 0, hiddenAfter: 0, rows: active, selected: detail };
     const ledger = (columns, height) => ({ rows: ledgerUI.renderLedger(ledgerPage, 0, columns, height, screenPorts.theme, 0).lines });
-    const report = { title: 'Status', at: clock - 3 * 60_000, overview: 'The stock API release is blocked on a cache decision.', openDecisions: 1,
-      warnings: [], items: [
-        { lines: ['The endpoint is ready for release.'], work: { state: 'Blocked', goal: 'Release the stock API', blocker: 'Cache policy decision', next: 'Apply the chosen policy', links: 1 } },
-        { lines: ['The endpoint and paging checks pass.'], work: { state: 'Ongoing', goal: 'Ship low-stock alerts', next: 'Review the alert tests', links: 2 } },
-        { lines: ['The paging contract is documented.'], work: { state: 'Delivered', goal: 'Document cursor paging', outcome: 'Guide verified against the API', links: 1 } },
-      ], hints: [['↑↓', 'move'], ['Enter', 'open in Ledger'], ['v', 'links'], ['h', 'history'], ['b', 'blockers'], ['r', 'refresh'], ['Esc', 'close']] };
-    const featureStatus = { rows: statusUI.renderLedgerStatus(report, 0, 0, featureWidth, 25, screenPorts.theme, clock,
+    const report = { title: 'Status', at: clock - 3 * 60_000, overview: 'The stock API release is blocked on a cache decision.', warnings: [], items: [
+      { group: 'NEEDS YOU', decision: decisionFixture.title, lines: [] },
+      { group: 'BLOCKED', lines: ['The endpoint is ready for release.'], work: { state: 'Blocked', goal: 'Release the stock API', blocker: 'Cache policy decision', next: 'Apply the chosen policy' } },
+      { group: 'IN PROGRESS', lines: ['The endpoint and paging checks pass.'], work: { state: 'Ongoing', goal: 'Ship low-stock alerts', next: 'Review the alert tests',
+        progress: { done: 2, total: 4, firstOpen: 'Review alert coverage' } } },
+      { group: 'DELIVERED', lines: ['The paging contract is documented.'], work: { state: 'Delivered', goal: 'Document cursor paging', outcome: 'Guide verified against the API' } },
+    ], hints: [['↑↓', 'move'], ['Enter', 'open in Ledger'], ['h', 'history'], ['b', 'blockers'], ['r', 'refresh'], ['p', 'PRs'], ['l', 'earlier reports'], ['Esc', 'close']] };
+    const featureStatus = { rows: statusUI.renderLedgerStatus(report, 2, 0, featureWidth, 25, screenPorts.theme, clock,
       label => highlight.renderOpaquePill(theme, label, { fg: theme.colors.text, bg: theme.colors.selectedBg })).lines };
     const decision = new decisionUI.DecisionScreen({ ...screenPorts, height: () => 25, shortcutHint: 'Option+Shift+D',
       readOpen: () => [decisionFixture], markSeen() {}, submit() {}, takeWithdrawal() {}, drafts: new Map(),
@@ -469,7 +471,7 @@ async function renderFrames(paneColumns = { herdr: [40, 40], roaming: [46, 46], 
       editor: composer(featureWidth, leadTheme, true), footer: usage(featureWidth, {}) };
     const statusText = plain(featureStatus.rows), ledgerText = plain(ledger(featureWidth, 25).rows), routingText = plain(routing.rows);
     for (const text of ['Ship low-stock alerts', 'Done when', '2 links', 'Review alert coverage', 'Paused 1']) assert.ok(ledgerText.includes(text), text);
-    for (const text of ['Blocked', 'Ongoing', 'Delivered', 'decision', 'Release the stock API']) assert.ok(statusText.toLowerCase().includes(text.toLowerCase()), text);
+    for (const text of ['needs you', 'blocked', 'in progress', 'delivered', '2 of 4', 'Release the stock API']) assert.ok(statusText.toLowerCase().includes(text.toLowerCase()), text);
     for (const text of ['routine → gpt-6.1-terra', 'integration → gpt-6.2-sol', 'architecture → gpt-6.3-astra', 'xhigh', 'medium']) assert.ok(routingText.includes(text), text);
     assert.match(plain(featureDecision.rows), /recommended/);
     function sessionFrame(columns, children, { age, paint = theme, showWorker = false, cursor = false, usageSample = {} }) {
@@ -498,7 +500,7 @@ async function renderFrames(paneColumns = { herdr: [40, 40], roaming: [46, 46], 
     assert.match(plain(herdrLead.rows), /running…/);
     assert.doesNotMatch(plain(herdrLead.rows), /exit 0/);
     return {
-      ledger: ledger(featureWidth, 25), status: featureStatus, decisions: featureDecision, routing,
+      ledger: ledger(featureWidth, 25), status: featureStatus, decisions: featureDecision, routing, routeRefs: workerPolicy.ROUTE_REFS,
       transcript: { rows: transcript, editor: composer(wideWidth), footer: usage(wideWidth) },
       agentsTable: agentsTable && { rows: agentsTable },
       fullRun: fullRun && { rows: fullRun },
@@ -846,6 +848,7 @@ try {
       ['run-view', 'fullRun', 'A full-screen agent transcript with a steering draft in the chat bar'],
       ['skills', 'skills', 'Pi skill invocation with parallel investigators, a synthesizer, and a cited answer']]
       .filter(([, key]) => frames[key]).map(([name, key, alt]) => [name, featureShell(key), 1080, paneHeight(frames[key]), alt]),
+    ['routing-tree', `<main>${routingTree(frames.routeRefs)}</main>`, ...routingSize, 'A decision tree from a task to one of five kinds, each with a model and thinking level'],
   ];
   async function capture(title, html, width, height, file, style, save = true) {
     await page.setViewportSize({ width, height });
@@ -874,9 +877,7 @@ try {
       assert.match(await page.locator('.wordmark h1').evaluate(el => getComputedStyle(el).fontFamily), /README Display/);
       assert.match(await page.locator('.lockup p').evaluate(el => getComputedStyle(el).fontFamily), /README Mono/);
       assert.equal(await page.locator('.banner').evaluate(el => getComputedStyle(el).borderRadius), '0px');
-    } else {
-      if (html.includes('window')) assert.ok(loadedFonts.includes('README Mono'), 'CaskaydiaCove did not load');
-    }
+    } else assert.ok(loadedFonts.includes('README Mono'), 'CaskaydiaCove did not load');
     if (html.includes('window')) assert.equal(await page.locator('.window').evaluate(el => getComputedStyle(el).borderRadius), '0px');
     if (scenes.some(([scene]) => scene === title)) {
       assert.equal(await page.locator('.tabs').count(), 0);
@@ -942,7 +943,7 @@ try {
       assert.ok(!text.includes(moveSession), 'The move session key must not be visible');
       assert.doesNotMatch(text, /\bdemo-(?:child|peer|move|transfer)[-\w]*\b/);
     }
-    if (title !== 'routing') assert.doesNotMatch(title === 'agents-table' ? text.replace(/\baic(?=\s+task\b)/i, '') : text,
+    if (!title.startsWith('routing')) assert.doesNotMatch(title === 'agents-table' ? text.replace(/\baic(?=\s+task\b)/i, '') : text,
       /\b(?:aic|credits?|budget|no-model|no model yet|gpt|claude|gemini|llama|mistral)\b|\$\d|\/(?:Users|home)\//i);
     const clipped = await page.locator('.row, .pane-body, .pane-header, .window, .lockup').evaluateAll(elements => elements
       .filter(el => el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1)

@@ -102,7 +102,7 @@ export async function assertFreshPrograms(packageRoot) {
     if (doctor.includes("Cannot find package '@earendil-works/pi-coding-agent'") || doctor.includes('Cannot resolve Pi')) throw new Error(doctor);
     rmSync(pi);
     if (process.platform !== 'win32') {
-      writeFileSync(pi, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(piEntry)} "$@"\n`, { mode: 0o700 });
+      writeFileSync(pi, `#!/bin/sh\n${JSON.stringify(process.execPath)} -e 0\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(piEntry)} "$@"\n`, { mode: 0o700 });
       run('herdr/cli.mjs', ['rollback', '--config', config], 0, 'Rollback restored', piEnv);
       writeFileSync(pi, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
       run('herdr/cli.mjs', ['not-a-command'], 2, 'usage:', piEnv);

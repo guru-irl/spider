@@ -206,7 +206,7 @@ const report=reason=>{if(!existsSync(starting))try{writeFileSync(exit,JSON.strin
     // Poll, don't watch: a late event or a used-up watcher limit would stop every subagent.
     const launcherSource = `import {spawn} from 'node:child_process';import{existsSync,writeFileSync}from'node:fs';import{dirname,join}from'node:path';
 ${failureSource}
-const child=spawn(process.execPath,[process.argv[1],process.argv[2],String(process.pid)],{detached:true,stdio:'inherit',windowsHide:true});
+let child;try{child=spawn(process.execPath,[process.argv[1],process.argv[2],String(process.pid)],{detached:true,stdio:'inherit',windowsHide:true});}catch(error){report('could not be started: '+error.message);process.exit(1);}
 const poll=setInterval(()=>{if(existsSync(starting))release()},20);
 function release(){clearInterval(poll);child.unref();}
 child.on('error',error=>{report('could not be started: '+error.message);release();process.exitCode=1});
@@ -214,7 +214,7 @@ child.on('exit',(code,signal)=>{report(signal?'exited on '+signal:'exited with c
     const hostedSource = `import {spawn} from 'node:child_process';import{existsSync,openSync,closeSync,writeFileSync}from'node:fs';import{dirname,join}from'node:path';
 ${failureSource}
 const log=openSync(process.argv[3],'a',0o600);
-const child=spawn(process.execPath,[process.argv[1],process.argv[2]],{detached:true,stdio:['ignore',log,log],windowsHide:true,env:{...process.env,TMPDIR:dir}});closeSync(log);
+let child;try{child=spawn(process.execPath,[process.argv[1],process.argv[2]],{detached:true,stdio:['ignore',log,log],windowsHide:true,env:{...process.env,TMPDIR:dir}});}catch(error){report('could not be started: '+error.message);process.exit(1);}closeSync(log);
 child.on('error',error=>{report('could not be started: '+error.message);console.error(error);process.exitCode=1});child.on('close',(code,signal)=>{report(signal?'exited on '+signal:'exited with code '+code);process.exitCode=code??1});`;
     const entry = launch.entry ?? supervisorEntry();
     const env: NodeJS.ProcessEnv = { ...process.env, TMPDIR: launch.directory };
@@ -228,7 +228,11 @@ child.on('error',error=>{report('could not be started: '+error.message);console.
     const launcher = spawn(launch.hcBinary ?? process.execPath, argv, {
       cwd: spec.cwd, env, stdio: ['ignore', log, log], detached: true, windowsHide: true,
     });
-    launcher.on('error', () => { /* the client reports missing state and outcome */ }); launcher.unref();
+    // This event means no launcher ran, so no supervisor can be running either.
+    launcher.on('error', error => {
+      try { writeFileSync(join(launch.directory, 'exit.json'), JSON.stringify({ exitCode: 1, result: `Subagent launcher could not be started: ${error.message}` }), { mode: 0o600, flag: 'wx' }); }
+      catch { /* An existing result wins. */ }
+    }); launcher.unref();
   } finally { closeSync(log); }
   return connectDurableChild(launch.directory, spec.onRpcEvent);
 }

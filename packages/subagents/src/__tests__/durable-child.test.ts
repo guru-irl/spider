@@ -69,7 +69,7 @@ await import(${JSON.stringify(runtime)});`);
   writeFileSync(delayedFailureEntry, `import{existsSync,writeFileSync}from'node:fs';import{dirname,join}from'node:path';import{setTimeout as delay}from'node:timers/promises';
 const dir=dirname(process.argv[2]);writeFileSync(join(dir,'launched.json'),JSON.stringify({pid:process.pid}));while(!existsSync(join(dir,'start')))await delay(10);await import(${JSON.stringify(brokenEntry)});`);
   writeFileSync(failSpawn, `import childProcess from 'node:child_process';import{syncBuiltinESMExports}from'node:module';import{EventEmitter}from'node:events';
-if(process.argv[1]===${JSON.stringify(brokenEntry)}){childProcess.spawn=()=>{const child=new EventEmitter();child.unref=()=>{};queueMicrotask(()=>{child.emit('error',Object.assign(new Error('fixture spawn failure'),{code:'EAGAIN'}));child.emit('close',-1,null)});return child};syncBuiltinESMExports()}`);
+if(process.argv[1]===${JSON.stringify(brokenEntry)}){childProcess.spawn=()=>{if(process.env.FAIL_SPAWN_THROWS)throw new Error('fixture spawn failure');const child=new EventEmitter();child.unref=()=>{};queueMicrotask(()=>{child.emit('error',Object.assign(new Error('fixture spawn failure'),{code:'EAGAIN'}));child.emit('close',-1,null)});return child};syncBuiltinESMExports()}`);
   writeFileSync(earlyExitEntry, `import {readFileSync,writeFileSync} from 'node:fs';import{dirname,join}from'node:path';
 const dir=dirname(process.argv[2]),env=JSON.parse(readFileSync(process.argv[2],'utf8')).env;writeFileSync(join(dir,'launched.json'),JSON.stringify({pid:process.pid,launcherPid:process.ppid}));
 if(env.EARLY_STARTING)writeFileSync(join(dir,'starting.json'),'{}');
@@ -113,7 +113,7 @@ test.each(['normal', 'hosted'] as const)('a %s launcher reports a supervisor tha
   const spec = { ...f.spec, supervisor: { ...f.spec.supervisor, entry: brokenEntry, ...(kind === 'hosted' ? { hcBinary: fakeHc } : {}) } };
   const handle = defaultSpawner(spec); handle.detach();
   try {
-    const saved = await until<{ exitCode: number; result: string }>(() => json(join(f.directory, 'exit.json')), Boolean, 2000);
+    const saved = await until<{ exitCode: number; result: string }>(() => json(join(f.directory, 'exit.json')), Boolean);
     expect(saved).toMatchObject({ exitCode: 1, result: expect.stringContaining(join(f.directory, 'supervisor.log')) });
     expect(saved.result).toMatch(/exit.*(?:1|code)/i);
     expect(await handle.wait()).toEqual(saved);
@@ -121,14 +121,21 @@ test.each(['normal', 'hosted'] as const)('a %s launcher reports a supervisor tha
   } finally { handle.release?.(); }
 }, 30000);
 
-test.each(['normal', 'hosted'] as const)('a %s launcher reports a supervisor spawn failure', async kind => {
+test('a launcher that cannot start is reported', async () => {
+  const f = fixture(), handle = defaultSpawner({ ...f.spec, cwd: join(f.directory, 'missing') });
+  try { expect(await handle.wait()).toMatchObject({ exitCode: 1, result: expect.stringContaining('launcher could not be started') }); }
+  finally { handle.release?.(); }
+}, 30000);
+
+test.each([['normal', ''], ['normal', 'thrown'], ['hosted', ''], ['hosted', 'thrown']] as const)('a %s launcher reports a supervisor spawn failure %s', async (kind, thrown) => {
+  vi.stubEnv('FAIL_SPAWN_THROWS', thrown);
   vi.stubEnv('NODE_OPTIONS', `--import=${pathToFileURL(failSpawn).href}`);
   cleanups.push(() => vi.unstubAllEnvs());
   const f = fixture();
   const spec = { ...f.spec, supervisor: { ...f.spec.supervisor, entry: brokenEntry, ...(kind === 'hosted' ? { hcBinary: fakeHc } : {}) } };
   const handle = defaultSpawner(spec); handle.detach();
   try {
-    const saved = await until<{ exitCode: number; result: string }>(() => json(join(f.directory, 'exit.json')), Boolean, 2000);
+    const saved = await until<{ exitCode: number; result: string }>(() => json(join(f.directory, 'exit.json')), Boolean);
     expect(saved).toMatchObject({ exitCode: 1, result: expect.stringContaining('fixture spawn failure') });
     expect(saved.result).toContain(join(f.directory, 'supervisor.log'));
     expect(await handle.wait()).toEqual(saved);
@@ -194,8 +201,8 @@ test.each(['normal', 'hosted'] as const)('a %s launcher preserves an early saved
     const handle = defaultSpawner(spec); handle.detach();
     try {
       const launched = await until<{ pid: number; launcherPid: number }>(() => json(join(f.directory, 'launched.json')), Boolean);
-      await until(() => isProcessAlive(launched.pid), alive => !alive, 2000);
-      await until(() => isProcessAlive(launched.launcherPid), alive => !alive, 2000);
+      await until(() => isProcessAlive(launched.pid), alive => !alive);
+      await until(() => isProcessAlive(launched.launcherPid), alive => !alive);
       expect(json(join(f.directory, 'exit.json'))).toEqual(receipt ? { exitCode: 0, result: 'saved result' } : null);
       if (receipt) expect(await handle.wait()).toEqual({ exitCode: 0, result: 'saved result' });
     } finally { handle.release?.(); }
@@ -221,8 +228,8 @@ test.each(['normal', 'hosted'] as const)('a %s launcher survives parent loss bef
     writeFileSync(join(f.directory, 'start'), ''); writeFileSync(join(f.directory, 'continue'), '');
     expect(await resumed.steer!('finish after parent loss')).toMatchObject({ delivered: true });
     expect(await resumed.wait()).toMatchObject({ exitCode: 0 });
-    await until(() => isProcessAlive(launched.pid), alive => !alive, 2000);
-    await until(() => isProcessAlive(launched.launcherPid), alive => !alive, 2000);
+    await until(() => isProcessAlive(launched.pid), alive => !alive);
+    await until(() => isProcessAlive(launched.launcherPid), alive => !alive);
   } finally { resumed.release?.(); }
 }, 30000);
 
@@ -240,8 +247,8 @@ test.each(['normal', 'hosted'] as const)('a %s launcher survives reload before a
     writeFileSync(join(f.directory, 'start'), ''); writeFileSync(join(f.directory, 'continue'), '');
     expect(await resumed.steer!('finish after reload')).toMatchObject({ delivered: true });
     expect(await resumed.wait()).toMatchObject({ exitCode: 0 });
-    await until(() => isProcessAlive(launched.pid), alive => !alive, 2000);
-    await until(() => isProcessAlive(launched.launcherPid), alive => !alive, 2000);
+    await until(() => isProcessAlive(launched.pid), alive => !alive);
+    await until(() => isProcessAlive(launched.launcherPid), alive => !alive);
   } finally { resumed.release?.(); }
 }, 30000);
 
@@ -303,7 +310,7 @@ test('the supervisor publishes its startup heartbeat before opening a locked dat
   f.db.raw.exec('BEGIN EXCLUSIVE');
   const h = defaultSpawner(f.spec); h.detach();
   try {
-    const starting = await until<{ supervisorPid: number }>(() => json(join(f.directory, 'starting.json')), Boolean, 2000);
+    const starting = await until<{ supervisorPid: number }>(() => json(join(f.directory, 'starting.json')), Boolean);
     expect(isProcessAlive(starting.supervisorPid)).toBe(true);
     expect(existsSync(join(f.directory, 'state.json'))).toBe(false);
   } finally { f.db.raw.exec('ROLLBACK'); }

@@ -22,12 +22,11 @@ if (['setup', 'rollback', 'doctor'].includes(argv[0])) {
       if (!piRoot) {
         // Ask a wrapper for the entry it actually runs, without starting Pi itself.
         const probe = 'process.stdout.write("\\nspider-pi-entry:"+JSON.stringify(process.argv[1])+"\\n");process.exit(0)';
-        const result = spawnSync(executable, ['--version'], { encoding: 'utf8', timeout: 5000,
+        const result = spawnSync(executable, ['--version'], { encoding: 'utf8', timeout: 5000, killSignal: 'SIGKILL',
           env: { ...process.env, NODE_OPTIONS: `--import=data:text/javascript,${encodeURIComponent(probe)}` } });
-        try {
-          const entry = JSON.parse(/\nspider-pi-entry:(.+)\n/.exec(result.stdout ?? '')?.[1] ?? 'null');
-          if (typeof entry === 'string') piRoot = findPiPackageRootFromEntry(realpathSync(entry)) ?? null;
-        } catch { /* This wrapper does not expose a Pi entry. */ }
+        for (const [, entry] of (result.stdout ?? '').matchAll(/\nspider-pi-entry:(.+)\n/g)) {
+          try { piRoot ??= findPiPackageRootFromEntry(realpathSync(JSON.parse(entry))) ?? null; } catch { /* Not a Pi entry. */ }
+        }
       }
     }
   }

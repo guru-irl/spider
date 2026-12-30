@@ -12,7 +12,8 @@ import { isMachineId } from "./machine-id";
 import { LEGACY_PAIR_SIDECAR_CHANGES, type LegacyPairFailureDetail } from "./provision-contracts";
 import { readLocalIdentity } from "./runtime";
 
-export const LEGACY_JOURNAL_MAX_BYTES: number = 64 * 1024 * 1024;
+export const LEGACY_JOURNAL_MAX_BYTES: number = 4096 * 1024 * 1024;
+export const LEGACY_JOURNAL_SIDECAR_MAX_BYTES: number = 64 * 1024 * 1024;
 
 /** Local diagnostics keep using a private snapshot rather than opening the live journal. */
 export function openLegacyJournalSnapshot(root: string): Db | undefined {
@@ -491,8 +492,9 @@ class MarkerObservation {
         const before = SQLITE_SUFFIXES.map(suffix => this.stat(file + suffix, `journal${suffix}`));
         for (const info of before) if (info && !safeSqliteFile(info)) throw new Error("Unsafe journal evidence");
         if (before[3] || !before[0] && before.slice(1).some(Boolean)) throw new Error("Unverifiable journal evidence");
-        if (before.some(info => info && info.size > BigInt(LEGACY_JOURNAL_MAX_BYTES)) ||
-            (before[0]?.size ?? 0n) + (before[1]?.size ?? 0n) > BigInt(LEGACY_JOURNAL_MAX_BYTES))
+        if (before.slice(1).some(info => info && info.size > BigInt(LEGACY_JOURNAL_SIDECAR_MAX_BYTES)))
+          throw Object.assign(new Error("Legacy journal sidecar exceeds size limit"), { code: "legacy-journal-sidecar-size-limit" });
+        if ((before[0]?.size ?? 0n) + (before[1]?.size ?? 0n) > BigInt(LEGACY_JOURNAL_MAX_BYTES))
           throw Object.assign(new Error("Legacy journal snapshot exceeds size limit"), { code: "legacy-journal-size-limit" });
         if (!before[0]) return;
         opened.snapshot = openDiagnosticSnapshot(file);

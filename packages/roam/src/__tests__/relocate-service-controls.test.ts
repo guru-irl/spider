@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { chmodSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -115,21 +115,29 @@ it("status does not report disabled when the local machine identity is unknown",
   expect(JSON.parse(io.out.mock.calls.at(-1)![0])).not.toHaveProperty("enabled", false);
 });
 
-it.each(["journal", "journal and WAL"] as const)("enable explains when the legacy %s snapshot is too large", async kind => {
+it.each([
+  ["journal", "legacy journal exceeds the 4096 MiB snapshot limit"],
+  ["journal and WAL", "legacy journal exceeds the 4096 MiB snapshot limit"],
+  ["WAL", "legacy journal sidecar exceeds the 64 MiB snapshot limit"],
+  ["SHM", "legacy journal sidecar exceeds the 64 MiB snapshot limit"],
+] as const)("enable explains when the legacy %s snapshot is too large", async (kind, message) => {
   const f = fixture("hub"), journal = join(f.root, "roam", "journal.db"), config = join(f.root, "roam", "config.json");
   openJournal(journal);
-  if (kind === "journal") truncateSync(journal, 64 * 1024 * 1024 + 4096);
+  if (kind === "journal") truncateSync(journal, 4096 * 1024 * 1024 + 4096);
   else {
-    truncateSync(journal, 64 * 1024 * 1024 - 4096);
+    if (kind === "journal and WAL") truncateSync(journal, 4096 * 1024 * 1024 - 4096);
     writeFileSync(`${journal}-wal`, Buffer.alloc(8192), { mode: 0o600 });
     writeFileSync(`${journal}-shm`, Buffer.alloc(32768), { mode: 0o600 });
+    if (kind === "WAL") truncateSync(`${journal}-wal`, 64 * 1024 * 1024 + 4096);
+    if (kind === "SHM") truncateSync(`${journal}-shm`, 64 * 1024 * 1024 + 4096);
   }
-  const before = readFileSync(config), sizes = [journal, `${journal}-wal`, `${journal}-shm`].map(file => lstatSync(file, { throwIfNoEntry: false })?.size ?? null);
+  const files = [config, join(f.root, "spider.db")], before = files.map(file => readFileSync(file));
+  const sizes = [journal, `${journal}-wal`, `${journal}-shm`].map(file => lstatSync(file, { throwIfNoEntry: false })?.size ?? null);
   const io = { out: vi.fn(), err: vi.fn() };
   expect(await main(["roam", "enable", "--json"], io, { v0: { lifecycle: f.options } })).toBe(1);
   expect(JSON.parse(io.out.mock.calls.at(-1)![0])).toMatchObject({ code: 1, reason: "legacy-upgrade-unverified",
-    message: expect.stringContaining("legacy journal exceeds the 64 MiB snapshot limit") });
-  expect(readFileSync(config)).toEqual(before);
+    message: expect.stringContaining(message) });
+  expect(files.map(file => readFileSync(file))).toEqual(before);
   expect([journal, `${journal}-wal`, `${journal}-shm`].map(file => lstatSync(file, { throwIfNoEntry: false })?.size ?? null)).toEqual(sizes);
   expect(f.calls).toEqual([]);
   expect(f.enabled()).toBe(false);
@@ -140,13 +148,15 @@ it.each(["unsafe journal", "orphan WAL"] as const)("enable does not attribute an
   const f = fixture("hub"), journal = join(f.root, "roam", "journal.db"), file = kind === "unsafe journal" ? journal : `${journal}-wal`;
   if (kind === "unsafe journal") openJournal(journal);
   else writeFileSync(file, "", { mode: 0o600 });
-  truncateSync(file, 64 * 1024 * 1024 + 4096);
+  truncateSync(file, (kind === "unsafe journal" ? 4096 : 64) * 1024 * 1024 + 4096);
   if (kind === "unsafe journal") chmodSync(file, 0o644);
+  const files = [join(f.root, "roam", "config.json"), join(f.root, "spider.db")], before = files.map(path => readFileSync(path));
   const io = { out: vi.fn(), err: vi.fn() };
   expect(await main(["roam", "enable", "--json"], io, { v0: { lifecycle: f.options } })).toBe(1);
   const report = JSON.parse(io.out.mock.calls.at(-1)![0]);
   expect(report).toMatchObject({ code: 1, reason: "legacy-upgrade-unverified", message: expect.stringContaining("local evidence unavailable") });
   expect(report.message).not.toContain("snapshot limit");
+  expect(files.map(path => readFileSync(path))).toEqual(before);
   expect(f.calls).toEqual([]);
   expect(f.enabled()).toBe(false);
 });
@@ -155,17 +165,59 @@ it("repeat enable explains an oversized journal without touching the v0 hub", as
   const f = fixture("hub");
   expect((await configureV0Service(f.root, true, f.options)).code).toBe(0);
   const journal = join(f.root, "roam", "journal.db");
-  openJournal(journal); truncateSync(journal, 64 * 1024 * 1024 + 4096);
+  openJournal(journal); truncateSync(journal, 4096 * 1024 * 1024 + 4096);
   const config = join(f.root, "roam", "config.json"), plist = hubServiceFile(f.root, f.launchd.plistDir, "v0");
   const before = [config, plist].map(file => readFileSync(file));
   f.calls.length = 0;
   const io = { out: vi.fn(), err: vi.fn() };
   expect(await main(["roam", "enable", "--json"], io, { v0: { lifecycle: f.options } })).toBe(1);
   expect(JSON.parse(io.out.mock.calls.at(-1)![0])).toMatchObject({ code: 1, reason: "legacy-upgrade-unverified",
-    message: expect.stringContaining("legacy journal exceeds the 64 MiB snapshot limit") });
+    message: expect.stringContaining("legacy journal exceeds the 4096 MiB snapshot limit") });
   expect([config, plist].map(file => readFileSync(file))).toEqual(before);
   expect(f.calls).toEqual([]);
   expect(f.enabled()).toBe(true);
+});
+
+it("enables a large journal twice but refuses a legacy move committed only in WAL", async () => {
+  const f = fixture("hub"), file = join(f.root, "roam", "journal.db");
+  openJournal(file);
+  const writer = new DatabaseSync(file);
+  try {
+    writer.exec(`PRAGMA wal_autocheckpoint=0;
+      WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<512)
+      INSERT INTO roam_operations(operation_id,machine_id,kind,digest,result_json)
+      SELECT 'sync-' || i, '${f.hub}', 'ledger-proof', 'digest', json_object('value',printf('%0140000d',0)) FROM n;
+      PRAGMA wal_checkpoint(TRUNCATE);`);
+    expect(lstatSync(file).size).toBeGreaterThan(64 * 1024 * 1024);
+    expect((await configureV0Service(f.root, true, f.options)).code).toBe(0);
+    expect((await configureV0Service(f.root, true, f.options)).code).toBe(0);
+    writer.prepare("INSERT INTO roam_operations(operation_id,machine_id,expected_epoch,kind,digest) VALUES (?,?,1,'move','digest')")
+      .run("pending-wal-move", f.hub);
+    expect(lstatSync(`${file}-wal`).size).toBeGreaterThan(0);
+    const mainCopy = join(f.root, "main-only.db");
+    copyFileSync(file, mainCopy, constants.COPYFILE_FICLONE);
+    const main = new DatabaseSync(mainCopy, { readOnly: true });
+    try { expect(main.prepare("SELECT 1 FROM roam_operations WHERE operation_id='pending-wal-move'").get()).toBeUndefined(); }
+    finally { main.close(); }
+    const files = [join(f.root, "roam", "config.json"), join(f.root, "spider.db"), hubServiceFile(f.root, f.launchd.plistDir, "v0")];
+    const before = files.map(path => readFileSync(path));
+    f.calls.length = 0;
+    expect(await configureV0Service(f.root, true, f.options)).toMatchObject({ code: 1, reason: "legacy-upgrade-blocked" });
+    expect(files.map(path => readFileSync(path))).toEqual(before);
+    expect(f.calls).toEqual([]);
+  } finally { writer.close(); }
+});
+
+it("enables with 573000 unrelated journal operations", async () => {
+  const f = fixture("hub"), file = join(f.root, "roam", "journal.db");
+  openJournal(file);
+  const writer = new DatabaseSync(file);
+  try {
+    writer.exec(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<573000)
+      INSERT INTO roam_operations(operation_id,machine_id,kind,digest,result_json)
+      SELECT 'sync-' || i, '${f.hub}', 'ledger-proof', 'digest', '{}' FROM n`);
+  } finally { writer.close(); }
+  expect((await configureV0Service(f.root, true, f.options)).code).toBe(0);
 });
 
 it("repeat enable of a v0 hub still refuses an unfinished legacy move", async () => {

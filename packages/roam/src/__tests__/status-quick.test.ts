@@ -58,6 +58,7 @@ it("reports partial cached status without opening project stores, while doctor c
     diagnostics: [expect.objectContaining({ reason: expect.stringMatching(/project stores.*doctor/i) })] });
   expect(result.stores.map((row: { key: string }) => row.key)).toEqual(["global"]);
   expect(text.out).toMatch(/project stores.*doctor/i);
+  expect(text.out).toContain("Status is cached.\n");
   requests.mockClear();
   const doctor = await invoke("doctor");
   expect(doctor.code).toBe(1); expect(doctor.err).toBe("");

@@ -789,7 +789,7 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { l
       else {
         const number = (value: number | null) => value === null ? "unknown" : String(value);
         const timestamp = (value: number | null) => value === null ? "unknown" : new Date(value).toISOString();
-        io.out(`Roaming is ${status.enabled ? "enabled" : "disabled"}. Status is cached${status.complete ? "" : " and incomplete or unavailable"}.\n`);
+        io.out(`Roaming is ${status.enabled ? "enabled" : "disabled"}. Status is cached${status.available && status.incompleteOperations !== null && status.sourceCleanups !== null ? "" : " and incomplete or unavailable"}.\n`);
         for (const home of status.homes) io.out(`Home ${clean(home.sessionId)}: ${clean(home.machineId)} (epoch ${home.epoch}).\n`);
         for (const session of status.sessions) io.out(sessionStatusText(session));
         for (const feed of status.conversationFeeds) {

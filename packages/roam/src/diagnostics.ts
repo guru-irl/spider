@@ -297,15 +297,16 @@ export function readStatus(config: RoamConfig, ports: StatusPorts): RoamStatus {
   let incompleteOperations: RoamStatus["incompleteOperations"] = ports.journalAvailable === false ? null : [];
   if (ports.journalDb) try {
     incompleteOperations = (ports.journalDb.prepare(
-      "SELECT operation_id,machine_id,kind,expected_epoch FROM roam_operations WHERE result_json IS NULL ORDER BY operation_id",
+      // completed_at lets the retention index find the few open rows in a large journal.
+      "SELECT operation_id,machine_id,kind,expected_epoch FROM roam_operations WHERE completed_at IS NULL AND result_json IS NULL ORDER BY operation_id",
     ).all() as { operation_id: string; machine_id: string; kind: string; expected_epoch: number | null }[])
       .filter(row => row.kind !== "provision-cli" || !verifiedHistoricalProvision(ports.journalDb!, row.operation_id))
       .map(row => ({ id: row.operation_id, machineId: row.machine_id, kind: row.kind, expectedEpoch: row.expected_epoch }));
   } catch { incompleteOperations = null; }
   if (ports.journalDb) try {
     const seen = new Set<string>();
-    for (const item of ports.journalDb.prepare(`SELECT a.result_json FROM roam_operation_actions a JOIN roam_operations o ON o.operation_id=a.operation_id
-      WHERE o.kind='move' AND o.result_json IS NULL AND a.action='move-source-cleanup-pending' ORDER BY a.seq DESC`).all() as { result_json: string }[]) {
+    for (const item of ports.journalDb.prepare(`SELECT a.result_json FROM roam_operations o CROSS JOIN roam_operation_actions a ON a.operation_id=o.operation_id
+      WHERE o.completed_at IS NULL AND o.kind='move' AND o.result_json IS NULL AND a.action='move-source-cleanup-pending' ORDER BY a.seq DESC`).all() as { result_json: string }[]) {
       try {
         const row = JSON.parse(item.result_json), sourceCleanup = parseSourceCleanup(row.sourceCleanup);
         if (typeof row.sessionId !== 'string' || typeof row.sourceMachine !== 'string') throw new Error('Invalid source cleanup identity');

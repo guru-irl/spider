@@ -277,7 +277,7 @@ it('a new session starts with a fresh count of failed checks', async () => {
     await vi.advanceTimersByTimeAsync(2000); expect(mount.enabled()).toBe(true);
     await vi.advanceTimersByTimeAsync(2000); expect(mount.enabled()).toBe(true);
     await vi.advanceTimersByTimeAsync(2000);
-    await vi.waitFor(() => expect(mount.enabled()).toBe(false));
+    expect(mount.enabled()).toBe(false);
     expect(f.errors).toHaveLength(1);
   } finally { await f.close(); vi.useRealTimers(); }
 }, 30000);

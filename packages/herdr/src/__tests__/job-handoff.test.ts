@@ -98,6 +98,10 @@ describe('remote child handoff', () => {
     cleanup.push(async () => { if (processChild.exitCode === null && processChild.signalCode === null) processChild.kill('SIGKILL'); });
     const exited = new Promise<void>(resolve => processChild.once('exit', () => resolve()));
     const h = await fixture(), child = h.monitor({ child: childRun('run-one', processChild.pid!) });
+    let markersWritten!: () => void;
+    const markersReady = new Promise<void>(resolve => { markersWritten = resolve; });
+    const fileWrite = h.options.hc.fileWrite;
+    h.options.hc.fileWrite = async (...args) => { await fileWrite(...args); if (h.markers.filter(path => path.endsWith('.spider-settled')).length === 2) markersWritten(); };
     const background = await child.start(program, h.owner, 'remote.invalid' as never, { background: true }); await child.detach(background.id);
     const detached = await child.start(program, h.owner, 'remote.invalid' as never, {}); await child.detach(detached.id);
     const foreground = await child.start(program, h.owner, 'remote.invalid' as never, {});
@@ -108,7 +112,8 @@ describe('remote child handoff', () => {
     h.complete(background.address); h.complete(detached.address); await parent.reconcile(); await parent.reconcile();
     await vi.waitFor(() => expect(h.notices.map(n => n.details.jobId).sort()).toEqual([background.id, detached.id].sort()), { timeout: 5000 });
     expect(h.notices.every(n => n.details.runId === 'run-one')).toBe(true);
-    await vi.waitFor(() => expect(h.markers.filter(path => path.endsWith('.spider-settled'))).toHaveLength(2));
+    await markersReady;
+    expect(h.markers.filter(path => path.endsWith('.spider-settled'))).toHaveLength(2);
     await parent.shutdown('reload'); const reloaded = h.monitor(); await reloaded.activate({ ...h.owner, generation: 'g2' as never }); await reloaded.reconcile();
     expect(h.notices).toHaveLength(2); await vi.waitFor(() => expect(h.kills).toEqual([foreground.address]), { timeout: 5000 });
   });

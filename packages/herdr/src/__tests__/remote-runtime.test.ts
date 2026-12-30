@@ -303,12 +303,14 @@ describe('destination runtime', () => {
         cancel: () => writeFile(join(job.root, 'cancel.json'), JSON.stringify({ version: 1, jobId: 'job', nonce: job.nonce })) };
     };
     const kill = (pid: number) => { try { process.kill(pid, 'SIGKILL'); } catch { /* It has ended. */ } };
+    /** A killed program stays visible until the system has collected it. One that was not killed runs forever. */
+    const gone = (pid: number) => vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(/ESRCH/), { timeout: 5_000 });
     it('ends with the job when it ignores the signal and the command has gone', async () => {
       const job = await start(`${child('', 'inherit')};setInterval(()=>{},1000)`);
       try {
         job.proc.kill('SIGTERM');
         expect((await job.ended())?.signal).toBe('SIGTERM');
-        expect(() => process.kill(job.pid, 0)).toThrow(/ESRCH/);
+        await gone(job.pid);
         expect(await job.receipt()).toMatchObject({ outcome: 'signal', signal: 'SIGTERM', exitCode: null });
       } finally { kill(job.pid); }
     });
@@ -325,7 +327,7 @@ describe('destination runtime', () => {
       try {
         await mkdir(join(job.root, 'chunk-00000000.json')); await job.cancel();
         expect((await job.ended())?.code).toBe(127);
-        expect(() => process.kill(job.pid, 0)).toThrow(/ESRCH/);
+        await gone(job.pid);
       } finally { kill(job.pid); }
     });
     it('ends after a cancel that follows a signal sent while the process list was unavailable', async () => {
@@ -339,7 +341,7 @@ describe('destination runtime', () => {
         await vi.waitFor(() => stat(join(bin, 'asked')), { timeout: 5_000 });
         await rm(join(bin, 'broken')); await job.cancel();
         expect((await job.ended())?.code).toBe(137);
-        expect(() => process.kill(job.pid, 0)).toThrow(/ESRCH/);
+        await gone(job.pid);
         expect(await job.receipt()).toMatchObject({ outcome: 'cancelled', exitCode: 137 });
       } finally { kill(job.pid); }
     });

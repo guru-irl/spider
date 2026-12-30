@@ -48,7 +48,7 @@ export interface FakeScenario {
   files?: Record<string, string | { base64: string }>; machineSocket?: string;
   app?: { holdAdoption?: boolean; adoptionDelayMs?: number }; [key: string]: unknown;
 }
-export interface OwnedResource { kind: string; id: string; pid?: number }
+export interface OwnedResource { kind: string; id: string; pid?: number; state?: string; command?: string }
 export interface HerdrHarness {
   mode: AcceptanceMode; root: string; namespace: string; hcBinary: string; appBinary: string; sshBinary: string; nodeBinary: string;
   localSocket: string; remoteSocket: string; foreignSocket: string; localEnv: NodeJS.ProcessEnv; remoteEnv: NodeJS.ProcessEnv;
@@ -61,13 +61,24 @@ export interface HerdrHarness {
   calls(side?: 'local' | 'remote'): Promise<{ argv: string[]; env: NodeJS.ProcessEnv }[]>;
   cli(argv: string[], side?: 'local' | 'remote'): Promise<unknown>; cleanupProof: unknown;
 }
-function processIdentity(pid: number): string | null {
+function processSnapshot(pid: number): { identity: string; state?: string; command?: string } | null {
   try {
     process.kill(pid, 0);
-    if (process.platform === 'win32') return String(pid);
+    if (process.platform === 'win32') return { identity: String(pid) };
     const value = execFileSync('ps', ['-p', String(pid), '-o', 'stat=', '-o', 'lstart=', '-o', 'command='], { encoding: 'utf8' }).trim();
     const space = value.indexOf(' ');
-    return space < 0 || value.startsWith('Z') ? null : value.slice(space).trim();
+    if (space < 0 || value.startsWith('Z')) return null;
+    const state = value.slice(0, space);
+    const words = value.match(/^\S+\s+(?:\S+\s+){5}(\S+)(?:\s+(\S+))?(?:\s+(\S+))?/);
+    // ps does not request the environment. Limit argv as well: code, values,
+    // and environment assignments can appear in later command arguments.
+    const executable = words?.[1]?.includes('=') ? '[redacted]' : words?.[1]?.slice(0, 160);
+    const next = words?.[2];
+    const script = next && /^[\w./-]+\.(?:mjs|cjs|js|ts)$/.test(next);
+    const flag = next && /^--?[a-zA-Z0-9-]+$/.test(next);
+    const third = script && words?.[3] && /^--[a-z][a-z-]*$/.test(words[3]) ? words[3] : undefined;
+    const command = [executable, script || flag ? next : undefined, third].filter(Boolean).join(' ');
+    return { identity: value.slice(space).trim(), state, ...(command ? { command } : {}) };
   } catch { return null; }
 }
 function defaultIdentity(): string | null {
@@ -143,8 +154,8 @@ export async function createHerdrHarness(mode: AcceptanceMode): Promise<HerdrHar
   await writeFile(descriptor, JSON.stringify({ root, env: remoteEnv, log: join(root, 'via.log') }));
   const viaBinary = await wrapper('via', `exec ${quoted(process.execPath)} ${quoted(fileURLToPath(new URL('./fake-via.mjs', import.meta.url)))} ${quoted(descriptor)} "$@"`);
   const clients = new Set<ReturnType<typeof createHcClient>>(); const mutationLog: string[] = []; const pids = new Map<number, string>(); let started = false; let closed = false;
-  const track = (pid: number) => { const identity = processIdentity(pid); if (identity) pids.set(pid, identity); };
-  const owned = (pid: number, identity: string) => processIdentity(pid) === identity;
+  const track = (pid: number) => { const snapshot = processSnapshot(pid); if (snapshot) pids.set(pid, snapshot.identity); };
+  const owned = (pid: number, identity: string) => processSnapshot(pid)?.identity === identity;
   const defaultBefore = defaultIdentity();
   const ownClient = (env: NodeJS.ProcessEnv, isolationProof?: TestIsolationProof): HcClient => {
     const client = createHcClient({ binary: hcBinary, env, isolationProof });
@@ -234,7 +245,10 @@ export async function createHerdrHarness(mode: AcceptanceMode): Promise<HerdrHar
     remainingOwnedResources: async () => {
       const remaining: OwnedResource[] = [];
       for (const socket of [localSocket, remoteSocket, appSocket]) if (existsSync(socket)) remaining.push({ kind: 'socket', id: socket });
-      for (const [pid, identity] of pids) if (owned(pid, identity)) remaining.push({ kind: 'process', id: String(pid), pid });
+      for (const [pid, identity] of pids) {
+        const snapshot = processSnapshot(pid);
+        if (snapshot?.identity === identity) remaining.push({ kind: 'process', id: String(pid), pid, ...(snapshot.state ? { state: snapshot.state } : {}), ...(snapshot.command ? { command: snapshot.command } : {}) });
+      }
       if (defaultIdentity() !== defaultBefore) remaining.push({ kind: 'default-core-changed', id: 'default' });
       return remaining;
     },

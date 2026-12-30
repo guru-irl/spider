@@ -839,7 +839,7 @@ export function createJobMonitor(options: JobMonitorOptions, sharedCleanup?: Cle
                 address = terminal.address;
               } catch (error) {
                 // Reconcile the preassigned identity, never rerun the payload after an uncertain reply.
-                const ready = await waitForEvents(stream!.ready, startOptions.signal).then(() => true, () => false);
+                const ready = await waitForEvents(stream!.ready, startOptions.signal).then(() => true, cause => { if (startOptions.signal?.aborted) throw cause; return false; });
                 // A created event can precede its reply; it is handled after this serialized operation.
                 // Query the original core snapshot for the labelled identity.
                 const matching = ready ? discovered.get(id) : undefined;

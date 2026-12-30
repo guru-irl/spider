@@ -24,3 +24,16 @@ it.each([[true, false, true], [false, false, true], [false, true, true], [false,
   expect(writes.filter(path => path.endsWith('/release.json'))).toEqual([]);
   expect((await createJobStore(h.f.root, h.owner.sessionId).read()).jobs[0].phase.kind).toBe(eventsAvailable ? 'preparing' : 'launch-failed');
 });
+
+it('names the cancellation when a launch is cancelled while events are awaited', async () => {
+  const h = await monitorFixture(), events = h.hc.events, stop = new AbortController();
+  let waiting = false;
+  h.hc.events = () => { const stream = events(); return { ...stream, get ready() {
+    if (!waiting) return stream.ready;
+    queueMicrotask(() => stop.abort()); return new Promise<never>(() => {});
+  } }; };
+  h.hc.run = async () => { waiting = true; throw new Error('launch reply lost'); };
+  const error = await h.monitor().start(program, h.owner, on, { signal: stop.signal }).catch(error => error);
+  expect(error).toMatchObject({ code: 'aborted' });
+  expect((await createJobStore(h.f.root, h.owner.sessionId).read()).jobs[0].phase.kind).toBe('launch-failed');
+});

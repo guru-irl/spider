@@ -3,6 +3,7 @@
 import { join } from 'node:path';
 import { rm } from 'node:fs/promises';
 import { processStartTime } from '../../../subagents/src/process-identity.js';
+import { probeProcess } from '../../../subagents/src/process-probe.js';
 import { withProcessLock } from '../sessions/registry.js';
 import type { Disposable, Owner } from '../contracts.js';
 import type { PresenceRecord } from '../sessions/presence.js';
@@ -17,10 +18,7 @@ function ownIdentity() {
 }
 const probe = async (pid: number) => {
   const own = ownIdentity();
-  const startIdentity = pid === own.pid ? own.startIdentity : processStartTime(pid);
-  if (startIdentity) return { kind: 'live' as const, startIdentity };
-  try { process.kill(pid, 0); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ESRCH') return { kind: 'absent' as const }; }
-  return { kind: 'unknown' as const };
+  return pid === own.pid ? { kind: 'live' as const, startIdentity: own.startIdentity } : probeProcess(pid);
 };
 const path = (root: string, sessionId: string) => join(root, 'feed-writers', `${sessionId}.json`);
 export function withFeedWriterLock<T>(root: string, sessionId: string, operation: () => Promise<T>): Promise<T> {

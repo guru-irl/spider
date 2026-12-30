@@ -8,6 +8,7 @@ import type { Owner, TerminalIdentity } from '../contracts.js';
 import { HerdrError } from '../client/parse.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { processStartTime } from '../../../subagents/src/process-identity.js';
+import { probeProcess } from '../../../subagents/src/process-probe.js';
 import type { ProcessIdentity, ProcessProbe } from './lease.js';
 import { recordedLaunch, resumeRefusal, type RecordedLaunch } from './launch-environment.js';
 import { PRIVATE_LAUNCH_DIRECTORY } from './launch-path.js';
@@ -295,13 +296,13 @@ async function acquireProcessLock<T>(root: string, key: string, operation: () =>
   const probe = async (pid: number, file: string, owner: ProcessIdentity): Promise<ProcessProbe> => {
     if (options.probe) return options.probe(pid, owner);
     if (options.reclaimReusedOwner && !options.identity && pid === process.pid) return { kind: 'live', startIdentity: identity.startIdentity };
-    try { process.kill(pid, 0); }
-    catch (error) { return (error as NodeJS.ErrnoException).code === 'ESRCH' ? { kind: 'absent' } : { kind: 'unknown' }; }
     // New ticket names always get a fresh foreign identity, even after PID reuse.
-    const startIdentity = options.reclaimReusedOwner ? processStartTime(pid) : verified.get(file) ?? processStartTime(pid);
-    if (!startIdentity) return { kind: 'unknown' };
-    if (!options.reclaimReusedOwner) verified.set(file, startIdentity);
-    return { kind: 'live', startIdentity };
+    const known = options.reclaimReusedOwner ? undefined : verified.get(file);
+    // On Linux kill(0) also succeeds for zombies; reread their state on every poll.
+    if (known && process.platform !== 'linux') try { process.kill(pid, 0); return { kind: 'live', startIdentity: known }; } catch { /* Look again below. */ }
+    const observed = probeProcess(pid);
+    if (observed.kind === 'live') verified.set(file, observed.startIdentity);
+    return observed;
   };
   const directory = join(root, 'locks', hash(key)); await privateDirectory(directory);
   const name = `${identity.pid}-${hash(identity.startIdentity)}-${randomBytes(16).toString('hex')}.json`; const path = join(directory, name);

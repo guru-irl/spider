@@ -10,8 +10,8 @@ import type { SessionFeed } from '../contracts.js';
 import { FEED_DISCONNECT_MS, applyFeedHeartbeat, parseFeed, runForFeedWire, type FeedMoves } from '../../assets/shared/feed.js';
 import { createProcessPresence } from '../sessions/presence.js';
 import { createTerminalRegistry, withProcessLock, writePrivateJson } from '../sessions/registry.js';
-import type { ProcessProbe } from '../sessions/lease.js';
 import { processStartTime } from '../../../subagents/src/process-identity.js';
+import { probeProcess } from '../../../subagents/src/process-probe.js';
 import { observeFeedWriter, writerOwnsFeed } from './writer.js';
 import { liveOwnerPresence, ownerPresence, probeOwnerProcess, processTree } from './owner-liveness.js';
 
@@ -246,15 +246,6 @@ function isConnection(value: unknown): value is FeedReaderConnection {
   return row?.version === 1 && Number.isSafeInteger(row.pid) && row.pid! > 0 && Number.isSafeInteger(row.port) &&
     row.port! >= 1 && row.port! <= 65535 && typeof row.token === 'string' && /^[a-f0-9]{64}$/.test(row.token);
 }
-function probeReaderProcess(pid: number): ProcessProbe {
-  // Read the identity before probing absence. A launcher may exit between
-  // the two calls, so failing to read the identity is not proof of liveness.
-  const startIdentity = processStartTime(pid);
-  if (startIdentity) return { kind: 'live', startIdentity };
-  try { process.kill(pid, 0); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ESRCH') return { kind: 'absent' }; }
-  return { kind: 'unknown' };
-}
 async function attach(registrations: string, buildStamp: string): Promise<FeedReaderConnection | null> {
   for (const file of await readdir(registrations)) {
     if (!/^shared-[0-9a-f-]{36}\.json$/.test(file)) continue;
@@ -267,7 +258,7 @@ async function attach(registrations: string, buildStamp: string): Promise<FeedRe
     const current = JSON.parse(entry.text) as FeedReaderConnection & { startIdentity?: unknown; buildStamp?: unknown };
     if (!isConnection(current) || typeof current.startIdentity !== 'string' || !current.startIdentity || current.startIdentity.length > 160)
       throw new Error('Invalid shared reader registration');
-    const owner = probeReaderProcess(current.pid);
+    const owner = probeProcess(current.pid);
     if (owner.kind === 'absent' || owner.kind === 'live' && owner.startIdentity !== current.startIdentity) {
       await rm(path, { force: true }); continue;
     }
@@ -334,7 +325,7 @@ export async function runFeedReaderCli(argv: readonly string[], movePoller?: (ro
         const existing = await attach(registrations, buildStamp);
         if (existing) process.stdout.write(JSON.stringify(existing) + '\n');
         else await launch(root);
-      }, { reclaimReusedOwner: true, probe: async pid => probeReaderProcess(pid) });
+      }, { reclaimReusedOwner: true, probe: async pid => probeProcess(pid) });
     }
     return 0;
   } catch (error) {

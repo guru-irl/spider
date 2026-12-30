@@ -26,7 +26,7 @@ export async function crashFakeCore(h: HerdrHarness, side: 'local' | 'remote' = 
     if (!start) throw new Error('Live terminal process is missing');
     return { address: t.address, pid: t.pid, start };
   });
-  for (const terminal of terminals) h.trackProcess(terminal.pid);
+  for (const terminal of terminals) h.trackProcess(terminal.pid, 'terminal');
   // SIGKILL cannot run the fake's shutdown handler or its child-exit bookkeeping.
   process.kill(before.pid, 'SIGKILL');
   await expect.poll(() => isCoreAvailable(env), { timeout: 5000, interval: 10 }).toBe(false);

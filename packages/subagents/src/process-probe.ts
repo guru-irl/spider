@@ -7,15 +7,16 @@ export function probeProcess(pid: number): { kind: 'live'; startIdentity: string
   if (gone()) return { kind: 'absent' };
   const startIdentity = processStartTime(pid);
   if (startIdentity) return { kind: 'live', startIdentity };
-  // It may have ended since the first look.
-  return gone() || hasEnded(pid) ? { kind: 'absent' } : { kind: 'unknown' };
+  const zombie = process.platform === 'linux' ? readZombie(pid) : null;
+  // Only the main thread has ended. Another one may still be finishing a write.
+  if (zombie && zombie.threads !== '1') return { kind: 'live', startIdentity: zombie.startIdentity };
+  // Look again last: its parent may have collected it by now.
+  return zombie || gone() ? { kind: 'absent' } : { kind: 'unknown' };
 }
-function hasEnded(pid: number): boolean {
-  if (process.platform !== 'linux') return false;
+function readZombie(pid: number): { startIdentity: string; threads: string } | null {
   try {
     const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
-    const [state, ...rest] = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
-    // The state is the main thread's. Another thread may still be finishing a write.
-    return state === 'Z' && rest[16] === '1';
-  } catch { return false; }
+    const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+    return fields[0] === 'Z' && fields[19] ? { startIdentity: `linux:${fields[19]}`, threads: fields[17] } : null;
+  } catch { return null; }
 }

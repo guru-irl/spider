@@ -9,6 +9,8 @@ import { probeProcess } from '../process-probe.js';
 let parent: ChildProcess | undefined;
 afterEach(async () => {
   vi.restoreAllMocks();
+  // A child that still waits for its input would keep the output open.
+  (parent?.stdio[3] as Writable | undefined)?.end();
   if (parent && parent.exitCode === null) { const closed = once(parent, 'close'); parent.kill('SIGKILL'); await closed; }
   parent = undefined;
 });

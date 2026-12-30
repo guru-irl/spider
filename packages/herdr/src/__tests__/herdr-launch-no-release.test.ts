@@ -16,10 +16,10 @@ it.each([[true, false], [false, false], [false, true]])('a lost launch reply wit
   h.hc.run = async request => { launches++; await run(request); online = eventsAvailable; throw new Error('launch reply lost'); };
   h.hc.fileWrite = async (_machine, path) => { writes.push(path); };
   const error = await h.monitor().start(program, h.owner, on, {}).catch(error => error);
-  expect(error).toMatchObject({ code: 'launch-uncertain', details: { releaseNotStarted: true } });
+  expect(error).toMatchObject({ code: eventsAvailable ? 'launch-uncertain' : 'launch-failed', details: { releaseNotStarted: true } });
   expect(String(error)).toMatch(/command did not start/i);
   expect(herdrErrorNotice(error)).toMatch(/command did not start/i);
   expect(launches).toBe(1);
   expect(writes.filter(path => path.endsWith('/release.json'))).toEqual([]);
-  expect((await createJobStore(h.f.root, h.owner.sessionId).read()).jobs[0].phase.kind).toBe('preparing');
+  expect((await createJobStore(h.f.root, h.owner.sessionId).read()).jobs[0].phase.kind).toBe(eventsAvailable ? 'preparing' : 'launch-failed');
 });

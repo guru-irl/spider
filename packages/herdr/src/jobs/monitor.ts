@@ -840,7 +840,7 @@ export function createJobMonitor(options: JobMonitorOptions, sharedCleanup?: Cle
                 // Query the original core snapshot for the labelled identity.
                 const matching = ready ? discovered.get(id) : undefined;
                 if (matching) address = matching;
-                else throw new HerdrError('launch-uncertain', 'Launch reply was lost; the command did not start because no release was sent. Reconciliation will recover the preassigned job ID', { jobId: id, cause: String(error), releaseNotStarted: true });
+                else throw new HerdrError(ready ? 'launch-uncertain' : 'launch-failed', 'Launch reply was lost; the command did not start because no release was sent. Reconciliation will recover the preassigned job ID', { jobId: id, cause: String(error), releaseNotStarted: true });
               }
               job.phase = { kind: 'waiting-for-pane', address }; await persist();
               await releaseRemoteJob(job, { hc: options.hc, signal: startOptions.signal, nonce: job.nonce, releaseDeadlineAt: job.releaseDeadlineAt, requestedAt, queueWaitMs, clock: options.clock,

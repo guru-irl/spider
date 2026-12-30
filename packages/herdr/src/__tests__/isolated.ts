@@ -48,7 +48,7 @@ export interface FakeScenario {
   files?: Record<string, string | { base64: string }>; machineSocket?: string;
   app?: { holdAdoption?: boolean; adoptionDelayMs?: number }; [key: string]: unknown;
 }
-export interface OwnedResource { kind: string; id: string; pid?: number; state?: string; command?: string }
+export interface OwnedResource { kind: string; id: string; pid?: number; label?: string; state?: string }
 export interface HerdrHarness {
   mode: AcceptanceMode; root: string; namespace: string; hcBinary: string; appBinary: string; sshBinary: string; nodeBinary: string;
   localSocket: string; remoteSocket: string; foreignSocket: string; localEnv: NodeJS.ProcessEnv; remoteEnv: NodeJS.ProcessEnv;
@@ -56,29 +56,18 @@ export interface HerdrHarness {
   directories: { local: string; remote: string; app: string; agent: string; global: string; tmp: string };
   start(): Promise<void>; close(): Promise<void>; remainingOwnedResources(): Promise<OwnedResource[]>;
   inventory(): Promise<OwnedResource[]>; mutations(): readonly string[]; withUnprovedSocket(): HerdrHarness;
-  trackProcess(pid: number): void;
+  trackProcess(pid: number, label?: string): void;
   scenario(value: FakeScenario, side?: 'local' | 'remote'): Promise<void>; emitCore(event: unknown, side?: 'local' | 'remote'): Promise<void>;
   calls(side?: 'local' | 'remote'): Promise<{ argv: string[]; env: NodeJS.ProcessEnv }[]>;
   cli(argv: string[], side?: 'local' | 'remote'): Promise<unknown>; cleanupProof: unknown;
 }
-function processSnapshot(pid: number): { identity: string; state?: string; command?: string } | null {
+function processSnapshot(pid: number): { identity: string; state?: string } | null {
   try {
     process.kill(pid, 0);
     if (process.platform === 'win32') return { identity: String(pid) };
     const value = execFileSync('ps', ['-p', String(pid), '-o', 'stat=', '-o', 'lstart=', '-o', 'command='], { encoding: 'utf8' }).trim();
     const space = value.indexOf(' ');
-    if (space < 0 || value.startsWith('Z')) return null;
-    const state = value.slice(0, space);
-    const words = value.match(/^\S+\s+(?:\S+\s+){5}(\S+)(?:\s+(\S+))?(?:\s+(\S+))?/);
-    // ps does not request the environment. Limit argv as well: code, values,
-    // and environment assignments can appear in later command arguments.
-    const executable = words?.[1]?.includes('=') ? '[redacted]' : words?.[1]?.slice(0, 160);
-    const next = words?.[2];
-    const script = next && /^[\w./-]+\.(?:mjs|cjs|js|ts)$/.test(next);
-    const flag = next && /^--?[a-zA-Z0-9-]+$/.test(next);
-    const third = script && words?.[3] && /^--[a-z][a-z-]*$/.test(words[3]) ? words[3] : undefined;
-    const command = [executable, script || flag ? next : undefined, third].filter(Boolean).join(' ');
-    return { identity: value.slice(space).trim(), state, ...(command ? { command } : {}) };
+    return space < 0 || value.startsWith('Z') ? null : { identity: value.slice(space).trim(), state: value.slice(0, space) };
   } catch { return null; }
 }
 function defaultIdentity(): string | null {
@@ -153,8 +142,8 @@ export async function createHerdrHarness(mode: AcceptanceMode): Promise<HerdrHar
   const descriptor = join(root, 'via.json');
   await writeFile(descriptor, JSON.stringify({ root, env: remoteEnv, log: join(root, 'via.log') }));
   const viaBinary = await wrapper('via', `exec ${quoted(process.execPath)} ${quoted(fileURLToPath(new URL('./fake-via.mjs', import.meta.url)))} ${quoted(descriptor)} "$@"`);
-  const clients = new Set<ReturnType<typeof createHcClient>>(); const mutationLog: string[] = []; const pids = new Map<number, string>(); let started = false; let closed = false;
-  const track = (pid: number) => { const snapshot = processSnapshot(pid); if (snapshot) pids.set(pid, snapshot.identity); };
+  const clients = new Set<ReturnType<typeof createHcClient>>(); const mutationLog: string[] = []; const pids = new Map<number, { identity: string; label: string }>(); let started = false; let closed = false;
+  const track = (pid: number, label = 'process') => { const snapshot = processSnapshot(pid); if (snapshot) pids.set(pid, { identity: snapshot.identity, label }); };
   const owned = (pid: number, identity: string) => processSnapshot(pid)?.identity === identity;
   const defaultBefore = defaultIdentity();
   const ownClient = (env: NodeJS.ProcessEnv, isolationProof?: TestIsolationProof): HcClient => {
@@ -189,7 +178,7 @@ export async function createHerdrHarness(mode: AcceptanceMode): Promise<HerdrHar
       try {
         for (const side of ['local', 'remote'] as const) {
           await h.cli(['server', 'start', '--json'], side);
-          const result = object(await h.cli(['server', 'status', '--json'], side)); if (typeof result.pid === 'number') track(result.pid);
+          const result = object(await h.cli(['server', 'status', '--json'], side)); if (typeof result.pid === 'number') track(result.pid, `${side} core`);
         }
         const local = await h.hc.identity(), remote = await h.remoteHc.identity();
         if (local.socket !== localSocket || remote.socket !== remoteSocket || local.coreId === remote.coreId || !(await stat(localSocket)).isSocket() || !(await stat(remoteSocket)).isSocket()) throw new HerdrError('isolation-unproved', 'Both sockets and independent core IDs must be proved');
@@ -212,7 +201,7 @@ export async function createHerdrHarness(mode: AcceptanceMode): Promise<HerdrHar
           if (settings.core !== coreWrapper) throw new HerdrError('isolation-unproved', 'App core executable is not fenced');
           let prelaunchFailed = false; try { await invokeCli(appBinary, ['status'], appEnv); } catch { prelaunchFailed = true; }
           if (!prelaunchFailed || existsSync(appSocket)) throw new HerdrError('isolation-unproved', 'Fenced app socket must not exist before launch');
-          const log = openSync(join(root, 'app.log'), 'a'); appProcess = spawn(appBinary, [], { env: appEnv, stdio: ['ignore', log, log] }); closeSync(log); if (appProcess.pid) track(appProcess.pid);
+          const log = openSync(join(root, 'app.log'), 'a'); appProcess = spawn(appBinary, [], { env: appEnv, stdio: ['ignore', log, log] }); closeSync(log); if (appProcess.pid) track(appProcess.pid, 'app');
           h.app = createAppClient({ binary: appBinary, env: appEnv }); const deadline = Date.now() + 10000;
           while (!existsSync(appSocket) && Date.now() < deadline) await delay(50);
           if (!(await stat(appSocket)).isSocket()) throw new HerdrError('isolation-unproved', 'Fenced app did not create its owned socket');
@@ -245,9 +234,9 @@ export async function createHerdrHarness(mode: AcceptanceMode): Promise<HerdrHar
     remainingOwnedResources: async () => {
       const remaining: OwnedResource[] = [];
       for (const socket of [localSocket, remoteSocket, appSocket]) if (existsSync(socket)) remaining.push({ kind: 'socket', id: socket });
-      for (const [pid, identity] of pids) {
+      for (const [pid, { identity, label }] of pids) {
         const snapshot = processSnapshot(pid);
-        if (snapshot?.identity === identity) remaining.push({ kind: 'process', id: String(pid), pid, ...(snapshot.state ? { state: snapshot.state } : {}), ...(snapshot.command ? { command: snapshot.command } : {}) });
+        if (snapshot?.identity === identity) remaining.push({ kind: 'process', id: String(pid), pid, label, ...(snapshot.state ? { state: snapshot.state } : {}) });
       }
       if (defaultIdentity() !== defaultBefore) remaining.push({ kind: 'default-core-changed', id: 'default' });
       return remaining;
@@ -266,13 +255,13 @@ export async function createHerdrHarness(mode: AcceptanceMode): Promise<HerdrHar
         }
       }
       const viaLog = await readFile(join(root, 'via.log'), 'utf8').catch(() => '');
-      for (const line of viaLog.split('\n').filter(Boolean)) { const entry = object(JSON.parse(line)); if (typeof entry.pid === 'number') track(entry.pid); if (typeof entry.childPid === 'number') track(entry.childPid); }
+      for (const line of viaLog.split('\n').filter(Boolean)) { const entry = object(JSON.parse(line)); if (typeof entry.pid === 'number') track(entry.pid, 'via'); if (typeof entry.childPid === 'number') track(entry.childPid, 'via command'); }
       for (const client of clients) await client.dispose(); clients.clear();
       for (const side of ['local', 'remote'] as const) {
         const socket = side === 'local' ? localSocket : remoteSocket; if (!existsSync(socket)) continue;
         const result = object(await h.cli(['ls', '--all', '--json'], side)).terminals; if (!Array.isArray(result)) throw new HerdrError('cleanup-unproved', 'Invalid cleanup inventory');
         for (const row of result) {
-          const t = object(row); if (typeof t.pid === 'number') track(t.pid);
+          const t = object(row); if (typeof t.pid === 'number') track(t.pid, `terminal ${String(t.address)}`);
           const address = text(t.address); if (side === 'local' && address.includes('/')) continue;
           const absent = (error: unknown) => { if (!(error instanceof HerdrError) || error.code !== 'not_found') throw error; };
           if (t.state === 'live') await h.cli(['kill', address, '--json'], side).catch(absent);
@@ -301,7 +290,7 @@ export async function createHerdrHarness(mode: AcceptanceMode): Promise<HerdrHar
         }
         const deadline = Date.now() + 1000;
         while ((await h.remainingOwnedResources()).length && Date.now() < deadline) await delay(50);
-        for (const [pid, identity] of pids) if (owned(pid, identity)) { try { process.kill(pid, 'SIGTERM'); } catch {} }
+        for (const [pid, { identity }] of pids) if (owned(pid, identity)) { try { process.kill(pid, 'SIGTERM'); } catch {} }
         const stopped = Date.now() + 5000;
         while ((await h.remainingOwnedResources()).some(r => r.kind === 'process') && Date.now() < stopped) await delay(50);
         for (const socketPath of [localSocket, remoteSocket, appSocket]) {

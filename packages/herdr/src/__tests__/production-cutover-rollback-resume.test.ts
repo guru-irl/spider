@@ -70,7 +70,7 @@ for (const mode of ['fake', 'hc'] as const) {
           await until(async () => !existsSync(f.h.localSocket));
           const replacement = await f.h.cli(['server', 'start', '--json']) as { pid: number };
           replacementPid = replacement.pid;
-          f.h.trackProcess(replacementPid);
+          f.h.trackProcess(replacementPid, 'replacement');
           expect(replacementPid).not.toBe(pid);
         } finally { held.destroy(); }
         await until(async () => processStartTime(pid) !== oldStart);

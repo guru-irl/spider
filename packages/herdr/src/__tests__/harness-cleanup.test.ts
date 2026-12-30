@@ -1,7 +1,7 @@
 import { afterEach, expect, test, vi } from 'vitest';
-import { rm } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { rm } from 'node:fs/promises';
 import { createHerdrHarness } from './isolated.js';
 
 vi.mock('node:fs/promises', async importOriginal => {
@@ -23,39 +23,23 @@ test('close reports a fixture directory removal failure', async ({ onTestFinishe
   expect(await h.remainingOwnedResources()).toEqual([]);
 });
 
-test('reports the state and command of an owned process without its private arguments', async ({ onTestFinished }) => {
+test('a following harness starts after the prior removal failure', async () => {
   const h = await createHerdrHarness('fake');
-  const secret = 'fixture-private-value';
-  const child = spawn(process.execPath, ['-e', `process.on('SIGTERM', () => {}); process.stdout.write('ready'); setInterval(() => {}, 1000); /* ${secret} */`], {
-    env: { ...process.env, FIXTURE_PRIVATE_VALUE: secret }, stdio: ['ignore', 'pipe', 'ignore'],
-  });
-  const exited = new Promise<void>(resolve => { child.once('exit', () => resolve()); child.once('error', () => resolve()); });
-  onTestFinished(async () => { if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL'); await exited; await h.close(); });
-  await once(child.stdout, 'data');
-  h.trackProcess(child.pid!);
-  const resource = (await h.remainingOwnedResources()).find(item => item.pid === child.pid);
-  expect(resource).toMatchObject({ kind: 'process', id: String(child.pid), state: expect.stringMatching(/^[A-Z]/), command: expect.stringContaining(process.execPath) });
-  expect(resource?.command).toContain('-e');
-  expect(JSON.stringify(resource)).not.toContain(secret);
-  let tick = Date.now();
-  const clock = vi.spyOn(Date, 'now').mockImplementation(() => tick += 10_000);
-  let error: unknown;
-  try { await h.close(); } catch (caught) { error = caught; } finally { clock.mockRestore(); }
-  expect(error).toBeInstanceOf(Error);
-  const message = (error as Error).message;
-  expect(message).toContain('Owned resources survived cleanup:');
-  const reported = JSON.parse(message.slice(message.indexOf('[')));
-  expect(reported).toContainEqual(expect.objectContaining({ pid: child.pid, state: expect.stringMatching(/^[A-Z]/), command: expect.stringContaining(process.execPath) }));
-  expect(message).toContain('-e');
-  expect(message).not.toContain(secret);
+  try { await h.start(); expect(h.owner).not.toBeNull(); }
+  finally { await h.close(); }
 });
 
-test('a following harness starts and reports its fake cores after a removal failure', async () => {
+test('a failed clean-up names the process that is left', async ({ onTestFinished }) => {
   const h = await createHerdrHarness('fake');
-  try {
-    await h.start(); expect(h.owner).not.toBeNull();
-    const cores = (await h.remainingOwnedResources()).filter(resource => resource.command?.includes('fake-hc.mjs'));
-    expect(cores).toHaveLength(2);
-    expect(cores.every(resource => resource.command?.endsWith('fake-hc.mjs --daemon'))).toBe(true);
-  } finally { await h.close(); }
+  const child = spawn(process.execPath, ['-e', "process.on('SIGTERM', () => {}); process.stdout.write('ready'); setInterval(() => {}, 1000)"], { stdio: ['ignore', 'pipe', 'ignore'] });
+  const exited = once(child, 'exit');
+  onTestFinished(async () => { child.kill('SIGKILL'); await exited; await h.close(); });
+  await once(child.stdout, 'data');
+  h.trackProcess(child.pid!, 'stubborn job');
+  await h.start();
+  expect((await h.remainingOwnedResources()).filter(item => item.pid).map(item => item.label)).toEqual(['stubborn job', 'local core', 'remote core']);
+  let tick = Date.now();
+  const clock = vi.spyOn(Date, 'now').mockImplementation(() => tick += 10_000);
+  try { await expect(h.close()).rejects.toThrow(new RegExp(`survived cleanup:.*"pid":${child.pid},"label":"stubborn job","state":"[A-Z]`)); }
+  finally { clock.mockRestore(); }
 });

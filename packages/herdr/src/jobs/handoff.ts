@@ -195,7 +195,7 @@ export async function reconcileJobRecovery(journal: JobJournal, options: {
   }
 }
 
-const conflictFinished = (job: JournalJob) => job.evidenceConflict && job.phase.kind === 'finished' && Boolean(job.exitEvidence);
+const conflictFinished = (job: JournalJob) => job.evidenceConflict && job.phase.kind === 'finished';
 
 /** A signal acknowledgement alone is not evidence that foreground effects have stopped. */
 export async function foregroundJobsStopped(journal: JobJournal, hc: HcClient): Promise<boolean> {

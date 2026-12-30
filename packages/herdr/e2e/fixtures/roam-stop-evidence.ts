@@ -11,7 +11,45 @@ import type { ModeRecord, Proof } from '../../../roam/src/relocate/local-records
 import type { PeerState } from '../../../roam/src/peer-state.js';
 import type { PeerObservation } from '../../../roam/src/diagnostics.js';
 import type { SessionStatus, SessionTransition, StopObservation } from '../../../roam/src/relocate/session-stop-types.js';
+import { relocateStopCheckFailed } from '../../../roam/src/journal.js';
+import { processStartIdentity } from '../../src/jobs/handoff.js';
 import type { HarnessError } from '../harness/environment.js';
+
+type SourceStopRow = { substep: string; at: number; pid: number | null; startIdentity: string | null; delivered: number | null;
+  replyCode: number | null; transport: string | number | null; fallback: string | number | null };
+type SourceStopCheck = Omit<SourceStopRow, 'startIdentity'> & {
+  target: 'same' | 'different' | 'absent' | 'unavailable' | 'unverified'; sampledAt: number;
+};
+
+export function sourceStopCheck(root: string, moveId: string): SourceStopCheck | 'unavailable' | null {
+  return diagnostic(() => {
+    const journal = openDbReadOnly(join(root, 'roam', 'journal.db'), { busyTimeoutMs: 0 });
+    try {
+      // A participant can Stop without a locally begun move.
+      const row = journal?.prepare(`SELECT json_extract(result_json, '$.substep') AS substep,
+        json_extract(result_json, '$.at') AS at, json_extract(result_json, '$.pid') AS pid,
+        json_extract(result_json, '$.startIdentity') AS startIdentity,
+        json_extract(result_json, '$.shutdown.delivered') AS delivered,
+        json_extract(result_json, '$.shutdown.code') AS replyCode,
+        json_extract(result_json, '$.shutdown.transport.code') AS transport,
+        CASE json_type(result_json, '$.fallback') WHEN 'text' THEN json_extract(result_json, '$.fallback')
+          ELSE json_extract(result_json, '$.fallback.code') END AS fallback
+        FROM (SELECT coalesce(
+          (SELECT result_json FROM roam_operation_actions WHERE operation_id=? AND action=? ORDER BY seq DESC LIMIT 1),
+          (SELECT result_json FROM roam_relocate_stop_checks WHERE move_id=? ORDER BY seq DESC LIMIT 1)
+        ) AS result_json) WHERE result_json IS NOT NULL`).get(moveId, relocateStopCheckFailed, moveId) as SourceStopRow | undefined;
+      if (!row) return null;
+      const { startIdentity, ...check } = row;
+      const sampledAt = Date.now();
+      const pid = check.pid !== null && Number.isSafeInteger(check.pid) && check.pid > 0 ? check.pid : null;
+      const target = pid !== null && startIdentity ? diagnostic(() => {
+        const current = processStartIdentity(pid);
+        return current === null ? 'absent' : current === startIdentity ? 'same' : 'different';
+      }) : 'unverified';
+      return { ...check, pid, target, sampledAt };
+    } finally { journal?.close(); }
+  });
+}
 
 interface StopSources {
   initial: Pick<SessionStatus, 'observedAt' | 'reason'>;

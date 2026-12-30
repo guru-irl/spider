@@ -12,7 +12,6 @@ import { atomicPrivateWrite, ledgerFeed, publishSessionFeed, publishSessionHeart
 import { createSnapshots } from '../feed/reader.js';
 import { HERDR_SHORTCUTS } from '../shortcuts/register.js';
 import { applyFeedHeartbeat, createFeedReader, parseFeed, parseSessionIpcRequest } from '../../assets/shared/feed.js';
-import { ledgerOpenRequest, projectSessionFacts, projectSessionView } from '../../assets/mods/spider-panel/data.js';
 
 // Keep real file locks, but give their sole writer a stable identity without probing the machine.
 vi.mock('../../../subagents/src/process-identity.js', () => ({ processStartTime: () => 'feed-writer' }));
@@ -94,21 +93,10 @@ it('routes the Ledger view without reviving the retired shortcut target', () => 
   expect(parseSessionIpcRequest(JSON.stringify({ ...request, view: 'todos' }))).toBeNull();
 });
 
-it('offers the Ledger link only for the same live, ready owner', () => {
-  const feed = { ...fixture(), ipc: { address: '/fixture/ipc', capabilityFile: '/fixture/cap' } };
-  const owners = new Set([sessionId]);
-  expect(ledgerOpenRequest(feed, feed, owners, 1000)).toEqual({ op: 'openView', view: 'ledger' });
-  expect(ledgerOpenRequest(feed, feed, new Set(), 1000)).toBeNull();
-  expect(ledgerOpenRequest(feed, feed, owners, 30000)).toBeNull();
-  expect(ledgerOpenRequest(feed, { ...feed, ledger: { ready: false } }, owners, 1000)).toBeNull();
-  expect(ledgerOpenRequest(feed, { ...feed, generation: 'later' as Owner['generation'] }, owners, 1000)).toBeNull();
-});
-
 it('does not promote historical review counts to panel actions', () => {
   const ledger = ledgerFeed({ rows: [], staleReport: false }, { ...counts, active: 0 });
   const feed = parseFeed(JSON.stringify({ ...fixture(), ledger }));
   expect(feed?.ledger).toMatchObject({ total: 11, active: 0, review: 4, truncated: false });
-  expect(projectSessionFacts(feed!, 1000).facts).toEqual([]);
 });
 
 it('reads retained version 1 feeds as ended without promoting their checklist', () => {
@@ -117,7 +105,7 @@ it('reads retained version 1 feeds as ended without promoting their checklist', 
   expect(feed).not.toHaveProperty('todos');
 });
 
-it('publishes only the active preview and keeps independent totals in both panel models', async ({ onTestFinished }) => {
+it('publishes the active preview and keeps independent totals on the wire', async ({ onTestFinished }) => {
   const root = await scratch();
   onTestFinished(() => rm(root, { recursive: true, force: true }));
   const ledger = ledgerFeed(page, counts);
@@ -128,12 +116,7 @@ it('publishes only the active preview and keeps independent totals in both panel
   const wire = await readFile(join(root, 'sessions', sessionId, 'session.json'), 'utf8');
   expect(wire).not.toMatch(/private|work-5|todos/);
   const feed = parseFeed(wire)!;
-  const facts = projectSessionFacts(feed, 1000);
-  expect(facts.facts).toMatchObject([{ kind: 'ledger', count: 27 }]);
-  for (const model of [facts, projectSessionView(feed, 1000)]) {
-    expect(model.ledger).toEqual({ ...counts, total: 38, ready: true, staleReport: true, truncated: true, rows: ledger.rows });
-    expect(model.moreActive).toBe(22);
-  }
+  expect(feed.ledger).toEqual({ ...counts, total: 38, ready: true, staleReport: true, truncated: true, rows: ledger.rows });
   const snapshot = await createSnapshots(root)({});
   expect(snapshot.version).toBe(1);
   const reader = createFeedReader({ nodePath: '/fixture/node', cliPath: '/fixture/cli', feedRoot: root }, {

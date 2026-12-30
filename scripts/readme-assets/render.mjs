@@ -556,7 +556,7 @@ const modIcons = await Promise.all([
   ...['spider-mark', 'spider-wordmark'].map(async name => [`mods/spider-chrome/${name}.svg`, await source(`look/brand/${name}.svg`)]),
   ...['bot', 'list', 'corner-up-left', ...new Set([...spaceIdentities.values()].map(({ shape }) => `space-${shape}`))]
     .map(async name => [`mods/spider-agents/${name}.svg`, await source(`agents/${name}.svg`)]),
-  ...['folder_open', 'compare_arrows', 'terminal', 'dns', 'notifications', 'balance', 'route']
+  ...['dns', 'notifications', 'balance', 'route']
     .map(async name => [`mods/spider-rail/icons/${name}.svg`, await source(`mods/spider-rail/icons/${name}.svg`)]),
   ['mods/spider-tabs/spider.svg', await source('tabs/spider.svg')],
 ]);
@@ -884,9 +884,7 @@ try {
       // The git tail shows commits behind upstream; the space's machine pill follows it.
       assert.match(await page.locator(`[data-mod-id="spaces-list"] > [data-mod-id="space-${space.id}"]`).innerText(), new RegExp(`↓3\\n${values['demo-local']}$`));
       assert.equal(await page.locator('.pane.focused .pane-controls .icon').count(), 4);
-      for (const [id, count] of Object.entries(notices.counts)) {
-        assert.equal(await page.locator(`[data-mod-id="rail-${id}-count"]`).innerText(), String(count));
-      }
+      assert.equal(await page.locator('[data-mod-id="rail-all-count"]').innerText(), String(notices.rows.length));
       assert.equal((await page.locator('.rail').boundingBox()).width, geometry.rail);
       assert.equal(await page.locator('.pane').count(), title === 'herdr-grid' ? 4 : 2);
       const paneWidths = await page.locator('.pane-body').evaluateAll(panes => panes.map(pane => {

@@ -2,8 +2,11 @@ import { Spacer, stripTerminalSequences, type Component } from "@earendil-works/
 
 type Container = Component & { children: Component[] };
 type MouseEntry = { component: Component; height: number };
-type MouseLayout = { width?: number; children?: MouseEntry[] };
-type ChildLines = { width: number; children: readonly Component[]; parts: readonly (readonly string[])[]; lines: readonly string[] };
+type ChildLines = { width: number; children: readonly Component[] } & (
+  | { parts: readonly (readonly string[])[]; lines: readonly string[] }
+  | { entries: readonly ({ kind: "lines"; lines: readonly string[] } | { kind: "nested"; childLines: { height: number } })[];
+      height: number; joinLines: () => readonly string[] }
+);
 type CachedContainer = { childLines?: ChildLines; render: Component["render"]; handleMouse?: Component["handleMouse"]; [MOUSE_PATCH]?: MousePatch };
 type MousePatch = {
   layout?: ChildLines; installed?: true;
@@ -14,14 +17,37 @@ const MOUSE_PATCH = Symbol.for("spider.tool-card-join.mouse");
 type CardEdge = (row: string, edge: "top" | "bottom", width: number) => boolean;
 type SpacerClass = abstract new (...args: never[]) => unknown;
 
+// Pi 1.11 stores nested layouts as entries; older versions store rendered parts.
+function childEntries(layout: ChildLines | undefined): MouseEntry[] | undefined {
+  if (!layout || !Array.isArray(layout.children)) return undefined;
+  let heights: (number | undefined)[];
+  if ("parts" in layout && Array.isArray(layout.parts) && Array.isArray(layout.lines) && layout.parts.every(Array.isArray)) {
+    heights = layout.parts.map(part => part.length);
+    if (heights.reduce((sum, height) => sum! + height!, 0) !== layout.lines.length) return undefined;
+  } else if ("entries" in layout && Array.isArray(layout.entries) && typeof layout.joinLines === "function") {
+    heights = layout.entries.map(entry => entry?.kind === "lines" && Array.isArray(entry.lines) ? entry.lines.length
+      : entry?.kind === "nested" ? entry.childLines?.height : undefined);
+    if (heights.some(height => !Number.isInteger(height) || height! < 0) ||
+      heights.reduce((sum, height) => sum! + height!, 0) !== layout.height) return undefined;
+  } else return undefined;
+  return heights.length === layout.children.length
+    ? layout.children.map((component, i) => ({ component, height: heights[i]! })) : undefined;
+}
+
+function translatedChildLines(layout: ChildLines, width: number, children: MouseEntry[], rows: string[]): ChildLines {
+  const components = children.map(entry => entry.component);
+  const parts = children.map(entry => Array<string>(entry.height).fill(""));
+  return "entries" in layout
+    ? { width, children: components, entries: parts.map(lines => ({ kind: "lines", lines })), height: rows.length, joinLines: () => rows }
+    : { width, children: components, parts, lines: rows };
+}
+
 /** Read the painted child heights, including any removed spacer rows. */
 export function paintedChildHeights(container: Container, width: number, rowCount: number): number[] | undefined {
   const cached = container as CachedContainer;
-  const mouse = (container as { mouseLayout?: MouseLayout }).mouseLayout;
   const layout = cached[MOUSE_PATCH]?.layout ?? cached.childLines;
-  const heights = mouse?.width === width ? mouse.children?.map(child => child.height)
-    : layout?.width === width && layout.lines.length === rowCount ? layout.parts.map(part => part.length) : undefined;
-  return heights?.length === container.children.length && heights.every(height => Number.isInteger(height) && height >= 0)
+  const heights = layout?.width === width ? childEntries(layout)?.map(child => child.height) : undefined;
+  return heights?.length === container.children.length
     && heights.reduce((total, height) => total + height, 0) === rowCount ? heights : undefined;
 }
 
@@ -39,12 +65,10 @@ export function joinToolCards<T extends readonly string[]>(container: Container,
   const cached = container as CachedContainer;
   if (cached[MOUSE_PATCH]) cached[MOUSE_PATCH]!.layout = undefined;
   if (width < 1 || !container.children?.some(isCard)) return rows;
-  const layout = (container as { mouseLayout?: MouseLayout }).mouseLayout;
   const childLines = cached.childLines;
-  const entries = layout?.children ?? (childLines && childLines.parts.length === childLines.children.length
-    ? childLines.children.map((component, i) => ({ component, height: childLines.parts[i].length })) : undefined);
-  if ((layout?.width ?? childLines?.width) !== width || !Array.isArray(entries) || entries.length !== container.children.length ||
-    entries.some((entry, i) => entry.component !== container.children[i] || !Number.isInteger(entry.height) || entry.height < 0) ||
+  const entries = childEntries(childLines);
+  if (childLines?.width !== width || !entries || entries.length !== container.children.length ||
+    entries.some((entry, i) => entry.component !== container.children[i]) ||
     entries.reduce((sum, entry) => sum + entry.height, 0) !== rows.length) return rows;
   const SpacerType = options.Spacer ?? Spacer;
   const oneLineSpacer = (component: unknown) => component instanceof SpacerType &&
@@ -102,8 +126,7 @@ export function joinToolCards<T extends readonly string[]>(container: Container,
     if (part.length || pending) previousBoxed = boxed;
     pending = undefined;
   }
-  if (layout) layout.children = mouseChildren;
-  else if (childLines && output.length !== rows.length && cached.handleMouse) {
+  if (output.length !== rows.length && cached.handleMouse) {
     let patch = cached[MOUSE_PATCH];
     if (!patch) {
       patch = {};
@@ -137,8 +160,7 @@ export function joinToolCards<T extends readonly string[]>(container: Container,
         if (slot.layout === undefined) slot.layout = translated;
       }
     };
-    patch.layout = { width, children: mouseChildren.map(entry => entry.component),
-      parts: mouseChildren.map(entry => Array<string>(entry.height).fill("")), lines: output };
+    patch.layout = translatedChildLines(childLines, width, mouseChildren, output);
   }
   return output;
 }

@@ -31,7 +31,7 @@ test('installs a standalone picker with private config and resolved helper impor
   expect(main).toContain("'../shared/not-an-import.js'");
   expect(await Promise.all(shapes.map(name => exists(join(picker, `space-${name}.svg`))))).toEqual(shapes.map(() => true));
   const imports: string[] = [];
-  for (const name of ['spider-picker', 'spider-agents', 'spider-panel']) {
+  for (const name of ['spider-picker', 'spider-agents']) {
     const root = join(mods, name), nav = join(root, 'shared/navigation.js'), children = join(root, 'spider-children.js');
     expect(await readFile(nav, 'utf8')).toContain("from '../spider-children.js'");
     expect(await exists(children)).toBe(true);

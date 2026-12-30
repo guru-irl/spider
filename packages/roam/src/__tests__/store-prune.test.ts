@@ -52,7 +52,8 @@ const removedWorktrees: Array<[name: string, pruned: boolean, change: (w: Worktr
   ["whose repository is gone", false, w => { unmount(w); rmSync(w.main, { recursive: true }); }],
   ["whose Git folder is empty", false, w => { unmount(w); for (const name of ["HEAD", "worktrees"]) rmSync(join(w.gitDir, name), { recursive: true }); }],
   ["whose Git folder is elsewhere", false, w => { w.git("worktree", "remove", w.tree); renameSync(w.gitDir, join(w.main, "..", "store")); }, { gitDir: "store" }],
-  ["that is the last project of its repository", false, w => w.git("worktree", "remove", w.tree), { alone: true }],
+  ["whose Git folder is elsewhere but named .git", false, w => { w.git("worktree", "remove", w.tree); mkdirSync(join(w.main, "..", "store")); renameSync(w.gitDir, join(w.main, "..", "store", ".git")); }, { gitDir: "store/.git" }],
+  ["whose main checkout is not registered", false, w => w.git("worktree", "remove", w.tree), { alone: true }],
 ];
 it.each(removedWorktrees)("a worktree %s: pruned %s", (_name, pruned, change, { gitDir, alone } = {}) => {
   const f = fixture(), main = join(f.root, "main"), volume = join(f.root, "volume"), tree = join(volume, "tr\u00e9"), other = join(volume, "other");

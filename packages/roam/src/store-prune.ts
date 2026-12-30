@@ -21,8 +21,6 @@ const comparable = (path: string) => path.normalize("NFC").toLowerCase();
 
 /** Git keeps listing a worktree whose disk is not mounted. Null means it cannot say. */
 function listedWorktrees(gitDir: string): string[] | null {
-  // Only a checkout's own .git lists every other checkout. A submodule or a separate Git folder does not.
-  if (basename(gitDir) !== ".git") return null;
   try {
     if (!lstatSync(join(gitDir, "HEAD")).isFile()) return null;
     const folder = join(gitDir, "worktrees");
@@ -79,8 +77,9 @@ export function pruneMissingStores(db: Db, confirm = false): PruneResult {
     const projects = db.prepare("SELECT * FROM projects ORDER BY rowid").all() as Row[];
     const worktrees = new Map<string, string[] | null>();
     const removedWorktree = (folder: string, gitDir: string): boolean => {
-      // Sync finds a repository's shared memory through its projects, so one of them has to stay.
-      if (!worktrees.has(gitDir)) worktrees.set(gitDir, projects.some(row => row.git_common_dir === gitDir && existsSync(String(row.db_path))) ? listedWorktrees(gitDir) : null);
+      // The main checkout has to be there. Without it, a missing folder could be the main checkout itself on another disk.
+      // Sync also finds a repository's shared memory through its projects, so one of them has to stay.
+      if (!worktrees.has(gitDir)) worktrees.set(gitDir, projects.some(row => row.git_common_dir === gitDir && join(String(row.real_path), ".git") === gitDir && existsSync(String(row.db_path))) ? listedWorktrees(gitDir) : null);
       return worktrees.get(gitDir)?.every(listed => !`${comparable(folder)}${sep}`.startsWith(listed + sep)) ?? false;
     };
     const candidate = (entry: PruneEntry, storeFolder?: ".spider" | "spider", removed?: () => boolean): boolean => {

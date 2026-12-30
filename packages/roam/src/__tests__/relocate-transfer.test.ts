@@ -453,6 +453,19 @@ describe("v0 transfer stop boundary",()=>{
   const stopped = await stopLocalSession(id, moving, f.io, f.clock, 30, undefined, undefined, undefined, time);
   expect(stopped).toMatchObject({ ok: false, refusal: { code: "stop-timeout", message: expect.stringContaining(`Last step: ${step} (PID ${target}).`) } });
  });
+ it("names no process when only another member of the process group is left", async () => {
+  const f = stopFixture();
+  const moving = { sessionId: id, machineId: hub, epoch: 2, state: "moving" as const, destination: box, moveId: "v0-test" as RelocateId, updatedAt: 1 };
+  let left = 30, ended = false;
+  f.io.tree = async () => ({ descendants: [], groups: [42] });
+  f.io.groupBlockers = async () => ["PID 99 (tool)"];
+  f.io.probe = async () => ended ? { kind: "absent" } : { kind: "live", startIdentity: "pi-42", pi: true };
+  f.io.shutdown = async () => { ended = true; return { delivered: true }; };
+  f.io.pause = async () => { left = 0; };
+  const time = { signal: new AbortController().signal, remaining: () => left, close() {} };
+  expect(await stopLocalSession(id, moving, f.io, f.clock, 30, undefined, undefined, undefined, time))
+   .toMatchObject({ ok: false, refusal: { code: "stop-timeout", message: expect.stringMatching(/Last step: wait-exit\.$/) } });
+ });
  it("names the home check when reading the home uses up the time", async () => {
   const f = transferFixture(), { io } = stopFixture();
   const moving = await f.options.homes.read(id);

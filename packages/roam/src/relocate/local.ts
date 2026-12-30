@@ -509,7 +509,7 @@ export async function stopLocalSession(sessionId: SessionId, moving: MovingHome 
         const held = await io.inspect(sessionId);
         if (held && !expectedLock(held)) return busy([`PID ${held.identity.pid} (pi)`]);
         const alive: string[] = [];
-        let rootGone = false, survivor = root;
+        let rootGone = false, survivor: typeof root | null = null;
         for (const member of [root,...children]) {
           target = member;
           const state = await io.probe(member.pid);

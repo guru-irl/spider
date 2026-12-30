@@ -242,7 +242,9 @@ it.each([
   [['--tools', ''], ['--tools', '']],
   [['--exclude-tools', ''], ['--exclude-tools', '']],
   [['--exclude-tools', '-bash'], ['--exclude-tools', '-bash']],
-  [['--agent-dir', '--tools', 'read'], ['--tools', 'read']],
+  [['--agent-dir', '--tools', 'read'], []],
+  [['--agent-dir', '/fixture/agent', '--tools', 'read'], ['--tools', 'read']],
+  [['--tools', '--agent-dir', '/fixture/agent', 'read'], ['--tools', 'read']],
   [['--', '--tools', 'read'], []],
   [['--api-key', '--tools', '--name', '--no-tools', '--', '--tools', 'read'], []],
 ])('replays only restrictions from a shell launch', async (argv, expected) => {

@@ -261,6 +261,8 @@ describe("ordinary Mac source", () => {
     { argv: ["--tools", "-bash"], limited: true },
     { argv: ["--tools", "+codemode"], limited: false },
     { argv: ["--tools", "+codemode,-bash"], limited: true },
+    { argv: ["--tools", "-bash,+bash"], limited: true },
+    { argv: ["--tools", "+codemode,-bash,+bash"], limited: true },
     { argv: ["--tools", "-bash", "-t", "+codemode"], limited: false },
     { argv: ["--tools", ""], limited: true },
     { argv: ["--exclude-tools", ""], limited: false },

@@ -82,11 +82,13 @@ const NONINTERACTIVE = new Set(['--print', '-p', '--export', '--list-models', '-
 
 /** Select deploy arguments using Pi 1.11's option boundaries. */
 export function restrictionArguments(argv: readonly string[]): { args: string[]; limits: string[] } {
-  const args: string[] = [], limits: string[] = []; let trust = -1;
-  for (let i = 0; i < argv.length; i++) {
-    const flag = argv[i]; if (flag === '--') break;
+  const args: string[] = [], limits: string[] = [], input = [...argv]; let trust = -1;
+  // Pi removes --agent-dir before parsing any other option.
+  for (let i = 0; i < input.length && input[i] !== '--'; i++) if (input[i] === '--agent-dir') input.splice(i--, 2);
+  for (let i = 0; i < input.length; i++) {
+    const flag = input[i]; if (flag === '--') break;
     if (['--tools', '-t', '--exclude-tools', '-xt', '--models'].includes(flag)) {
-      const value = argv[++i]; if (value === undefined) continue; args.push(flag, value);
+      const value = input[++i]; if (value === undefined) continue; args.push(flag, value);
       const tools = flag === '--tools' || flag === '-t', excluded = flag === '--exclude-tools' || flag === '-xt';
       const previous = limits.findIndex(name => tools ? name === '--tools' || name === '-t' : excluded && (name === '--exclude-tools' || name === '-xt'));
       if (previous !== -1) limits.splice(previous, 1);

@@ -66,6 +66,17 @@ it("reports partial cached status without opening project stores, while doctor c
   expect(projectFiles.every(file => requests.mock.calls.some(([request]) => request.file === file))).toBe(true);
 });
 
+it("does not send people to doctor for project stores while roaming is off", async () => {
+  const root = mkdtempSync(join(dirname(scratchDbPath("quick-off")), "quick-off-")); roots.push(root);
+  vi.stubEnv("HOME", root); vi.stubEnv("SPIDER_GLOBAL_ROOT", root); vi.stubEnv("PATH", root);
+  const global = openDb(join(root, "spider.db"));
+  try { migrate(global, "global", { machineId: HUB, globalRoot: root }); } finally { global.close(); }
+  const out: string[] = [];
+  expect(await main(["roam", "status"], { out: text => out.push(text), err: () => {} })).toBe(0);
+  expect(out.join("")).toContain("Roaming is disabled.");
+  expect(out.join("")).not.toMatch(/project stores/i);
+});
+
 it("scoped status reads only the requested session's bound project", async () => {
   const root = mkdtempSync(join(dirname(scratchDbPath("quick-scoped")), "quick-scoped-")); roots.push(root);
   vi.stubEnv("HOME", root); vi.stubEnv("SPIDER_GLOBAL_ROOT", root); vi.stubEnv("PATH", root);

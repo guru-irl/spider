@@ -959,7 +959,9 @@ export function runLocalStatus(input: { root: string; now?: number; sessionId?: 
     catch { journalAvailable = false; local.inventory.push({ severity, reason: "Cannot inspect the local operation journal.", repairCommand: null }); }
     const status = readStatus(local.config, { globalDb, stores: usable, journalDb: journal ?? null, now, observations,
       inventoryComplete: false, journalAvailable });
-    status.diagnostics.push(...local.inventory, { severity: "info", repairCommand: "spider roam doctor",
+    status.diagnostics.push(...local.inventory);
+    // Without roaming, doctor does not check every project store either.
+    if (status.enabled) status.diagnostics.push({ severity: "info", repairCommand: "spider roam doctor",
       reason: "Project stores are not checked here; run spider roam doctor. Total peer backlog is unknown." });
     if (journal) status.diagnostics.push(...unbegunStopCheckDiagnostics(journal));
     if (globalDb) {

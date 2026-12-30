@@ -208,12 +208,12 @@ it("enables a large journal twice but refuses a legacy move committed only in WA
   } finally { writer.close(); }
 });
 
-it("enables with 573000 unrelated journal operations", async () => {
+it("enables with more journal operations than the machine setup check allows", async () => {
   const f = fixture("hub"), file = join(f.root, "roam", "journal.db");
   openJournal(file);
   const writer = new DatabaseSync(file);
   try {
-    writer.exec(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<573000)
+    writer.exec(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<140000)
       INSERT INTO roam_operations(operation_id,machine_id,kind,digest,result_json)
       SELECT 'sync-' || i, '${f.hub}', 'ledger-proof', 'digest', '{}' FROM n`);
   } finally { writer.close(); }

@@ -267,86 +267,31 @@ function openOwned(file: string, snapshot: (file: string) => Db | undefined = op
   } catch (error) { if (missing(error)) return undefined; throw error; }
 }
 
-/** Open stable copies of registered stores; missing sources are never created. */
-function openLocalInventory(input: { root: string; projects?: boolean }) {
+/** Open a stable copy of the global store; missing sources are never created. */
+function openLocalInventory(input: { root: string }) {
   if (!isAbsolute(input.root)) throw new Error("The roaming root must be absolute");
   let root = resolve(input.root);
   try { root = realpathSync(root); } catch (error) { if (!missing(error)) throw error; }
   const configFile = join(root, "roam", "config.json");
   const config = existsSync(configFile) ? loadConfig(configFile) : disabledConfig();
-  const stores: DiagnosticStore[] = [], opened = new Map<string, Db>(), inventory: Diagnostic[] = [];
-  const origins = new WeakMap<Db, string>(), snapshots = createDiagnosticSnapshotReader();
-  const openSnapshot = (source: string): Db | undefined => {
-    const existing = opened.get(source);
-    // Status already owns these handles until the report is complete.
-    if (existing && snapshots.unchanged(source, existing)) return { ...existing, close() {} };
-    return snapshots.open(source);
-  };
-  let locations: CataloguedPaths | undefined;
-  const open = (file: string): Db | undefined => {
-    const source = resolve(file), db = openOwned(source, input.projects === false ? openDiagnosticSnapshot : openSnapshot);
-    if (db) origins.set(db, source);
-    return db;
-  };
-  const severity = localCaptureRequired(config) ? "block" : "warning", problems = new Set<string>();
-  const verifiedDuplicate = snapshots.memo(() => true);
-  const readOptions = { globalPath: join(root, "spider.db"), open, readDiscoveryFacts: snapshots.memo(readStoreDiscoveryFacts), onProblem(entry: string, error?: unknown) {
-    if (problems.has(entry)) return;
-    problems.add(entry);
-    const diagnostic = storeInventoryDiagnostic(entry, error, "warning");
-    inventory.push({ ...diagnostic, reason: diagnostic.reason + snapshotProblem(error) });
-  } };
-  const add = (file: string, scope: Scope, label: string): void => {
-    let db: Db | undefined;
-    try {
-      const source = resolve(file);
-      if (opened.has(source)) {
-        // A writer may have moved on from the first observed snapshot. Check
-        // the newer source without changing the report's already-open copy.
-        verifiedDuplicate(source, open);
-        return;
-      }
-      db = open(source);
-      if (!db) return;
-      let key = label;
+  const stores: DiagnosticStore[] = [], inventory: Diagnostic[] = [];
+  let db: Db | undefined;
+  try {
+    db = openOwned(join(root, "spider.db"));
+    if (db) {
+      let key = "global";
       if (Number(db.pragma("user_version")) === SCHEMA_VERSION) {
         const meta = db.prepare("SELECT store_key FROM roam_meta WHERE id=1").get() as { store_key: string | null } | undefined;
         if (meta?.store_key) key = meta.store_key;
       }
-      opened.set(source, db);
-      stores.push({ key, scope, db, registrationOnly: hasOnlyRegistration(locations, source) });
-    } catch (error) { db?.close(); inventory.push({ severity: scope === "global" ? severity : "warning", reason: `${label}: cannot inspect the registered store ${file.replace(/[\u0000-\u001f\u007f]/g, "?").slice(0, 512)}.${snapshotProblem(error)}`, repairCommand: null }); }
-  };
-  try {
-    add(join(root, "spider.db"), "global", "global");
-    const global = stores.find(store => store.scope === "global")?.db;
-    if (input.projects !== false && global && Number(global.pragma("user_version")) <= SCHEMA_VERSION) {
-      const projects = global.prepare("SELECT project_key,db_path,git_common_dir FROM projects ORDER BY project_key").all() as
-        { project_key: string; db_path: string; git_common_dir: string | null }[];
-      const catalog = Number(global.pragma("user_version")) === SCHEMA_VERSION ? readDoctorCatalog(global, projects, readOptions.globalPath) : undefined;
-      if (catalog) locations = cataloguedPaths(catalog);
-      addUnlinkedDoctorProjects(projects, catalog, add);
-      if (catalog) {
-        inventory.push(...pendingSnapshotDiagnostics(catalog, config.enabled));
-        for (const key of listStoreKeys(catalog, readOptions)) {
-          if (key === "global") continue;
-          let db: Db | undefined;
-          try {
-            db = openRoamStoreReadOnly(catalog, key, readOptions);
-            if (!db) continue;
-            const source = origins.get(db)!;
-            if (opened.has(source)) { db.close(); continue; }
-            opened.set(source, db);
-            stores.push({ key, scope: key.startsWith("repo:") ? "repo" : "worktree", db });
-          } catch (error) { db?.close(); inventory.push({ severity: "warning", reason: `${key}: cannot inspect the mapped store.${snapshotProblem(error)}`, repairCommand: null }); }
-        }
-      }
+      stores.push({ key, scope: "global", db });
     }
-    return { root, config, stores, inventory, close() { for (const db of opened.values()) db.close(); } };
   } catch (error) {
-    for (const db of opened.values()) db.close();
-    throw error;
+    db?.close(); db = undefined;
+    inventory.push({ severity: localCaptureRequired(config) ? "block" : "warning",
+      reason: `global: cannot inspect the registered store ${join(root, "spider.db").replace(/[\u0000-\u001f\u007f]/g, "?").slice(0, 512)}.${snapshotProblem(error)}`, repairCommand: null });
   }
+  return { root, config, stores, inventory, close() { db?.close(); } };
 }
 
 interface DoctorProject { project_key: string; db_path: string; git_common_dir: string | null }
@@ -990,9 +935,9 @@ function cachedObservation(db: Db, machineId: string, now: number): PeerObservat
 
 /** Read only local, previously observed state; never contact or start a peer. */
 export function runLocalStatus(input: { root: string; now?: number; sessionId?: string }): RoamStatus {
-  // A scoped status skips the project inventory, but may read the session's bound project.
+  // A scoped status may read the session's bound project.
   const scoped = input.sessionId !== undefined;
-  const local = openLocalInventory({ root: input.root, projects: !scoped }), now = input.now ?? Date.now();
+  const local = openLocalInventory({ root: input.root }), now = input.now ?? Date.now();
   let journal: Db | undefined;
   try {
     const severity = localCaptureRequired(local.config) ? "block" : "warning";
@@ -1000,8 +945,7 @@ export function runLocalStatus(input: { root: string; now?: number; sessionId?: 
     const usable = local.stores.filter(store => {
       const version = Number(store.db.pragma("user_version"));
       if (version === SCHEMA_VERSION) return true;
-      local.inventory.push({ severity: version < SCHEMA_VERSION && store.registrationOnly ? "warning" : severity,
-        reason: `${store.key}: cannot report cached status for this store schema.`, repairCommand: null });
+      local.inventory.push({ severity, reason: `${store.key}: cannot report cached status for this store schema.`, repairCommand: null });
       return false;
     });
     const globalDb = global && usable.some(store => store.db === global) ? global : null;
@@ -1014,8 +958,9 @@ export function runLocalStatus(input: { root: string; now?: number; sessionId?: 
     try { journal = openOwned(join(local.root, "roam", "journal.db")); }
     catch { journalAvailable = false; local.inventory.push({ severity, reason: "Cannot inspect the local operation journal.", repairCommand: null }); }
     const status = readStatus(local.config, { globalDb, stores: usable, journalDb: journal ?? null, now, observations,
-      inventoryComplete: local.inventory.length === 0, journalAvailable });
-    status.diagnostics.push(...local.inventory);
+      inventoryComplete: false, journalAvailable });
+    status.diagnostics.push(...local.inventory, { severity: "info", repairCommand: "spider roam doctor",
+      reason: "Project stores are not checked here; run spider roam doctor. Total peer backlog is unknown." });
     if (journal) status.diagnostics.push(...unbegunStopCheckDiagnostics(journal));
     if (globalDb) {
       const sessions: import("./relocate/session-stop-types").SessionStatus[] = [];

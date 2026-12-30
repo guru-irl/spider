@@ -71,7 +71,7 @@ it('does not read the local twin for remote accounting or for a remote edit prev
 });
 
 
-it('does not preview a local edit when the final remote target was absent in the last stream update', () => {
+it('does not preview a local edit when the final remote target was absent in the last stream update', async () => {
   const f = fixture();
   const { tools, handlers } = register(f);
   const localAccess = vi.spyOn(fsPromises, 'access');
@@ -89,10 +89,13 @@ it('does not preview a local edit when the final remote target was absent in the
   } satisfies MessageEndEvent);
   const complete = { ...ctx, argsComplete: true, lastComponent: pending };
   const rendered = renderer(args as never, theme as never, complete as never);
+  // Pi 1.11 looks at the file a moment later.
+  await new Promise(resolve => setImmediate(resolve));
   expect.soft(localAccess.mock.calls.some(([path]) => path === f.path)).toBe(false);
   expect(rendered.render(120).join('\n')).toContain(target);
   handlers.get('message_end')!({ type: 'message_end', message: fauxAssistantMessage('Done') } satisfies MessageEndEvent);
   expect(renderer(args as never, theme as never, complete as never).render(120).join('\n')).toContain(target);
+  await new Promise(resolve => setImmediate(resolve));
   expect(localAccess.mock.calls.some(([path]) => path === f.path)).toBe(false);
 });
 
@@ -127,6 +130,7 @@ it.each(['local', 'remote'])('defers the edit preview until execution confirms t
     invalidate() { render(); if (component?.render(120).join('\n').includes('changed')) finishPreview(); },
   };
   render();
+  await new Promise(resolve => setImmediate(resolve));
   expect.soft(previewStarted).toBe(false);
   const on = route === 'remote' ? target : undefined;
   const result = await invoke('edit', { on, description, edits });

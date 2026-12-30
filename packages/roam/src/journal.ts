@@ -275,6 +275,7 @@ function resultReferences(value: unknown): string[] {
 }
 export interface ArtifactJournal extends Journal {
   begin(operation: Operation, pinnedLook?: { digest: string; noSettings: boolean }): ReturnType<Journal["begin"]>;
+  beginRelease(operation: Operation): ReturnType<Journal["begin"]> | null;
   lookupOperation(id: string): JournalOperationState | null;
   hasArtifactReference(value: string): boolean;
   referenceCheck(): (value: string) => boolean;
@@ -566,24 +567,35 @@ export function openJournal(file: string): ArtifactJournal {
     }
     return value => referenceTerms(value).some(term => references.has(referenceHash(term)));
   });
+  const begin = (db: Db, operation: Operation, pinnedLook?: { digest: string; noSettings: boolean }): ReturnType<Journal["begin"]> => {
+    const argumentsDigest = digest(operation);
+    const row = db.prepare("SELECT digest, result_json FROM roam_operations WHERE operation_id = ?").get(operation.id) as OperationRow | undefined;
+    if (row) {
+      if (row.digest !== argumentsDigest) throw new Error("Operation ID already has different arguments");
+      return row.result_json === null
+        ? { kind: "pending", result: null }
+        : { kind: "done", result: parseResult(row.result_json) };
+    }
+    const refs = resultReferences(operation.args);
+    if (operation.kind === "export") refs.push(operation.id);
+    db.prepare("INSERT INTO roam_operations(operation_id, machine_id, expected_epoch, kind, digest, references_json) VALUES (?, ?, ?, ?, ?, ?)")
+      .run(operation.id, operation.machineId, operation.expectedEpoch, operation.kind, argumentsDigest, JSON.stringify([...new Set(refs.map(referenceHash))]));
+    if (pinnedLook) db.prepare("INSERT INTO roam_operation_actions(operation_id, action, result_json) VALUES (?, ?, ?)")
+      .run(operation.id, "provision-look-pinned", objectJson(pinnedLook));
+    return { kind: "new", result: null };
+  };
   return {
     begin(operation, pinnedLook) {
-      const argumentsDigest = digest(operation);
+      return withDatabase(file, db => db.raw.transaction(() => begin(db, operation, pinnedLook)).immediate());
+    },
+    beginRelease(operation) {
+      if (operation.kind !== "release-export" || typeof operation.args.exportId !== "string") throw new Error("Invalid release operation");
       return withDatabase(file, db => db.raw.transaction(() => {
-        const row = db.prepare("SELECT digest, result_json FROM roam_operations WHERE operation_id = ?").get(operation.id) as OperationRow | undefined;
-        if (row) {
-          if (row.digest !== argumentsDigest) throw new Error("Operation ID already has different arguments");
-          return row.result_json === null
-            ? { kind: "pending" as const, result: null }
-            : { kind: "done" as const, result: parseResult(row.result_json) };
-        }
-        const refs = resultReferences(operation.args);
-        if (operation.kind === "export") refs.push(operation.id);
-        db.prepare("INSERT INTO roam_operations(operation_id, machine_id, expected_epoch, kind, digest, references_json) VALUES (?, ?, ?, ?, ?, ?)")
-          .run(operation.id, operation.machineId, operation.expectedEpoch, operation.kind, argumentsDigest, JSON.stringify([...new Set(refs.map(referenceHash))]));
-        if (pinnedLook) db.prepare("INSERT INTO roam_operation_actions(operation_id, action, result_json) VALUES (?, ?, ?)")
-          .run(operation.id, "provision-look-pinned", objectJson(pinnedLook));
-        return { kind: "new" as const, result: null };
+        const row = db.prepare("SELECT machine_id,result_json FROM roam_operations WHERE operation_id=?").get(operation.args.exportId) as
+          { machine_id: string; result_json: string | null } | undefined;
+        if (!row) return null;
+        if (row.machine_id !== operation.machineId || row.result_json === null) throw new Error("Release evidence is unavailable");
+        return begin(db, operation);
       }).immediate());
     },
     lookupOperation(id) {

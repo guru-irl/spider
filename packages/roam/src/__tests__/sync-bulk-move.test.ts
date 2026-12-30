@@ -47,6 +47,44 @@ it("accepts one bulk artifact for the authorized move store", async () => {
   expect(f.launches).toEqual([]);
 });
 
+it("answers repeated scoped releases when cleanup wins between lookup and begin", async () => {
+  const f = await contextRelocateFixture({ stopped: true });
+  expect(await f.relocate()).toMatchObject({ ok: true });
+  f.writeBoxMemory();
+  let first: unknown, second: unknown, removed = 0;
+  f.hooks(async (request, run) => {
+    if (removed || request.kind !== "data" || !request.move || request.operation.kind !== "release-export") return run();
+    expect(await run()).toMatchObject({ ok: true, value: { outcome: { code: 0 } } });
+    const exportId = request.operation.args.exportId as string, journal = f.target.options.journal;
+    const lookup = journal.lookupOperation!.bind(journal);
+    const spy = vi.spyOn(journal, "lookupOperation").mockImplementation(id => {
+      const result = lookup(id);
+      if (id === exportId && !removed) {
+        expect(result?.state).toBe("done");
+        const db = openDb(join(f.box.root, "roam", "journal.db"), { fileMustExist: true });
+        try {
+          db.raw.transaction(() => {
+            for (const id of [exportId, request.operation.id]) {
+              db.prepare("DELETE FROM roam_operation_actions WHERE operation_id=?").run(id);
+              removed += db.prepare("DELETE FROM roam_operations WHERE operation_id=?").run(id).changes;
+            }
+          }).immediate();
+        } finally { db.close(); }
+      }
+      return result;
+    });
+    try { first = await f.boxCall(request); } finally { spy.mockRestore(); }
+    second = await f.boxCall(request);
+    expect(journal.lookupOperation!(exportId)).toBeNull();
+    expect(journal.lookupOperation!(request.operation.id)).toBeNull();
+    return second;
+  });
+  const result = await f.relocate(mac);
+  expect(removed).toBe(2);
+  for (const reply of [first, second]) expect(reply).toMatchObject({ ok: true, value: { outcome: { code: 0, value: { released: null } } } });
+  expect(result).toMatchObject({ ok: true });
+});
+
 it("retries a scoped release after both box records have expired", async () => {
   const f = await contextRelocateFixture({ stopped: true });
   expect(await f.relocate()).toMatchObject({ ok: true });

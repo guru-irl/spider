@@ -25,7 +25,7 @@ import type { ApplyReceipt, BatchHeader, JsonObject, StoreKey } from "@spider/db
 import type { AgentPorts, ArtifactManifest, Limits, Operation, Outcome } from "./contracts";
 import { ARTIFACT_PEER_SLOT_BUSY, createManifestPages, handleArtifactRequest, stageArtifact } from "./artifacts";
 import { isMachineId } from "./machine-id";
-import { readOnlyOperation, releaseJournalArtifact } from "./journal";
+import { readOnlyOperation, releaseJournalArtifact, type ArtifactJournal } from "./journal";
 import { listStoreKeys } from "./store-inventory";
 import { listStoreLinks } from "@spider/db-core/roam/store-links";
 import { readLocal } from "@spider/db-core/roam/local-state";
@@ -690,8 +690,15 @@ async function dispatchParsedOperation(operation: Operation, request: Request, p
     } catch { return outcome(1, "Release evidence is unavailable", id); }
   }
   let entry: ReturnType<AgentPorts["journal"]["begin"]>;
-  try { entry = readOnlyOperation(request.kind) ? { kind: "new", result: null } : ports.journal.begin(operation); }
-  catch (error) {
+  try {
+    if (request.kind === "release-export") {
+      const beginRelease = (ports.journal as Partial<ArtifactJournal>).beginRelease;
+      if (!beginRelease) return outcome(1, "Release evidence is unavailable", id);
+      const begun = beginRelease(operation);
+      if (!begun) return expiredRelease(operation, request, ports);
+      entry = begun;
+    } else entry = readOnlyOperation(request.kind) ? { kind: "new", result: null } : ports.journal.begin(operation);
+  } catch (error) {
     const invalid = error instanceof Error && /invalid operation|different arguments/i.test(error.message);
     return outcome(invalid ? 2 : 1, invalid ? "Invalid or conflicting operation arguments" : "Operation journal unavailable", id);
   }

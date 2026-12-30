@@ -245,16 +245,10 @@ export function createSync(ports: SyncPorts): SyncAdapter {
     const readOnly = readOnlyOperation(kind);
     const saved = readOnly ? { kind: "new", result: null } as const : journal.begin(operation);
     if (saved.kind === "done" && kind !== "ledger-proof") {
-      if (kind === "split" && typeof saved.result?.wire === "string") {
-        const replay = JSON.parse(saved.result.wire) as { value: JsonObject };
-        if (!object(replay.value)) throw new SyncFailure(1, "Invalid saved manifest page");
-        return replay.value;
-      }
       if (!object(saved.result?.value)) throw new SyncFailure(1, "Invalid journal result");
       return saved.result.value;
     }
     let decoded: unknown;
-    let wire = "";
     try {
       const handle = transport.request ? undefined : await timePhase("transport", () => transport.resolve(peer, remaining ? { timeoutMs: Math.min(config.limits.fileMs, remaining()) } : undefined));
       if (handle && handle.machineId !== peer.machineId) throw new SyncFailure(1, "Enrolled machine identity does not match");
@@ -272,7 +266,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       if (readOnly) remaining?.();
       if (!Buffer.isBuffer(bytes) || bytes.length > config.limits.replyBytes) throw new Error("Invalid reply");
       const parse = JSON.parse as unknown as (text: string, reviver: (key: string, value: unknown, context?: { source?: string }) => unknown) => unknown;
-      wire = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+      const wire = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
       decoded = parse(wire, (key, value, context) => {
         if (typeof value === "number" && key !== "applyMs" && key !== "confidence") {
           if (!context?.source) throw new Error("Missing numeric source");
@@ -297,7 +291,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       throw new SyncFailure(decoded.code as 1 | 2 | 3, reason, id, cause, kind);
     }
     if (!object(decoded.value)) throw new SyncFailure(1, "Invalid peer value");
-    if (!readOnly && saved.kind !== "done") record(id, "done", { value: decoded.value, ...(kind === "split" ? { wire } : {}) });
+    if (!readOnly && saved.kind !== "done") record(id, "done", kind === "ledger-proof" ? {} : { value: decoded.value });
     return decoded.value;
   }
   function handshake(value: JsonObject, peer: Peer): void {

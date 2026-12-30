@@ -1,6 +1,8 @@
 import { appendRunEvent } from "@spider/db-core";
 import type { Db } from "@spider/db-core";
 
+export const PERSISTED_EVENT_TYPES: readonly string[] = ["warning", "extension_error", "queue_update", "steer_delivery", "spider_usage", "spider_compaction"];
+
 export function emitIntent(db: Db, e: { runId: string; sessionId: string; tool: string; summary?: string; payload?: unknown }): void {
   appendRunEvent(db, { runId: e.runId, sessionId: e.sessionId, ts: Date.now(), type: "tool_intent", tool: e.tool, summary: e.summary, payload: e.payload });
 }

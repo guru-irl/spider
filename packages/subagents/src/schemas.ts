@@ -1,6 +1,7 @@
 import { Type, type Static, type TObject, type TString, type TOptional, type TInteger } from "typebox";
 import type { CheckedLaunch } from "./worker-policy";
 import type { ModelRequest } from "./model-resolve";
+import { PERSISTED_EVENT_TYPES } from "./run-events";
 
 export const MessageParams: TObject = Type.Object({
   to: Type.String({ description: "Target session name/id" }) as TString,
@@ -8,8 +9,6 @@ export const MessageParams: TObject = Type.Object({
   kind: Type.Optional(Type.String()) as TOptional<TString>,
   timeoutMs: Type.Optional(Type.Integer({ minimum: 1 })) as TOptional<TInteger>,
 });
-
-export const PERSISTED_EVENT_TYPES: readonly string[] = ["warning", "extension_error", "queue_update", "steer_delivery", "spider_usage", "spider_compaction"];
 
 export const KNOWN_RUN_EVENT_TYPES: readonly string[] = [
   ...PERSISTED_EVENT_TYPES,

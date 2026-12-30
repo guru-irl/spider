@@ -424,6 +424,21 @@ describe("v0 transfer stop boundary",()=>{
   expect(await stopLocalSession(id, null, f.io, f.clock, 30)).toEqual({ok: true, value: undefined});
   expect(f.signals).toEqual([43, 42]);
  });
+ it.each([["signal-children", 43], ["shutdown", 42]])("sends nothing when the time runs out just before %s", async (step, target) => {
+  const f = stopFixture();
+  const moving = { sessionId: id, machineId: hub, epoch: 2, state: "moving" as const, destination: box, moveId: "v0-test" as RelocateId, updatedAt: 1 };
+  const child = { pid: 43, startIdentity: "child-43", command: "tool" };
+  if (step === "signal-children") f.io.tree = async () => ({ descendants: [child], groups: [] });
+  const probe = f.io.probe;
+  f.io.probe = async pid => pid === child.pid ? { kind: "live", startIdentity: child.startIdentity, pi: false } : probe(pid);
+  const shutdown = vi.spyOn(f.io, "shutdown");
+  let left = 30;
+  const time = { signal: new AbortController().signal, remaining: () => left, close() {} };
+  const stopped = await stopLocalSession(id, moving, f.io, f.clock, 30, async () => { left = 0; return undefined; }, undefined, undefined, time);
+  expect(stopped).toMatchObject({ ok: false, refusal: { code: "stop-timeout", message: expect.stringContaining(`Last step: ${step} (PID ${target}).`) } });
+  expect(f.signals).toEqual([]);
+  expect(shutdown).not.toHaveBeenCalled();
+ });
  it("does not signal a descendant that becomes unreadable after preflight", async () => {
   const f = stopFixture();
   const first = {pid: 43, startIdentity: "first-43", command: "wrapper"};

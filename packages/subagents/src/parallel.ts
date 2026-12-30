@@ -6,7 +6,7 @@ import type { RunRow } from "./run-store";
 export async function runParallel(
   runner: Runner,
   tasks: Array<CheckedLaunch & { agent: string; task: string; ledger?: RunLedgerTarget; name?: string; count?: number; model?: string; thinking?: string; context?: "fresh" | "fork" }>,
-  opts: { concurrency?: number; context: "fresh" | "fork"; skill?: string; async?: boolean }
+  opts: { context: "fresh" | "fork"; skill?: string }
 ): Promise<RunRow[]> {
   const expanded: RunOpts[] = [];
   for (const t of tasks) {
@@ -19,20 +19,5 @@ export async function runParallel(
       });
     }
   }
-  // Async: spawn every subagent in the background and return the running rows (with ids)
-  // immediately — the caller (main agent) gets its run ids without blocking.
-  if (opts.async) {
-    return expanded.map((e) => runner.runAsync(e));
-  }
-  const limit = Math.max(1, opts.concurrency ?? 4);
-  const results: RunRow[] = new Array(expanded.length);
-  let next = 0;
-  async function worker() {
-    while (next < expanded.length) {
-      const i = next++;
-      results[i] = await runner.runForeground(expanded[i]);
-    }
-  }
-  await Promise.all(Array.from({ length: Math.min(limit, expanded.length) }, () => worker()));
-  return results;
+  return expanded.map((e) => runner.runAsync(e));
 }

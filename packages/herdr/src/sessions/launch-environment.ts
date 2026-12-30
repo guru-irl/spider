@@ -88,7 +88,9 @@ export function restrictionArguments(argv: readonly string[]): { args: string[];
   for (let i = 0; i < input.length; i++) {
     const flag = input[i]; if (flag === '--') break;
     if (['--tools', '-t', '--exclude-tools', '-xt', '--models'].includes(flag)) {
-      const value = input[++i]; if (value === undefined) continue; args.push(flag, value);
+      const value = input[++i]; if (value === undefined) continue;
+      // Pi trims list values, but its early --agent-dir pass checks the raw argument.
+      args.push(flag, value === '--agent-dir' ? ` ${value}` : value);
       const tools = flag === '--tools' || flag === '-t', excluded = flag === '--exclude-tools' || flag === '-xt';
       const previous = limits.findIndex(name => tools ? name === '--tools' || name === '-t' : excluded && (name === '--exclude-tools' || name === '-xt'));
       if (previous !== -1) limits.splice(previous, 1);

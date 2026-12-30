@@ -156,6 +156,20 @@ it('restarts a Pi typed in a shell without relying on the core PATH', async () =
   expect(f.requests.filter(row => row.method === 'terminal.run')[0].params.argv).toEqual(argv);
 });
 
+it('keeps a flag-shaped tool value and the session through consecutive deploys', async () => {
+  const f = await fixture({ shell: true });
+  await recordLaunch(f, ['--name', '--', '--tools', '--agent-dir']);
+  await f.stop();
+  const [first] = JSON.parse(readFileSync(join(f.root, 'agents.json'), 'utf8')) as Agent[];
+  expect(first.record.argv.slice(-4)).toEqual(['--tools', ' --agent-dir', '--session', f.file]);
+  unlinkSync(join(f.root, 'agents.json'));
+  f.stopped.delete(pid);
+  f.terminal.mockResolvedValue({ pid, state: 'live', keep: true, argv: first.record.argv, cwd: '/work', labels: {}, restart_env: {} });
+  await f.stop();
+  const [second] = JSON.parse(readFileSync(join(f.root, 'agents.json'), 'utf8')) as Agent[];
+  expect(second.record.argv).toEqual(first.record.argv);
+});
+
 it('continues a shell deploy without a launch record or a tool-limit warning', async () => {
   const f = await fixture({ shell: true });
   await f.stop();

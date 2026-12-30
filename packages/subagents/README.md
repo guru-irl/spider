@@ -51,7 +51,7 @@ This package does not own:
 | `actions/message.ts` | Routes live RPC runs through the pipes that the parent owns, or through their persisted intercom target. It refuses terminal and print runs. Peer messages stay queue-first. |
 | `single.ts` | `runSingle()` dispatches one run, foreground or background, through a `Runner`. |
 | `chain.ts` | `runChain()` runs sequential steps. Each step's task text can reference `{task}` and `{previous}`. |
-| `parallel.ts` | `runParallel()` expands a task list, repeating a task `count` times. It runs the expanded list either as a foreground pool with a concurrency limit or as spawns that all run in the background. |
+| `parallel.ts` | `runParallel()` expands a task list, repeating a task `count` times, and starts every run in the background. |
 | `pipeline.ts` | `PipelineCoordinator` runs a multi-stage pipeline. It moves to the next stage when the event bus reports that a stage's run reached a terminal status. |
 | `runner.ts` | `Runner` creates a run row, spawns the child through an injected `Spawner`, and finalizes the row when the child exits. It does this for both foreground and background runs. |
 | `coordinators.ts` | A per-session registry of the event tailer and any active pipelines. It tears them down on session shutdown and provides `detachForReload` for `/reload`. |
@@ -251,14 +251,7 @@ Cancelled runs are not re-adopted.
 
 ### Parallel dispatch
 
-Given `tasks: [...]`, `runParallel()` first expands the list. It repeats each
-task entry `count` times (default 1) as independent run specs. `actions/run.ts`
-always calls it with `async: true`, so it spawns every expanded task through
-`Runner.runAsync` at once and returns all the resulting rows together.
-`runParallel()` also has an awaited worker-pool path for a foreground caller,
-with a limit set by `concurrency`, but the `run` action does not use it. Each
-task is its own `runAsync` call, so each one reports completion separately,
-not once for the whole batch.
+Given `tasks: [...]`, `runParallel()` expands the list, repeats each task entry `count` times (default 1) as independent run specs, starts every expanded task through `Runner.runAsync`, and returns all the resulting rows together. Each task reports completion separately, not once for the whole batch.
 
 ### Pipeline dispatch
 

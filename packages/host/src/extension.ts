@@ -381,7 +381,6 @@ export const SPIDER_PARAMETERS: Readonly<{
         count: { type: "integer", minimum: 1 }, wakeOn: { type: "string", enum: ["done", "accepted"] },
       }, required: ["agent"] },
     },
-    concurrency: { type: "integer", minimum: 1, description: "PARALLEL max concurrent (default 4)." },
     model: { type: "string", description: "SINGLE-mode model override; tasks, chain and pipeline use per-item model fields." },
     thinking: { type: "string", enum: THINKING_LEVELS as readonly string[], description: "run single thinking; overrides the resolved model suffix. Tasks, chain and pipeline use per-item thinking." },
     skill: { type: "string", description: "Skill the spawned subagent should follow." },

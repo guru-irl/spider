@@ -75,14 +75,37 @@ describe("steerable child message routing", () => {
     expect(result.content).toContain("no reply yet, delivery unknown"); expect(result.content).not.toContain("refused");
     expect(result.content).toMatch(/do not resend/i);
   });
-  it.each(["Run settled before the child replied; delivery unknown.", "Child process has exited.", "Child was stopped."])("does not promise future delivery after tracking ends: %s", async error => {
+  it.each(["running", "waiting", "paused", "queued", "done", "failed", "cancelled"].flatMap(status => [false, true].map(hasError => ({ status, hasError }))))("reports unknown delivery using the saved $status status (error: $hasError)", async ({ status, hasError }) => {
     const f = fixture();
-    registerChild("owner", f.id, { kill() {}, detach() {}, wait: async () => ({ exitCode: 0 }), steer: async () => ({ accepted: false, delivered: false, delivery: "no reply yet, delivery unknown", error }) } as any);
+    registerChild("owner", f.id, { kill() {}, detach() {}, wait: async () => ({ exitCode: 0 }), steer: async () => {
+      f.db.prepare("UPDATE runs SET status=? WHERE id=?").run(status, f.id);
+      return { accepted: false, delivered: false, delivery: "no reply yet, delivery unknown", ...(hasError ? { error: "Supervisor connection closed before its reply." } : {}) };
+    } } as any);
     const result = await makeMessageHandler()({ to: f.id, message: "correction" }, { ...f, sessionId: "owner" });
-    expect(result.content).not.toMatch(/may still be delivered|do not resend/i);
-    expect(result.content).toMatch(/steer was not delivered.*run has ended/i);
-    expect(result.content).toMatch(/fresh run/i);
     expect(result.details.delivery).toBe("no reply yet, delivery unknown");
+    expect(result.content).toMatch(/delivery unknown/i);
+    expect(result.content).not.toMatch(/steer was not delivered/i);
+    if (status === "cancelled") expect(result.content).toMatch(/was cancelled.*has stopped before you start a new one/i);
+    else if (["done", "failed"].includes(status)) expect(result.content).toMatch(/run has ended.*start a fresh run/i);
+    else {
+      // The reply can arrive before the saved row changes, so a saved "running" proves nothing.
+      expect(result.content).toMatch(/saved run status is .*do not resend/i);
+      expect(result.content).not.toMatch(/still active|run has ended|start a fresh run/i);
+    }
+    expect(result.content).toContain(status);
+  });
+  it.each([false, true])("does not invent a run status when the saved row is unavailable (database closed: %s)", async closed => {
+    const f = fixture();
+    const db = { ...f.db, prepare(sql: string) {
+      if (sql === "SELECT status FROM runs WHERE id=?") return { get: () => { if (closed) throw new Error("The database connection is not open"); return undefined; } };
+      return f.db.prepare(sql);
+    } };
+    registerChild("owner", f.id, { kill() {}, detach() {}, wait: async () => ({ exitCode: 0 }), steer: async () => ({
+      accepted: false, delivered: false, delivery: "no reply yet, delivery unknown", error: "Supervisor connection closed before its reply.",
+    }) } as any);
+    const result = await makeMessageHandler()({ to: f.id, message: "correction" }, { ...f, db, sessionId: "owner" });
+    expect(result.content).toMatch(/delivery unknown.*status.*unavailable/i);
+    expect(result.content).not.toMatch(/run has ended|run is still active|start a fresh run/i);
   });
   it("reports a never-written waiter as not sent rather than unconfirmed child acceptance", async () => {
     const f = fixture();
@@ -252,6 +275,7 @@ describe("steerable child message routing", () => {
     expect(result.isError).toBe(true);
     expect(result.details).toMatchObject({ delivered: false, queued: false });
     expect(result.content).toMatch(/broker did not accept the steer/i);
+    expect(result.content).not.toMatch(/start a fresh run/i);
     expect(f.globalDb.prepare("SELECT id FROM message_mirror WHERE delivered_at IS NULL").all()).toEqual([]);
   });
   it("reports a broker timeout as unconfirmed without claiming non-delivery", async () => {
@@ -303,6 +327,7 @@ describe("steerable child message routing", () => {
     const f = fixture();
     const result = await makeMessageHandler()({ to: f.id, message: "correction" }, { ...f, sessionId: "peer" });
     expect(result.isError).toBe(true); expect(result.content).toMatch(/owned by session owner/i); expect(result.content).toContain("bundled intercom readiness");
+    expect(result.content).not.toMatch(/launch a new run|start a fresh run/i);
     expect(f.routed).toHaveLength(0);
   });
   it.each(["done", "failed", "cancelled", "paused", "queued", "print"])("refuses %s runs without writing a steer", async status => {
@@ -313,6 +338,7 @@ describe("steerable child message routing", () => {
     const result = await makeMessageHandler()({ to: f.id, message: "correction" }, { ...f, sessionId: "owner" });
     expect(result.isError).toBe(true);
     expect(result.details).toMatchObject({ runId: f.id, runName: "task", delivery: "refused" });
+    if (["paused", "queued"].includes(status)) expect(result.content).not.toMatch(/start a fresh run|starting a new run|launch a new run/i);
     expect(writes).toHaveLength(0); expect(f.routed).toHaveLength(0);
   });
 });

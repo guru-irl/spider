@@ -657,6 +657,21 @@ it('cached status lists each pending source cleanup and removes completed work',
   } finally { db.close(); global.close(); }
 });
 
+it("finds open operations through an index, so a large journal of finished ones stays quick to read", () => {
+  const global = createReplica("global", HUB), file = scratchDbPath("status-journal-plan");
+  openJournal(file).begin({ id: "open", kind: "move", machineId: HUB, expectedEpoch: 1, args: {} });
+  const db = openDb(file), queries: string[] = [];
+  const prepare = db.prepare.bind(db);
+  try {
+    const journalDb = { ...db, prepare: (sql: string) => { queries.push(sql); return prepare(sql); } } as typeof db;
+    expect(diagnostics.readStatus(config(), { globalDb: global.db, stores: [], journalDb, now: 10, observations: [] }).incompleteOperations).toHaveLength(1);
+    const plans = queries.filter(sql => /FROM roam_operations|JOIN roam_operations/.test(sql))
+      .map(sql => (prepare(`EXPLAIN QUERY PLAN ${sql}`).all() as { detail: string }[]).map(row => row.detail));
+    expect(plans.length).toBeGreaterThanOrEqual(2);
+    expect(plans.flat().filter(detail => detail.startsWith("SCAN"))).toEqual([]);
+  } finally { db.close(); global.close(); }
+});
+
 it("one malformed cleanup row does not hide other incomplete operations or valid cleanup", () => {
   const global = createReplica("global", HUB), file = scratchDbPath("mixed-source-cleanup"), journal = openJournal(file);
   for (const id of ["valid-cleanup", "bad-cleanup", "other-pending"]) journal.begin({ id, kind: "move", machineId: HUB, expectedEpoch: 1, args: {} });

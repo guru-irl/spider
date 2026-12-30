@@ -779,17 +779,17 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { l
   if (argv[0] === "roam" && argv[1] === "status") {
     try {
       const identity = existsSync(join(root, "roam", "config.json")) ? readLocalIdentity(root) : null;
-      // A session-scoped status skips the project inventory and reads at most its bound project.
+      // A session-scoped status may read its bound project.
       const scope = argv[2] !== undefined && argv[2] !== "--json" ? argv[2] : undefined;
       const status = runLocalStatus({ root, ...(scope === undefined ? {} : { sessionId: scope }) });
       if (jsonOutput) {
         const local = identity ? { role: identity.role, hubMachineId: identity.hubMachineId } : {};
-        io.out(`${JSON.stringify({ ...status, ...local, ...(status.enabled ? { code: 0, reason: "status-complete", operationId: "", home: null, epoch: null, repairCommand: null } : {}) })}\n`);
+        io.out(`${JSON.stringify({ ...status, ...local, ...(status.enabled ? { code: 0, reason: status.complete ? "status-complete" : "status-incomplete", operationId: "", home: null, epoch: null, repairCommand: null } : {}) })}\n`);
       }
       else {
         const number = (value: number | null) => value === null ? "unknown" : String(value);
         const timestamp = (value: number | null) => value === null ? "unknown" : new Date(value).toISOString();
-        io.out(`Roaming is ${status.enabled ? "enabled" : "disabled"}. Status is cached${status.complete ? "" : " and incomplete or unavailable"}.\n`);
+        io.out(`Roaming is ${status.enabled ? "enabled" : "disabled"}. Status is cached${status.readFailed ? " and incomplete or unavailable" : ""}.\n`);
         for (const home of status.homes) io.out(`Home ${clean(home.sessionId)}: ${clean(home.machineId)} (epoch ${home.epoch}).\n`);
         for (const session of status.sessions) io.out(sessionStatusText(session));
         for (const feed of status.conversationFeeds) {

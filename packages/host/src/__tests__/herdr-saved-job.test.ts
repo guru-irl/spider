@@ -8,16 +8,25 @@ import { mountedFixture } from './herdr-wiring-fixture.js';
 
 afterEach(() => { vi.unstubAllEnvs(); vi.resetModules(); });
 
-it('opens a released job from another terminal of the same session and core', async () => {
+it.each([false, true])('opens saved output from the same session and core (release recorded=%s)', async terminalReleased => {
   const f = await mountedFixture('fake', 'tui', true, false, true, true);
   try {
     const store = createJobStore(join(f.config.globalRoot, 'herdr/jobs'), f.owner!.sessionId), journal = await store.read();
     const localDirectory = join(store.directory, 'logs', 'saved-job'); await mkdir(localDirectory, { recursive: true });
     await writeFile(join(localDirectory, 'stdout.log'), 'retained output\n');
     await writeFile(join(localDirectory, 'stderr.log'), '');
-    await writeFile(join(localDirectory, 'receipt.json'), JSON.stringify({ exitCode: 0 }));
-    const job = { version: 1, id: 'saved-job', owner: { ...f.owner!, terminal: { ...f.owner!.terminal, terminalId: 't-original', address: 't-original', socket: '/fixture/original.sock', sessionNamespace: 'former' } }, machine: 'remote.invalid', kind: 'exec', phase: { kind: 'finished', address: 'remote.invalid/t-gone', result: { exitCode: 0, reason: 'exited', signal: null, finishedAt: 1000 } }, viewer: null, localDirectory, remoteDirectory: '/fixture/old-job', detached: true, callerOwned: true, noticeMode: 'async', notice: 'observed', nonce: 'nonce', releaseDeadlineAt: 0, originalFinish: null, output: { complete: true, summary: 'retained output' }, noticeDelivered: true, settledMarked: true, terminalReleased: true, terminalExpired: true, uncertain: false, evidenceConflict: false, updatedAt: Date.now() } as JournalJob;
-    journal.jobs.push(job); await store.write(journal);
+    await writeFile(join(localDirectory, 'receipt.json'), JSON.stringify({ version: 1, exitCode: 0 }));
+    const job = { version: 1, id: 'saved-job', owner: { ...f.owner!, terminal: { ...f.owner!.terminal, terminalId: 't-original', address: 't-original', socket: '/fixture/original.sock', sessionNamespace: 'former' } }, machine: 'remote.invalid', kind: 'exec', phase: { kind: 'finished', address: 'remote.invalid/t-gone', result: { exitCode: 0, reason: 'exited', signal: null, finishedAt: 1000 } }, viewer: null, localDirectory, remoteDirectory: '/fixture/old-job', detached: true, callerOwned: true, noticeMode: 'async', notice: 'observed', nonce: 'nonce', releaseDeadlineAt: 0, originalFinish: null, output: { complete: true, summary: 'retained output' }, noticeDelivered: true, settledMarked: true, terminalReleased, terminalExpired: terminalReleased, uncertain: false, evidenceConflict: false, updatedAt: Date.now() } as JournalJob;
+    const refused = [
+      { ...job, id: 'running-job', phase: { kind: 'running', address: 'remote.invalid/t-gone', releasedAt: 0 } },
+      { ...job, id: 'unobserved-job', notice: 'pending' },
+      { ...job, id: 'incomplete-job', output: { complete: false, summary: 'partial' } },
+      { ...job, id: 'foreign-core-job', owner: { ...job.owner, terminal: { ...job.owner.terminal, coreId: 'other-core' } } },
+    ] as JournalJob[];
+    journal.jobs.push(job, ...refused); await store.write(journal);
+    for (const other of refused) {
+      expect(await f.ipc!.openJob(other.id)).toMatchObject({ ok: false, code: 'not-found' });
+    }
     const opened = await f.ipc!.openJob(job.id);
     const refusal = opened.ok ? undefined : JSON.stringify({
       reply: opened,
@@ -40,5 +49,6 @@ it('opens a released job from another terminal of the same session and core', as
     expect(opened, refusal).toMatchObject({ ok: true, op: 'openJob' });
     if (!opened.ok || opened.op !== 'openJob') throw new Error('Saved view did not open');
     expect((await f.h.hc.get(opened.viewer)).labels).toMatchObject({ 'spider.session': f.owner!.sessionId, 'spider.job': 'saved-job' });
+    await vi.waitFor(async () => expect(await f.h.hc.read(opened.viewer, { lines: 100 })).toContain('retained output'), { timeout: 10000 });
   } finally { await f.close(); }
 }, 45000);

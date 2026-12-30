@@ -210,6 +210,7 @@ it('one failed watch preserves the owner, monitor and a waiting job', async () =
     expect(mount.owner()).toBe(owner);
     expect(mount.execution().remote).toBe(before.remote);
     expect((await store.read()).jobs[0]).toMatchObject({ id: job.id, phase: { kind: 'running' }, detached: false });
+    expect(await mount.guard({ toolName: 'bash', input: { command: 'ssh managed.invalid true' } })).toMatchObject({ block: true });
     expect(await mount.guard({ toolName: 'spider', input: { action: 'exec', on: 'remote.invalid', language: 'shell', code: 'true' } })).toBeUndefined();
     await writeFile(gate, 'continue');
     await expect(finishJob).resolves.toMatchObject({ outcome: 'exited', exitCode: 0, stdout: expect.stringContaining('finished') });

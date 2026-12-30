@@ -124,7 +124,7 @@
     "scripts/intercom-switchover.mjs"
   ],
   "scripts": {
-    "build": "vite build && npm run build:dashboard && npm run build:herdr && npm run build:roam && npm run build:intercom && node scripts/assert-bundle.mjs && node scripts/test-bundle-stamps.mjs",
+    "build": "vite build && npm run build:dashboard && npm run build:herdr && npm run build:roam && npm run build:intercom && node scripts/assert-bundle.mjs && node scripts/assert-fresh-programs.mjs && node scripts/test-bundle-stamps.mjs",
     "build:dashboard": "vite build --config vite.dashboard.config.mjs",
     "dev:dashboard": "vite --config vite.dashboard.config.mjs",
     "test:e2e": "node scripts/usage-dashboard-playwright.mjs",
@@ -179,9 +179,9 @@
     "@earendil-works/pi-tui": ">=1.2.0"
   },
   "devDependencies": {
-    "@earendil-works/pi-ai": "1.10.0",
-    "@earendil-works/pi-coding-agent": "1.10.0",
-    "@earendil-works/pi-tui": "1.10.0",
+    "@earendil-works/pi-ai": "1.11.0",
+    "@earendil-works/pi-coding-agent": "1.11.0",
+    "@earendil-works/pi-tui": "1.11.0",
     "@playwright/test": "1.63.0",
     "@types/better-sqlite3": "^7.6.13",
     "@types/node": "^22.19.11",

@@ -82,7 +82,7 @@ const NONINTERACTIVE = new Set(['--print', '-p', '--export', '--list-models', '-
 
 /** Only these flags may leave a private launch record for a deploy. */
 export function restrictionArguments(argv: readonly string[]): { args: string[]; limits: string[] } {
-  const args: string[] = [], limits: string[] = [];
+  const args: string[] = [], limits: string[] = []; let trust = -1;
   for (let i = 0; i < argv.length; i++) {
     const flag = argv[i]; if (flag === '--') break;
     if (['--tools', '-t', '--exclude-tools', '-xt', '--models'].includes(flag)) {
@@ -94,7 +94,10 @@ export function restrictionArguments(argv: readonly string[]): { args: string[];
       if (previous !== -1) limits.splice(previous, 1);
       const names = value.split(',').map(name => name.trim()).filter(Boolean);
       if (tools ? !names[0]?.startsWith('+') || names.some(name => name.startsWith('-')) : excluded && names.length > 0) limits.push(flag);
-    } else if (['--no-tools', '-nt', '--no-builtin-tools', '-nbt', '--no-mcp', '--no-extensions', '-ne', '--no-approve', '-na',
+    } else if (['--approve', '-a', '--no-approve', '-na'].includes(flag)) {
+      if (trust !== -1) args.splice(trust, 1);
+      trust = args.length; args.push(flag);
+    } else if (['--no-tools', '-nt', '--no-builtin-tools', '-nbt', '--no-mcp', '--no-extensions', '-ne',
       '--no-context-files', '-nc', '--offline'].includes(flag)) {
       args.push(flag); if (!['--no-context-files', '-nc', '--offline'].includes(flag)) limits.push(flag);
     } else if (VALUE.has(flag) && flag !== '--agent-dir') i++;

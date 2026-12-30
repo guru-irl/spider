@@ -53,7 +53,7 @@ import { flushLeft, isAbsolutePathList, isToolSelectorList } from "@spider/ui";
 // one `spider` tool + control routing + every contract hook. Later phases
 // attach action handlers via registerAction (re-exported below).
 import type { CacheWarmingDecisionEventResult, ContextWithSystemEvent, ExtensionAPI, ExtensionContext, MessageRenderer } from "@earendil-works/pi-coding-agent";
-import { Check } from "typebox/schema";
+import { Check } from "typebox/value";
 import { registerLoopSchedule, type SessionScheduler, type LoopArgs, type ScheduleArgs } from "./loop/index";
 import { registerAutoReload } from "./auto-reload.js";
 import { trackReloadActivity } from "./reload-activity.js";
@@ -655,7 +655,7 @@ async function handleControl(args: SpiderArgs, ctx?: DoctorActionCtx, doctorSnap
           } catch (error) {
             if (!(error instanceof PeerMemoryApprovalError)) throw error;
             const origin = memoryOriginLabels(fullCtx!.globalDb)(error.origin);
-            return { error: `This memory came from ${origin}. Ask the user to approve it in the memory review.` };
+            return { error: `This memory came from ${origin}. Ask the user to approve it from a shell outside Pi. See Review memories in the Herdr guide.` };
           }
         }
         case "reject":

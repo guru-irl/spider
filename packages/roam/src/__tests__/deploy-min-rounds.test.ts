@@ -1,6 +1,7 @@
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { BOX, HUB } from '../../../db-core/src/__tests__/fixtures/upgrade-plan';
 import { runDeploySite, type Site } from '../deploy-min-site';
+import { completeDeploy } from '../deploy-min-owner';
 import * as service from '../relocate/service';
 import { parseSyncTiming } from '../sync-timing';
 
@@ -46,10 +47,45 @@ it('finishes after three completed rounds even when every round skips a store an
   } } as unknown as ReturnType<typeof service.requestV0Services>);
   const log = vi.spyOn(console, 'log').mockImplementation(() => {});
   onTestFinished(() => { request.mockRestore(); log.mockRestore(); });
-  const dir = process.env.SPIDER_GLOBAL_ROOT!;
+  const dir = process.env.SPIDER_GLOBAL_ROOT!, syncWarnings: string[] = [];
   await runDeploySite({ root: dir, dir, machine: 'hub.fixture.invalid', alias: 'hub.fixture.invalid', agentDir: dir,
-    pkg: dir, trial: true, controller: '', run: 'fixture', syncAfter: 1000, syncPeers: [HUB, BOX] }, 'sync');
+    pkg: dir, trial: true, controller: '', run: 'fixture', syncAfter: 1000, syncPeers: [HUB, BOX], syncWarnings }, 'sync');
   expect(calls).toBe(3);
+  expect(syncWarnings).toEqual(['Sync still moved changes on the third completed round; remaining changes will sync later.']);
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  onTestFinished(() => warn.mockRestore());
+  completeDeploy('fixture', {}, syncWarnings);
+  expect(warn.mock.calls).toEqual([[syncWarnings[0]]]);
+  expect(log.mock.calls.some(row => row[0] === 'Complete')).toBe(true);
+});
+
+it.each([
+  ['a dropped link before the third success', ['dirty', 'drop', 'dirty', 'dirty'], 4, true, false],
+  ['an empty third success', ['dirty', 'dirty', 'clean'], 3, false, false],
+  ['skipped stores without changes', ['skipped', 'clean'], 2, false, false],
+  ['a failed third round', ['dirty', 'dirty', 'failed'], 3, false, true],
+  ['an early clean round', ['clean'], 1, false, false],
+] as const)('warns only for three dirty successes after %s', async (_label, rounds, expectedCalls, warning, fails) => {
+  vi.useFakeTimers();
+  let calls = 0;
+  const request = vi.spyOn(service, 'requestV0Services').mockReturnValue({ sync: async () => {
+    const kind = rounds[calls++];
+    const code = kind === 'drop' ? 3 : kind === 'failed' ? 1 : 0;
+    return { code, reason: code ? 'Synchronization needs attention' : 'Synchronization complete', operationId: '', home: null, epoch: null, repairCommand: null,
+      value: code ? null : { outcomes: kind === 'dirty' ? [receipt] : [] },
+      timing: { peers: [peer(HUB, 1001), peer(BOX, 1002)], omitted: 0,
+        ...(kind === 'skipped' ? { skipped: [{ machineId: BOX, stores: [{ key: 'unknown:repo', reason: 'unreadable' }] }] } : {}) } };
+  } } as unknown as ReturnType<typeof service.requestV0Services>);
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  onTestFinished(() => { request.mockRestore(); log.mockRestore(); vi.useRealTimers(); });
+  const dir = process.env.SPIDER_GLOBAL_ROOT!, syncWarnings: string[] = [];
+  const pending = runDeploySite({ root: dir, dir, machine: HUB, alias: 'hub', agentDir: dir, pkg: dir,
+    trial: true, controller: '', run: 'fixture', syncAfter: 1000, syncPeers: [HUB, BOX], syncWarnings }, 'sync');
+  const outcome = pending.then(() => 'ok', () => 'failed');
+  await vi.runAllTimersAsync();
+  expect(await outcome).toBe(fails ? 'failed' : 'ok');
+  expect(calls).toBe(expectedCalls);
+  expect(syncWarnings).toEqual(warning ? ['Sync still moved changes on the third completed round; remaining changes will sync later.'] : []);
 });
 
 it('keeps the later round log format for a failed sync', async () => {

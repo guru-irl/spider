@@ -8,7 +8,7 @@ const finishedTabs = () => readFile(new URL('../../assets/mods/spider-tabs/main.
 const colors = { chrome: '#161618', selected: '#ffffff14', foreground: '#eeeeee', muted: '#aaaaaa', dim: '#777777', hover: '#ffffff1a', border: '#00000000', accent: '#dddddd', working: '#aaaaaa' };
 function nodes(root: any): any[] { return root && typeof root === 'object' ? [root, ...(root.items ?? []).flatMap(nodes)] : []; }
 function scene(source: string) {
-  const panel = { id: 'panel', hidden: true }, body = { id: 'panel-body', active: 'files' };
+  const panel = { id: 'panel', hidden: true }, body = { id: 'panel-body', active: 'files', children: ['reports', 'spider', 'ext-notes-panel'].map(id => ({ id })) };
   const space = { id: 'one', active: true, tabs: [] as { id: string; name: string; active: boolean; named?: boolean; status?: string }[] };
   const panes: { tab: string; program: Record<string, unknown> }[] = [];
   const calls: unknown[] = [], saved = new Map<string, string>();
@@ -79,6 +79,20 @@ describe('finished Spider tabs', () => {
     expect(s.body.active).toBe('spider'); expect(s.panel.hidden).toBe(false);
     s.panel.hidden = true; s.render();
     expect(JSON.parse(s.saved.get('panels')!).one).toBeNull();
+  });
+
+  test('restores a registered external panel and closes a removed one', async () => {
+    const s = scene(await finishedTabs());
+    s.body.active = 'ext-notes-panel'; s.panel.hidden = false; s.render();
+    s.space.id = 'two'; s.render(); s.render();
+    expect(s.panel.hidden).toBe(true);
+    s.space.id = 'one'; s.render(); s.render();
+    expect(s.body.active).toBe('ext-notes-panel'); expect(s.panel.hidden).toBe(false);
+    s.space.id = 'two'; s.render(); s.render();
+    s.body.children = s.body.children.filter(child => child.id !== 'ext-notes-panel');
+    s.space.id = 'one'; s.render(); s.render();
+    expect(s.panel.hidden).toBe(true);
+    expect(s.calls).not.toContainEqual(['layout.select', { stack: 'panel-body', child: 'ext-missing' }]);
   });
 
   test('the glass layout routes the shipped top bar through the tabs clone without changing the source', async () => {

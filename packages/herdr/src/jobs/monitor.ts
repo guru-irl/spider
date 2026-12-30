@@ -607,7 +607,7 @@ export function createJobMonitor(options: JobMonitorOptions, sharedCleanup?: Cle
         try { terminal = await waitForEvents(options.hc.get(address), signal, 'Remote job terminal is unavailable'); }
         catch (error) { if (terminalMissing(error)) job.terminalExpired = true; else report(error); }
       }
-      if (terminal && !job.uncertain) job.terminalExpired = false;
+      if (terminal) job.terminalExpired = false;
       if (terminal && terminal.labels[HERDR_LABELS.job] === job.id && terminal.labels[HERDR_LABELS.session] === job.owner.sessionId) {
         if (terminal.state === 'finished' && !job.uncertain && (job.phase.kind !== 'finished' || job.handoffCancelled && job.phase.result.reason === 'cancelled') && !job.originalFinish) job.originalFinish = { exitCode: terminal.exitCode, reason: terminal.reason ?? 'unknown', signal: terminal.signal, finishedAt: terminal.finishedAt ?? options.clock() };
       }
@@ -707,12 +707,7 @@ export function createJobMonitor(options: JobMonitorOptions, sharedCleanup?: Cle
             if (event.type === 'finished') {
               delete job.outputRetryAt;
               if (!job.uncertain && job.phase.kind !== 'finished') job.originalFinish = event.data;
-            } else if (event.type === 'lost' || event.type === 'restarted') {
-              job.uncertain = true;
-              // A restarted terminal is a new incarnation, even at the same address.
-              if (event.type === 'restarted') { job.terminalExpired = true; job.updatedAt = options.clock(); }
-              if (job.phase.kind !== 'finished') job.phase = { kind: 'disconnected', address: event.terminal, lastSeq: event.seq };
-            }
+            } else if (event.type === 'lost' || event.type === 'restarted') { job.uncertain = true; if (job.phase.kind !== 'finished') job.phase = { kind: 'disconnected', address: event.terminal, lastSeq: event.seq }; }
             await collect(job);
           }
         } else if (event.type === 'snapshot' || event.type === 'missed') await reconcileAll();

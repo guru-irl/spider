@@ -18,7 +18,7 @@ afterEach(async () => {
   root = undefined;
 });
 
-it.each(['zombie', 'unreadable', 'malformed', 'reused', 'busy thread'] as const)('handles a cached holder that becomes %s', async state => {
+it.each(['zombie', 'collected', 'unreadable', 'malformed', 'reused', 'busy thread'] as const)('handles a cached holder that becomes %s', async state => {
   const base = resolve('.spider/scratch');
   await mkdir(base, { recursive: true });
   root = await mkdtemp(join(base, 'lock-ended-'));
@@ -26,8 +26,12 @@ it.each(['zombie', 'unreadable', 'malformed', 'reused', 'busy thread'] as const)
   await writePrivateJson(join(directory, 'holder.json'), { version: 1, pid, startIdentity: birth, number: 1 });
   const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
   const actualKill = process.kill.bind(process);
-  vi.spyOn(process, 'kill').mockImplementation((target, signal) => target === pid && signal === 0 ? true : actualKill(target, signal));
-  let ended = false, observed!: () => void;
+  vi.spyOn(process, 'kill').mockImplementation((target, signal) => {
+    if (target !== pid || signal !== 0) return actualKill(target, signal);
+    if (collected) throw Object.assign(new Error('collected'), { code: 'ESRCH' });
+    return true;
+  });
+  let ended = false, collected = false, busyReads = 3, observed!: () => void;
   const firstObservation = new Promise<void>(resolve => { observed = resolve; });
   const originalStart = processIdentity.processStartTime;
   vi.spyOn(processIdentity, 'processStartTime').mockImplementation(target => {
@@ -37,15 +41,16 @@ it.each(['zombie', 'unreadable', 'malformed', 'reused', 'busy thread'] as const)
   const readFile = vi.mocked(fs.readFileSync).getMockImplementation()!;
   vi.mocked(fs.readFileSync).mockImplementation((...args) => {
     if (args[0] === `/proc/${pid}/stat`) {
+      if (ended && state === 'collected') { collected = true; throw Object.assign(new Error('collected'), { code: 'ENOENT' }); }
       if (ended && state === 'unreadable') throw Object.assign(new Error('unreadable'), { code: 'EACCES' });
       if (ended && state === 'malformed') return ' Z' as never;
-      return `${pid} (pi) ${ended ? 'Z' : 'S'} ${'0 '.repeat(16)}${state === 'busy thread' ? 2 : 1} 0` as never;
+      return `${pid} (pi) ${ended ? 'Z' : 'S'} ${'0 '.repeat(16)}${ended && state === 'busy thread' && busyReads-- > 0 ? 2 : 1} 0 123` as never;
     }
     return Reflect.apply(readFile, fs, args);
   });
   Object.defineProperty(process, 'platform', { ...platform, value: 'linux' });
   let ran = false;
-  const waiting = withProcessLock(root, 'source-stop', async () => { ran = true; }, {
+  const waiting = withProcessLock(root, 'source-stop', async () => { ran = true; if (state === 'busy thread') expect(busyReads).toBeLessThan(0); }, {
     identity: { pid: process.pid, startIdentity: 'fixture-self' }, timeoutMs: 500,
   }).then(() => 'acquired', error => error.code as string);
   try {
@@ -54,7 +59,7 @@ it.each(['zombie', 'unreadable', 'malformed', 'reused', 'busy thread'] as const)
     ended = true;
     const result = await waiting;
     if (state !== 'reused') expect(fs.readFileSync).toHaveBeenCalledWith(`/proc/${pid}/stat`, 'utf8');
-    if (state === 'zombie') {
+    if (state === 'zombie' || state === 'collected' || state === 'busy thread') {
       expect(result).toBe('acquired');
       expect(await readdir(directory)).toEqual([]);
     } else {

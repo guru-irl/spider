@@ -6,6 +6,7 @@ import { getChild } from "../coordinators";
 import { isLocalRun } from "../roam-origin";
 import type { SteerAck } from "../rpc-child";
 import { isSlashCommand } from "../steer-text";
+import { isTerminalRunStatus } from "../run-store";
 
 interface TargetRun { id: string; name: string | null; agent: string; status: string; session_id: string; child_mode: string; intercom_session: string | null; }
 function childTarget(db: Db | undefined, target: string, sessionId: string): TargetRun[] {
@@ -42,9 +43,9 @@ function refusedSteer(error: string, label?: RunLabel): OwnedSteerResult {
 }
 function runSteerBlock(db: Db, run: TargetRun): string | undefined {
   if (!isLocalRun(db, run.id)) return `Subagent ${run.id} is history from another machine.`;
-  if (["done", "failed", "cancelled"].includes(run.status)) return `Subagent ${run.id} is ${run.status}. Messaging cannot resume it. Start a fresh run with the corrected brief.`;
+  if (isTerminalRunStatus(run.status)) return `Subagent ${run.id} is ${run.status}. Messaging cannot resume it.`;
   if (run.status !== "running" && run.status !== "waiting") return `Subagent ${run.id} is ${run.status}. It cannot accept a reply.`;
-  if (run.child_mode !== "rpc") return `Subagent ${run.id} is a one-shot headless print-mode child. Messages cannot steer it. Cancel and confirm termination before starting a new run.`;
+  if (run.child_mode !== "rpc") return `Subagent ${run.id} is a one-shot headless print-mode child. Messages cannot steer it. Cancel and confirm termination.`;
 }
 function recordSteer(db: Db, run: TargetRun, text: string, payload: { delivery: string } & Record<string, unknown>, openEventWriter?: () => Db): string | undefined {
   let writer: Db | undefined;
@@ -82,8 +83,8 @@ export async function steerOwnedRun(runId: string, text: string, ctx: OwnedSteer
     const ack = await child.steer(text);
     const delivery = ack.delivery === "consumed by an extension, not delivered" ? ack.delivery : ack.delivered ? "delivered" : ack.delivery === "no reply yet, delivery unknown" ? ack.delivery : ack.accepted || ack.childAccepted ? "accepted but not confirmed" : "refused";
     const warning = recordSteer(db, run, text, { transport: "rpc", ...ack, delivery }, ctx.openEventWriter);
-    const stillWaiting = () => (db.prepare("SELECT status FROM runs WHERE id=?").get(run.id) as { status: string } | undefined)?.status === "waiting";
-    const retryHint = () => stillWaiting() ? " The child is waiting for your reply. Send another reply, or use spider kill to stop it." : "";
+    const savedStatus = () => (db.prepare("SELECT status FROM runs WHERE id=?").get(run.id) as { status: string } | undefined)?.status;
+    const retryHint = () => savedStatus() === "waiting" ? " The child is waiting for your reply. Send another reply, or use spider kill to stop it." : "";
     if (delivery === "refused") {
       const error = ack.error?.startsWith("Not sent:")
         ? `Steer to Subagent ${run.id} was not sent: ${ack.error.slice("Not sent:".length).trim()}`
@@ -93,11 +94,13 @@ export async function steerOwnedRun(runId: string, text: string, ctx: OwnedSteer
     const queuedGuidance = delivery === "accepted but not confirmed" && ack.queued && !ack.error
       ? " It is queued in the child. pi delivers it at the child's next turn boundary unless the run ends first. The final state appears in the run's events and completion summary; do not resend."
       : "";
+    const status = delivery === "no reply yet, delivery unknown" ? savedStatus() : undefined;
     const guidance = delivery === "consumed by an extension, not delivered"
       ? ` The input was consumed in the child, not delivered to the model.${retryHint()}`
       : delivery !== "no reply yet, delivery unknown" ? queuedGuidance
-      : !ack.error ? " The steer was written and may still be delivered; do not resend."
-      : stillWaiting() ? " Delivery was not confirmed. The child is waiting for a reply." : " The steer was not delivered and the run has ended. Start a fresh run if the instruction still matters.";
+      : isTerminalRunStatus(status) ? ` The run has ended (saved status: ${status}).`
+      : status && ["running", "waiting", "paused", "queued"].includes(status) ? ` The run is still active (saved status: ${status}); do not resend.`
+      : ` The saved run status is ${status ?? "unavailable"}; do not resend.`;
     return { content: `Message to child ${run.id}: ${delivery}.${guidance}${ack.transformed ? " Child input transformed the text." : ""}${ack.error ? ` ${ack.error}` : ""}`, isError: false,
       details: { ...ack, ...label, accepted: delivery !== "no reply yet, delivery unknown", delivered: ack.delivered === true, queued: ack.queued === true && !ack.error, delivery, recipientAcknowledged: false, ...(warning ? { warning } : {}) } as OwnedSteerReply };
   } catch (error) {
@@ -152,7 +155,7 @@ export function makeMessageHandler(): (args: any, ctx: any) => Promise<{ content
           recordSteer(eventDb, run, args.message, { accepted: false, delivered: false, delivery: "refused", error: SLASH_REFUSAL }, openEventWriter);
           return refuse(SLASH_REFUSAL);
         }
-        if (!run.intercom_session) return refuse(`This run is owned by session ${run.session_id}; steer it from there, or check bundled intercom readiness and launch a new run.`);
+        if (!run.intercom_session) return refuse(`This run is owned by session ${run.session_id}; steer it from there, or check bundled intercom readiness.`);
         destination = run.intercom_session;
       }
       const res = await sendIntercom(ctx.pi, ctx.globalDb, {
@@ -171,7 +174,7 @@ export function makeMessageHandler(): (args: any, ctx: any) => Promise<{ content
         return { content: `Broker accepted the message for ${destination}; recipient acknowledgement is unconfirmed.${res.error ? ` ${res.error}` : ""}`, isError: false, details: { ...res, ...(warning ? { warning } : {}) } };
       }
       if (run) {
-        const failure = refuse(`${res.brokerRefused ? "The broker did not accept" : "The broker has not confirmed acceptance of"} the steer for child ${run.id}. ${res.error ?? "No broker delivery confirmation."} Steer from its owning session or start a fresh run.`);
+        const failure = refuse(`${res.brokerRefused ? "The broker did not accept" : "The broker has not confirmed acceptance of"} the steer for child ${run.id}. ${res.error ?? "No broker delivery confirmation."} Steer from its owning session.`);
         return { ...failure, details: { ...res, ...failure.details } };
       }
       return { content: `message queued for ${destination}; ${res.brokerRefused ? "delivery was not accepted by the broker" : "delivery is unconfirmed"}. ${res.error ?? "No broker delivery confirmation."}`, isError: false, details: res };

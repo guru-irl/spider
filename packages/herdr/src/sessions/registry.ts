@@ -298,7 +298,8 @@ async function acquireProcessLock<T>(root: string, key: string, operation: () =>
     if (options.reclaimReusedOwner && !options.identity && pid === process.pid) return { kind: 'live', startIdentity: identity.startIdentity };
     // New ticket names always get a fresh foreign identity, even after PID reuse.
     const known = options.reclaimReusedOwner ? undefined : verified.get(file);
-    if (known) try { process.kill(pid, 0); return { kind: 'live', startIdentity: known }; } catch { /* Look again below. */ }
+    // On Linux kill(0) also succeeds for zombies; reread their state on every poll.
+    if (known && process.platform !== 'linux') try { process.kill(pid, 0); return { kind: 'live', startIdentity: known }; } catch { /* Look again below. */ }
     const observed = probeProcess(pid);
     if (observed.kind === 'live') verified.set(file, observed.startIdentity);
     return observed;

@@ -12,5 +12,8 @@ export function probeProcess(pid: number): { kind: 'live'; startIdentity: string
 }
 function hasEnded(pid: number): boolean {
   if (process.platform !== 'linux') return false;
-  try { const stat = readFileSync(`/proc/${pid}/stat`, 'utf8'); return stat[stat.lastIndexOf(')') + 2] === 'Z'; } catch { return false; }
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8'), end = stat.lastIndexOf(')');
+    return stat.startsWith(`${pid} (`) && end >= `${pid} (`.length && stat.slice(end, end + 4) === ') Z ';
+  } catch { return false; }
 }

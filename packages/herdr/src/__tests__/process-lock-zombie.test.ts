@@ -13,11 +13,12 @@ vi.mock('node:fs', async importOriginal => {
 let root: string | undefined;
 afterEach(async () => {
   vi.restoreAllMocks();
+  vi.mocked(fs.readFileSync).mockReset();
   if (root) await rm(root, { recursive: true, force: true });
   root = undefined;
 });
 
-it.each(['zombie', 'unreadable'] as const)('handles a cached holder that becomes %s', async state => {
+it.each(['zombie', 'unreadable', 'malformed', 'reused'] as const)('handles a cached holder that becomes %s', async state => {
   const base = resolve('.spider/scratch');
   await mkdir(base, { recursive: true });
   root = await mkdtemp(join(base, 'lock-ended-'));
@@ -30,13 +31,14 @@ it.each(['zombie', 'unreadable'] as const)('handles a cached holder that becomes
   const firstObservation = new Promise<void>(resolve => { observed = resolve; });
   const originalStart = processIdentity.processStartTime;
   vi.spyOn(processIdentity, 'processStartTime').mockImplementation(target => {
-    if (target === pid) { observed(); return ended ? null : birth; }
+    if (target === pid) { observed(); return ended ? state === 'reused' ? 'linux:456' : null : birth; }
     return target === process.pid ? 'fixture-self' : originalStart(target);
   });
   const readFile = vi.mocked(fs.readFileSync).getMockImplementation()!;
   vi.mocked(fs.readFileSync).mockImplementation((...args) => {
     if (args[0] === `/proc/${pid}/stat`) {
       if (ended && state === 'unreadable') throw Object.assign(new Error('unreadable'), { code: 'EACCES' });
+      if (ended && state === 'malformed') return ' Z' as never;
       return `${pid} (pi) ${ended ? 'Z' : 'S'} 0` as never;
     }
     return Reflect.apply(readFile, fs, args);
@@ -51,12 +53,12 @@ it.each(['zombie', 'unreadable'] as const)('handles a cached holder that becomes
     expect(ran).toBe(false);
     ended = true;
     const result = await waiting;
-    expect(fs.readFileSync).toHaveBeenCalledWith(`/proc/${pid}/stat`, 'utf8');
+    if (state !== 'reused') expect(fs.readFileSync).toHaveBeenCalledWith(`/proc/${pid}/stat`, 'utf8');
     if (state === 'zombie') {
       expect(result).toBe('acquired');
       expect(await readdir(directory)).toEqual([]);
     } else {
-      expect(result).not.toBe('acquired');
+      expect(result).toBe('lock-owner-uncertain');
       expect(ran).toBe(false);
       expect(await readdir(directory)).toEqual(['holder.json']);
     }

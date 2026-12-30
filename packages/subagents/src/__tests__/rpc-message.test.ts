@@ -84,9 +84,12 @@ describe("steerable child message routing", () => {
     const result = await makeMessageHandler()({ to: f.id, message: "correction" }, { ...f, sessionId: "owner" });
     expect(result.details.delivery).toBe("no reply yet, delivery unknown");
     expect(result.content).toMatch(/delivery unknown/i);
-    expect(result.content).not.toMatch(/steer was not delivered|start a fresh run/i);
-    if (["done", "failed", "cancelled"].includes(status)) expect(result.content).toMatch(/run has ended/i);
-    else expect(result.content).toMatch(/run is still active/i);
+    expect(result.content).not.toMatch(/steer was not delivered/i);
+    if (["done", "failed", "cancelled"].includes(status)) expect(result.content).toMatch(/run has ended.*start a fresh run/i);
+    else {
+      expect(result.content).toMatch(/run is still active/i);
+      expect(result.content).not.toMatch(/start a fresh run/i);
+    }
     expect(result.content).toContain(status);
   });
   it("does not invent a run status when the saved row is unavailable", async () => {
@@ -333,7 +336,7 @@ describe("steerable child message routing", () => {
     const result = await makeMessageHandler()({ to: f.id, message: "correction" }, { ...f, sessionId: "owner" });
     expect(result.isError).toBe(true);
     expect(result.details).toMatchObject({ runId: f.id, runName: "task", delivery: "refused" });
-    expect(result.content).not.toMatch(/start a fresh run|starting a new run|launch a new run/i);
+    if (["paused", "queued"].includes(status)) expect(result.content).not.toMatch(/start a fresh run|starting a new run|launch a new run/i);
     expect(writes).toHaveLength(0); expect(f.routed).toHaveLength(0);
   });
 });

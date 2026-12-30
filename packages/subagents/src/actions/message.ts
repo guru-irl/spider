@@ -43,9 +43,9 @@ function refusedSteer(error: string, label?: RunLabel): OwnedSteerResult {
 }
 function runSteerBlock(db: Db, run: TargetRun): string | undefined {
   if (!isLocalRun(db, run.id)) return `Subagent ${run.id} is history from another machine.`;
-  if (isTerminalRunStatus(run.status)) return `Subagent ${run.id} is ${run.status}. Messaging cannot resume it.`;
+  if (isTerminalRunStatus(run.status)) return `Subagent ${run.id} is ${run.status}. Messaging cannot resume it. Start a fresh run with the corrected brief.`;
   if (run.status !== "running" && run.status !== "waiting") return `Subagent ${run.id} is ${run.status}. It cannot accept a reply.`;
-  if (run.child_mode !== "rpc") return `Subagent ${run.id} is a one-shot headless print-mode child. Messages cannot steer it. Cancel and confirm termination.`;
+  if (run.child_mode !== "rpc") return `Subagent ${run.id} is a one-shot headless print-mode child. Messages cannot steer it. Cancel and confirm termination before starting a new run.`;
 }
 function recordSteer(db: Db, run: TargetRun, text: string, payload: { delivery: string } & Record<string, unknown>, openEventWriter?: () => Db): string | undefined {
   let writer: Db | undefined;
@@ -98,7 +98,7 @@ export async function steerOwnedRun(runId: string, text: string, ctx: OwnedSteer
     const guidance = delivery === "consumed by an extension, not delivered"
       ? ` The input was consumed in the child, not delivered to the model.${retryHint()}`
       : delivery !== "no reply yet, delivery unknown" ? queuedGuidance
-      : isTerminalRunStatus(status) ? ` The run has ended (saved status: ${status}).`
+      : isTerminalRunStatus(status) ? ` The run has ended (saved status: ${status}). Start a fresh run if the instruction still matters.`
       : status && ["running", "waiting", "paused", "queued"].includes(status) ? ` The run is still active (saved status: ${status}); do not resend.`
       : ` The saved run status is ${status ?? "unavailable"}; do not resend.`;
     return { content: `Message to child ${run.id}: ${delivery}.${guidance}${ack.transformed ? " Child input transformed the text." : ""}${ack.error ? ` ${ack.error}` : ""}`, isError: false,

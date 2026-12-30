@@ -88,7 +88,7 @@ describe("honest message delivery", () => {
     expect(result.details).toMatchObject({ delivered: false, queued: false, delivery: "refused" });
     expect(result.content).toContain(status);
     expect(result.content).toMatch(/cannot resume/i);
-    expect(result.content).not.toMatch(/fresh|new run/i);
+    expect(result.content).toMatch(/start a fresh run/i);
     expect(f.globalDb.prepare("SELECT COUNT(*) n FROM message_mirror").get()).toEqual({ n: 0 });
   });
 

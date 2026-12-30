@@ -883,7 +883,7 @@ it("treats an exposed shared journal as unverified without repairing it", async 
 
 it("treats an oversized shared journal as unverified without modifying it", async () => {
   const { root } = fixture(), journal = join(root, "roam", "journal.db");
-  truncateSync(journal, 64 * 1024 * 1024 + 1);
+  truncateSync(journal, 4096 * 1024 * 1024 + 1);
   const before = lstatSync(journal);
   expect((await inspectLegacyUpgrade(root)).status).toBe("legacy-upgrade-unverified");
   const after = lstatSync(journal);

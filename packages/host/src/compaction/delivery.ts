@@ -1,4 +1,4 @@
-import type { ExtensionAPI, ExtensionContext, SessionShutdownEvent } from '@earendil-works/pi-coding-agent';
+import { AgentSession, type ExtensionAPI, type ExtensionContext, type SessionShutdownEvent } from '@earendil-works/pi-coding-agent';
 import { DECISION_MESSAGE_TYPE } from '../decisions/delivery.js';
 import { backgroundWarning } from '../warnings/index.js';
 import { sessionIdOf } from '../session-context.js';
@@ -12,6 +12,35 @@ type Activation = Queue & { ctx: ExtensionContext; phase?: symbol | 'native' | '
 const key = Symbol.for('spider.compaction.delivery.v1');
 const host = globalThis as typeof globalThis & { [key]?: WeakMap<ExtensionContext['sessionManager'], Queue> };
 
+// Pi's clearQueue returns typed text, but also clears custom steering messages.
+// Preserve only Spider notices; leave Pi's text queues and other extensions alone.
+type Notice = Parameters<ExtensionAPI['sendMessage']>[0] & { role: 'custom' };
+type NoticeReceiver = (messages: Notice[]) => void;
+const noticeTypes: ReadonlySet<string> = new Set(['spider.job_done', 'spider.subagent_done', 'spider.message_delivered', 'spider.escalation']);
+const clearKey = Symbol.for('spider.notice.clear-queue.v1');
+type ClearPrototype = typeof AgentSession.prototype & { [clearKey]?: WeakMap<object, NoticeReceiver> };
+function noticeReceivers(): WeakMap<object, NoticeReceiver> {
+  const prototype = AgentSession.prototype as ClearPrototype;
+  if (prototype[clearKey]) return prototype[clearKey];
+  const receivers = new WeakMap<object, NoticeReceiver>();
+  const clear = prototype.clearQueue;
+  prototype.clearQueue = function () {
+    const receiver = receivers.get(this.sessionManager);
+    // These are Pi's actual queues, not its text-only getSteeringMessages().
+    const agent = this.agent as unknown as { steeringQueue?: { messages?: unknown[] }; followUpQueue?: { messages?: unknown[] } } | undefined;
+    const steering = agent?.steeringQueue?.messages, followUp = agent?.followUpQueue?.messages;
+    const notices = Array.isArray(steering) && Array.isArray(followUp)
+      ? [...steering, ...followUp].filter((message): message is Notice => {
+        const candidate = message as Notice | null;
+        return candidate?.role === 'custom' && noticeTypes.has(candidate.customType);
+      }) : [];
+    const result = clear.call(this);
+    receiver?.(notices);
+    return result;
+  };
+  return prototype[clearKey] = receivers;
+}
+
 export interface CompactionDelivery {
   pi: ExtensionAPI;
   ready(): void;
@@ -24,7 +53,13 @@ export interface CompactionDelivery {
 export function installCompactionDelivery(pi: ExtensionAPI, admitted: () => boolean, decisionSteered?: () => void, intercomSent?: () => void): CompactionDelivery {
   const noop = () => {};
   if (process.env.PI_SUBAGENT_CHILD === '1') return { pi, retireSession: noop, ready: noop, beginManaged: () => noop, blocked: () => false, expireIntercom: noop };
+  const receivers = noticeReceivers();
   let active: Activation | undefined;
+  let registered: { manager: ExtensionContext['sessionManager']; receive: NoticeReceiver } | undefined;
+  function retireNotices(): void {
+    if (registered && receivers.get(registered.manager) === registered.receive) receivers.delete(registered.manager);
+    registered = undefined;
+  }
   function current(state: Activation): boolean {
     return active === state && state.id === sessionIdOf(state.ctx);
   }
@@ -79,15 +114,32 @@ export function installCompactionDelivery(pi: ExtensionAPI, admitted: () => bool
     state.cancel = () => clearImmediate(immediate);
   }
   pi.on('session_start', (event, ctx) => {
+    retireNotices();
     active?.cancel?.();
-    const id = sessionIdOf(ctx);
-    const prior = host[key]?.get(ctx?.sessionManager);
-    host[key]?.delete(ctx?.sessionManager);
+    const manager = ctx?.sessionManager, id = sessionIdOf(ctx);
+    const prior = host[key]?.get(manager);
+    host[key]?.delete(manager);
     active = { ctx, id, pending: [] };
     if (event.reason === 'reload' && id && prior?.id === id) {
       active.pending = prior.pending;
       active.phase = 'reload';
     }
+    if (!id) return;
+    const receive: NoticeReceiver = messages => {
+      const state = active;
+      if (!state || registered?.manager !== manager || state.id !== id) return;
+      for (const { role: _role, ...message } of messages) {
+        if (!current(state)) return;
+        const item: Pending = { kind: 'custom', args: [message, { triggerTurn: false }] };
+        if (!admitted() || blocked() || state.pending.length) { state.pending.push(item); if (state.phase === 'settling') settle(state); else ready(); }
+        else {
+          try { pi.sendMessage(...item.args); }
+          catch { state.pending.push(item); ready(); }
+        }
+      }
+    };
+    registered = { manager, receive };
+    receivers.set(manager, receive);
   });
   // Called after reload startup or when ordinary admission reopens. Recheck
   // ownership inside drain, never deliver on the admission transition stack.
@@ -98,6 +150,7 @@ export function installCompactionDelivery(pi: ExtensionAPI, admitted: () => bool
     state.cancel = () => clearImmediate(immediate);
   }
   function retireSession(event: SessionShutdownEvent): void {
+    retireNotices();
     const state = active;
     active = undefined;
     state?.cancel?.();

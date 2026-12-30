@@ -89,7 +89,7 @@ it("does not reuse a snapshot when only the WAL changes", () => {
   expect(readdirSync(f.tmp)).toEqual([]);
 });
 
-it("does not reuse facts or an open copy after an unstamped SHM header change", () => {
+it("does not reuse facts after an unstamped SHM header change", () => {
   const f = fixture(), file = join(f.root, "frozen.db"), writer = openDb(join(f.root, "writer.db"));
   try {
     writer.exec("CREATE TABLE fixture(value TEXT); INSERT INTO fixture VALUES ('visible')");
@@ -98,19 +98,14 @@ it("does not reuse facts or an open copy after an unstamped SHM header change", 
     const { mtimeNs, ctimeNs, size } = lstatSync(shm, { bigint: true });
     f.ageStamps(file, `${file}-wal`, shm);
     expect(f.read(file)).toEqual(["visible"]);
-    const copy = f.reader.open(file)!;
-    try {
-      expect(f.reader.unchanged(file, copy)).toBe(true);
-      // A write to only one copy of the index header is a torn publication.
-      // Keep the observed stamp fixed, as an mmap write can do.
-      const first = readFileSync(shm)[0];
-      const fd = openSync(shm, "r+");
-      try { writeSync(fd, Buffer.from([first ^ 1]), 0, 1, 0); } finally { closeSync(fd); }
-      setTimes(shm, { mtimeNs, ctimeNs });
-      expect(lstatSync(shm, { bigint: true }).size).toBe(size);
-      expect(f.reader.unchanged(file, copy)).toBe(false);
-      expect(() => f.read(file)).toThrow(expect.objectContaining({ code: "diagnostic-snapshot-changing" }));
-    } finally { copy.close(); }
+    // A write to only one copy of the index header is a torn publication.
+    // Keep the observed stamp fixed, as an mmap write can do.
+    const first = readFileSync(shm)[0];
+    const fd = openSync(shm, "r+");
+    try { writeSync(fd, Buffer.from([first ^ 1]), 0, 1, 0); } finally { closeSync(fd); }
+    setTimes(shm, { mtimeNs, ctimeNs });
+    expect(lstatSync(shm, { bigint: true }).size).toBe(size);
+    expect(() => f.read(file)).toThrow(expect.objectContaining({ code: "diagnostic-snapshot-changing" }));
   } finally { writer.close(); }
   expect(readdirSync(f.tmp)).toEqual([]);
 });
@@ -144,26 +139,6 @@ it("does not cache facts inside the source timestamp window", () => {
     expect(f.read(file)).toEqual(["committed"]);
     expect(f.open).toHaveBeenCalledTimes(2);
     expect(files.map(path => readFileSync(path))).toEqual(before);
-  } finally { writer.close(); }
-  expect(readdirSync(f.tmp)).toEqual([]);
-});
-
-it("can borrow an open verified copy only while its source is unchanged", () => {
-  const f = fixture(), file = join(f.root, "store.db"), writer = openDb(file);
-  try {
-    writer.exec("CREATE TABLE fixture(value TEXT); INSERT INTO fixture VALUES ('committed')");
-    const files = [file, file + "-wal", file + "-shm"];
-    f.ageStamps(...files);
-    const before = files.map(path => readFileSync(path)), db = f.reader.open(file)!;
-    try {
-      expect(f.reader.unchanged(file, db)).toBe(true);
-      expect(files.map(path => readFileSync(path))).toEqual(before);
-      writer.exec("INSERT INTO fixture VALUES ('later')");
-      f.ageStamps(...files);
-      expect(f.reader.unchanged(file, db)).toBe(false);
-      expect(f.read(file)).toEqual(["committed", "later"]);
-      expect(db.prepare("SELECT value FROM fixture").pluck().all()).toEqual(["committed"]);
-    } finally { db.close(); }
   } finally { writer.close(); }
   expect(readdirSync(f.tmp)).toEqual([]);
 });

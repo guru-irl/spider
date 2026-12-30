@@ -416,6 +416,77 @@ it.each(["legacy mapping", "unreadable inventory"])("refuses Mac first activatio
   expect(f.warnings.join("\n")).toContain("refused activation");
 });
 
+it.each(["startup", "reload"])("explains an addon ABI mismatch on %s without exposing its path", async reason => {
+  const candidate = addonFixture();
+  const f = macNativeShim(candidate.logRoot, candidate.bundle);
+  f.host.versions.node = "22.24.0";
+  f.host.versions.modules = "127";
+  f.raw.addonLoadError = Object.assign(new Error("The module '/fixture/addon.node'\nwas compiled against a different Node.js version using\nNODE_MODULE_VERSION 147. This version of Node.js requires\nNODE_MODULE_VERSION 127. Please try re-compiling or re-installing\nthe module."), { code: "ERR_DLOPEN_FAILED" });
+  const refusal = noticeFixture();
+  await f.activate(refusal.pi);
+  refusal.start(reason);
+  expect(candidate.effects()).toEqual([]);
+  expect(refusal.messages).toHaveLength(1);
+  expect(refusal.messages[0]).toContain("147");
+  expect(refusal.messages[0]).toContain("127");
+  expect(refusal.messages[0]).toContain("22.24.0");
+  expect(refusal.messages[0]).toMatch(/start Pi with the Node.*install/i);
+  expect(refusal.messages[0]).not.toMatch(/restart Pi|\/fixture/i);
+  await f.activate(refusal.pi);
+  refusal.start(reason);
+  expect(refusal.messages).toHaveLength(2);
+  expect(refusal.messages[1]).toBe(refusal.messages[0]);
+});
+
+const abiError = (built: string, running: string, code = "ERR_DLOPEN_FAILED") => Object.assign(new Error(
+  `was compiled against a different Node.js version using\nNODE_MODULE_VERSION ${built}. This version of Node.js requires\nNODE_MODULE_VERSION ${running}.`,
+), { code });
+it.each([
+  Object.assign(new Error("unrelated load failure"), { code: "ERR_DLOPEN_FAILED" }),
+  abiError("147", "128"),
+  abiError("127", "127"),
+  abiError("147", "127", "OTHER"),
+])("keeps generic advice for unrelated or inconsistent native errors", async error => {
+  const candidate = addonFixture();
+  const f = macNativeShim(candidate.logRoot, candidate.bundle);
+  f.host.versions.modules = "127";
+  f.raw.addonLoadError = error;
+  const refusal = noticeFixture();
+  await f.activate(refusal.pi);
+  refusal.start("startup");
+  expect(candidate.effects()).toEqual([]);
+  expect(refusal.messages).toEqual(["Spider could not verify its database library; see the log. Restart Pi to load this Spider release."]);
+});
+
+it("prints ABI mismatch advice without a UI", async () => {
+  const candidate = addonFixture();
+  const f = macNativeShim(candidate.logRoot, candidate.bundle);
+  f.host.versions.node = "22.24.0";
+  f.host.versions.modules = "127";
+  f.raw.addonLoadError = abiError("147", "127");
+  let start: ((event: { reason: string }, ctx: { hasUI: boolean }) => void) | undefined;
+  await f.activate({ on(name: string, handler: typeof start) { if (name === "session_start") start = handler; } } as never);
+  expect(start).toBeDefined();
+  start!({ reason: "startup" }, { hasUI: false });
+  const output = f.warnings.join("");
+  expect(output).toContain("147");
+  expect(output).toContain("127");
+  expect(output).toContain("22.24.0");
+  expect(output).toMatch(/start Pi with the Node.*install/i);
+  expect(output).not.toMatch(/restart Pi/i);
+});
+
+it("does not repeat an untrusted prior refusal as an ABI mismatch", async () => {
+  const candidate = addonFixture();
+  const f = macNativeShim(candidate.logRoot, candidate.bundle);
+  Object.assign(f.host, { [Symbol.for("spider.sqlite-native-pin.v1")]: { kind: "refused", reason: "SQLite addon was built for Node ABI /fixture/private" } });
+  const refusal = noticeFixture();
+  await f.activate(refusal.pi);
+  refusal.start("startup");
+  expect(refusal.messages).toEqual(["Spider could not verify its database library; see the log. Restart Pi to load this Spider release."]);
+  expect(f.warnings.join("")).not.toContain("/fixture/private");
+});
+
 it("admits a native-only addon in the lib/binding slot", async () => {
   const candidate = addonFixture();
   const slot = join("lib/binding", `node-v${process.versions.modules}-darwin-${process.arch}`);

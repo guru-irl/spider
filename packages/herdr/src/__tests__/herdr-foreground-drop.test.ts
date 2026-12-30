@@ -27,6 +27,37 @@ it('returns an unknown outcome when the monitor shuts down during a log read', a
   } finally { stop.abort(); await executing.catch(() => {}); }
 });
 
+it.each(['offline', 'timeout', 'abort'] as const)('handles a failed foreground read while events are offline (%s)', async mode => {
+  const h = await monitorFixture(), bytes = Buffer.from('fixture runtime');
+  const reading = deferred(), fail = deferred(), stop = new AbortController();
+  const events = h.hc.events; let online = true;
+  h.hc.events = () => { const stream = events(); return { ...stream, get ready() { return online ? stream.ready : Promise.reject(new Error('events offline')); } }; };
+  const hc = withRuntimeLocationProbe({ ...h.hc, fileRead: async () => bytes });
+  const monitor = h.monitor({ hc });
+  const executing = executeRemote({ on, owner: h.owner, signal: stop.signal, ...(mode === 'timeout' ? { timeout: 0, background: true } : {}), source: { kind: 'code', language: 'javascript', code: '0' } }, {
+    hc, jobs: monitor, prepare: program, environmentPolicy: env => env, clock: Date.now,
+    target: async () => ({ on, cwd: null, directory: '/fixture/programs', commands: { javascript: ['node'] }, environment: {}, nodePath: 'node', runtimePath: '/fixture/runtime.mjs', runtimeSha256: sha256(bytes) }),
+    logSink: async () => ({ collect: async () => { reading.resolve(); await fail.promise; throw new Error('read failed'); }, dispose() {} }),
+  });
+  try {
+    await bounded(reading.promise, 1000);
+    online = false;
+    if (mode === 'abort') stop.abort();
+    fail.resolve();
+    const result = await bounded(executing, 1000);
+    expect(result.outcome).toBe(mode === 'offline' ? 'unknown' : mode === 'timeout' ? 'timeout' : 'aborted');
+    if (mode === 'offline') {
+      expect(result.stderr).toMatch(/may still be running/i);
+      expect(result.stderr).toContain('spider.job_done');
+      expect((await createJobStore(h.f.root, h.owner.sessionId).read()).jobs[0]).toMatchObject({ detached: true, notice: 'pending' });
+      online = true; h.complete(result.remote.address!);
+      await monitor.reconcile(); await vi.waitFor(() => expect(h.notices).toHaveLength(1));
+      await monitor.reconcile(); expect(h.notices.map(n => n.details.jobId)).toEqual([result.remote.jobId]);
+      expect(h.kills).toEqual([]); expect(h.terminals.size).toBe(1);
+    }
+  } finally { online = true; fail.resolve(); stop.abort(); await executing.catch(() => {}); }
+});
+
 it.each([false, true])('reports a dropped foreground call once (log read pending: %s)', async pending => {
   const h = await monitorFixture(), bytes = Buffer.from('fixture runtime');
   let online = false, now = 1000;

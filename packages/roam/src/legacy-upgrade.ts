@@ -13,7 +13,7 @@ import { inspectIdLock, listPendingIdLocks, localBootId } from "@spider/herdr/se
 import { createSessionLeases, type ProcessProbe } from "@spider/herdr/sessions/lease";
 import type { Diagnostic, WorkspaceSnapshot } from "./contracts";
 import { openDiagnosticSnapshot } from "./diagnostic-snapshot";
-import { inspectLegacyPairJournal, inspectLegacyPairRouteLedger, inspectLegacyPairServices, inspectLegacyPairUpgrade, openLegacyJournalSnapshot, type LegacyPairObservation } from "./legacy-pair-upgrade";
+import { LEGACY_JOURNAL_MAX_BYTES, inspectLegacyPairJournal, inspectLegacyPairRouteLedger, inspectLegacyPairServices, inspectLegacyPairUpgrade, openLegacyJournalSnapshot, type LegacyPairObservation } from "./legacy-pair-upgrade";
 import { snapshotPrivateRefs } from "./git-bundle";
 import { inspectIntentViews } from "./intent";
 import { inspectAdoptedOwner } from "./launcher";
@@ -615,7 +615,8 @@ async function readLegacyEvidence(root: string): Promise<{ inventory: LegacyUpgr
     if (!configured && (db || present(join(root, "roam", "intents")) || present(join(root, "roam", "stores")) || findings.length || unknown.length))
       unknown.unshift("roaming identity unavailable");
   } catch (error) { unknown.unshift((error as NodeJS.ErrnoException).code === "legacy-evidence-changed"
-    ? "local evidence changed during inspection" : "local evidence unavailable"); }
+    ? "local evidence changed during inspection" : (error as NodeJS.ErrnoException).code === "legacy-journal-size-limit"
+      ? `legacy journal exceeds the ${LEGACY_JOURNAL_MAX_BYTES / (1024 * 1024)} MiB snapshot limit` : "local evidence unavailable"); }
   // A missing or unreadable global store must never authorize an exemption.
   inspectStoreRoutes(globalFile);
   const inventory: LegacyUpgradeInventory = unknown.length ? { status: "legacy-upgrade-unverified", findings: [...unknown, ...findings] }

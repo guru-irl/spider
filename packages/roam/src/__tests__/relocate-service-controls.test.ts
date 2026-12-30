@@ -136,6 +136,51 @@ it.each(["journal", "journal and WAL"] as const)("enable explains when the legac
   expect(existsSync(hubServiceFile(f.root, f.launchd.plistDir, "v0"))).toBe(false);
 });
 
+it.each(["unsafe journal", "orphan WAL"] as const)("enable does not attribute an oversized %s solely to size", async kind => {
+  const f = fixture("hub"), journal = join(f.root, "roam", "journal.db"), file = kind === "unsafe journal" ? journal : `${journal}-wal`;
+  if (kind === "unsafe journal") openJournal(journal);
+  else writeFileSync(file, "", { mode: 0o600 });
+  truncateSync(file, 64 * 1024 * 1024 + 4096);
+  if (kind === "unsafe journal") chmodSync(file, 0o644);
+  const io = { out: vi.fn(), err: vi.fn() };
+  expect(await main(["roam", "enable", "--json"], io, { v0: { lifecycle: f.options } })).toBe(1);
+  const report = JSON.parse(io.out.mock.calls.at(-1)![0]);
+  expect(report).toMatchObject({ code: 1, reason: "legacy-upgrade-unverified", message: expect.stringContaining("local evidence unavailable") });
+  expect(report.message).not.toContain("snapshot limit");
+  expect(f.calls).toEqual([]);
+  expect(f.enabled()).toBe(false);
+});
+
+it("repeat enable explains an oversized journal without touching the v0 hub", async () => {
+  const f = fixture("hub");
+  expect((await configureV0Service(f.root, true, f.options)).code).toBe(0);
+  const journal = join(f.root, "roam", "journal.db");
+  openJournal(journal); truncateSync(journal, 64 * 1024 * 1024 + 4096);
+  const config = join(f.root, "roam", "config.json"), plist = hubServiceFile(f.root, f.launchd.plistDir, "v0");
+  const before = [config, plist].map(file => readFileSync(file));
+  f.calls.length = 0;
+  const io = { out: vi.fn(), err: vi.fn() };
+  expect(await main(["roam", "enable", "--json"], io, { v0: { lifecycle: f.options } })).toBe(1);
+  expect(JSON.parse(io.out.mock.calls.at(-1)![0])).toMatchObject({ code: 1, reason: "legacy-upgrade-unverified",
+    message: expect.stringContaining("legacy journal exceeds the 64 MiB snapshot limit") });
+  expect([config, plist].map(file => readFileSync(file))).toEqual(before);
+  expect(f.calls).toEqual([]);
+  expect(f.enabled()).toBe(true);
+});
+
+it("repeat enable of a v0 hub still refuses an unfinished legacy move", async () => {
+  const f = fixture("hub");
+  expect((await configureV0Service(f.root, true, f.options)).code).toBe(0);
+  const journal = openJournal(join(f.root, "roam", "journal.db"));
+  journal.begin({ id: "pending-old-move", kind: "move", machineId: f.hub, expectedEpoch: 1, args: {} });
+  const config = join(f.root, "roam", "config.json"), plist = hubServiceFile(f.root, f.launchd.plistDir, "v0");
+  const before = [config, plist].map(file => readFileSync(file));
+  f.calls.length = 0;
+  expect(await configureV0Service(f.root, true, f.options)).toMatchObject({ code: 1, reason: "legacy-upgrade-blocked" });
+  expect([config, plist].map(file => readFileSync(file))).toEqual(before);
+  expect(f.calls).toEqual([]);
+});
+
 it("a missing global database is unverified and refuses enable without creating a replacement", async () => {
   const f = fixture("hub"), global = join(f.root, "spider.db"), config = join(f.root, "roam", "config.json");
   rmSync(global);

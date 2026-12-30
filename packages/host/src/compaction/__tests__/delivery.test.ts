@@ -38,7 +38,8 @@ for (const outcome of ['success', 'cancel', 'failure', 'native', 'prompt']) test
   sm.appendMessage(assistant('old'));
   const summary = latch(), release = latch();
   const tool = latch(), finish = latch();
-  const ended = latch();
+  const ended = latch(), cancelled = latch();
+  if (outcome === 'cancel') api.on('session_compact_failed', event => { if (event.aborted) cancelled.resolve(); });
   let requests = 0;
   const agent = new Agent({ initialState: { model: sessionModel, messages: sm.buildSessionProjection().messages },
     convertToLlm: pi.convertToLlm, streamFn: async () => {
@@ -98,19 +99,30 @@ for (const outcome of ['success', 'cancel', 'failure', 'native', 'prompt']) test
     resume.resolve();
     await native;
   }
+  let continuation: Promise<void> | undefined;
+  if (outcome === 'cancel') {
+    await cancelled.promise;
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(events).toEqual(['start', 'cancel']);
+    const notices = sm.getBranch().filter(entry => entry.type === 'custom_message').map(entry => entry.customType);
+    expect(notices).toEqual(['spider.subagent_done', 'spider.job_done']);
+    continuation = session.prompt('continue');
+  }
   await tool.promise;
   expect(events).toEqual(['start', native || outcome === 'success' || outcome === 'prompt' ? 'compact' : outcome, 'start']);
   expect(session.isCompacting).toBe(false);
   gate.pi.sendMessage(notice('active'), { deliverAs: 'steer' });
   finish.resolve();
   await ended.promise;
+  await continuation;
   const branch = sm.getBranch().map(e => e.type === 'custom_message' ? e.customType : e.type === 'message' ? e.message.role : e.type);
   expect(branch.filter(x => x.startsWith('spider.') || x === 'active')).toEqual(['spider.subagent_done', 'spider.job_done', 'active']);
   // Pi consumes one steer at a time. With a leading prompt the first
   // completion is itself a steer, so the second follows the tool result.
   const first = outcome === 'prompt' ? ['user', 'spider.subagent_done'] : ['spider.subagent_done', 'spider.job_done'];
   const result = branch.indexOf('toolResult');
-  expect(branch.slice(result - 3, result + 1)).toEqual([...first, 'assistant', 'toolResult']);
+  if (outcome === 'cancel') expect(branch.slice(result - 2, result + 1)).toEqual(['user', 'assistant', 'toolResult']);
+  else expect(branch.slice(result - 3, result + 1)).toEqual([...first, 'assistant', 'toolResult']);
 });
 
 function lifecycle(manager = { getSessionId: () => 'one' }, reason = 'startup') {

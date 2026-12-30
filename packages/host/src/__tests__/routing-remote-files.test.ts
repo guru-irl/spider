@@ -6,7 +6,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import {
   createAgentSession, createEditToolDefinition, createReadToolDefinition, DefaultResourceLoader,
-  ModelRuntime, SessionManager, SettingsManager, type AgentToolResult, type ExtensionAPI, type MessageEndEvent,
+  ModelRuntime, SessionManager, SettingsManager, initTheme, type AgentToolResult, type ExtensionAPI, type MessageEndEvent,
 } from '@earendil-works/pi-coding-agent';
 import { fauxAssistantMessage, fauxProvider, fauxToolCall, getCurrentTools, InMemoryCredentialStore, InMemoryModelsStore } from '@earendil-works/pi-ai';
 import { listEvents, openDbAt } from '@spider/db-core';
@@ -71,7 +71,7 @@ it('does not read the local twin for remote accounting or for a remote edit prev
 });
 
 
-it('does not preview a local edit when the final remote target was absent in the last stream update', () => {
+it('does not preview a local edit when the final remote target was absent in the last stream update', async () => {
   const f = fixture();
   const { tools, handlers } = register(f);
   const localAccess = vi.spyOn(fsPromises, 'access');
@@ -89,45 +89,55 @@ it('does not preview a local edit when the final remote target was absent in the
   } satisfies MessageEndEvent);
   const complete = { ...ctx, argsComplete: true, lastComponent: pending };
   const rendered = renderer(args as never, theme as never, complete as never);
+  // Pi 1.11 looks at the file a moment later.
+  await new Promise(resolve => setImmediate(resolve));
   expect.soft(localAccess.mock.calls.some(([path]) => path === f.path)).toBe(false);
   expect(rendered.render(120).join('\n')).toContain(target);
   handlers.get('message_end')!({ type: 'message_end', message: fauxAssistantMessage('Done') } satisfies MessageEndEvent);
   expect(renderer(args as never, theme as never, complete as never).render(120).join('\n')).toContain(target);
+  await new Promise(resolve => setImmediate(resolve));
   expect(localAccess.mock.calls.some(([path]) => path === f.path)).toBe(false);
 });
 
 
 it.each(['local', 'remote'])('defers the edit preview until execution confirms the %s target', async route => {
+  initTheme('dark', false);
   const f = fixture();
-  const runRemoteFile = vi.fn(async () => ({ content: [{ type: 'text', text: 'Confirmed remote success' }], details: { on: target } }));
-  const { tools, invoke } = register(f, { runRemoteFile });
-  const localAccess = vi.spyOn(fsPromises, 'access');
+  let finishPreview!: () => void;
+  const previewRendered = new Promise<void>(resolve => { finishPreview = resolve; });
+  let previewStarted = false;
+  const access = fsPromises.access;
+  vi.spyOn(fsPromises, 'access').mockImplementation((path, mode) => {
+    if (path === f.path) previewStarted = true;
+    return access(path, mode);
+  });
   syncBuiltinESMExports();
+  const runRemoteFile = vi.fn(async () => ({ content: [{ type: 'text', text: 'Confirmed remote success' }], details: { on: target } }));
+  const makeEditDelegate = (cwd: string) => {
+    const delegate = createEditToolDefinition(cwd);
+    return { async execute(...args: Parameters<typeof delegate.execute>) {
+      await previewRendered;
+      return delegate.execute(...args);
+    } };
+  };
+  const { tools, invoke } = register(f, { runRemoteFile, makeEditDelegate });
   const args = { path: f.path, edits };
   const renderer = tools.get('edit')!.renderCall!;
   const theme = { fg: (_color: string, value: string) => value, bg: (_color: string, value: string) => value, bold: (value: string) => value };
   let component: ReturnType<typeof renderer> | undefined;
-  let settle!: () => void;
-  const preview = new Promise<void>(resolve => { settle = resolve; });
-  let previewStarted = false;
-  const render = () => {
-    const before = localAccess.mock.calls.length;
-    component = renderer(args as never, theme as never, { ...ctx, lastComponent: component } as never);
-    previewStarted ||= localAccess.mock.calls.slice(before).some(([path]) => path === f.path);
-  };
+  const render = () => { component = renderer(args as never, theme as never, { ...ctx, lastComponent: component } as never); };
   const ctx = { cwd: f.cwd, toolCallId: 'call-edit', argsComplete: true, isPartial: true, state: {}, outputPad: 1,
-    invalidate() { if (previewStarted) settle(); else render(); },
+    invalidate() { render(); if (component?.render(120).join('\n').includes('changed')) finishPreview(); },
   };
-  try {
-    render();
-    expect.soft(previewStarted).toBe(false);
-    const on = route === 'remote' ? target : undefined;
-    const result = await invoke('edit', { on, description, edits });
-    expect(result.isError).not.toBe(true);
-    expect(previewStarted).toBe(route === 'local');
-    expect(runRemoteFile).toHaveBeenCalledTimes(route === 'remote' ? 1 : 0);
-    if (on) expect(component!.render(120).join('\n')).toContain(on);
-  } finally { if (previewStarted) await preview; }
+  render();
+  await new Promise(resolve => setImmediate(resolve));
+  expect.soft(previewStarted).toBe(false);
+  const on = route === 'remote' ? target : undefined;
+  const result = await invoke('edit', { on, description, edits });
+  expect(result.isError).not.toBe(true);
+  expect(previewStarted).toBe(route === 'local');
+  expect(runRemoteFile).toHaveBeenCalledTimes(route === 'remote' ? 1 : 0);
+  if (on) expect(component!.render(120).join('\n')).toContain(on);
   expect(readFileSync(f.path, 'utf8')).toBe(route === 'local' ? 'changed\nkeep' : 'local\nkeep');
 });
 

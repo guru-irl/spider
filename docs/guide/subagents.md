@@ -210,7 +210,7 @@ The supervisor saves the terminal result before it exits and closes its listener
 
 A steer can be sending, accepted but not confirmed, delivered, or not delivered. Delivery confirms a child conversation entry, not that the model used the text. If the view says **Delivery unknown. Do not resend.**, the text may still arrive. Accepted input can wait for the child's next turn.
 
-Finished runs, print children, and runs without a live owning RPC pipe are read-only. When the saved transcript is unavailable, the view shows recorded events instead. A window smaller than 24 columns or 9 rows hides the composer. `Esc` still works. The full run view supports Pi 1.5.2 and 1.6.0. Other versions keep the Agents table.
+Finished runs, print children, and runs without a live owning RPC pipe are read-only. When the saved transcript is unavailable, the view shows recorded events instead. A window smaller than 24 columns or 9 rows hides the composer. `Esc` still works. The full run view supports Pi 1.5.2, 1.6.0, 1.10.0 and 1.11.0. Other versions keep the Agents table.
 
 ## Viewers in Herdr
 

@@ -5,7 +5,7 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { assertTestConfigPath } from "@spider/db-core";
 import { syncStateDirectory, withProcessLock, writePrivateJson } from "@spider/herdr/sessions/registry";
 import { readPrivateProvisionJson } from "./provision-input";
-import { processStartTime } from "../../subagents/src/process-identity";
+import { probeProcess } from "../../subagents/src/process-probe";
 
 export type Pause = { version: 1; run: string };
 const runId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -115,9 +115,11 @@ export function withMaintenanceLock<T>(root: string, work: () => Promise<T>): Pr
     try { process.kill(pid, 0); }
     catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH" ? { kind: "absent" } : { kind: "unknown" }; }
     const previous = owner?.startIdentity, key = `${pid}:${previous}`;
-    if (previous && verified.has(key)) return { kind: "live", startIdentity: previous };
-    const current = processStartTime(pid);
-    if (!current) return { kind: "unknown" };
+    // On Linux an ended process can still look running here, so read it again.
+    if (previous && process.platform !== "linux" && verified.has(key)) return { kind: "live", startIdentity: previous };
+    const seen = probeProcess(pid);
+    if (seen.kind !== "live") return seen;
+    const current = seen.startIdentity;
     if (current === previous) verified.add(key);
     const linux = (value: string) => /^linux:\d+$/.test(value);
     const posix = (value: string) => /^posix:(?:Sun|Mon|Tue|Wed|Thu|Fri|Sat) (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2} \d{2}:\d{2}:\d{2} \d{4}$/.test(value);

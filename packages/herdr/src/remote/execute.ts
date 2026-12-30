@@ -188,7 +188,10 @@ export async function executeRemote(request: RemoteExecuteRequest, ports: Remote
         }
         let detached = true;
         try { await ports.jobs.detach(job.id, !timedOut); } catch { detached = false; }
-        if (request.signal?.aborted && !aborted || expired()) continue; // Cancelled or expired meanwhile: try to stop it as usual.
+        if (request.signal?.aborted && !aborted || expired()) { // Cancelled or expired meanwhile: try to stop it as usual.
+          if (detached) try { await ports.jobs.detach(job.id, false); } catch { /* The stop below still runs. */ }
+          continue;
+        }
         const value = uncertainResult();
         value.stderr += `${value.stderr ? '\n' : ''}The connection dropped or output could not be read; the command may still be running. ${timedOut ? 'Its time limit passed, and Spider could not confirm that it stopped; a notice is not guaranteed.' : detached ? 'Wait for the spider.job_done notice.' : 'Detachment could not be confirmed; a notice is not guaranteed.'}`;
         return value;

@@ -769,7 +769,8 @@ export function createJobMonitor(options: JobMonitorOptions, sharedCleanup?: Cle
         await attempt(() => handoffShutdown);
         if (journal?.child && options.child && reason !== 'reload') journal.child.ended = true;
         if (journal?.writer && !options.adoptedRunId) journal.writer.shutdown = reason;
-        if (owner) await attempt(persist);
+        // Close in the same turn as the last write, so nothing queued behind it can write again.
+        if (owner) await attempt(() => serial(async () => { try { await persist(); } finally { closed = true; } }));
       } finally {
         closed = true;
         for (const pending of waiters.values()) pending.resolve({ exitCode: null, reason: 'release-uncertain', signal: null, finishedAt: options.clock() });

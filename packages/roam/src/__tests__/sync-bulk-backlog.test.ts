@@ -3,7 +3,8 @@ import nodeFs, { existsSync, mkdirSync, readFileSync, unlinkSync, utimesSync, wr
 import { syncBuiltinESMExports } from "node:module";
 import { join, sep } from "node:path";
 import { performance } from "node:perf_hooks";
-import { openDb, type Db } from "@spider/db-core";
+import { openDb, SCHEMA_VERSION, type Db } from "@spider/db-core";
+import { writeLocal } from "@spider/db-core/roam/local-state";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { exportBatch } from "@spider/db-core/roam/export";
@@ -14,6 +15,7 @@ import { parseConfig } from "../config";
 import { loadPeerState, savePeerState } from "../peer-state";
 import type { ArtifactJournal } from "../journal";
 import { createV0ArtifactTransport, createV0SyncTransport, handleRelocateAgent, type RelocateAgentRequest } from "../relocate/remote";
+import { scheduleOldMoveCopies } from "../relocate/move-copies";
 import type { CallOptions } from "../contracts";
 import type { RelocateAdapterOptions } from "../relocate/types";
 import { acquireSweepLease, acquireTransferLease, manifestDigest, openOutgoingStaging, openStaging, readPrivate, sourceChunk } from "../staging";
@@ -56,6 +58,7 @@ function fixture(legacy = false, beforeBulkApply?: (db: Db) => void) {
     capacity?: number | null;
     before?: (request: RelocateAgentRequest, call: CallOptions) => void | Promise<void>;
     after?: (request: RelocateAgentRequest, value: JsonObject | undefined) => void;
+    override?: (request: RelocateAgentRequest) => unknown;
   } = {};
   const wire = createV0SyncTransport(createV0ArtifactTransport({ ...f.transport, async read(peer, file, call) {
     return (hooks.read ?? f.transport.read)(peer, file, call);
@@ -75,7 +78,7 @@ function fixture(legacy = false, beforeBulkApply?: (db: Db) => void) {
     if (old && request.kind === "data" && ("bulkStoreV1" in request.operation.args || "bulk" in request.operation.args))
       throw new Error("Legacy peer rejects bulk operation arguments");
     if (hooks.before) await hooks.before(request, call);
-    const reply = await handleRelocateAgent(request, options) as { ok: boolean; value?: { outcome?: { value?: JsonObject } } };
+    const reply = (hooks.override?.(request) ?? await handleRelocateAgent(request, options)) as { ok: boolean; value?: { outcome?: { value?: JsonObject } } };
     const value = reply.value?.outcome?.value;
     if (value && "bulkStoreV1" in value) {
       if (old) delete value.bulkStoreV1;
@@ -91,6 +94,351 @@ function fixture(legacy = false, beforeBulkApply?: (db: Db) => void) {
   const restart = (clock = f.clock) => createSync({ ...f, clock, globalDb: f.global.db, stagingRoot: f.root, transport: wire, stores: receiving });
   return { f, remote, sync: restart(), restart, inbound, outbound, pushedChunks, pushedRanges, hooks, wire };
 }
+
+it.each(["absent", "present", "missing", "relative", "error", "unknown", "younger", "threshold", "multiple", "first-present", "second-present", "invalid-pins", "duplicate-pins", "release-new", "release-corrupt", "release-mismatch", "export-unreleased", "export-epoch", "export-malformed", "snapshot-header", "snapshot-hash", "artifact-id", "artifact-kind", "export-header-id", "export-header-machine", "release-machine", "orphan-null"] as const)("expires a real box export only when snapshot evidence is %s", async state => {
+  const { f, remote, sync } = fixture();
+  remote.global.db.prepare(insert).run("box-row", "fixture");
+  expect((await sync.sync(BOX)).filter(row => row.code)).toEqual([]);
+  const file = join(remote.global.root, "roam", "journal.db"), db = openDb(file, { fileMustExist: true }), now = Date.now();
+  let id = "", snapshotFile = "";
+  const snapshotPaths: string[] = [], snapshotChecks: string[] = [];
+  try {
+    const exports = db.prepare("SELECT operation_id, result_json FROM roam_operations WHERE kind='export'").all() as { operation_id: string; result_json: string }[];
+    const selected = exports.find(row => JSON.parse(row.result_json).value.artifact !== null);
+    expect(selected).toBeDefined();
+    id = selected!.operation_id;
+    const action = db.prepare("SELECT seq,result_json FROM roam_operation_actions WHERE operation_id=? AND action='export-snapshot'").get(id) as { seq: number; result_json: string };
+    expect(action).toBeDefined();
+    const snapshot = JSON.parse(action.result_json);
+    snapshotFile = snapshot.file; snapshotPaths.push(snapshotFile);
+    expect(existsSync(snapshotFile)).toBe(false);
+    if (state === "present") writeFileSync(snapshotFile, "keep");
+    if (state === "missing") delete snapshot.file;
+    if (state === "relative") snapshot.file = "relative";
+    if (state === "error") snapshot.file = "/\u0000";
+    if (state === "snapshot-header") snapshot.header = { ...snapshot.header, after: 999 };
+    if (state === "snapshot-hash") snapshot.sha256 = snapshot.sha256 === "f".repeat(64) ? "e".repeat(64) : "f".repeat(64);
+    if (state === "multiple" || state === "first-present" || state === "second-present") {
+      const second = { ...snapshot };
+      if (state === "first-present") { writeFileSync(snapshotFile, "keep"); second.file = `${snapshotFile}-second`; }
+      if (state === "second-present") { second.file = `${snapshotFile}-second`; writeFileSync(second.file, "keep"); snapshotFile = second.file; }
+      snapshotPaths.push(second.file);
+      const max = db.prepare("SELECT max(seq) AS seq FROM roam_operation_actions").get() as { seq: number };
+      db.prepare("UPDATE roam_operation_actions SET seq=? WHERE operation_id=? AND action='done'").run(max.seq + 2, id);
+      db.prepare("INSERT INTO roam_operation_actions(seq,operation_id,action,result_json) VALUES (?,?,'export-snapshot',?)")
+        .run(max.seq + 1, id, JSON.stringify(second));
+    }
+    if (state === "invalid-pins") writeLocal(remote.global.db, "sync-peer", HUB, { pending: null });
+    if (state === "duplicate-pins") {
+      writeLocal(remote.global.db, "sync-peer", HUB, { pending: {} });
+      const stream = `spider-local:sync-peer:${JSON.stringify([HUB, { pending: {}, different: true }])}`;
+      remote.global.db.prepare("INSERT INTO roam_cursors(peer_machine,peer_stream,last_seq) VALUES ('',?,0)").run(stream);
+    }
+    if (state === "unknown") db.prepare("UPDATE roam_operation_actions SET action='unknown-action' WHERE seq=?").run(action.seq);
+    else if (["missing", "relative", "error", "snapshot-header", "snapshot-hash"].includes(state)) db.prepare("UPDATE roam_operation_actions SET result_json=? WHERE seq=?").run(JSON.stringify(snapshot), action.seq);
+    const completedAt = state === "younger" ? now - 2 * 24 * 60 * 60_000 : state === "threshold" ? now - 7 * 24 * 60 * 60_000 : 1;
+    if (state === "younger") remote.ports.config.limits.retentionMs = 1;
+    expect(db.prepare("UPDATE roam_operations SET completed_at=? WHERE operation_id IN (?,?)").run(completedAt, id, `release-${id}`).changes).toBe(2);
+    if (state === "release-machine") db.prepare("UPDATE roam_operations SET machine_id=? WHERE operation_id=?").run(HUB, `release-${id}`);
+    if (state === "release-new") db.prepare("UPDATE roam_operations SET completed_at=? WHERE operation_id=?").run(now, `release-${id}`);
+    if (state === "release-corrupt") db.prepare("UPDATE roam_operation_actions SET result_json='{}' WHERE operation_id=? AND action='done'").run(`release-${id}`);
+    if (state === "release-mismatch") {
+      const releaseId = `release-${id}`, row = db.prepare("SELECT result_json FROM roam_operations WHERE operation_id=?").get(releaseId) as { result_json: string };
+      const result = JSON.parse(row.result_json);
+      result.value.sha256 = result.value.sha256 === "f".repeat(64) ? "e".repeat(64) : "f".repeat(64);
+      const encoded = JSON.stringify(result);
+      db.prepare("UPDATE roam_operations SET result_json=? WHERE operation_id=?").run(encoded, releaseId);
+      db.prepare("UPDATE roam_operation_actions SET result_json=? WHERE operation_id=? AND action='done'").run(encoded, releaseId);
+    }
+    if (state === "export-unreleased") db.prepare("UPDATE roam_operations SET released=0 WHERE operation_id=?").run(id);
+    if (state === "export-epoch") db.prepare("UPDATE roam_operations SET expected_epoch=1 WHERE operation_id=?").run(id);
+    if (state === "export-malformed") db.prepare("UPDATE roam_operations SET references_json='{' WHERE operation_id=?").run(id);
+    if (state === "orphan-null") {
+      const releaseId = `release-${id}`, encoded = JSON.stringify({ value: { released: null } });
+      db.prepare("UPDATE roam_operations SET result_json=? WHERE operation_id=?").run(encoded, releaseId);
+      db.prepare("UPDATE roam_operation_actions SET result_json=? WHERE operation_id=? AND action='done'").run(encoded, releaseId);
+      db.prepare("DELETE FROM roam_operation_actions WHERE operation_id=?").run(id);
+      db.prepare("DELETE FROM roam_operations WHERE operation_id=?").run(id);
+    }
+    if (state === "export-header-id" || state === "export-header-machine") {
+      const result = JSON.parse(selected!.result_json);
+      if (state === "export-header-id") result.value.header.batchId = "00000000-0000-4000-8000-000000000099";
+      else result.value.header.senderMachine = HUB;
+      snapshot.header = result.value.header;
+      db.prepare("UPDATE roam_operation_actions SET result_json=? WHERE seq=?").run(JSON.stringify(snapshot), action.seq);
+      const encoded = JSON.stringify(result);
+      db.prepare("UPDATE roam_operations SET result_json=? WHERE operation_id=?").run(encoded, id);
+      db.prepare("UPDATE roam_operation_actions SET result_json=? WHERE operation_id=? AND action='done'").run(encoded, id);
+    }
+    if (state === "artifact-id" || state === "artifact-kind") {
+      const result = JSON.parse(selected!.result_json);
+      if (state === "artifact-id") result.value.artifact.id = "another";
+      else result.value.artifact.kind = "workspace";
+      const encoded = JSON.stringify(result);
+      db.prepare("UPDATE roam_operations SET result_json=? WHERE operation_id=?").run(encoded, id);
+      db.prepare("UPDATE roam_operation_actions SET result_json=? WHERE operation_id=? AND action='done'").run(encoded, id);
+    }
+  } finally { db.close(); }
+  let fire!: () => void, finished!: () => void;
+  const done = new Promise<void>(resolve => { finished = resolve; });
+  const clock = { now: () => now, later(ms: number, fn: () => void) { if (ms === 0) fire = fn; else finished(); return () => {}; } };
+  const originalLstat = nodeFs.lstatSync;
+  const lstat = state === "first-present" ? vi.spyOn(nodeFs, "lstatSync").mockImplementation(((path, options) => {
+    if (typeof path === "string" && snapshotPaths.includes(path)) snapshotChecks.push(path);
+    return Reflect.apply(originalLstat, nodeFs, [path, options]);
+  }) as typeof nodeFs.lstatSync) : undefined;
+  if (lstat) syncBuiltinESMExports();
+  const stop = scheduleOldMoveCopies(remote.global.root, remote.ports.config, clock, remote.global.db);
+  try { fire(); await done; await stop(); } finally { if (lstat) { lstat.mockRestore(); syncBuiltinESMExports(); } }
+  if (state === "first-present") expect(snapshotChecks).toEqual(snapshotPaths);
+  const journal = remote.ports.journal as ArtifactJournal;
+  if (state === "absent" || state === "multiple") {
+    expect(journal.lookupOperation(id)).toBeNull();
+    expect(journal.lookupOperation(`release-${id}`)).toBeNull();
+  } else {
+    if (state === "orphan-null") expect(journal.lookupOperation(id)).toBeNull();
+    else expect(journal.lookupOperation(id)?.state).toBe("done");
+    expect(journal.lookupOperation(`release-${id}`)?.state).toBe("done");
+    if (state === "present" || state === "first-present" || state === "second-present") expect(readFileSync(snapshotFile, "utf8")).toBe("keep");
+  }
+});
+
+it("revisits a real box export on the next daily cleanup", async () => {
+  const { f, remote, sync } = fixture();
+  remote.global.db.prepare(insert).run("daily-row", "fixture");
+  expect((await sync.sync(BOX)).filter(row => row.code)).toEqual([]);
+  let now = Date.now(), id = "";
+  const db = openDb(join(remote.global.root, "roam", "journal.db"), { fileMustExist: true });
+  try {
+    const exports = db.prepare("SELECT operation_id,result_json FROM roam_operations WHERE kind='export'").all() as { operation_id: string; result_json: string }[];
+    id = exports.find(row => JSON.parse(row.result_json).value.artifact !== null)!.operation_id;
+    db.prepare("UPDATE roam_operations SET completed_at=? WHERE operation_id IN (?,?)")
+      .run(now - 6 * 24 * 60 * 60_000, id, `release-${id}`);
+  } finally { db.close(); }
+  let scheduled!: () => void, delay = -1, finished!: () => void;
+  let done = new Promise<void>(resolve => { finished = resolve; });
+  const clock = { now: () => now, later(ms: number, fn: () => void) {
+    scheduled = fn; delay = ms; if (ms !== 0) finished(); return () => {};
+  } };
+  const stop = scheduleOldMoveCopies(remote.global.root, remote.ports.config, clock, remote.global.db);
+  expect(delay).toBe(0); scheduled(); await done;
+  const journal = remote.ports.journal as ArtifactJournal;
+  expect(journal.lookupOperation(id)?.state).toBe("done");
+  expect(delay).toBe(24 * 60 * 60_000);
+  now += 2 * 24 * 60 * 60_000;
+  done = new Promise<void>(resolve => { finished = resolve; });
+  scheduled(); await done; await stop();
+  expect(journal.lookupOperation(id)).toBeNull();
+  expect(journal.lookupOperation(`release-${id}`)).toBeNull();
+});
+
+it("expires an explicit null hub cleanup acknowledgement without an export", async () => {
+  const { f, remote, sync } = fixture();
+  remote.global.db.prepare(insert).run("null-release", "fixture");
+  expect((await sync.sync(BOX)).filter(row => row.code)).toEqual([]);
+  const file = join(f.global.root, "roam", "journal.db"), db = openDb(file, { fileMustExist: true });
+  let id = "";
+  try {
+    const exports = db.prepare("SELECT operation_id,result_json FROM roam_operations WHERE kind='export'").all() as { operation_id: string; result_json: string }[];
+    id = exports.find(row => JSON.parse(row.result_json).value.artifact !== null)!.operation_id;
+    const releaseId = `release-${id}`, encoded = JSON.stringify({ value: { released: null } });
+    db.prepare("DELETE FROM roam_operation_actions WHERE operation_id=?").run(id);
+    db.prepare("DELETE FROM roam_operations WHERE operation_id=?").run(id);
+    db.prepare("UPDATE roam_operations SET result_json=?,completed_at=1 WHERE operation_id=?").run(encoded, releaseId);
+    db.prepare("UPDATE roam_operation_actions SET result_json=? WHERE operation_id=? AND action='done'").run(encoded, releaseId);
+  } finally { db.close(); }
+  let fire!: () => void, finished!: () => void;
+  const done = new Promise<void>(resolve => { finished = resolve; });
+  const clock = { now: () => Date.now(), later(ms: number, fn: () => void) { if (ms === 0) fire = fn; else finished(); return () => {}; } };
+  const stop = scheduleOldMoveCopies(f.global.root, f.config, clock, f.global.db);
+  fire(); await done; await stop();
+  expect((f.journal as ArtifactJournal).lookupOperation(`release-${id}`)).toBeNull();
+});
+
+it("keeps a null hub release when its export is unreadable", async () => {
+  const { f, remote, sync } = fixture();
+  remote.global.db.prepare(insert).run("unreadable-export", "fixture");
+  expect((await sync.sync(BOX)).filter(row => row.code)).toEqual([]);
+  const db = openDb(join(f.global.root, "roam", "journal.db"), { fileMustExist: true });
+  let id = "";
+  try {
+    const exports = db.prepare("SELECT operation_id,result_json FROM roam_operations WHERE kind='export'").all() as { operation_id: string; result_json: string }[];
+    id = exports.find(row => JSON.parse(row.result_json).value.artifact !== null)!.operation_id;
+    const releaseId = `release-${id}`, encoded = JSON.stringify({ value: { released: null } });
+    db.prepare("UPDATE roam_operations SET result_json=?,completed_at=1 WHERE operation_id=?").run(encoded, releaseId);
+    db.prepare("UPDATE roam_operation_actions SET result_json=? WHERE operation_id=? AND action='done'").run(encoded, releaseId);
+    db.prepare("UPDATE roam_operations SET references_json='{',completed_at=1 WHERE operation_id=?").run(id);
+  } finally { db.close(); }
+  let fire!: () => void, finished!: () => void;
+  const done = new Promise<void>(resolve => { finished = resolve; });
+  const clock = { now: () => Date.now(), later(ms: number, fn: () => void) { if (ms === 0) fire = fn; else finished(); return () => {}; } };
+  const stop = scheduleOldMoveCopies(f.global.root, f.config, clock, f.global.db);
+  fire(); await done; await stop();
+  const journal = f.journal as ArtifactJournal;
+  expect(journal.lookupOperation(id)?.state).toBe("done");
+  expect(journal.lookupOperation(`release-${id}`)?.state).toBe("done");
+});
+
+it("keeps a hub export and release when their recorded hashes disagree", async () => {
+  const { f, remote, sync } = fixture();
+  remote.global.db.prepare(insert).run("mismatch", "fixture");
+  expect((await sync.sync(BOX)).filter(row => row.code)).toEqual([]);
+  const db = openDb(join(f.global.root, "roam", "journal.db"), { fileMustExist: true });
+  let id = "";
+  try {
+    const exports = db.prepare("SELECT operation_id,result_json FROM roam_operations WHERE kind='export'").all() as { operation_id: string; result_json: string }[];
+    id = exports.find(row => JSON.parse(row.result_json).value.artifact !== null)!.operation_id;
+    const releaseId = `release-${id}`;
+    const saved = db.prepare("SELECT result_json FROM roam_operations WHERE operation_id=?").get(releaseId) as { result_json: string };
+    const result = JSON.parse(saved.result_json);
+    result.value.sha256 = result.value.sha256 === "f".repeat(64) ? "e".repeat(64) : "f".repeat(64);
+    const encoded = JSON.stringify(result);
+    db.prepare("UPDATE roam_operations SET result_json=?,completed_at=1 WHERE operation_id=?").run(encoded, releaseId);
+    db.prepare("UPDATE roam_operation_actions SET result_json=? WHERE operation_id=? AND action='done'").run(encoded, releaseId);
+    db.prepare("UPDATE roam_operations SET completed_at=1 WHERE operation_id=?").run(id);
+  } finally { db.close(); }
+  let fire!: () => void, finished!: () => void;
+  const done = new Promise<void>(resolve => { finished = resolve; });
+  const clock = { now: () => Date.now(), later(ms: number, fn: () => void) { if (ms === 0) fire = fn; else finished(); return () => {}; } };
+  const stop = scheduleOldMoveCopies(f.global.root, f.config, clock, f.global.db);
+  fire(); await done; await stop();
+  const journal = f.journal as ArtifactJournal;
+  expect(journal.lookupOperation(id)?.state).toBe("done");
+  expect(journal.lookupOperation(`release-${id}`)?.state).toBe("done");
+});
+
+it.each(["hub", "box"] as const)("expires schema 14 exports on the %s but keeps invalid schema versions", async role => {
+  const { f, remote, sync } = fixture();
+  remote.global.db.prepare(insert).run("schema-row", "fixture");
+  expect((await sync.sync(BOX)).filter(row => row.code)).toEqual([]);
+  const root = role === "hub" ? f.global.root : remote.global.root;
+  const journal = (role === "hub" ? f.journal : remote.ports.journal) as ArtifactJournal;
+  const file = join(root, "roam", "journal.db"), db = openDb(file, { fileMustExist: true });
+  const ids: string[] = [];
+  try {
+    const source = db.prepare("SELECT * FROM roam_operations WHERE kind='export' AND json_extract(result_json,'$.value.artifact') IS NOT NULL").get() as Record<string, unknown>;
+    expect(source).toBeDefined();
+    const actions = db.prepare("SELECT action,result_json FROM roam_operation_actions WHERE operation_id=? ORDER BY seq").all(source.operation_id) as { action: string; result_json: string }[];
+    const release = db.prepare("SELECT * FROM roam_operations WHERE operation_id=?").get(`release-${source.operation_id}`) as Record<string, unknown>;
+    expect(release).toBeDefined();
+    for (const [i, schema] of [14, 0, 1.5, "14", SCHEMA_VERSION + 1].entries()) {
+      const id = `00000000-0000-4000-8000-${String(i + 100).padStart(12, "0")}`;
+      ids.push(id);
+      const exported = JSON.parse(source.result_json as string);
+      exported.value.header.batchId = id; exported.value.header.schema = schema; exported.value.artifact.id = id;
+      const result = JSON.stringify(exported);
+      db.prepare(`INSERT INTO roam_operations(operation_id,machine_id,expected_epoch,kind,digest,result_json,references_json,released,completed_at)
+        VALUES (?,?,?,?,?,?,?,?,1)`).run(id, source.machine_id, source.expected_epoch, source.kind, source.digest, result, source.references_json, 1);
+      for (const action of actions) {
+        const value = JSON.parse(action.result_json);
+        if (action.action === "export-snapshot") { value.header.batchId = id; value.header.schema = schema; }
+        db.prepare("INSERT INTO roam_operation_actions(operation_id,action,result_json) VALUES (?,?,?)")
+          .run(id, action.action, action.action === "done" ? result : JSON.stringify(value));
+      }
+      const released = JSON.parse(release.result_json as string);
+      if (released.value.released !== null) released.value.released = id;
+      const releaseResult = JSON.stringify(released), releaseId = `release-${id}`;
+      db.prepare(`INSERT INTO roam_operations(operation_id,machine_id,expected_epoch,kind,digest,result_json,references_json,released,completed_at)
+        VALUES (?,?,?,?,?,?,?,?,1)`).run(releaseId, release.machine_id, release.expected_epoch, release.kind, release.digest, releaseResult, release.references_json, release.released);
+      db.prepare("INSERT INTO roam_operation_actions(operation_id,action,result_json) VALUES (?,'done',?)").run(releaseId, releaseResult);
+    }
+  } finally { db.close(); }
+  let fire!: () => void, finished!: () => void;
+  const done = new Promise<void>(resolve => { finished = resolve; });
+  const clock = { now: () => Date.now(), later(ms: number, fn: () => void) { if (ms === 0) fire = fn; else finished(); return () => {}; } };
+  const stop = scheduleOldMoveCopies(root, role === "hub" ? f.config : remote.ports.config, clock, role === "hub" ? f.global.db : remote.global.db);
+  fire(); await done; await stop();
+  expect(journal.lookupOperation(ids[0])).toBeNull();
+  expect(journal.lookupOperation(`release-${ids[0]}`)).toBeNull();
+  for (const id of ids.slice(1)) {
+    expect(journal.lookupOperation(id)?.state).toBe("done");
+    expect(journal.lookupOperation(`release-${id}`)?.state).toBe("done");
+  }
+});
+
+it("preserves every journal ID belonging to an in-flight pull", async () => {
+  const { f, remote, sync, hooks } = fixture();
+  remote.global.db.prepare(insert).run("pending-row", "fixture");
+  hooks.after = (request, value) => {
+    if (request.kind === "data" && request.operation.kind === "release-export" && value) throw new Error("Lost release reply");
+  };
+  expect(await sync.sync(BOX)).toEqual(expect.arrayContaining([expect.objectContaining({ code: 3 })]));
+  const pending = loadPeerState(f.global.db, BOX, f.config.limits.targetBatchBytes).pending["pull:global"];
+  expect(pending).toBeDefined();
+  const ids = [pending.id, `pull-${pending.id}`, `send-${pending.id}`, `accept-${pending.id}`, `import-${pending.id}`, `release-${pending.id}`];
+  const journal = f.journal as ArtifactJournal;
+  for (const [id, kind] of [[ids[2], "artifact-transfer"], [ids[4], "import"]] as const) {
+    if (!journal.lookupOperation(id)) {
+      journal.begin({ id, machineId: BOX, expectedEpoch: null, kind, args: {} }); journal.record(id, "done", {});
+    }
+  }
+  const before = ids.map(id => ({ state: journal.lookupOperation(id), actions: journal.read(id) }));
+  expect(before.every(row => row.state !== null)).toBe(true);
+  const db = openDb(join(f.global.root, "roam", "journal.db"), { fileMustExist: true });
+  try { for (const id of ids) db.prepare("UPDATE roam_operations SET completed_at=CASE WHEN result_json IS NULL THEN NULL ELSE 1 END,released=1 WHERE operation_id=?").run(id); }
+  finally { db.close(); }
+  let fire!: () => void, finished!: () => void;
+  const done = new Promise<void>(resolve => { finished = resolve; });
+  const clock = { now: () => Date.now(), later(ms: number, fn: () => void) { if (ms === 0) fire = fn; else finished(); return () => {}; } };
+  const stop = scheduleOldMoveCopies(f.global.root, f.config, clock, f.global.db);
+  fire(); await done; await stop();
+  expect(ids.map(id => ({ state: journal.lookupOperation(id), actions: journal.read(id) }))).toEqual(before);
+});
+
+it.each([
+  ["hub", "small"], ["hub", "bulk"], ["hub", "empty"],
+  ["box", "small"], ["box", "bulk"], ["box", "empty"],
+] as const)("expires a real %s %s export after seven days", async (role, size) => {
+  const { f, remote, sync } = fixture();
+  if (size !== "empty") for (let i = 0; i < (size === "bulk" ? 3 : 1); i++)
+    remote.global.db.prepare(insert).run(`entry-${i}`, "fixture".repeat(size === "bulk" ? 200 : 1));
+  expect((await sync.sync(BOX)).filter(row => row.code)).toEqual([]);
+  const root = role === "hub" ? f.global.root : remote.global.root;
+  const journal = (role === "hub" ? f.journal : remote.ports.journal) as ArtifactJournal;
+  const db = openDb(join(root, "roam", "journal.db"), { fileMustExist: true });
+  let id = "", release = false;
+  try {
+    const exports = db.prepare("SELECT operation_id,result_json,released FROM roam_operations WHERE kind='export'").all() as
+      { operation_id: string; result_json: string; released: number }[];
+    const selected = exports.find(row => (JSON.parse(row.result_json).value.artifact === null) === (size === "empty"));
+    expect(selected).toBeDefined();
+    if (size === "bulk") expect(JSON.parse(selected!.result_json).value.artifact.kind).toBe("bulk-batch");
+    expect(selected!.released).toBe(1);
+    id = selected!.operation_id;
+    release = !!db.prepare("SELECT 1 FROM roam_operations WHERE operation_id=?").get(`release-${id}`);
+    db.prepare("UPDATE roam_operations SET completed_at=1 WHERE operation_id IN (?,?)").run(id, `release-${id}`);
+  } finally { db.close(); }
+  let fire!: () => void, finished!: () => void;
+  const done = new Promise<void>(resolve => { finished = resolve; });
+  const clock = { now: () => Date.now(), later(ms: number, fn: () => void) { if (ms === 0) fire = fn; else finished(); return () => {}; } };
+  const stop = scheduleOldMoveCopies(root, role === "hub" ? f.config : remote.ports.config, clock, role === "hub" ? f.global.db : remote.global.db);
+  fire(); await done; await stop();
+  expect(journal.lookupOperation(id)).toBeNull();
+  if (release) expect(journal.lookupOperation(`release-${id}`)).toBeNull();
+});
+
+it.each(["small", "bulk", "empty"] as const)("records real %s sync actions on both roles", async size => {
+  const { f, remote, sync } = fixture();
+  if (size !== "empty") for (const [db, prefix] of [[f.global.db, "hub"], [remote.global.db, "box"]] as const) {
+    for (let i = 0; i < (size === "bulk" ? 3 : 1); i++) db.prepare(insert).run(`${prefix}-${i}`, prefix.repeat(size === "bulk" ? 250 : 3));
+  }
+  expect((await sync.sync(BOX)).filter(row => row.code)).toEqual([]);
+  for (const [role, root] of [["hub", f.global.root], ["box", remote.global.root]] as const) {
+    const db = openDb(join(root, "roam", "journal.db"), { fileMustExist: true });
+    try {
+      const rows = db.prepare(`SELECT o.kind, a.action FROM roam_operations o JOIN roam_operation_actions a USING(operation_id)
+        WHERE o.result_json IS NOT NULL ORDER BY o.operation_id,a.seq`).all() as { kind: string; action: string }[];
+      const shapes: Record<string, string[]> = {};
+      for (const row of rows) (shapes[row.kind] ??= []).push(row.action);
+      const names = Object.fromEntries(Object.entries(shapes).map(([kind, actions]) => [kind, [...new Set(actions)].sort()]));
+      const common = size === "empty" ? {} : role === "hub" ? {
+        "sync-accept": ["done", "staged"], import: ["done"], "artifact-pull": ["done"],
+        "release-export": ["done"], "artifact-transfer": size === "bulk" ? ["bulk-chunks", "done", "layout"] : ["done", "layout"],
+      } : { import: ["done", "validation-attempt"], "release-export": ["done"], "artifact-transfer": ["done"] };
+      expect(names).toEqual({ export: role === "hub" ? ["done"] : ["done", "export-snapshot"], ...common });
+    } finally { db.close(); }
+  }
+});
 
 it.each(["push", "pull"] as const)("sends a large %s backlog as one gzip artifact to a capable peer", async direction => {
   const { f, remote, sync, inbound, outbound } = fixture();
@@ -273,6 +621,37 @@ it.each(["batch", "bulk-batch"] as const)("recovers a lost %s pull release reply
   expect(await restart().sync(BOX)).toEqual([]);
 });
 
+function forgetHistoricalBoxBatch(root: string, id: string): void {
+  const db = openDb(join(root, "roam", "journal.db"), { fileMustExist: true });
+  try { db.raw.transaction(() => {
+    for (const operationId of [id, `release-${id}`]) {
+      db.prepare("DELETE FROM roam_operation_actions WHERE operation_id=?").run(operationId);
+      expect(db.prepare("DELETE FROM roam_operations WHERE operation_id=?").run(operationId).changes).toBe(1);
+    }
+  }).immediate(); } finally { db.close(); }
+}
+
+it("recovers an expired release from a peer using the older missing-export response", async () => {
+  const { f, remote, sync, restart, hooks } = fixture();
+  remote.global.db.prepare(insert).run("old-peer-row", "fixture");
+  hooks.after = (request, value) => {
+    if (request.kind === "data" && request.operation.kind === "release-export" && value) throw new Error("Lost committed reply");
+  };
+  expect(await sync.sync(BOX)).toEqual(expect.arrayContaining([expect.objectContaining({ code: 3 })]));
+  const pending = loadPeerState(f.global.db, BOX, f.config.limits.targetBatchBytes).pending["pull:global"];
+  forgetHistoricalBoxBatch(remote.global.root, pending.id);
+  hooks.after = undefined;
+  hooks.override = request => {
+    if (request.kind !== "data" || request.operation.kind !== "release-export" || request.operation.args.exportId !== pending.id) return undefined;
+    remote.ports.journal.begin(request.operation);
+    return { ok: true, value: { version: 1, outcome: { code: 1, reason: "Agent operation failed", operationId: request.operation.id,
+      home: null, epoch: null, repairCommand: null, value: null, operationKind: "release-export", causeCode: "unexpected-release-export" } } };
+  };
+  expect((await restart().sync(BOX)).filter(row => row.code)).toEqual([]);
+  expect(f.global.db.prepare("SELECT count(*) FROM roam_receipts WHERE peer_machine=?").pluck().get(BOX)).toBe(1);
+  expect((remote.ports.journal as ArtifactJournal).lookupOperation(`release-${pending.id}`)?.state).toBe("pending");
+});
+
 it.each(["batch", "bulk-batch"] as const)("completes a committed %s pull after the peer pruned its release history", async kind => {
   const { f, remote, sync, restart, hooks } = fixture();
   const rows = kind === "batch" ? ["a"] : ["a", "b", "c"];
@@ -283,7 +662,7 @@ it.each(["batch", "bulk-batch"] as const)("completes a committed %s pull after t
   };
   expect(await sync.sync(BOX)).toEqual(expect.arrayContaining([expect.objectContaining({ code: 3 })]));
   const pending = loadPeerState(f.global.db, BOX, f.config.limits.targetBatchBytes).pending["pull:global"];
-  (remote.ports.journal as ArtifactJournal).prune(Date.now() + 10_000, 1);
+  forgetHistoricalBoxBatch(remote.global.root, pending.id);
   expect(remote.ports.journal.read(pending.id)).toEqual([]);
   hooks.after = undefined;
   expect((await restart().sync(BOX)).filter(row => row.code)).toEqual([]);
@@ -336,7 +715,7 @@ it.each([
   const outgoing = openOutgoingStaging(remote.ports.root, remote.ports.config.limits, false);
   try { expect(outgoing.inspect(pending.id).current !== null).toBe(exportState === "present"); } finally { outgoing.close(); }
   if (exportState === "pruned") {
-    (remote.ports.journal as ArtifactJournal).prune(Date.now() + 10_000, 1);
+    forgetHistoricalBoxBatch(remote.global.root, pending.id);
     expect(remote.ports.journal.read(pending.id)).toEqual([]);
     expect(remote.ports.journal.read(`release-${pending.id}`)).toEqual([]);
     remote.global.db.prepare(insert).run("z", "z".repeat(1000));
@@ -383,8 +762,8 @@ it.each([
   }
   if (exportState === "pruned") {
     hooks.after = (request, value) => {
-      if (request.kind === "data" && request.operation.kind === "release-export" && value)
-        throw new Error("Second release reply lost after deletion");
+      if (request.kind === "data" && request.operation.kind === "release-export" && request.operation.args.exportId !== pending.id && value)
+        throw new Error("Replacement release reply lost after deletion");
     };
     expect(await resumed.sync(BOX)).toEqual(expect.arrayContaining([expect.objectContaining({ code: 3 })]));
     // The forgotten export is dropped at once; its replacement recovers like any lost release.

@@ -1,14 +1,15 @@
 import { createHash } from "node:crypto";
 import type { IntercomIntakeFence } from "@spider/intercom/protocol";
 import { isIntercomIntakeFence } from "../../intercom/src/broker/protocol";
-import { closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync } from "node:fs";
+import { closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, parse, resolve } from "node:path";
-import { assertTestConfigPath, openDb, openDbReadOnly, withRetry } from "@spider/db-core";
+import { isDeepStrictEqual } from "node:util";
+import { assertTestConfigPath, openDb, openDbReadOnly, SCHEMA_VERSION, withRetry } from "@spider/db-core";
 import type { Db } from "@spider/db-core";
 import { enforcePrivateSqliteMode, reserveSqliteFile } from "@spider/db-core/roam/sqlite-file";
-import type { JsonObject, StoreKey } from "@spider/db-core/roam/types";
-import { storeScope } from "@spider/db-core/roam/codec";
-import type { Journal, JournalOperationState, Operation } from "./contracts";
+import type { BatchHeader, JsonObject, StoreKey } from "@spider/db-core/roam/types";
+import { assertBatchHeader, storeScope } from "@spider/db-core/roam/codec";
+import type { Journal, JournalOperationState, Operation, RoamConfig } from "./contracts";
 import { isMachineId } from "./machine-id";
 import { openDiagnosticSnapshot } from "./diagnostic-snapshot";
 import { isProvisionFailureReason, isProvisionSuccessReason, type ProvisionTerminalReceipt } from "./provision-contracts";
@@ -274,13 +275,13 @@ function resultReferences(value: unknown): string[] {
 }
 export interface ArtifactJournal extends Journal {
   begin(operation: Operation, pinnedLook?: { digest: string; noSettings: boolean }): ReturnType<Journal["begin"]>;
+  beginRelease(operation: Operation): ReturnType<Journal["begin"]> | null;
   lookupOperation(id: string): JournalOperationState | null;
   hasArtifactReference(value: string): boolean;
   referenceCheck(): (value: string) => boolean;
   releaseArtifact(value: string): void;
   cancel(id: string): void;
   finishProvision(id: string, receipt: ProvisionTerminalReceipt): void;
-  prune(now: number, retentionMs: number, retained?: (value: string) => boolean): string[];
 }
 type ReferenceRow = { operation_id: string; machine_id: string; kind: string; result_json: string | null; references_json: string | null; released: number; completed_at: number | null };
 function rowReferences(db: Db, row: ReferenceRow): Set<string> {
@@ -357,6 +358,209 @@ export function migratePeerReservationTables(db: Db): void {
   `);
 }
 
+type RetentionRow = { operation_id: string; machine_id: string; expected_epoch: number | null; kind: string; digest: string;
+  released: number; completed_at: number; result_bytes: number; references_bytes: number | null };
+type RetentionEvidence = { row: RetentionRow; result: JsonObject; actions: { action: string; result: JsonObject }[] };
+const retentionBatch = 128, retentionActions = 256, retentionResultBytes = 1024 * 1024, retentionPageBytes = 2 * 1024 * 1024;
+const retentionBudget = Symbol("retention budget");
+function retentionBatchId(kind: string, id: string): string | null {
+  if (kind === "export" || kind === "ledger-proof") return isMachineId(id) ? id : null;
+  const prefix: Record<string, string> = { "artifact-pull": "pull-", "artifact-transfer": "send-", "sync-accept": "accept-", import: "import-", "release-export": "release-" };
+  const start = prefix[kind];
+  if (!start || !id.startsWith(start)) return null;
+  const batch = id.slice(start.length);
+  return isMachineId(batch) ? batch : null;
+}
+function retentionObject(value: unknown): value is JsonObject {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+export function assertStoredBatchHeader(value: unknown): asserts value is BatchHeader {
+  if (!retentionObject(value) || typeof value.schema !== "number" || !Number.isInteger(value.schema) ||
+      value.schema < 1 || value.schema > SCHEMA_VERSION) throw new Error("Invalid stored batch schema");
+  assertBatchHeader({ ...value, schema: SCHEMA_VERSION });
+}
+function retentionExport(evidence: RetentionEvidence, id: string): { empty: boolean; sha256: string | null } | null {
+  const value = evidence.result.value;
+  if (!retentionObject(value)) return null;
+  try { assertStoredBatchHeader(value.header); } catch { return null; }
+  const header = value.header;
+  if (header.batchId !== id || header.senderMachine !== evidence.row.machine_id) return null;
+  const artifact = value.artifact;
+  let sha256: string | null = null;
+  if (header.count === 0) { if (artifact !== null) return null; }
+  else {
+    if (!retentionObject(artifact) || artifact.id !== id || !["batch", "bulk-batch"].includes(String(artifact.kind)) || !sha256Value(artifact.sha256)) return null;
+    sha256 = artifact.sha256;
+  }
+  let snapshotsAbsent = true;
+  for (const action of evidence.actions) {
+    if (action.action !== "export-snapshot") continue;
+    const snapshot = action.result;
+    if (!isDeepStrictEqual(snapshot.header, header) || !sha256Value(snapshot.sha256) ||
+        sha256 !== null && snapshot.sha256 !== sha256) snapshotsAbsent = false;
+    if (typeof snapshot.file !== "string" || !isAbsolute(snapshot.file)) { snapshotsAbsent = false; continue; }
+    try { if (lstatSync(snapshot.file, { throwIfNoEntry: false })) snapshotsAbsent = false; } catch { snapshotsAbsent = false; }
+  }
+  return snapshotsAbsent ? { empty: header.count === 0, sha256 } : null;
+}
+function sha256Value(value: unknown): value is string { return typeof value === "string" && /^[a-f0-9]{64}$/.test(value); }
+
+function checkedRetentionJournal(file: string): boolean {
+  if (!isAbsolute(file) || resolve(file) !== file) throw unsafe();
+  const parent = dirname(file);
+  try {
+    const stat = lstatSync(parent);
+    if (stat.isSymbolicLink() || realpathSync(parent) !== parent) throw unsafe();
+    checkOwned(stat, true);
+    if (process.platform !== "win32" && (stat.mode & 0o7777) !== 0o700) throw unsafe();
+  } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
+  return checkPeerReservationDatabase(file);
+}
+
+/** Expire only settled sync evidence. Missing, ambiguous or unreadable evidence stays. */
+export async function pruneJournal(file: string, cutoff: number, role: RoamConfig["role"], pinned: ReadonlySet<string>, stopped: () => boolean, signal?: AbortSignal): Promise<number> {
+  if (!Number.isSafeInteger(cutoff) || cutoff < 0 || !["hub", "box"].includes(role)) throw new Error("Invalid journal retention");
+  if (!checkedRetentionJournal(file)) return 0;
+  let removed = 0, busyAttempts = 0;
+  const run = async () => {
+    const db = openDb(file, { fileMustExist: true, busyTimeoutMs: 0, checkpointOnClose: false });
+    let proofKept = false;
+    try {
+      db.pragma("synchronous = FULL");
+      const metadata = `operation_id,machine_id,expected_epoch,kind,digest,released,completed_at,
+        octet_length(result_json) AS result_bytes,octet_length(references_json) AS references_bytes`;
+      const find = db.prepare(`SELECT ${metadata} FROM roam_operations WHERE operation_id=?`);
+      const page = db.prepare(`SELECT ${metadata} FROM roam_operations INDEXED BY roam_operations_retention
+        WHERE completed_at <= ? AND (completed_at,operation_id) > (?,?) ORDER BY completed_at,operation_id LIMIT ?`);
+      const headers = db.prepare(`SELECT action,octet_length(result_json) AS bytes FROM roam_operation_actions
+        WHERE operation_id=? ORDER BY seq LIMIT ?`);
+      const values = db.prepare("SELECT action,result_json FROM roam_operation_actions WHERE operation_id=? ORDER BY seq LIMIT ?");
+      const body = db.prepare("SELECT result_json,references_json FROM roam_operations WHERE operation_id=?");
+      const reservation = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='roam_peer_reservations'").get()
+        ? db.prepare("SELECT 1 FROM roam_peer_reservations WHERE machine_id=? AND operation_id IN (?,?)") : null;
+      const deleteActions = db.prepare("DELETE FROM roam_operation_actions WHERE operation_id=?");
+      const deleteOperation = db.prepare("DELETE FROM roam_operations WHERE operation_id=?");
+      const deleteStops = db.prepare("DELETE FROM roam_relocate_stop_checks WHERE seq IN (SELECT seq FROM roam_relocate_stop_checks WHERE recorded_at <= ? ORDER BY recorded_at LIMIT 128)");
+      const progress = db.prepare("SELECT completed_at,operation_id FROM roam_journal_sweep WHERE id=1").get() as { completed_at: number; operation_id: string } | undefined;
+      if (progress && (!Number.isSafeInteger(progress.completed_at) || typeof progress.operation_id !== "string")) throw new Error("Invalid journal sweep cursor");
+      let afterTime = progress?.completed_at ?? -1, afterId = progress?.operation_id ?? "";
+      const walTooLarge = () => (lstatSync(`${file}-wal`, { throwIfNoEntry: false })?.size ?? 0) > 64 * 1024 * 1024;
+      while (!stopped()) {
+        // An open connection keeps the file at its largest size, so shrink it before giving up.
+        if (walTooLarge()) db.pragma("wal_checkpoint(TRUNCATE)");
+        if (walTooLarge()) {
+          console.error("Roam journal cleanup stopped: WAL exceeds 64 MiB; continuing on the next pass.");
+          break;
+        }
+        let exhausted = false, committed = 0;
+        db.raw.transaction(() => {
+          if (stopped()) return;
+          const rows = page.all(cutoff, afterTime, afterId, retentionBatch) as RetentionRow[];
+          if (!rows.length) {
+            deleteStops.run(cutoff);
+            db.prepare("DELETE FROM roam_journal_sweep WHERE id=1").run();
+            exhausted = true; return;
+          }
+          let decoded = 0, last: RetentionRow | undefined;
+          const started = performance.now();
+          const inspect = (row: RetentionRow): RetentionEvidence | null | typeof retentionBudget => {
+            const batch = retentionBatchId(row.kind, row.operation_id);
+            if (!batch || pinned.has(batch) || !isMachineId(row.machine_id) || row.expected_epoch !== null || !sha256Value(row.digest) ||
+                !Number.isSafeInteger(row.completed_at) || row.completed_at >= cutoff || ![0, 1].includes(row.released) ||
+                !Number.isSafeInteger(row.result_bytes) ||
+                !(row.references_bytes === null || Number.isSafeInteger(row.references_bytes) && row.references_bytes >= 0) ||
+                row.kind !== "ledger-proof" && row.kind !== "release-export" && row.released !== 1 ||
+                reservation?.get(row.machine_id, row.operation_id, `${row.operation_id}-install`)) return null;
+            const actions = headers.all(row.operation_id, retentionActions + 1) as { action: string; bytes: number }[];
+            const allowed: Record<string, readonly string[]> = { export: ["export-snapshot"], "sync-accept": ["staged"],
+              "artifact-transfer": ["layout", "bulk-chunks"], import: ["validation-attempt"] };
+            if (!actions.length || actions.length > retentionActions || actions.at(-1)?.action !== "done" ||
+                actions.slice(0, -1).some(action => !allowed[row.kind]?.includes(action.action)) ||
+                actions.some(action => !Number.isSafeInteger(action.bytes) || action.bytes < 2 || action.bytes > retentionResultBytes)) return null;
+            const bytes = row.result_bytes + (row.references_bytes ?? 0) + actions.reduce((sum, action) => sum + action.bytes, 0);
+            if (decoded + bytes > retentionPageBytes) return retentionBudget;
+            decoded += bytes;
+            const stored = body.get(row.operation_id) as { result_json: string; references_json: string | null } | undefined;
+            const entries = values.all(row.operation_id, retentionActions + 1) as { action: string; result_json: string }[];
+            if (!stored || entries.length !== actions.length || entries.at(-1)?.result_json !== stored.result_json) return null;
+            try {
+              if (stored.references_json !== null) {
+                const refs: unknown = JSON.parse(stored.references_json);
+                if (!Array.isArray(refs) || !refs.every(sha256Value)) return null;
+              }
+              const result = parseResult(stored.result_json);
+              return { row, result, actions: entries.slice(0, -1).map(entry => ({ action: entry.action, result: parseResult(entry.result_json) })) };
+            } catch { return null; }
+          };
+          for (const row of rows) {
+            if (stopped() || last && performance.now() - started >= 8) break;
+            const before = decoded, evidence = inspect(row);
+            if (evidence === retentionBudget) { if (last) break; last = row; continue; }
+            if (evidence) {
+              const batch = retentionBatchId(row.kind, row.operation_id)!;
+              let remove = true, pair: RetentionEvidence | undefined;
+              if (row.kind === "ledger-proof") { if (!proofKept) { proofKept = true; remove = false; } }
+              else if (row.kind === "export") {
+                const exported = retentionExport(evidence, batch);
+                if (!exported) remove = false;
+                else {
+                  const saved = find.get(`release-${batch}`) as RetentionRow | undefined;
+                  if (exported.empty) { if (saved) remove = false; }
+                  else if (!saved) remove = false;
+                  else {
+                    const checked = inspect(saved);
+                    if (checked === retentionBudget) { if (before > 0) break; remove = false; }
+                    else if (!checked || checked.row.machine_id !== row.machine_id ||
+                      !retentionObject(checked.result.value) || !(role === "hub" && checked.result.value.released === null ||
+                      checked.result.value.released === batch && checked.result.value.sha256 === exported.sha256)) remove = false;
+                    else pair = checked;
+                  }
+                }
+              } else if (row.kind === "release-export") {
+                const value = evidence.result.value;
+                if (role === "box" || find.get(batch) || !retentionObject(value) || value.released !== null) remove = false;
+              }
+              if (remove) {
+                for (const id of pair ? [pair.row.operation_id, row.operation_id] : [row.operation_id]) {
+                  deleteActions.run(id); committed += deleteOperation.run(id).changes;
+                }
+              }
+            }
+            last = row;
+          }
+          if (last) {
+            afterTime = last.completed_at; afterId = last.operation_id;
+            db.prepare("INSERT INTO roam_journal_sweep VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET completed_at=excluded.completed_at,operation_id=excluded.operation_id")
+              .run(afterTime, afterId);
+          }
+          if (last && !stopped()) deleteStops.run(cutoff);
+        }).immediate();
+        removed += committed;
+        if (exhausted || stopped()) break;
+        await new Promise<void>(resolve => setImmediate(resolve));
+      }
+    } finally { db.close(); }
+  };
+  while (!stopped()) {
+    try { await run(); return removed; }
+    catch (error) {
+      if (!/SQLITE_BUSY|SQLITE_LOCKED|database is locked/i.test(`${(error as { code?: string })?.code ?? ""} ${error instanceof Error ? error.message : ""}`)) throw error;
+      if (++busyAttempts >= 60) {
+        console.error("Roam journal cleanup is busy; continuing on the next pass.");
+        return removed;
+      }
+    }
+    if (stopped() || signal?.aborted) break;
+    await new Promise<void>(resolve => {
+      const done = () => { clearTimeout(timer); signal?.removeEventListener("abort", done); resolve(); };
+      const timer = setTimeout(done, 1000);
+      signal?.addEventListener("abort", done, { once: true });
+      if (signal?.aborted) done();
+    });
+  }
+  return removed;
+}
+
 /** A local operation journal. Each call closes its SQLite handle after commit. */
 export function openJournal(file: string): ArtifactJournal {
   withDatabase(file, db => db.raw.transaction(() => migrateJournal(db)).immediate());
@@ -370,24 +574,35 @@ export function openJournal(file: string): ArtifactJournal {
     }
     return value => referenceTerms(value).some(term => references.has(referenceHash(term)));
   });
+  const begin = (db: Db, operation: Operation, pinnedLook?: { digest: string; noSettings: boolean }): ReturnType<Journal["begin"]> => {
+    const argumentsDigest = digest(operation);
+    const row = db.prepare("SELECT digest, result_json FROM roam_operations WHERE operation_id = ?").get(operation.id) as OperationRow | undefined;
+    if (row) {
+      if (row.digest !== argumentsDigest) throw new Error("Operation ID already has different arguments");
+      return row.result_json === null
+        ? { kind: "pending", result: null }
+        : { kind: "done", result: parseResult(row.result_json) };
+    }
+    const refs = resultReferences(operation.args);
+    if (operation.kind === "export") refs.push(operation.id);
+    db.prepare("INSERT INTO roam_operations(operation_id, machine_id, expected_epoch, kind, digest, references_json) VALUES (?, ?, ?, ?, ?, ?)")
+      .run(operation.id, operation.machineId, operation.expectedEpoch, operation.kind, argumentsDigest, JSON.stringify([...new Set(refs.map(referenceHash))]));
+    if (pinnedLook) db.prepare("INSERT INTO roam_operation_actions(operation_id, action, result_json) VALUES (?, ?, ?)")
+      .run(operation.id, "provision-look-pinned", objectJson(pinnedLook));
+    return { kind: "new", result: null };
+  };
   return {
     begin(operation, pinnedLook) {
-      const argumentsDigest = digest(operation);
+      return withDatabase(file, db => db.raw.transaction(() => begin(db, operation, pinnedLook)).immediate());
+    },
+    beginRelease(operation) {
+      if (operation.kind !== "release-export" || typeof operation.args.exportId !== "string") throw new Error("Invalid release operation");
       return withDatabase(file, db => db.raw.transaction(() => {
-        const row = db.prepare("SELECT digest, result_json FROM roam_operations WHERE operation_id = ?").get(operation.id) as OperationRow | undefined;
-        if (row) {
-          if (row.digest !== argumentsDigest) throw new Error("Operation ID already has different arguments");
-          return row.result_json === null
-            ? { kind: "pending" as const, result: null }
-            : { kind: "done" as const, result: parseResult(row.result_json) };
-        }
-        const refs = resultReferences(operation.args);
-        if (operation.kind === "export") refs.push(operation.id);
-        db.prepare("INSERT INTO roam_operations(operation_id, machine_id, expected_epoch, kind, digest, references_json) VALUES (?, ?, ?, ?, ?, ?)")
-          .run(operation.id, operation.machineId, operation.expectedEpoch, operation.kind, argumentsDigest, JSON.stringify([...new Set(refs.map(referenceHash))]));
-        if (pinnedLook) db.prepare("INSERT INTO roam_operation_actions(operation_id, action, result_json) VALUES (?, ?, ?)")
-          .run(operation.id, "provision-look-pinned", objectJson(pinnedLook));
-        return { kind: "new" as const, result: null };
+        const row = db.prepare("SELECT machine_id,result_json FROM roam_operations WHERE operation_id=?").get(operation.args.exportId) as
+          { machine_id: string; result_json: string | null } | undefined;
+        if (!row) return null;
+        if (row.machine_id !== operation.machineId || row.result_json === null) throw new Error("Release evidence is unavailable");
+        return begin(db, operation);
       }).immediate());
     },
     lookupOperation(id) {
@@ -472,39 +687,6 @@ export function openJournal(file: string): ArtifactJournal {
         const result = objectJson({ cancelled: true });
         db.prepare("INSERT INTO roam_operation_actions(operation_id,action,result_json) VALUES (?,'done',?)").run(id, result);
         db.prepare("UPDATE roam_operations SET result_json=?,completed_at=?,released=1 WHERE operation_id=?").run(result, Date.now(), id);
-      }).immediate());
-    },
-    prune(now, retentionMs, retained = () => false) {
-      if (!Number.isSafeInteger(now) || now < 0 || !Number.isSafeInteger(retentionMs) || retentionMs < 1) throw new Error("Invalid journal retention");
-      return withDatabase(file, db => db.raw.transaction(() => {
-        const removed: string[] = [];
-        const cutoff = now - retentionMs;
-        const progress = db.prepare("SELECT completed_at,operation_id FROM roam_journal_sweep WHERE id=1").get() as
-          { completed_at: number; operation_id: string } | undefined;
-        let rows = progress ? db.prepare("SELECT * FROM roam_operations WHERE completed_at <= ? AND (completed_at,operation_id) > (?,?) ORDER BY completed_at,operation_id LIMIT 256")
-          .all(cutoff, progress.completed_at, progress.operation_id) as ReferenceRow[] : [];
-        if (!rows.length) rows = db.prepare("SELECT * FROM roam_operations WHERE completed_at <= ? ORDER BY completed_at,operation_id LIMIT 256").all(cutoff) as ReferenceRow[];
-        const last = rows.at(-1);
-        if (last) db.prepare("INSERT INTO roam_journal_sweep VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET completed_at=excluded.completed_at,operation_id=excluded.operation_id")
-          .run(last.completed_at, last.operation_id);
-        const reservation = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='roam_peer_reservations'").get()
-          ? db.prepare("SELECT 1 FROM roam_peer_reservations WHERE machine_id=? AND operation_id IN (?,?)") : null;
-        for (const row of rows) {
-          const parentId = row.operation_id.endsWith("-install") ? row.operation_id.slice(0, -"-install".length) : null;
-          if (reservation?.get(row.machine_id, row.operation_id, parentId)) continue;
-          // Keep the receipts that bind permanent identity changes to their original request.
-          if (row.kind === "forget-machine" || row.kind === "restore-destroyed-home" || row.kind === peerRemovalKind) continue;
-          if (row.kind === "provision" && parentId && db.prepare(`SELECT 1 FROM roam_operations
-            WHERE operation_id=? AND kind='provision-cli' AND result_json IS NULL`).get(parentId)) continue;
-          const refs = rowReferences(db, row);
-          if (artifactKinds.has(row.kind) && !row.released && refs.size) continue;
-          const values = [row.operation_id, ...(row.result_json ? resultReferences(parseResult(row.result_json)) : [])];
-          if (values.some(retained)) continue;
-          db.prepare("DELETE FROM roam_operation_actions WHERE operation_id=?").run(row.operation_id);
-          db.prepare("DELETE FROM roam_operations WHERE operation_id=?").run(row.operation_id); removed.push(row.operation_id);
-        }
-        db.prepare("DELETE FROM roam_relocate_stop_checks WHERE seq IN (SELECT seq FROM roam_relocate_stop_checks WHERE recorded_at <= ? ORDER BY recorded_at LIMIT 256)").run(cutoff);
-        return removed;
       }).immediate());
     },
   };

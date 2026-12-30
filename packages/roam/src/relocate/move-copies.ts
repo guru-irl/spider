@@ -1,8 +1,10 @@
 import { existsSync, lstatSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import type { Clock, RoamConfig } from "../contracts";
-import { readPeerReservationDatabase } from "../journal";
+import type { Db } from "@spider/db-core";
+import { DEFAULT_LIMITS, type Clock, type RoamConfig } from "../contracts";
+import { pruneJournal, readPeerReservationDatabase } from "../journal";
+import { readPendingSync } from "../rebind-evidence";
 import { isMachineId } from "../machine-id";
 import { acquireSweepLease, acquireTransferLease, openOutgoingStaging, openStaging, privateDirectory } from "../staging";
 import { errorDiagnostic, object, parseCheckpoint, parseMoveId, preparedDeltaId, sessionArtifactForMove } from "./journal";
@@ -141,9 +143,21 @@ export async function sweepOldMoveCopies(root: string, config: RoamConfig, now: 
   } catch (error) { console.error(`Roam move copy cleanup failed after ${fileCount} files, ${bytes} bytes: ${errorDiagnostic(error).message}`); }
 }
 
-export function scheduleOldMoveCopies(root: string, config: RoamConfig, clock: Clock): () => Promise<void> {
+export function scheduleOldMoveCopies(root: string, config: RoamConfig, clock: Clock, globalDb: Db): () => Promise<void> {
   let stopped = false, pending = Promise.resolve(), cancel: (() => void) | undefined;
-  const run = () => { pending = sweepOldMoveCopies(root, config, clock.now(), () => stopped).finally(() => { if (!stopped) cancel = clock.later(daily, run); }); };
+  const shutdown = new AbortController();
+  const run = () => {
+    const now = clock.now();
+    pending = (async () => {
+      await sweepOldMoveCopies(root, config, now, () => stopped);
+      if (stopped) return;
+      try {
+        const { batchIds } = readPendingSync(globalDb, config.machineId);
+        const count = await pruneJournal(join(root, "roam", "journal.db"), now - Math.max(config.limits.retentionMs, DEFAULT_LIMITS.retentionMs), config.role, batchIds, () => stopped, shutdown.signal);
+        if (count) console.error(`Roam journal cleanup removed ${count} operations.`);
+      } catch { console.error("Roam journal cleanup skipped: evidence or database unavailable."); }
+    })().finally(() => { if (!stopped) cancel = clock.later(daily, run); });
+  };
   cancel = clock.later(0, run);
-  return async () => { stopped = true; cancel?.(); await pending; };
+  return async () => { stopped = true; shutdown.abort(); cancel?.(); await pending; };
 }

@@ -12,7 +12,7 @@ import { exportMirrorRange, type MirrorPrefix } from "./mirrors";
 import { requestSupervisorRetirement } from "./participant-supervisor";
 import { ReadinessParseError } from "@spider/db-core/roam/readiness";
 import { randomUUID } from "node:crypto";
-import { existsSync, unlinkSync } from "node:fs";
+import { existsSync, lstatSync, unlinkSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { applyBatch, applyBulkBatch, MappingFenceError } from "@spider/db-core/roam/apply";
 import { assertBatchHeader, batchRecord, HARD_BATCH_BYTES, parseRoamJson, storeScope, validateBatch } from "@spider/db-core/roam/codec";
@@ -25,7 +25,7 @@ import type { ApplyReceipt, BatchHeader, JsonObject, StoreKey } from "@spider/db
 import type { AgentPorts, ArtifactManifest, Limits, Operation, Outcome } from "./contracts";
 import { ARTIFACT_PEER_SLOT_BUSY, createManifestPages, handleArtifactRequest, stageArtifact } from "./artifacts";
 import { isMachineId } from "./machine-id";
-import { readOnlyOperation, releaseJournalArtifact } from "./journal";
+import { readOnlyOperation, releaseJournalArtifact, type ArtifactJournal } from "./journal";
 import { listStoreKeys } from "./store-inventory";
 import { listStoreLinks } from "@spider/db-core/roam/store-links";
 import { readLocal } from "@spider/db-core/roam/local-state";
@@ -657,10 +657,48 @@ async function dispatchAgentOperation(operation: Operation, ports: AgentPorts): 
   try { return await dispatchParsedOperation(operation, request, ports, id); }
   finally { release(); }
 }
+// Called under the transfer lease before starting a release operation.
+function expiredRelease(operation: Operation, request: Extract<Request, { kind: "release-export" }>, ports: AgentPorts): Outcome<JsonObject> {
+  const refused = () => outcome(1, "Release evidence is unavailable", operation.id);
+  try {
+    if (operation.id !== `release-${request.exportId}` || !ports.journal.lookupOperation ||
+        ports.journal.lookupOperation(request.exportId) !== null || ports.journal.lookupOperation(operation.id) !== null) return refused();
+    const staging = openOutgoingStaging(ports.root, ports.config.limits, false, 0);
+    try {
+      if (lstatSync(join(ports.root, "outgoing", request.exportId), { throwIfNoEntry: false })) return refused();
+      const db = openDbReadOnly(join(ports.root, "outgoing", "quota.db"), { busyTimeoutMs: 0 });
+      if (!db) return refused();
+      try {
+        if (db.prepare("SELECT 1 FROM outgoing_artifacts WHERE id=?").get(request.exportId) ||
+            db.prepare("SELECT 1 FROM outgoing_versions WHERE artifact=?").get(request.exportId) ||
+            db.prepare("SELECT 1 FROM outgoing_allocations WHERE artifact=?").get(request.exportId)) return refused();
+      } finally { db.close(); }
+    } finally { staging.close(); }
+    return outcome(0, "complete", operation.id, { released: null });
+  } catch { return refused(); }
+}
 async function dispatchParsedOperation(operation: Operation, request: Request, ports: AgentPorts, id: string): Promise<Outcome<JsonObject>> {
+  if (request.kind === "release-export") {
+    try {
+      if (ports.journal.lookupOperation) {
+        const existing = ports.journal.lookupOperation(request.exportId);
+        if (existing === null) return expiredRelease(operation, request, ports);
+        if (existing.machineId !== ports.config.machineId || existing.state !== "done") return outcome(1, "Release evidence is unavailable", id);
+      } else if (!ports.journal.read(request.exportId).some(row => row.action === "done")) {
+        return outcome(1, "Release evidence is unavailable", id);
+      }
+    } catch { return outcome(1, "Release evidence is unavailable", id); }
+  }
   let entry: ReturnType<AgentPorts["journal"]["begin"]>;
-  try { entry = readOnlyOperation(request.kind) ? { kind: "new", result: null } : ports.journal.begin(operation); }
-  catch (error) {
+  try {
+    if (request.kind === "release-export") {
+      const beginRelease = (ports.journal as Partial<ArtifactJournal>).beginRelease;
+      if (!beginRelease) return outcome(1, "Release evidence is unavailable", id);
+      const begun = beginRelease(operation);
+      if (!begun) return expiredRelease(operation, request, ports);
+      entry = begun;
+    } else entry = readOnlyOperation(request.kind) ? { kind: "new", result: null } : ports.journal.begin(operation);
+  } catch (error) {
     const invalid = error instanceof Error && /invalid operation|different arguments/i.test(error.message);
     return outcome(invalid ? 2 : 1, invalid ? "Invalid or conflicting operation arguments" : "Operation journal unavailable", id);
   }
@@ -701,7 +739,7 @@ async function dispatchParsedOperation(operation: Operation, request: Request, p
       const value = saved?.result.value;
       const descriptor = value && typeof value === "object" && !Array.isArray(value) ? value.artifact : null;
       if (!descriptor || typeof descriptor !== "object" || Array.isArray(descriptor) || descriptor.id !== request.exportId || descriptor.sha256 !== request.sha256)
-        throw new Error("Export acknowledgment does not match");
+        return outcome(1, "Release evidence is unavailable", id);
       const bulk = descriptor.kind === "bulk-batch";
       const releaseArtifact = bulk ? acquireBulkArtifactLease(ports.root, request.exportId) : null;
       if (bulk && !releaseArtifact) return outcome(3, ARTIFACT_PEER_SLOT_BUSY, id);
@@ -782,6 +820,7 @@ async function dispatchParsedOperation(operation: Operation, request: Request, p
     if (error instanceof HistoryRequired) return outcome(1, error.message, id);
     if (error instanceof PendingOperation) return outcome(3, error.message, id);
     if (error instanceof StagingFullError) return outcome(3, error.message, id);
+    if (request.kind === "release-export") return outcome(1, "Release evidence is unavailable", id);
     if (request.kind === "import" && request.bulk && (error instanceof InvalidBulkPayload || error instanceof MissingStagedArtifactError) ||
         request.kind === "split" && error instanceof MissingStagedArtifactError) {
       return { ...outcome(1, "Agent operation failed", id), operationKind: request.kind, causeCode: BULK_REJECTED_CAUSE };

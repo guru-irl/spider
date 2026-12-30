@@ -124,7 +124,7 @@ function markCrashJobs(journal: JobJournal, candidates: ReadonlySet<JobId>): voi
   const crashJobs = new Set(journal.writer?.crashJobs ?? []);
   for (const job of journal.jobs) {
     if (!candidates.has(job.id)) continue;
-    if (job.callerOwned) job.detached = true;
+    if (job.callerOwned || job.detached) job.detached = true;
     else if (!job.settledMarked && job.phase.kind !== 'finished' && job.phase.kind !== 'launch-failed') crashJobs.add(job.id);
   }
   if (crashJobs.size) journal.writer!.crashJobs = [...crashJobs];

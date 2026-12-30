@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -113,6 +113,27 @@ it("status does not report disabled when the local machine identity is unknown",
   expect(await main(["roam", "status", "--json"], io)).toBe(1);
   expect(JSON.parse(io.out.mock.calls.at(-1)![0])).toMatchObject({ reason: "status-unavailable", code: 1 });
   expect(JSON.parse(io.out.mock.calls.at(-1)![0])).not.toHaveProperty("enabled", false);
+});
+
+it.each(["journal", "journal and WAL"] as const)("enable explains when the legacy %s snapshot is too large", async kind => {
+  const f = fixture("hub"), journal = join(f.root, "roam", "journal.db"), config = join(f.root, "roam", "config.json");
+  openJournal(journal);
+  if (kind === "journal") truncateSync(journal, 64 * 1024 * 1024 + 4096);
+  else {
+    truncateSync(journal, 64 * 1024 * 1024 - 4096);
+    writeFileSync(`${journal}-wal`, Buffer.alloc(8192), { mode: 0o600 });
+    writeFileSync(`${journal}-shm`, Buffer.alloc(32768), { mode: 0o600 });
+  }
+  const before = readFileSync(config), sizes = [journal, `${journal}-wal`, `${journal}-shm`].map(file => lstatSync(file, { throwIfNoEntry: false })?.size ?? null);
+  const io = { out: vi.fn(), err: vi.fn() };
+  expect(await main(["roam", "enable", "--json"], io, { v0: { lifecycle: f.options } })).toBe(1);
+  expect(JSON.parse(io.out.mock.calls.at(-1)![0])).toMatchObject({ code: 1, reason: "legacy-upgrade-unverified",
+    message: expect.stringContaining("legacy journal exceeds the 64 MiB snapshot limit") });
+  expect(readFileSync(config)).toEqual(before);
+  expect([journal, `${journal}-wal`, `${journal}-shm`].map(file => lstatSync(file, { throwIfNoEntry: false })?.size ?? null)).toEqual(sizes);
+  expect(f.calls).toEqual([]);
+  expect(f.enabled()).toBe(false);
+  expect(existsSync(hubServiceFile(f.root, f.launchd.plistDir, "v0"))).toBe(false);
 });
 
 it("a missing global database is unverified and refuses enable without creating a replacement", async () => {

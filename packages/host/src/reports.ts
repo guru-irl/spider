@@ -11,14 +11,11 @@ import type { SpiderArgs } from './dispatch.js';
 
 type Extension = '.md' | '.txt' | '.html' | '.htm';
 type ReportOwner = { sessionId: string; generation: string };
-export type RemoteReport = ReportOwner & { id: string; coreId: string };
 // A top-level sessionId is remote owner evidence in older readers. Keep local authors separate.
 type RecordData = Omit<ReportSummary, 'app' | 'unread' | 'sessionId' | 'accent'> & { extension: Extension; sha256: string } &
   (ReportOwner | { sessionId?: never; generation?: never; localAuthor?: { sessionId: string; accent?: string } });
 type Snapshot = RecordData & { bytes: Buffer };
 export interface ReportAdapters {
-  /** Local observations only. Return report ID to current space ID for this list. */
-  resolveSpaces?(reports: readonly RemoteReport[]): Promise<ReadonlyMap<string, string>>;
   /** Published means the receiving host acknowledged this exact snapshot. */
   deliver?(snapshot: Snapshot): Promise<'published' | 'queued' | 'unconfirmed' | 'conflict' | 'unavailable' | 'disabled'>;
   /** Load an existing private snapshot for a retry whose source was removed. */
@@ -297,16 +294,19 @@ export async function executeReportPost(args: SpiderArgs, session: ReportSession
   details: Awaited<ReturnType<typeof postReport>>;
 }> {
   const result = await postReport(args, session, adapters);
-  return { text: `${result.status === 'queued' ? 'Queued' : 'Published'} report ${result.id}.`, details: result };
+  const title = `"${String(args.title).trim()}"`;
+  return { text: result.status === 'queued'
+    ? `Queued ${title}. It appears in Reports once the Mac has picked it up. Don't post it again. ID: ${result.id}`
+    : `Published ${title} in Reports. ID: ${result.id}`, details: result };
 }
 
-async function remoteReport(root: string, data: RecordData): Promise<RemoteReport | undefined> {
+async function remoteSession(root: string, data: RecordData): Promise<string | undefined> {
   const owner = reportOwner(data);
   if (!owner || data.spaceId !== null) return;
   const bytes = await readRegular(join(root, data.id, 'origin.json'), 8192, true);
   const origin = JSON.parse(bytes.toString('utf8'));
   if (origin?.id === data.id && origin.sha256 === data.sha256 && validToken(origin.coreId) && Object.keys(origin).length === 3) {
-    return { id: data.id, coreId: origin.coreId, ...owner };
+    return owner.sessionId;
   }
 }
 
@@ -316,7 +316,6 @@ export function reportCatalog(globalRoot: string, openText: (file: string) => Pr
     async list() {
       if (!await directory(root)) return [];
       const rows: ReportSummary[] = [];
-      const remote = new Map<string, RemoteReport>();
       for (const id of await readdir(root)) {
         const data = await record(root, id).catch(() => undefined);
         if (!data) continue;
@@ -324,8 +323,8 @@ export function reportCatalog(globalRoot: string, openText: (file: string) => Pr
         let spaceId = data.spaceId, sessionId: string | undefined, accent: string | undefined;
         if ('sessionId' in data || 'generation' in data) {
           spaceId = null;
-          const report = await remoteReport(root, data).catch(() => undefined);
-          if (report) { remote.set(id, report); sessionId = report.sessionId; }
+          // The Reports panel finds the space from this session's open pane.
+          sessionId = await remoteSession(root, data).catch(() => undefined);
         } else if (spaceId !== null || data.localAuthor) {
           // A collector origin marks a remote snapshot even without owner evidence.
           const local = await lstat(join(root, id, 'origin.json')).then(() => false, error => error.code === 'ENOENT');
@@ -339,15 +338,6 @@ export function reportCatalog(globalRoot: string, openText: (file: string) => Pr
         const unread = !await directory(join(root, id, 'read')).catch(() => false);
         rows.push({ id, title, agent, spaceId, createdAt, unread, app: extension === '.md' || extension === '.txt' ? 'Zed' : 'Firefox',
           ...(sessionId && { sessionId }), ...(accent && { accent }) });
-      }
-      if (remote.size && adapters.resolveSpaces) {
-        try {
-          const spaces = await adapters.resolveSpaces([...remote.values()]);
-          for (const row of rows) {
-            const space = spaces.get(row.id);
-            if (remote.has(row.id) && label(space)) row.spaceId = space;
-          }
-        } catch { /* Missing local evidence leaves remote reports under All. */ }
       }
       return rows.sort((a, b) => b.createdAt - a.createdAt || a.id.localeCompare(b.id));
     },

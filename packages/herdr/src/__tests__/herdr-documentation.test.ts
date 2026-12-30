@@ -10,18 +10,20 @@ test('the guide lists the supported app and core releases', async () => {
   expect(doc).toContain('string-only target ids');
   expect(doc).toContain('`watch()` root-path batches');
 });
-test('the guide describes actionable cards without promising feed toasts', async () => {
+test('the guide describes notification choices, dismissal and human memory approval', async () => {
   const doc = await guide();
-  expect(doc).toContain('The panel does not post Herdr toasts for feed notices.');
-  expect(doc).toContain('The panel never polls machines.');
-  expect(doc).toContain('blocked or failed');
-  expect(doc).toContain('dismissible cards');
-  expect(doc).toContain('memory review in the panel');
-  expect(doc).toContain('no budget, subagent-result, escalation or job-result toasts');
-  expect(doc).not.toContain('a remote command failed in the last 24 hours');
-  expect(doc).not.toContain('memory review in pi');
-  expect(doc).not.toContain('opens spider\'s todos view in that session');
-  expect(doc).not.toContain('The panel also posts a Herdr notice once');
+  expect(doc).toContain('**Current space** or **All**');
+  expect(doc).toContain('**All**, **Decisions**, or **Status updates**');
+  expect(doc).toContain('**Clear this space**');
+  expect(doc).toContain('**Clear all spaces**');
+  expect(doc).toContain('one row per session and type');
+  expect(doc).toContain('a human shell outside Pi');
+  expect(doc).toContain('memory approve --scope global --uuid <uuid>');
+  expect(doc).toContain('native toasts for new decisions and status updates');
+  expect(doc).not.toContain('memory review in the panel');
+  expect(doc).not.toContain('dismissible cards');
+  expect(doc).not.toContain('The panel does not post Herdr toasts for feed notices.');
+  expect(doc).not.toContain("opens spider's todos view in that session");
   expect(doc).toContain('`workspace-chrome`');
 });
 

@@ -19,7 +19,7 @@ import { parseFeed } from '../../assets/shared/feed.js';
 import { parseHerdrConfig } from '../../src/config.js';
 import { runtimeInstallPath } from '../../src/setup/installer.js';
 import { buildGlassLayout } from '../../src/look/layout.js';
-import { projectNotifications, notificationBadge, notificationText } from '../../assets/mods/spider-panel/data.js';
+import { soundNotifications } from '../../assets/mods/spider-panel/sound.js';
 import type { ScriptFile } from '../fixtures/scripted-provider.js';
 import keys from '../../assets/keys.json' with { type: 'json' };
 import layoutEdits from '../../assets/look/layout-edits.json' with { type: 'json' };
@@ -361,11 +361,11 @@ export const scenarios: readonly ScenarioDefinition[] = [
     const feed = await waitFor('real status notice', async () => parseFeed(await readFile(owner.feedPath, 'utf8')), value =>
       Boolean(value?.notifications.some(notice => notice.kind === 'intentional' && notice.source === 'status' && notice.body === 'Cache writes are ready')), deadline(20000));
     if (!feed) throw new HarnessError('missing-prerequisite', 'The status report did not reach the feed');
-    const notices = projectNotifications([feed], Date.now());
+    const notices = soundNotifications([feed], Date.now());
     expect(notices).toHaveLength(1);
-    expect(notificationBadge(notices, new Map())).toBe(0);
-    expect(notificationText(notices[0]!)).toContain('posted a status update');
-    expect(notificationText(notices[0]!)).toContain('Cache writes are ready');
+    expect(notices[0]).toMatchObject({ source: 'status', body: 'Cache writes are ready' });
+    expect(feed.needs?.status?.headline).toContain('Cache writes are ready');
+    const statusKey = JSON.stringify(['status', feed.sessionId, feed.needs!.status!.at]);
     const settings = JSON.parse(await readFile(join(fixture.owned.appHome, 'settings.json'), 'utf8'));
     expect(settings.sounds.enabled).toBe(false);
     await suite.evidence('status-notice-state.json', { notices, badge: 0, nativeSoundEnabled: settings.sounds.enabled, screenshot: fixture.owned.release === '0.1.13' ? 'pending, screen locked' : 'captured' });
@@ -373,7 +373,7 @@ export const scenarios: readonly ScenarioDefinition[] = [
     if (fixture.owned.release === '0.1.16') {
       const text = await shotText(suite, fixture.app, 'status-notice'); expect(text.join(' ')).toContain('Cache writes are ready');
     }
-    try { await fixture.app.activate(`notification-dismiss:${notices[0]!.key}`); }
+    try { await fixture.app.activate(`dismiss-notification-${statusKey}`); }
     catch (error) {
       if (error instanceof AppBoundaryError && error.code === 'P2-native-rendered-ui') throw new HarnessError('missing-prerequisite', 'Owned native notification dismissal input is unavailable', { cause: error.message });
       throw error;

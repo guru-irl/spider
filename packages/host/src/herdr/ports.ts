@@ -50,7 +50,6 @@ import { sessionFeedIsFresh } from '@spider/herdr/feed/freshness';
 import { rejectSymlinks, snapshot, digest, managedProjection, rootNotesValue, readJournal, saveJournal, withSetupLock, validateFiles, prepareBackups, applyFiles, missingKeyMapMessage, type KeyBinding, type KeySections } from '@spider/herdr/setup/backup';
 import { CoreOnlySetupError, runtimeInstallPath, standardHerdrConfigPath, type SetupRequest, type SetupParts, type SetupContext, type CutoverResult, type InstallFile, type RuntimeRootObservation, type ProbeTarget } from '@spider/herdr/setup/installer';
 import { reportCatalog, type ReportAdapters } from '../reports.js';
-import { observeReportSpaces } from './report-spaces.js';
 import { localReportPreview } from './report-preview.js';
 import { createMachineStatusPorts, type HerdrCliPorts } from '@spider/herdr/setup/cli';
 import type { CoreId, CoreIdentity, TerminalHandle, TerminalIdentity, TerminalAddress, TerminalPlacement, MachineName, HcRunRequest } from '@spider/herdr';
@@ -316,8 +315,8 @@ export async function readJobJournal(root: string, owner: Owner): Promise<readon
 }
 
 
-export async function readAppLayout(binary: string, env: Readonly<NodeJS.ProcessEnv>, timeoutMs?: number): Promise<LayoutSnapshot> {
-  const raw = await invokeAppCli(binary, ['ls'], env, undefined, undefined, { timeoutMs }) as { spaces?: unknown };
+export async function readAppLayout(binary: string, env: Readonly<NodeJS.ProcessEnv>): Promise<LayoutSnapshot> {
+  const raw = await invokeAppCli(binary, ['ls'], env) as { spaces?: unknown };
   if (!Array.isArray(raw.spaces)) throw new HerdrError('app-disconnected', 'No read-only app space document');
   const spaces: LayoutSnapshot['spaces'] = raw.spaces.map((value: unknown) => {
     const space = value as { id?: unknown; name?: unknown; tabs?: unknown };
@@ -451,7 +450,7 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
     const files: StagedFile[] = sources.map(file => ({ path: join(picker.directory, file.relative), bytes: file.bytes }));
     const navigation = rewriteImportPrefix((await readFile(join(assets, 'shared/navigation.js'))).toString('utf8'), '../agents/children.js', '../spider-children.js');
     const children = await readFile(join(assets, 'agents/children.js'));
-    for (const name of ['spider-agents', 'spider-panel', 'spider-picker']) {
+    for (const name of ['spider-agents', 'spider-picker']) {
       const directory = join(mods, name);
       if (!context.modProps.some(copy => copy.props.modId === name && resolve(copy.directory) === resolve(directory))) throw new HerdrError('missing-mod-id', `Missing validated mod props: ${name}`);
       files.push({ path: join(directory, 'spider-children.js'), bytes: children }, { path: join(directory, 'shared/navigation.js'), bytes: Buffer.from(navigation.source) });
@@ -653,7 +652,7 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
     files.push(...await planReportModFiles(assets, request.config.app.home), ...await railFiles(request.config.app.home), ...await spaceIconsFiles(request.config.app.home));
     for (const font of fonts.files) files.push({ path: join(request.config.app.home, 'fonts', font.fileName), bytes: font.bytes });
     const sharedMods = ['spider-agents', 'spider-spaces', 'spider-pane', 'spider-tabs', 'spider-chrome', 'spider-menu', 'spider-new-menu', ...PANE_ENTRY_MODS, 'spider-picker', 'spider-panel'];
-    for (const mod of sharedMods) for (const name of ['feed.js', 'look.js', 'italic.js', 'open-failure.js', 'presentations.js', ...(['spider-agents', 'spider-panel', 'spider-picker'].includes(mod) ? ['pane-service-state.js'] : [])]) {
+    for (const mod of sharedMods) for (const name of ['feed.js', 'look.js', 'italic.js', ...(mod === 'spider-panel' ? [] : ['open-failure.js', 'presentations.js']), ...(['spider-agents', 'spider-picker'].includes(mod) ? ['pane-service-state.js'] : [])]) {
       files.push({ path: join(mods, mod, 'shared', name), bytes: await readFile(join(assets, 'shared', name)) });
     }
     const panel = (await panelFiles()).map(file => ({ path: join(mods, 'spider-panel', file.relative), bytes: file.bytes }));
@@ -1061,14 +1060,6 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
       execFileSync('/usr/bin/open', ['-a', 'Zed', file], { stdio: 'ignore', timeout: 10_000 });
     }, {
       openPreview: reports.openPreview ?? localReportPreview(globalRoot),
-      async resolveSpaces(batch) {
-        if (process.platform !== 'darwin') return new Map();
-        const { config } = await readRequest();
-        if (config.mode === 'core-only' || config.enabled === false || resolve(config.globalRoot) !== resolve(globalRoot)) return new Map();
-        const { app, core } = config;
-        return observeReportSpaces(batch, globalRoot, core.binary, env,
-          timeoutMs => readAppLayout(app.binary, { ...env, HERDR_APP_HOME: app.home }, timeoutMs));
-      },
     }),
     machines: createMachineStatusPorts(globalRoot, { env, hcBinary: async () => (await readRequest()).config.core.binary }),
     spacePorts,

@@ -11,6 +11,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { resetProcessStartTimeForTests } from '../../../subagents/src/process-identity.js';
 import { createHerdrHarness } from '../../../herdr/src/__tests__/testutil.js';
 import * as liveness from '../../../herdr/src/client/liveness.js';
+import { createJobStore } from '../../../herdr/src/jobs/store.js';
 import { runtimeInstallPath, setupHerdr, standardHerdrConfigPath } from '../../../herdr/src/setup/installer.js';
 import { createMachineCache } from '../../../herdr/src/ssh/cache.js';
 import { createExecutionEnvironmentPolicy, installSshShim, sshShimDirectory } from '../../../herdr/src/ssh/shim.js';
@@ -187,13 +188,102 @@ it('a child remote call still waits for an in-flight core probe', async () => {
   }
 }, 30000);
 
+it('one failed watch preserves the owner, monitor and a waiting job', async () => {
+  const f = await childFixture('fake', true);
+  let finishJob: Promise<unknown> | undefined;
+  const stop = new AbortController(), gate = join(f.h.directories.remote, 'continue-fixture');
+  try {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    const mount = f.mount(); await f.emit('session_start');
+    const before = mount.execution(), owner = mount.owner();
+    let started!: () => void;
+    const waiting = new Promise<void>(resolve => { started = resolve; });
+    const code = `const fs = require('node:fs'); const watcher = fs.watch(${JSON.stringify(f.h.directories.remote)}, (_event, name) => { if (name === 'continue-fixture') { watcher.close(); console.log('finished'); } }); console.log('waiting');`;
+    finishJob = before.remote!.execute({ on: 'remote.invalid' as never, owner: before.owner!, source: { kind: 'code', language: 'javascript', code }, signal: stop.signal, onData: text => { if (text.includes('waiting')) started(); } });
+    await waiting;
+    const store = createJobStore(join(f.config.globalRoot, 'herdr/jobs'), f.h.owner!.sessionId, 'policy-child' as never);
+    const job = (await store.read()).jobs[0];
+    expect(job.phase.kind).toBe('running');
+    vi.spyOn(liveness, 'isCoreAvailable').mockResolvedValueOnce(false).mockResolvedValue(true);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(mount.enabled()).toBe(true);
+    expect(mount.owner()).toBe(owner);
+    expect(mount.execution().remote).toBe(before.remote);
+    expect((await store.read()).jobs[0]).toMatchObject({ id: job.id, phase: { kind: 'running' }, detached: false });
+    expect(await mount.guard({ toolName: 'spider', input: { action: 'exec', on: 'remote.invalid', language: 'shell', code: 'true' } })).toBeUndefined();
+    await writeFile(gate, 'continue');
+    await expect(finishJob).resolves.toMatchObject({ outcome: 'exited', exitCode: 0, stdout: expect.stringContaining('finished') });
+    expect(f.errors).toEqual([]);
+  } finally { stop.abort(); await writeFile(gate, 'continue'); await finishJob?.catch(() => {}); await f.close(); vi.useRealTimers(); }
+}, 30000);
+
+it('failed remote checks refuse temporarily without counting toward core loss', async () => {
+  const f = await childFixture();
+  try {
+    const mount = f.mount(); await f.emit('session_start');
+    const owner = mount.owner(), remote = mount.execution().remote;
+    vi.spyOn(liveness, 'isCoreAvailable').mockResolvedValueOnce(false).mockResolvedValueOnce(false).mockResolvedValueOnce(false).mockResolvedValue(true);
+    const call = { toolName: 'spider', input: { action: 'exec', on: 'remote.invalid', language: 'shell', code: 'true' } };
+    for (let i = 0; i < 3; i++) expect(await mount.guard(call)).toEqual({ block: true, reason: "Herdr isn't answering right now, try again" });
+    expect(mount.owner()).toBe(owner); expect(mount.execution().remote).toBe(remote);
+    expect(await mount.guard(call)).toBeUndefined();
+    expect(mount.enabled()).toBe(true); expect(f.errors).toEqual([]);
+  } finally { await f.close(); }
+}, 30000);
+
+it('every successful check resets consecutive watch failures', async () => {
+  const f = await childFixture();
+  try {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    const mount = f.mount(); await f.emit('session_start');
+    vi.spyOn(liveness, 'isCoreAvailable')
+      .mockResolvedValueOnce(false).mockResolvedValueOnce(false).mockResolvedValueOnce(true)
+      .mockResolvedValueOnce(false).mockResolvedValueOnce(false).mockResolvedValueOnce(true)
+      .mockResolvedValue(false);
+    for (let i = 0; i < 5; i++) { await vi.advanceTimersByTimeAsync(2000); expect(mount.enabled()).toBe(true); }
+    expect(await mount.guard({ toolName: 'spider', input: { action: 'exec', on: 'remote.invalid', language: 'shell', code: 'true' } })).toBeUndefined();
+    for (let i = 0; i < 2; i++) { await vi.advanceTimersByTimeAsync(2000); expect(mount.enabled()).toBe(true); }
+    await vi.advanceTimersByTimeAsync(2000);
+    await vi.waitFor(() => expect(mount.enabled()).toBe(false));
+    expect(f.errors).toHaveLength(1);
+  } finally { await f.close(); vi.useRealTimers(); }
+}, 30000);
+
+it('a slow watch check counts only once even if another watch tick arrives', async () => {
+  const f = await childFixture();
+  let release: ((available: boolean) => void) | undefined;
+  try {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    const mount = f.mount(); await f.emit('session_start');
+    let started!: () => void;
+    const waiting = new Promise<void>(resolve => { started = resolve; });
+    vi.spyOn(liveness, 'isCoreAvailable').mockImplementationOnce(() => new Promise(resolve => { release = resolve; started(); })).mockResolvedValue(false);
+    await vi.advanceTimersByTimeAsync(2000); await waiting;
+    await vi.advanceTimersByTimeAsync(6000);
+    release!(false); await Promise.resolve(); await Promise.resolve();
+    expect(mount.enabled()).toBe(true);
+    await vi.advanceTimersByTimeAsync(2000); expect(mount.enabled()).toBe(true);
+    await vi.advanceTimersByTimeAsync(2000);
+    await vi.waitFor(() => expect(mount.enabled()).toBe(false));
+  } finally { release?.(true); await f.close(); vi.useRealTimers(); }
+}, 30000);
+
 async function proveCoreLoss(mode: 'fake' | 'hc') {
   const f = await childFixture(mode, true);
   try {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
     const mount = f.mount(); await f.emit('session_start');
     expect(mount.enabled(), JSON.stringify(f.errors)).toBe(true);
     expect(await mount.guard({ toolName: 'bash', input: { command: 'ssh managed.invalid true' } })).toMatchObject({ block: true });
     await f.h.cli(['server', 'stop', '--json']);
+    const probe = vi.spyOn(liveness, 'isCoreAvailable').mockResolvedValue(false);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(mount.enabled()).toBe(true);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(mount.enabled()).toBe(true);
+    await vi.advanceTimersByTimeAsync(2000);
+    await vi.waitFor(() => expect(mount.enabled()).toBe(false));
+    probe.mockRestore();
     expect(await mount.guard({ toolName: 'bash', input: { command: 'ssh unmanaged.invalid true' } })).toBeUndefined();
     const remoteCall = { toolName: 'spider', input: { action: 'exec', language: 'shell', on: 'remote.invalid', code: 'true' } };
     const message = "Herdr stopped responding while this subagent was running, so it can't run commands on other machines for the rest of this run. Finish without remote commands, or report back so the parent can start a new run.";
@@ -210,7 +300,7 @@ async function proveCoreLoss(mode: 'fake' | 'hc') {
     expect(await mount.guard(remoteCall)).toEqual({ block: true, reason: message });
     expect(f.errors).toHaveLength(1);
     expect(String(f.errors[0])).toContain('core');
-  } finally { await f.close(); }
+  } finally { await f.close(); vi.useRealTimers(); }
 }
 
 it('core loss makes the child inactive, removes the shim, allows SSH and reports once', () => proveCoreLoss('fake'), 30000);
@@ -219,12 +309,15 @@ it.skipIf(process.env.SPIDER_HERDR_E2E !== '1' || !existsSync(process.env.SPIDER
 it('an idle child notices core loss without a tool call', async () => {
   const f = await childFixture();
   try {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
     const mount = f.mount(); await f.emit('session_start');
     expect(mount.enabled()).toBe(true);
     await f.h.cli(['server', 'stop', '--json']);
-    await vi.waitFor(() => expect(mount.enabled()).toBe(false), { timeout: 5000, interval: 50 });
+    vi.spyOn(liveness, 'isCoreAvailable').mockResolvedValue(false);
+    for (let i = 0; i < 3; i++) await vi.advanceTimersByTimeAsync(2000);
+    await vi.waitFor(() => expect(mount.enabled()).toBe(false));
     expect(f.errors).toHaveLength(1);
-  } finally { await f.close(); }
+  } finally { await f.close(); vi.useRealTimers(); }
 }, 30000);
 
 it('an inherited invalid cache still refuses SSH rather than guessing destinations', async () => {
@@ -347,14 +440,18 @@ it('core loss during machine inventory still allows ordinary SSH', async () => {
     return client;
   });
   try {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
     const mount = f.mount(); await f.emit('session_start');
     expect(mount.enabled()).toBe(true);
     expect(await mount.guard({ toolName: 'bash', input: { command: 'ssh unmanaged.invalid true' } })).toBeUndefined();
-    expect(await mount.guard({ toolName: 'spider', input: { on: 'remote.invalid' } })).toMatchObject({ block: true });
-    expect(mount.enabled()).toBe(false);
+    expect(await mount.guard({ toolName: 'spider', input: { on: 'remote.invalid' } })).toEqual({ block: true, reason: "Herdr isn't answering right now, try again" });
+    expect(mount.enabled()).toBe(true);
+    vi.spyOn(liveness, 'isCoreAvailable').mockResolvedValue(false);
+    for (let i = 0; i < 3; i++) await vi.advanceTimersByTimeAsync(2000);
+    await vi.waitFor(() => expect(mount.enabled()).toBe(false));
     expect(mount.execution().environmentPolicy(process.env).SPIDER_HERDR_SSH_DESCRIPTOR).toBeUndefined();
     expect(f.errors).toHaveLength(1);
-  } finally { clients.mockRestore(); await f.close(); }
+  } finally { clients.mockRestore(); await f.close(); vi.useRealTimers(); }
 }, 30000);
 
 it.skipIf(process.platform === 'linux')('a first presence ps failure leaves Herdr inactive even if later ps calls would succeed', async () => {

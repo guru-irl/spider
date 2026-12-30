@@ -156,9 +156,10 @@ async function ownOnce(hub: Site, times: ReturnType<typeof createDeployTimes>): 
   try { await Promise.all(remote.map(site => site.stage(archive))); } finally { stageDone(); }
   const sites = [{ alias: hub.alias, machine: hub.machine,
     run: async (step: Step, committed: boolean, hubSyncSuppressed?: boolean) => {
+      const syncWarnings: string[] = [];
       await runDeploySite({ ...hub, committed, hubSyncSuppressed,
-        ...(step === 'sync' ? { syncAfter: Date.now(), syncPeers: peers.map(peer => peer.machineId) } : {}) }, step);
-      return usageWarnings(hub);
+        ...(step === 'sync' ? { syncAfter: Date.now(), syncPeers: peers.map(peer => peer.machineId), syncWarnings } : {}) }, step);
+      return [...usageWarnings(hub), ...syncWarnings];
     },
     get: async (name: string, _retry?: boolean) => readFileSync(join(hub.dir, name)),
     put: async (name: string, bytes: Buffer) => writeFileSync(join(hub.dir, name), bytes) }, ...remote];

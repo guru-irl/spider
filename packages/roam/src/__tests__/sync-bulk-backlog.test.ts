@@ -383,8 +383,8 @@ it.each([
   }
   if (exportState === "pruned") {
     hooks.after = (request, value) => {
-      if (request.kind === "data" && request.operation.kind === "release-export" && value)
-        throw new Error("Second release reply lost after deletion");
+      if (request.kind === "data" && request.operation.kind === "release-export" && request.operation.args.exportId !== pending.id && value)
+        throw new Error("Replacement release reply lost after deletion");
     };
     expect(await resumed.sync(BOX)).toEqual(expect.arrayContaining([expect.objectContaining({ code: 3 })]));
     // The forgotten export is dropped at once; its replacement recovers like any lost release.

@@ -1,5 +1,9 @@
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
+import { join } from "node:path";
+import { openDb } from "@spider/db-core";
+import { stageArtifact } from "../artifacts";
+import { openOutgoingStaging } from "../staging";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { contextRelocateFixture, destination, id, mac } from "./fixtures/stopped-relocate";
 
@@ -41,6 +45,110 @@ it("accepts one bulk artifact for the authorized move store", async () => {
     expect(repo.prepare("SELECT count(*) FROM roam_receipts WHERE peer_machine=?").pluck().get(mac)).toBe(1);
   });
   expect(f.launches).toEqual([]);
+});
+
+it("retries a scoped release after both box records have expired", async () => {
+  const f = await contextRelocateFixture({ stopped: true });
+  expect(await f.relocate()).toMatchObject({ ok: true });
+  f.writeBoxMemory();
+  let retried = 0;
+  let retryResult: unknown, ordinaryResult: unknown, splitResult: unknown, wrongMoveResult: unknown, unreadableResult: unknown;
+  let afterRetry: unknown;
+  const refused: unknown[] = [];
+  let bytesSurvived = false;
+  f.hooks(async (request, run) => {
+    if (retried || request.kind !== "data" || !request.move || request.operation.kind !== "release-export") return run();
+    const savedRead = f.target.options.journal.read.bind(f.target.options.journal);
+    const unreadable = vi.spyOn(f.target.options.journal, "read").mockImplementation(id => {
+      if (id === request.operation.args.exportId) throw new Error("Unavailable journal");
+      return savedRead(id);
+    });
+    try { const { move: _move, ...ordinary } = request; unreadableResult = await f.boxCall(ordinary); }
+    finally { unreadable.mockRestore(); }
+    const committed = await run();
+    expect(committed).toMatchObject({ ok: true, value: { outcome: { code: 0 } } });
+    const exportId = request.operation.args.exportId as string;
+    const journal = openDb(join(f.box.root, "roam", "journal.db"), { fileMustExist: true });
+    try {
+      journal.raw.transaction(() => {
+        for (const id of [exportId, request.operation.id]) {
+          journal.prepare("DELETE FROM roam_operation_actions WHERE operation_id=?").run(id);
+          expect(journal.prepare("DELETE FROM roam_operations WHERE operation_id=?").run(id).changes).toBe(1);
+        }
+      }).immediate();
+    } finally { journal.close(); }
+    retried++;
+    refused.push(await f.boxCall({ ...request, operation: { ...request.operation, id: `other-${exportId}` } }));
+    refused.push(await f.boxCall({ ...request, operation: { ...request.operation, expectedEpoch: 1 } }));
+    refused.push(await f.boxCall({ ...request, operation: { ...request.operation, args: { ...request.operation.args, sha256: "bad" } } }));
+    const lookup = vi.spyOn(f.target.options.journal, "lookupOperation").mockImplementation(() => { throw new Error("Unavailable journal"); });
+    try { refused.push(await f.boxCall(request)); } finally { lookup.mockRestore(); }
+    const journalPort = f.target.options.journal;
+    const descriptor = Object.getOwnPropertyDescriptor(journalPort, "lookupOperation")!;
+    Reflect.deleteProperty(journalPort, "lookupOperation");
+    try { refused.push(await f.boxCall(request)); } finally { Object.defineProperty(journalPort, "lookupOperation", descriptor); }
+    const realLookup = journalPort.lookupOperation!.bind(journalPort);
+    let exportReads = 0;
+    const reappeared = vi.spyOn(journalPort, "lookupOperation").mockImplementation(id =>
+      id === exportId && ++exportReads === 2 ? { machineId: destination, state: "done" } : realLookup(id));
+    try { refused.push(await f.boxCall(request)); } finally { reappeared.mockRestore(); }
+    wrongMoveResult = await f.boxCall({ ...request, move: { ...request.move, movingEpoch: request.move.movingEpoch + 1 } });
+    splitResult = await f.boxCall({ ...request, operation: { ...request.operation, id: `${exportId}-page-0`, kind: "split",
+      args: { artifactId: exportId, manifestDigest: "a".repeat(64), head: "b".repeat(64), pageBytes: 100, index: 0 } } });
+    const stage = join(f.box.root, "roam", "staging");
+    await stageArtifact(f.file, "batch", f.config.limits, { root: stage, artifactId: exportId });
+    try { refused.push(await f.boxCall(request)); }
+    finally { const staging = openOutgoingStaging(stage, f.config.limits, false); try { staging.remove(exportId); } finally { staging.close(); } }
+    const artifact = join(f.box.root, "roam", "staging", "outgoing", exportId);
+    fs.mkdirSync(artifact);
+    fs.writeFileSync(join(artifact, "remaining"), "keep");
+    try {
+      refused.push(await f.boxCall(request));
+      bytesSurvived = fs.readFileSync(join(artifact, "remaining"), "utf8") === "keep";
+    } finally { fs.rmSync(artifact, { recursive: true }); }
+    const quota = openDb(join(f.box.root, "roam", "staging", "outgoing", "quota.db"), { fileMustExist: true });
+    try {
+      quota.prepare("INSERT INTO outgoing_artifacts(id,kind,current,pending,updated) VALUES (?,'batch',NULL,NULL,0)").run(exportId);
+      refused.push(await f.boxCall(request));
+      quota.prepare("DELETE FROM outgoing_artifacts WHERE id=?").run(exportId);
+      quota.prepare("INSERT INTO outgoing_versions(artifact,version,manifest,committed) VALUES (?,'orphan','{}',0)").run(exportId);
+      refused.push(await f.boxCall(request));
+      quota.prepare("DELETE FROM outgoing_versions WHERE artifact=?").run(exportId);
+      quota.prepare("INSERT INTO outgoing_allocations(path,artifact,bytes) VALUES (?,?,?)").run("orphan", exportId, 1);
+      refused.push(await f.boxCall(request));
+      quota.prepare("DELETE FROM outgoing_allocations WHERE path='orphan'").run();
+    } finally { quota.close(); }
+    f.target.options.journal.begin(request.operation);
+    refused.push(await f.boxCall(request));
+    const journalAgain = openDb(join(f.box.root, "roam", "journal.db"), { fileMustExist: true });
+    try { journalAgain.prepare("DELETE FROM roam_operations WHERE operation_id=?").run(request.operation.id); }
+    finally { journalAgain.close(); }
+    // Neither an ordinary retry nor a scoped retry recreates a journal operation.
+    const { move: _move, ...ordinary } = request;
+    ordinaryResult = await f.boxCall(ordinary);
+    // The first reply was lost. Retry the identical authorized request.
+    retryResult = await f.boxCall(request);
+    afterRetry = [journalPort.lookupOperation!(exportId), journalPort.lookupOperation!(request.operation.id)];
+    return retryResult;
+  });
+  const result = await f.relocate(mac);
+  expect(retryResult).toMatchObject({ ok: true, value: { outcome: { code: 0, value: { released: null } } } });
+  expect(result).toMatchObject({ ok: true, value: { home: { machineId: mac, state: "stopped" } } });
+  expect(retried).toBe(1);
+  expect(afterRetry).toEqual([null, null]);
+  expect(unreadableResult).toMatchObject({ ok: true, value: { outcome: { code: 1, reason: "Release evidence is unavailable" } } });
+  expect((unreadableResult as { value: { outcome: { causeCode?: string } } }).value.outcome.causeCode).toBeUndefined();
+  expect(ordinaryResult).toMatchObject({ ok: true, value: { outcome: { code: 0, value: { released: null } } } });
+  expect(splitResult).toMatchObject({ ok: false, refusal: { code: "home-conflict" } });
+  expect(wrongMoveResult).toMatchObject({ ok: false, refusal: { code: "home-conflict" } });
+  expect(refused).toEqual([
+    expect.objectContaining({ ok: true, value: expect.objectContaining({ outcome: expect.objectContaining({ code: 1 }) }) }),
+    expect.objectContaining({ ok: false, refusal: expect.objectContaining({ code: "invalid-arguments" }) }),
+    expect.objectContaining({ ok: true, value: expect.objectContaining({ outcome: expect.objectContaining({ code: 2 }) }) }),
+    ...Array.from({ length: 9 }, () => expect.objectContaining({ ok: true, value: expect.objectContaining({ outcome: expect.objectContaining({ code: 1 }) }) })),
+  ]);
+  expect(bytesSurvived).toBe(true);
+  expect(f.repo.prepare("SELECT count(*) FROM roam_receipts WHERE peer_machine=?").pluck().get(destination)).toBe(1);
 });
 
 it("reserves bulk export space above the free-space floor on a move source", async () => {

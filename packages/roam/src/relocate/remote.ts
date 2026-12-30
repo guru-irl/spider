@@ -392,7 +392,8 @@ export async function dispatchRelocateAgent(r: RelocateAgentRequest, options: Re
           if (op.kind === "split" || op.kind === "release-export") {
             const id = artifactId(op.args[op.kind === "split" ? "artifactId" : "exportId"] as string);
             const saved = options.journal.read(id).find(row => row.action === "done");
-            if (!saved || object(object(saved.result.value).header).storeKey !== scoped.storeKey)
+            if ((!saved && op.kind !== "release-export") ||
+                (saved && object(object(saved.result.value).header).storeKey !== scoped.storeKey))
               return refusal("home-conflict", "The export artifact does not belong to this move store.");
           }
         } else if (key !== undefined && op.kind !== "join-unplanned" && !mappedKey(key, options)) {

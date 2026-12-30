@@ -31,7 +31,7 @@ export const routerTimerUnits = ['steamer-autostart.timer', 'steamer-watchdog.ti
 type CapturedShell = { pid: number; birth: string; program: string; coreId: string };
 export type Agent = { address: string; file: string; record: TerminalDefinition; session?: string; name?: 'steamer'; shell?: CapturedShell };
 type CapturedAgent = Agent & { registeredBefore?: boolean | null };
-export type RestartItem = { session: string; agent: CapturedAgent; launcher: 'supervisor' | 'deploy' | 'timer' };
+export type RestartItem = { session: string; agent: CapturedAgent; launcher: 'supervisor' | 'deploy' };
 export type RestartOwner = { kind: 'free' | 'uncertain' } | { kind: 'live'; pid: number; birth: string; address: string | null };
 export type RestartPorts = {
   observe(item: RestartItem): Promise<RestartOwner>;
@@ -126,15 +126,15 @@ export function classifyRestartHome(database: string, session: string, machine: 
   } finally { db.close(); }
 }
 export async function prepareRestartItems(saved: Agent[], options: { database: string; machine: string; managed: boolean; timerReady: boolean }):
-  Promise<{ items: RestartItem[]; failures: RestartFailure[] }> {
-  const items: RestartItem[] = [], failures: RestartFailure[] = [];
+  Promise<{ items: RestartItem[]; failures: RestartFailure[]; warnings: string[] }> {
+  const items: RestartItem[] = [], failures: RestartFailure[] = [], warnings: string[] = [];
   for (const agent of saved) {
     try {
       const header = await readSessionHeader(agent.file), session = header.id;
       if (agent.session && agent.session !== session) throw Error('Saved session identity changed');
       if (agent.name === 'steamer') {
         if (!options.timerReady) throw Error('Router autostart timer is not active');
-        items.push({ agent, session, launcher: 'timer' });
+        warnings.push(`${session}: Steamer autostart timer active; Steamer returns on its own. Return not verified.`);
         continue;
       }
       const owner = options.managed ? classifyRestartHome(options.database, session, options.machine) : 'deploy';
@@ -142,7 +142,7 @@ export async function prepareRestartItems(saved: Agent[], options: { database: s
       items.push({ agent, session, launcher: owner });
     } catch (error) { failures.push({ session: agent.session ?? agent.address, reason: error instanceof Error ? error.message : String(error) }); }
   }
-  return { items, failures };
+  return { items, failures, warnings };
 }
 
 export async function findRunningTerminal(pid: number, list: () => Promise<string[]>,
@@ -180,7 +180,7 @@ export async function restoreRestartMetadata(item: RestartItem, owner: LiveOwner
   if (record.state !== 'live' || record.pid !== owner.pid || !await current()) throw Error('Running Pi terminal changed');
   if (item.launcher !== 'deploy' || item.agent.record.keep) await ports.keep(address, item.agent.record.keep);
   if (item.launcher === 'deploy') return;
-  if (JSON.stringify(record.argv) !== JSON.stringify(item.agent.record.argv)) ports.log(`${item.session}: ${item.launcher === 'timer' ? 'timer' : 'supervisor'} argv differs from the saved launch`);
+  if (JSON.stringify(record.argv) !== JSON.stringify(item.agent.record.argv)) ports.log(`${item.session}: supervisor argv differs from the saved launch`);
   const saved = item.agent.record.labels;
   const values = Object.fromEntries(['herdr.space', 'herdr.tab', 'spider.pane-id']
     .filter(key => saved[key] !== undefined).map(key => [key, saved[key]]));
@@ -296,7 +296,7 @@ export function stoppedRouterTimers(units: readonly string[]): RestartFailure[] 
   return units.length ? [{ session: 'router-timers', reason: `left stopped (${units.join(', ')}); start them after the service` }] : [];
 }
 
-/** A supervised or timer-owned session is observed, never replayed by deploy. */
+/** A supervised session is observed, never replayed by deploy. */
 export async function restartSaved(items: RestartItem[], ports: RestartPorts,
   options: { requireServices?: boolean; runDirectory?: string; signalled?: readonly { session: string; pid: number; birth: string }[] } = {}): Promise<RestartFailure[]> {
   const journal = restartJournal(options.runDirectory);
@@ -319,11 +319,9 @@ export async function restartSaved(items: RestartItem[], ports: RestartPorts,
     };
     try {
       const owned = item.launcher !== 'deploy';
-      // A timer can miss its first attempt while the router waits to start.
-      // Allow boot delay, timer cadence and router startup within the site call.
       const started = ports.now();
       let settleDeadline = started + 45_000;
-      let deadline = started + (item.launcher === 'timer' ? 480_000 : owned ? 300_000 : 60_000);
+      let deadline = started + (owned ? 300_000 : 60_000);
       let attempt = !owned ? journal.get(item.session) : undefined;
       let address = attempt?.address ?? undefined, warned = false;
       let stable: { pid: number; birth: string; since: number; address: string | null; registered?: boolean;
@@ -449,7 +447,7 @@ export async function restartSaved(items: RestartItem[], ports: RestartPorts,
             failedOwner = { pid: stable.pid, birth: stable.birth };
             ownedRefusal = refusal;
             stable = undefined;
-            deadline = Math.min(started + 540_000, deadline + (item.launcher === 'timer' ? 150_000 : 60_000));
+            deadline = Math.min(started + 540_000, deadline + 60_000);
             await ports.pause(250);
             continue;
           }
@@ -759,7 +757,6 @@ export function agents(root: string, dir: string, alias: string, controller: str
     saveWarnings();
     writeFileSync(join(dir, 'exited-agents.json'), JSON.stringify(gone.map(p => p.sessionId ?? `PID ${p.pid}`)), { mode: 0o600 });
     if (!existsSync(roster)) writeFileSync(roster, JSON.stringify(await captureRegistrations(captures)), { mode: 0o600 });
-    for (const a of saved) if (a.record.keep) await terminalKeep(core.socket, core.coreId, a.address, false);
     const targets = [...pending, ...live];
     let readings: (boolean | undefined)[] = [], retryUntil: number | undefined, unknown: PresenceRecord | undefined;
     // Keep checking every target in each pass, within one shared retry window.
@@ -775,6 +772,7 @@ export function agents(root: string, dir: string, alias: string, controller: str
       if (performance.now() >= retryUntil!) throw Error(`Cannot verify Pi ${unknown!.sessionId ?? unknown!.pid} (PID ${unknown!.pid})`);
       await delay(Math.min(250, retryUntil! - performance.now()));
     }
+    for (const a of saved) if (a.record.keep) await terminalKeep(core.socket, core.coreId, a.address, false);
     const stopped = [];
     // Record the old identities before any signal, including a partial stop.
     const signalling = captures.filter(({ pid, birth }) => targets.some((p, index) => readings[index] && p.pid === pid && p.startIdentity === birth));
@@ -836,6 +834,7 @@ export function agents(root: string, dir: string, alias: string, controller: str
       const timerReady = units.includes('steamer-autostart.timer') && active('steamer-autostart.timer');
       const prepared = await prepareRestartItems(selected, { database: join(root, 'spider.db'), machine, managed: !hub, timerReady });
       failures.push(...prepared.failures);
+      warnings.push(...prepared.warnings);
       items = prepared.items;
       if (items.length) {
         const core = await observeCoreIdentity(binary, env), boot = await localBootId();

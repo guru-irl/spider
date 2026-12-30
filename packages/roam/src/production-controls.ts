@@ -20,7 +20,7 @@ import { withProcessLock, writePrivateJson } from "@spider/herdr/sessions/regist
 import { shellQuote } from "@spider/herdr/sessions/launch-environment";
 import type { Diagnostic, Peer, RoamConfig, Transport } from "./contracts";
 import { LEGACY_MOVE_UPGRADE_ADVICE, assertCompatibleConsumers } from "./diagnostics";
-import { hubCoreSelection, hubServiceExists, installHubService, removeHubService, type LaunchdPorts } from "./launchd";
+import { hubCoreSelection, hubExecutables, hubServiceExists, installHubService, removeHubService, type LaunchdPorts } from "./launchd";
 import { createLocalDiagnosticPorts, isPendingLaunchDiagnostic, localPendingLaunchDiagnostics } from "./local-diagnostics";
 import { compatibleConsumerPorts } from "./remote-observations";
 import { openLocalCore, readLocalIdentity } from "./runtime";
@@ -223,6 +223,7 @@ export async function configureV0Service(root: string, enabled: boolean, options
         if (enabled) hubCoreSelection(process.env);
         const ports = options.launchd ?? servicePorts();
         if (enabled && cli && pi) {
+          hubExecutables(root, process.execPath, pi);
           prepareV0MemoryCapture(root);
           if (hubServiceExists(root, ports.plistDir)) {
             changed = true;

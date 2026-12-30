@@ -23,7 +23,7 @@ import { parseSyncTiming, type PeerSyncTiming } from './sync-timing';
 
 export type Site = { machine: string; root: string; alias: string; agentDir: string; dir: string; pkg: string;
   trial: boolean; controller: string; run: string; committed?: boolean; hubSyncSuppressed?: boolean;
-  syncAfter?: number; syncPeers?: readonly string[]; startedAt?: number; pi?: { sha256: string } | { previous: string } };
+  syncAfter?: number; syncPeers?: readonly string[]; syncWarnings?: string[]; startedAt?: number; pi?: { sha256: string } | { previous: string } };
 
 async function waitForSupervisors({ dir, pkg }: Site): Promise<void> {
   const entry = join(pkg, 'dist/herdr/subagent-supervisor.mjs'), end = performance.now() + 5000;
@@ -349,6 +349,8 @@ async function syncDeploy(site: Site): Promise<void> {
       proof.peers.length === expected.size && new Set(proof.peers.map(peer => peer.machineId)).size === expected.size &&
       proof.peers.every(peer => expected.has(peer.machineId) && peer.start > syncAfter);
     complete++;
+    if (complete === 3 && result?.value?.outcomes.length)
+      site.syncWarnings?.push('Sync still moved changes on the third completed round; remaining changes will sync later.');
     if ((round > 1 || postStop) && result?.value?.outcomes.length === 0) break;
   }
 }

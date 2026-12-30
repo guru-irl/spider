@@ -1,7 +1,7 @@
 import { afterEach, expect, it } from "vitest";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { PACKED_ENTRIES, verifyPackedRoot } from "../../../herdr/e2e/harness/pack.js";
 import { RELEASE_ENTRIES } from "../../../roam/src/release-request.js";
@@ -20,6 +20,39 @@ it("ships the generated package bridge as the pi extension entry", () => {
   expect(manifest.pi.extensions).toEqual(["./scripts/package-extension.ts"]);
   expect(manifest.files).toContain("scripts/package-extension.ts");
   expect(readFileSync(resolve("scripts/package-extension.ts"), "utf8")).toBe(extensionShim(undefined));
+});
+
+it("loads the built package without neighboring Pi packages in parent and child mode", () => {
+  // CI's TMPDIR is inside the checkout, where Node would find its Pi packages.
+  const { TMPDIR: _tmpdir, TMP: _tmp, TEMP: _temp, ...systemEnv } = process.env;
+  const systemTmp = execFileSync(process.execPath, ["-p", "require('node:os').tmpdir()"], { env: systemEnv, encoding: "utf8" }).trim();
+  const dir = mkdtempSync(join(systemTmp, "spider-package-")); dirs.push(dir);
+  const scope = join(dir, "npm/node_modules/@guru-irl"), pkg = join(scope, "spider"), agent = join(dir, "agent");
+  mkdirSync(scope, { recursive: true }); mkdirSync(agent);
+  const packed = JSON.parse(execFileSync("npm", ["pack", "--ignore-scripts", "--json", "--pack-destination", dir], {
+    cwd: process.cwd(), encoding: "utf8", timeout: 30000,
+    env: { ...process.env, HOME: dir, npm_config_cache: join(dir, "cache"), npm_config_offline: "true" },
+  }));
+  execFileSync("tar", ["-xzf", join(dir, packed[0].filename), "-C", scope], { timeout: 30000 });
+  renameSync(join(scope, "package"), pkg);
+  stageSqliteDependencies(join(dir, "npm/node_modules"));
+  const fromPackage = createRequire(join(pkg, "package.json"));
+  for (const name of ["@earendil-works/pi-coding-agent", "@earendil-works/pi-tui", "typebox"]) {
+    expect(() => fromPackage.resolve(name)).toThrow();
+  }
+  writeFileSync(join(agent, "settings.json"), JSON.stringify({ packages: [pkg] }));
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(PI_|SPIDER_|HC_|VITEST$|XDG_RUNTIME_DIR$|NODE_PATH$|NODE_OPTIONS$)/.test(key)));
+  for (const child of [false, true]) {
+    const result = spawnSync(process.execPath, [resolve("scripts/release/smoke.mjs")], {
+      cwd: dir, encoding: "utf8", timeout: 30000,
+      env: { ...env, HOME: dir, TMPDIR: dir, XDG_CONFIG_HOME: join(dir, "config"), XDG_DATA_HOME: join(dir, "data"),
+        XDG_CACHE_HOME: join(dir, "cache"), PI_CODING_AGENT_DIR: agent, SPIDER_GLOBAL_ROOT: join(dir, "global"), CI: "true",
+        ...(child ? { PI_SUBAGENT_CHILD: "1" } : {}) },
+    });
+    expect(result.stderr, result.stderr).toBe("");
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toContain(`LOADED ok (${child ? "child" : "parent"})`);
+  }
 });
 
 it("requires the package bridge in provisioned releases", () => {

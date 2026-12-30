@@ -20,7 +20,7 @@ const ADMIN_BYPASS_VALID_MS = 60000;
 export function sshShimDirectory(descriptor: CacheDescriptor): string {
   return join(dirname(descriptor.path), 'bin', basename(descriptor.path, '.json'));
 }
-export interface EnvironmentPolicyOptions { shimDirectory: string; realSshBinary: string; cacheDescriptor: CacheDescriptor; shimProgram: string; platform?: NodeJS.Platform; platformCheck?: () => { ok: boolean; reason?: string }; reportDisabled?: (reason: string) => void }
+export interface EnvironmentPolicyOptions { shimDirectory: string; realSshBinary: string; cacheDescriptor: CacheDescriptor; shimProgram: string; nodePath?: string; platform?: NodeJS.Platform; platformCheck?: () => { ok: boolean; reason?: string }; reportDisabled?: (reason: string) => void }
 function stripped(env: Readonly<NodeJS.ProcessEnv>): NodeJS.ProcessEnv {
   return Object.fromEntries(Object.entries(env).filter(([key, value]) => value !== undefined && !/^SPIDER_(?:HERDR_(?:SSH_BYPASS|ADMIN|TRANSPORT|LEASE|JOB|DELEGAT)|SESSION_LEASE)/i.test(key)));
 }
@@ -35,7 +35,7 @@ function descriptorFromEnv(env: Readonly<NodeJS.ProcessEnv>): EnvironmentPolicyO
 }
 function validatePaths(options: EnvironmentPolicyOptions, platform: NodeJS.Platform): void {
   const absolute = platform === 'win32' ? win32.isAbsolute : isAbsolute;
-  if (![options.shimDirectory, options.realSshBinary, options.shimProgram, options.cacheDescriptor.path].every(absolute)) throw new HerdrError('ssh-environment-invalid', 'SSH policy paths must be absolute');
+  if (![options.shimDirectory, options.realSshBinary, options.shimProgram, options.cacheDescriptor.path, ...(options.nodePath ? [options.nodePath] : [])].every(absolute)) throw new HerdrError('ssh-environment-invalid', 'SSH policy paths must be absolute');
   const normalize = platform === 'win32' ? (v: string) => win32.normalize(v).toLowerCase() : resolve;
   if ([join(options.shimDirectory, 'ssh'), join(options.shimDirectory, 'ssh.cmd')].some(v => normalize(v) === normalize(options.realSshBinary))) throw new HerdrError('ssh-self-resolution', 'Real SSH must be resolved before installing the shim');
 }
@@ -90,7 +90,7 @@ export async function installSshShim(options: EnvironmentPolicyOptions): Promise
   await mkdir(options.shimDirectory, { recursive: true, mode: 0o700 });
   const descriptor = createExecutionEnvironmentPolicy(options)({})[SSH_DESCRIPTOR_ENV]; if (!descriptor) return;
   const path = join(options.shimDirectory, 'ssh');
-  await publishShim(path, `#!/bin/sh\nexport ${SSH_DESCRIPTOR_ENV}=${quoted(descriptor)}\nexec ${quoted(process.execPath)} ${quoted(options.shimProgram)} --ssh-shim "$@"\n`);
+  await publishShim(path, `#!/bin/sh\nexport ${SSH_DESCRIPTOR_ENV}=${quoted(descriptor)}\nexec ${quoted(options.nodePath ?? process.execPath)} ${quoted(options.shimProgram)} --ssh-shim "$@"\n`);
   if ((options.platform ?? process.platform) === 'win32') {
     // cmd wrapper uses the descriptor inherited from the immutable execution environment.
     await publishShim(join(options.shimDirectory, 'ssh.cmd'), `@echo off\r\n"${process.execPath}" "${options.shimProgram}" --ssh-shim %*\r\n`);

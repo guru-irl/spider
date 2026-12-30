@@ -71,6 +71,60 @@ it('keeps the unknown result when detachment cannot be saved', async () => {
   expect(h.kills).toEqual([]); expect(h.terminals.size).toBe(1);
 });
 
+it('keeps waiting while foreground logs are readable but incomplete', async () => {
+  const h = await monitorFixture(), bytes = Buffer.from('fixture runtime'), reading = deferred();
+  const hc = withRuntimeLocationProbe({ ...h.hc, fileRead: async () => bytes }), monitor = h.monitor({ hc }), stop = new AbortController();
+  let done = false;
+  const executing = executeRemote({ on, owner: h.owner, signal: stop.signal, source: { kind: 'code', language: 'javascript', code: '0' } }, {
+    hc, jobs: monitor, prepare: program, environmentPolicy: env => env, clock: Date.now,
+    target: async () => ({ on, cwd: null, directory: '/fixture/programs', commands: { javascript: ['node'] }, environment: {}, nodePath: 'node', runtimePath: '/fixture/runtime.mjs', runtimeSha256: sha256(bytes) }),
+    logSink: async job => ({ collect: async () => {
+      reading.resolve();
+      return { stdout: '', stderr: '', stdoutBytes: 0, stderrBytes: 0, complete: done, capped: false,
+        receipt: done ? { version: 1 as const, jobId: job.id, nonce: 'nonce', requestSha256: 'a'.repeat(64), indexSha256: 'b'.repeat(64), outcome: 'exited' as const, exitCode: 23, signal: null, finishedAt: 1000, stdoutBytes: 0, stderrBytes: 0 } : null };
+    }, dispose() {} }),
+  });
+  try {
+    await bounded(reading.promise, 1000);
+    expect(await Promise.race([executing.then(() => 'returned'), new Promise(resolve => setTimeout(() => resolve('waiting'), 150))])).toBe('waiting');
+    done = true; h.complete([...h.terminals.keys()][0]); await monitor.reconcile();
+    expect(await bounded(executing, 1000)).toMatchObject({ outcome: 'exited', exitCode: 23 });
+  } finally { stop.abort(); await executing.catch(() => {}); }
+});
+
+it('keeps a known exit when the foreground reader fails', async () => {
+  const h = await monitorFixture(), bytes = Buffer.from('fixture runtime'); h.early();
+  const hc = withRuntimeLocationProbe({ ...h.hc, fileRead: async () => bytes }), monitor = h.monitor({ hc });
+  const jobs = { ...monitor, start: async (...args: Parameters<typeof monitor.start>) => { const handle = await monitor.start(...args); await bounded(handle.finished, 1000); return handle; } };
+  const result = await bounded(executeRemote({ on, owner: h.owner, source: { kind: 'code', language: 'javascript', code: '0' } }, {
+    hc, jobs, prepare: program, environmentPolicy: env => env, clock: Date.now,
+    target: async () => ({ on, cwd: null, directory: '/fixture/programs', commands: { javascript: ['node'] }, environment: {}, nodePath: 'node', runtimePath: '/fixture/runtime.mjs', runtimeSha256: sha256(bytes) }),
+    logSink: async () => ({ collect: async () => { throw new Error('read failed'); }, dispose() {} }),
+  }), 1000);
+  expect(result).toMatchObject({ outcome: 'exited', exitCode: 23 });
+  expect(result.stderr).toContain('Output could not be read');
+  expect(h.notices).toEqual([]);
+});
+
+it('waits for timeout cancellation to settle after a foreground read fails', async () => {
+  const h = await monitorFixture(), bytes = Buffer.from('fixture runtime');
+  const hc = withRuntimeLocationProbe({ ...h.hc, fileRead: async () => bytes }), monitor = h.monitor({ hc }), stop = new AbortController();
+  const secondRead = deferred(), stalled = deferred<{ stdout: string; stderr: string; stdoutBytes: number; stderrBytes: number; complete: boolean; capped: boolean; receipt: null }>();
+  let reads = 0;
+  const executing = executeRemote({ on, owner: h.owner, signal: stop.signal, timeout: 20, source: { kind: 'code', language: 'javascript', code: '0' } }, {
+    hc, jobs: monitor, prepare: program, environmentPolicy: env => env, clock: () => 1000,
+    target: async () => ({ on, cwd: null, directory: '/fixture/programs', commands: { javascript: ['node'] }, environment: {}, nodePath: 'node', runtimePath: '/fixture/runtime.mjs', runtimeSha256: sha256(bytes) }),
+    logSink: async () => ({ collect: () => { if (++reads === 1) return stalled.promise; secondRead.resolve(); return Promise.reject(new Error('read failed')); }, dispose() {} }),
+  });
+  try {
+    await bounded(secondRead.promise, 1000);
+    expect(h.kills).toHaveLength(1);
+    expect(await Promise.race([executing.then(() => 'returned'), new Promise(resolve => setTimeout(() => resolve('waiting'), 150))])).toBe('waiting');
+    h.complete(h.kills[0]); await monitor.reconcile();
+    expect(await bounded(executing, 1000)).toMatchObject({ outcome: 'exited', exitCode: 23, timedOut: true });
+  } finally { stalled.resolve({ stdout: '', stderr: '', stdoutBytes: 0, stderrBytes: 0, complete: false, capped: false, receipt: null }); stop.abort(); await executing.catch(() => {}); }
+});
+
 it.each(['offline', 'timeout', 'abort'] as const)('handles a failed foreground read while events are offline (%s)', async mode => {
   const h = await monitorFixture(), bytes = Buffer.from('fixture runtime');
   const reading = deferred(), fail = deferred(), stop = new AbortController();

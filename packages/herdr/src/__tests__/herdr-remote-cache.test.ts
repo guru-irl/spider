@@ -118,13 +118,16 @@ it('reverifies changed runtime bytes after a successful command', async () => {
 it('invalidates the verified digest after an unknown result without a receipt', async () => {
   const f = await fixture();
   expect(await f.execute()).toMatchObject({ outcome: 'exited' });
-  const reader = f.ports.logSink;
+  const reader = f.ports.logSink, jobs = f.ports.jobs;
+  let finished!: JobHandle['finished'];
+  f.ports.jobs = { ...jobs, start: async (...args) => { const handle = await jobs.start(...args); finished = handle.finished; return handle; } };
   f.ports.logSink = async () => ({ collect: async () => { throw new Error('transport interrupted'); }, dispose() {} });
   const unreadable = await f.execute();
-  expect(unreadable).toMatchObject({ outcome: 'exited', exitCode: 0 });
-  expect(unreadable.stderr).toContain('Output could not be read');
-  expect(unreadable.stderr).toContain(unreadable.backgroundLogs!.stdout);
-  expect(unreadable.stderr).toContain(unreadable.backgroundLogs!.stderr);
+  expect(unreadable).toMatchObject({ outcome: 'unknown', exitCode: null });
+  expect(unreadable.stderr).toMatch(/may still be running/i);
+  expect(unreadable.stderr).toContain('spider.job_done');
+  expect(unreadable.backgroundJob?.id).toBe(unreadable.remote.jobId);
+  await expect(finished).resolves.toMatchObject({ reason: 'exited', exitCode: 0 });
   expect(await readFile(unreadable.backgroundLogs!.stdout, 'utf8')).toBe('ok\n');
   f.ports.logSink = reader; await writeFile(f.runtime.path, '// replaced runtime');
   await expect(f.execute()).rejects.toMatchObject({ code: 'runtime-not-installed' });

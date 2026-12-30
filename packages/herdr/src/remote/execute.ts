@@ -167,7 +167,7 @@ export async function executeRemote(request: RemoteExecuteRequest, ports: Remote
         value.remoteAbortInfo = `Remote process ${state}. Job ${job.id}, terminal ${job.address}. Follow with hc read ${job.address}; logs: stdout ${logs.stdout}; stderr ${logs.stderr}.`;
         if (confirmed) return acknowledge(value);
         // If the original wrapper is lost, leave the monitor eligible to report a later receipt.
-        try { await ports.jobs.detach(job.id); } catch { /* The paths and unknown state remain useful. */ }
+        try { await ports.jobs.detach(job.id, !!request.background); } catch { /* The paths and unknown state remain useful. */ }
         return value;
       }
       if (latest.capped && !request.background) {
@@ -187,6 +187,7 @@ export async function executeRemote(request: RemoteExecuteRequest, ports: Remote
         }
         let detached = true;
         try { await ports.jobs.detach(job.id, !timedOut); } catch { detached = false; }
+        if (request.signal?.aborted && !aborted) continue; // Cancelled meanwhile: try to stop it as usual.
         const value = uncertainResult();
         value.stderr += `${value.stderr ? '\n' : ''}The connection dropped or output could not be read; the command may still be running. ${timedOut ? 'Its time limit passed, and Spider could not confirm that it stopped; a notice is not guaranteed.' : detached ? 'Wait for the spider.job_done notice.' : 'Detachment could not be confirmed; a notice is not guaranteed.'}`;
         return value;

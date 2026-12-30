@@ -190,3 +190,20 @@ it('tries to stop a dropped foreground call whose time limit has passed', async 
   expect(h.kills).toEqual([result.remote.address]);
   expect((await createJobStore(h.f.root, h.owner.sessionId).read()).jobs[0]).toMatchObject({ detached: true, callerOwned: false });
 });
+
+it('tries to stop a dropped foreground call that is cancelled while it is handed over', async () => {
+  const h = await monitorFixture(), bytes = Buffer.from('fixture runtime'), stop = new AbortController();
+  const hc = withRuntimeLocationProbe({ ...h.hc, fileRead: async () => bytes });
+  h.options.outputCollector.collect = async () => { throw new Error('connection dropped'); };
+  const monitor = h.monitor({ hc });
+  const jobs = { ...monitor, detach: async (...args: Parameters<typeof monitor.detach>) => { stop.abort(); await monitor.detach(...args); } };
+  const result = await executeRemote({ on, owner: h.owner, signal: stop.signal, source: { kind: 'code', language: 'javascript', code: '0' } }, {
+    hc, jobs, prepare: program, environmentPolicy: env => env, clock: Date.now,
+    target: async () => ({ on, cwd: null, directory: '/fixture/programs', commands: { javascript: ['node'] }, environment: {}, nodePath: 'node', runtimePath: '/fixture/runtime.mjs', runtimeSha256: sha256(bytes) }),
+    logSink: async () => ({ collect: async () => new Promise<never>(() => {}), dispose() {} }),
+  });
+  expect(result).toMatchObject({ outcome: 'aborted', aborted: true });
+  expect(result.remoteAbortInfo).toMatch(/may still be running/);
+  expect(h.kills).toEqual([result.remote.address]);
+  expect((await createJobStore(h.f.root, h.owner.sessionId).read()).jobs[0]).toMatchObject({ detached: true, callerOwned: false });
+});

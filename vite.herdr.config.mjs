@@ -36,7 +36,8 @@ export default defineConfig(({ mode }) => {
       target: 'node22', outDir: 'dist/herdr', emptyOutDir: mode === 'cli',
       minify: false, sourcemap: false, ssr: entry,
       rollupOptions: {
-        external: id => builtins.has(id) || (id !== '@earendil-works/pi-tui/dist/keys.js' || mode !== 'cli') && peers.some(peer => id === peer || id.startsWith(`${peer}/`)),
+        external: (id, importer) => builtins.has(id) || !(mode === 'cli' && id === '@earendil-works/pi-tui' && importer?.endsWith('/packages/herdr/src/shortcuts/register.ts')) &&
+          peers.some(peer => id === peer || id.startsWith(`${peer}/`)),
         // These CLI-only unused exports otherwise pull UI initialization and
         // schemas into short commands. The key matcher is bundled for doctor.
         treeshake: { moduleSideEffects: id => mode !== 'cli' || (

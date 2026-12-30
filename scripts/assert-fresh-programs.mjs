@@ -137,3 +137,5 @@ export async function assertFreshPrograms(packageRoot) {
     rmSync(root, { recursive: true, force: true });
   }
 }
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) await assertFreshPrograms(source);

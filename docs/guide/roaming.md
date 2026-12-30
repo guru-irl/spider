@@ -22,6 +22,12 @@ After the hub imports `setup-peer.json`, a missing file does not block changes. 
 
 If you repeat a completed enrollment while the hub is disabled, the command returns the saved result without contacting Herdr. Doctor reports a journal fault as `intercom-journal-unavailable`.
 
+## Update the hub's Node runtime
+
+On macOS, you can opt in to a [stable Node path](herdr.md#use-a-stable-node-path-on-macos) for the hub and Herdr. The first enrollment needs a hub reinstall and setup. Later updates replace the link after validating the new Node and Pi pair. Restart affected processes before retiring the old runtime.
+
+The link does not change a box's saved Node or Pi paths. If a box needs a replacement Node, validate its pair on that box, finish pending operations, and run `spider roam upgrade <machine> --node <absolute-box-node>` on the hub. Follow the printed instruction to enable roaming locally on the box. Check its saved paths and supervisor before retiring the old runtime.
+
 ## Upgrade a box
 
 If you are moving from schema 14 to 15, [sync every machine and upgrade the Ledger offline](roaming-upgrade.md#upgrade-roaming-databases-offline). Installing a release on a box does not migrate its roaming databases.

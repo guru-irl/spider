@@ -65,16 +65,17 @@ it("idle and signals stop optional participant", async () => {
     const f = await processFixtures.fixture({ SPIDER_FIXTURE_PARTICIPANT: "1", SPIDER_FIXTURE_IDLE: mode === "idle" ? "1" : "",
       SPIDER_FIXTURE_HANG_STOP: mode === "hung" ? "1" : "" });
     const launched = await f.start("launch").exited; expect(launched.code, launched.stderr).toBe(0);
-    const lock = JSON.parse(await readFile(f.options.lockFile, "utf8")); f.pids.add(lock.pid);
+    // The idle server may already have removed its lock file, so use what the launcher printed.
+    const server = JSON.parse(launched.stdout) as { pid: number; port: number }; f.pids.add(server.pid);
     const stoppingAt = Date.now();
-    if (mode !== "idle") { process.kill(lock.pid, mode === "hung" ? "SIGTERM" : mode as NodeJS.Signals); }
+    if (mode !== "idle") { process.kill(server.pid, mode === "hung" ? "SIGTERM" : mode as NodeJS.Signals); }
     await h.waitFor(async () => { try { return await readFile(join(f.root, "participant-stopped"), "utf8"); } catch { return undefined; } }, USAGE_REPLACEMENT_GRACE_MS + 3000);
     expect(await readFile(join(f.root, "participant-stopped"), "utf8")).toBe("1");
     await h.waitFor(async () => { try { await readFile(join(f.root, "fixture-lease")); return false; } catch { return true; } }, USAGE_REPLACEMENT_GRACE_MS + 3000);
     await expect(readFile(join(f.root, "fixture-lease"))).rejects.toThrow();
     await h.waitFor(async () => { try { await readFile(f.options.lockFile); return false; } catch { return true; } }, USAGE_REPLACEMENT_GRACE_MS + 3000);
-    await h.waitFor(async () => { try { await h.reply(lock.port, "/api/status"); return false; } catch { return true; } }, USAGE_REPLACEMENT_GRACE_MS + 3000);
-    await h.waitFor(async () => { try { process.kill(lock.pid, 0); return false; } catch { return true; } }, USAGE_REPLACEMENT_GRACE_MS + 3000);
+    await h.waitFor(async () => { try { await h.reply(server.port, "/api/status"); return false; } catch { return true; } }, USAGE_REPLACEMENT_GRACE_MS + 3000);
+    await h.waitFor(async () => { try { process.kill(server.pid, 0); return false; } catch { return true; } }, USAGE_REPLACEMENT_GRACE_MS + 3000);
     expect(Date.now() - stoppingAt).toBeLessThan(USAGE_HTTP_DRAIN_MS + USAGE_PARTICIPANT_STOP_MS + 3000);
   }
 });

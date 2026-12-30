@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import { afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { mkdtemp, mkdir, writeFile, readFile, rm, readdir, symlink, chmod, stat, access, appendFile, utimes } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import { resolve, join, dirname } from 'node:path';
@@ -289,6 +289,20 @@ describe('destination runtime', () => {
     expect(await job.started()).toBe(true); job.proc.kill('SIGHUP');
     expect((await job.finished).signal).toBe('SIGHUP');
     expect(await job.receipt()).toMatchObject({ outcome: 'signal', signal: 'SIGHUP', exitCode: null });
+  });
+  it('ends a program that ignores the signal after the command that started it has gone', async () => {
+    const stubborn = "for(const s of ['SIGHUP','SIGTERM'])process.on(s,()=>{});require('fs').writeFileSync('started',String(process.pid));setInterval(()=>{},1000)";
+    const job = await runtime(`require('child_process').spawn(process.execPath,['-e',${JSON.stringify(stubborn)}],{stdio:'inherit'});setInterval(()=>{},1000)`);
+    await job.ready(); await job.release();
+    await vi.waitFor(async () => expect(await readFile(join(job.root, 'started'), 'utf8')).not.toBe(''), { timeout: 10_000 });
+    const pid = Number(await readFile(join(job.root, 'started'), 'utf8'));
+    try {
+      job.proc.kill('SIGTERM');
+      const ended = await Promise.race([job.finished, new Promise<null>(resolve => setTimeout(() => resolve(null), 8_000))]);
+      expect(ended?.signal).toBe('SIGTERM');
+      expect(() => process.kill(pid, 0)).toThrow(/ESRCH/);
+      expect(await job.receipt()).toMatchObject({ outcome: 'signal', signal: 'SIGTERM', exitCode: null });
+    } finally { try { process.kill(pid, 'SIGKILL'); } catch { /* It has ended. */ } }
   });
   it.each([
     ['source digest mismatch', { digest: '0'.repeat(64) }],

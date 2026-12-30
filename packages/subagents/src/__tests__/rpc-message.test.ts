@@ -85,17 +85,19 @@ describe("steerable child message routing", () => {
     expect(result.details.delivery).toBe("no reply yet, delivery unknown");
     expect(result.content).toMatch(/delivery unknown/i);
     expect(result.content).not.toMatch(/steer was not delivered/i);
-    if (["done", "failed", "cancelled"].includes(status)) expect(result.content).toMatch(/run has ended.*start a fresh run/i);
+    if (status === "cancelled") expect(result.content).toMatch(/was cancelled.*has stopped before you start a new one/i);
+    else if (["done", "failed"].includes(status)) expect(result.content).toMatch(/run has ended.*start a fresh run/i);
     else {
-      expect(result.content).toMatch(/run is still active/i);
-      expect(result.content).not.toMatch(/start a fresh run/i);
+      // The reply can arrive before the saved row changes, so a saved "running" proves nothing.
+      expect(result.content).toMatch(/saved run status is .*do not resend/i);
+      expect(result.content).not.toMatch(/still active|run has ended|start a fresh run/i);
     }
     expect(result.content).toContain(status);
   });
-  it("does not invent a run status when the saved row is unavailable", async () => {
+  it.each([false, true])("does not invent a run status when the saved row is unavailable (database closed: %s)", async closed => {
     const f = fixture();
     const db = { ...f.db, prepare(sql: string) {
-      if (sql === "SELECT status FROM runs WHERE id=?") return { get: () => undefined };
+      if (sql === "SELECT status FROM runs WHERE id=?") return { get: () => { if (closed) throw new Error("The database connection is not open"); return undefined; } };
       return f.db.prepare(sql);
     } };
     registerChild("owner", f.id, { kill() {}, detach() {}, wait: async () => ({ exitCode: 0 }), steer: async () => ({

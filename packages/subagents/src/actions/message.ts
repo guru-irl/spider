@@ -83,7 +83,10 @@ export async function steerOwnedRun(runId: string, text: string, ctx: OwnedSteer
     const ack = await child.steer(text);
     const delivery = ack.delivery === "consumed by an extension, not delivered" ? ack.delivery : ack.delivered ? "delivered" : ack.delivery === "no reply yet, delivery unknown" ? ack.delivery : ack.accepted || ack.childAccepted ? "accepted but not confirmed" : "refused";
     const warning = recordSteer(db, run, text, { transport: "rpc", ...ack, delivery }, ctx.openEventWriter);
-    const savedStatus = () => (db.prepare("SELECT status FROM runs WHERE id=?").get(run.id) as { status: string } | undefined)?.status;
+    const savedStatus = () => {
+      try { return (db.prepare("SELECT status FROM runs WHERE id=?").get(run.id) as { status: string } | undefined)?.status; }
+      catch { return undefined; } // The message may already be written, so a closed database must not read as a refusal.
+    };
     const retryHint = () => savedStatus() === "waiting" ? " The child is waiting for your reply. Send another reply, or use spider kill to stop it." : "";
     if (delivery === "refused") {
       const error = ack.error?.startsWith("Not sent:")
@@ -98,8 +101,8 @@ export async function steerOwnedRun(runId: string, text: string, ctx: OwnedSteer
     const guidance = delivery === "consumed by an extension, not delivered"
       ? ` The input was consumed in the child, not delivered to the model.${retryHint()}`
       : delivery !== "no reply yet, delivery unknown" ? queuedGuidance
+      : status === "cancelled" ? " The run was cancelled. Make sure that it has stopped before you start a new one."
       : isTerminalRunStatus(status) ? ` The run has ended (saved status: ${status}). Start a fresh run if the instruction still matters.`
-      : status && ["running", "waiting", "paused", "queued"].includes(status) ? ` The run is still active (saved status: ${status}); do not resend.`
       : ` The saved run status is ${status ?? "unavailable"}; do not resend.`;
     return { content: `Message to child ${run.id}: ${delivery}.${guidance}${ack.transformed ? " Child input transformed the text." : ""}${ack.error ? ` ${ack.error}` : ""}`, isError: false,
       details: { ...ack, ...label, accepted: delivery !== "no reply yet, delivery unknown", delivered: ack.delivered === true, queued: ack.queued === true && !ack.error, delivery, recipientAcknowledged: false, ...(warning ? { warning } : {}) } as OwnedSteerReply };

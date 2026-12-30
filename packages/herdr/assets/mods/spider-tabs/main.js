@@ -160,7 +160,7 @@ export default class Tabs extends View {
 /* spider-look:tab-no-gutter */      ? Math.max(0, (root.traffic_lights[0] + 64) / settings().zoom - (sidebar?.hidden ? 0 : sidebar?.size?.px ?? 0))
       : 0;
     const panel = find(root, "panel"), body = find(root, "panel-body");
-/* spider-look:tab-dock-restore */    this.syncPanel(space, panel, body, ["reports", "spider"]);
+/* spider-look:tab-dock-restore */    this.syncPanel(space, panel, body, ["reports", "spider", ...(body?.children ?? []).map(child => child.id).filter(id => typeof id === "string" && id.startsWith("ext-"))]);
     const add = button("tab-new", "+", (_e, cx) => /* spider-look:b-tabs-plus-entry */this.tabAuto && spaces().some(s => s.active && s.machine === null) ? this.tabAuto.newMenu(cx) : openOverlay({ mod: "spider-new-menu", kind: "popup", width: 250, height: 512 }), 20, "#ffffff17").rounded(4).tooltip("New tab");
 /* spider-look:tab-autohide-row */    const row = h_flex().size_full().min_w(0).pl(lightsPadding).items_center()
       /* spider-look:tab-autohide-bar-release */.on_mouse_up("left", () => { this.pressed = null; this.tabAuto?.release(); })

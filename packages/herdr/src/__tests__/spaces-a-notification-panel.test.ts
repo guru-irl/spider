@@ -34,96 +34,14 @@ function notice(source: SessionFeed, id: string, urgency: IntentionalNotificatio
     ownerAddress: source.owner.terminal.address, urgency, runId: null, action: { kind: 'focus-owner', sessionId: source.sessionId, address: source.owner.terminal.address } };
 }
 
-describe('intentional notification projection', () => {
-  it('shows only intentional cards despite blocked status and pending memories', () => {
-    const source = feed('owner'); source.status = { native: 'blocked', effective: 'blocked', message: 'Approve?' };
-    source.approvals = [{ uuid: 'memory', scope: 'global', repoKey: null, ownerSessionId: null, category: 'insight', preview: 'A memory' }];
-    expect(data.projectNotifications([source], now)).toEqual([]);
-    expect(data.projectMemoryReview([source])).toHaveLength(1);
-    expect(data.projectSessionFacts(source, now).state).toBe('blocked');
-  });
-
-  it('orders explicit urgency and hides other spaces in the panel', () => {
-    const a = feed('local'), b = feed('other', 'space-b');
-    a.notifications = [notice(a, 'low', 'low'), notice(a, 'attention', 'attention')]; b.notifications = [notice(b, 'urgent', 'urgent')];
-    const items = data.projectNotifications([a, b], now) as any[];
-    expect(items.map(item => item.urgency)).toEqual(['urgent', 'attention', 'low']);
-    expect(items.map(item => item.key)).toEqual(['intentional:other:urgent', 'intentional:local:attention', 'intentional:local:low']);
-    expect(data.notificationText(items[0])).toContain('Choose a fix');
-    const scope = { spaces: [{ id: 'space-a', tabs: [{ id: 'tab-a' }] }], panes: [{ terminal: 'local', tab: 'tab-a' }], terminals: [{ address: 'local', state: 'live', labels: {} }], liveOwners: new Set(['local', 'other']) };
-    const panel = data.projectSpacePanel([a, b], { id: 'space-a', name: 'A' }, now, { scope });
-    expect(panel.notifications).toHaveLength(2);
-    expect(panel.sessions.map(session => session.id)).toEqual(['local']);
-  });
-
-  it('names a child occurrence using its run, falling back to the stable run id', () => {
-    const source = feed('owner');
-    source.runs = { rows: [{ id: 'run-1' as never, ownerSessionId: source.sessionId, name: 'reviewer', status: 'done', childMode: 'print', canSteer: false, startedAt: now - 100, finishedAt: now - 10, viewer: null, result: null }], total: 1, truncated: false };
-    source.notifications = [{ ...notice(source, 'child', 'attention'), runId: 'run-1' as never, action: { kind: 'open-run', sessionId: source.sessionId, runId: 'run-1' as never } }];
-    expect(data.notificationText(data.projectNotifications([source], now)[0])).toBe('owner reviewer Choose a fix');
-    source.runs.rows = []; source.runs.total = 0;
-    expect(data.notificationText(data.projectNotifications([source], now)[0])).toBe('owner Run run-1 Choose a fix');
-    source.notifications[0] = { ...notice(source, 'child', 'attention'), runId: '0123456789abcdef' as never, action: { kind: 'open-run', sessionId: source.sessionId, runId: '0123456789abcdef' as never } };
-    expect(data.notificationText(data.projectNotifications([source], now)[0])).toBe('owner Run 01234567 Choose a fix');
-  });
-
-  it('keeps stale and closed owner cards dismissible without deriving automatic cards', () => {
-    const stale = feed('stale'), closed = feed('closed'); stale.updatedAt = now - 60000; closed.lifecycle = 'closed';
-    stale.notifications = [notice(stale, 'stale-id', 'urgent')]; closed.notifications = [notice(closed, 'closed-id', 'low')];
-    expect((data.projectNotifications([stale, closed], now) as any[]).map(item => item.key)).toEqual(['intentional:stale:stale-id', 'intentional:closed:closed-id']);
-  });
-
-  it('keeps dismissals across a missing feed until the occurrence expires', () => {
-    const a = feed('owner'); a.notifications = [notice(a, 'one', 'attention', now - 1000)];
-    const dismissed = new Map([['intentional:owner:one', now - 1000 + 7 * day]]);
-    const pruned = (data.pruneDismissed as any)(dismissed, [], now + day);
-    expect(pruned.has('intentional:owner:one')).toBe(true);
-    expect(data.visibleNotifications(data.projectNotifications([a], now + day), pruned)).toEqual([]);
-    a.notifications.push(notice(a, 'two', 'attention', now + day));
-    expect(data.visibleNotifications(data.projectNotifications([a], now + day), pruned).map((item: any) => item.key)).toEqual(['intentional:owner:two']);
-    expect((data.pruneDismissed as any)(pruned, [], now + 8 * day).size).toBe(0);
-  });
-
-  it('does not resurrect a dismissed occurrence at the exact expiry instant', () => {
-    const a = feed('owner'); a.notifications = [notice(a, 'one', 'attention', now)];
-    const expires = now + 7 * day, dismissed = data.pruneDismissed(new Map([['intentional:owner:one', expires]]), [], expires);
-    expect(dismissed.size).toBe(0);
-    expect(data.visibleNotifications(data.projectNotifications([a], expires), dismissed)).toEqual([]);
-  });
-
-  it('reads legacy strings safely and bounds persisted dismissals', () => {
-    const stored = ['legacy-token', ['intentional:owner:1', now + day], ['expired', now - 1], ['bad', 'later'], null];
-    const parsed = (data as any).readDismissed(stored, now);
-    expect(parsed.get('legacy-token')).toBe(now + 7 * day);
-    expect(parsed.get('intentional:owner:1')).toBe(now + day);
-    expect(parsed.has('expired')).toBe(false); expect(parsed.has('bad')).toBe(false);
-    const many = Array.from({ length: 700 }, (_, i) => [`n-${i}`, now + day]);
-    expect((data as any).readDismissed(many, now).size).toBe(512);
-  });
-
-  it('deduplicates duplicate feeds and counts only undismissed attention and urgent notices', () => {
-    const a = feed('owner'); a.notifications = [notice(a, 'u', 'urgent'), notice(a, 'a', 'attention'), notice(a, 'l', 'low')];
-    const items = data.projectNotifications([a, a], now);
-    expect(items).toHaveLength(3);
-    const count = (data as any).notificationBadge;
-    expect(typeof count).toBe('function');
-    expect(count(items, new Map())).toBe(2);
-    expect(count(items, new Map([['intentional:owner:u', now + day]]))).toBe(1);
-    expect(count(items, new Map([['intentional:owner:u', now + day], ['intentional:owner:a', now + day]]))).toBe(0);
-  });
-
-  it('recognizes only visible layout nodes and active stack children', () => {
-    const shown = (data as any).panelIsShown;
-    expect(typeof shown).toBe('function');
-    const root = { id: 'root', type: 'row', children: [{ id: 'panel', type: 'column', children: [{ type: 'stack', active: 'spider', children: [
-      { id: 'files', type: 'block', content: { mod: 'files' } }, { id: 'spider', type: 'block', content: { mod: 'spider-panel' } },
-    ] }] }] };
-    expect(shown(root, 'spider-panel')).toBe(true);
-    root.children[0].children[0].active = 'files'; expect(shown(root, 'spider-panel')).toBe(false);
-    root.children[0].children[0].active = 'spider'; (root.children[0] as any).hidden = true; expect(shown(root, 'spider-panel')).toBe(false);
-    expect(shown({ type: 'stack', active: 'other', children: [{ id: 'spider', content: { mod: 'spider-panel' } }, { id: 'other', hidden: true, content: { mod: 'other' } }] }, 'spider-panel')).toBe(false);
-    expect(shown(null, 'spider-panel')).toBe(false);
-  });
+it('recognizes only visible layout nodes and active stack children', () => {
+  const root = { id: 'root', type: 'row', children: [{ id: 'panel', type: 'column', children: [{ type: 'stack', active: 'spider', children: [
+    { id: 'files', type: 'block', content: { mod: 'files' } }, { id: 'spider', type: 'block', content: { mod: 'spider-panel' } },
+  ] }] }] };
+  expect(data.panelIsShown(root, 'spider-panel')).toBe(true);
+  root.children[0].children[0].active = 'files'; expect(data.panelIsShown(root, 'spider-panel')).toBe(false);
+  root.children[0].children[0].active = 'spider'; (root.children[0] as any).hidden = true; expect(data.panelIsShown(root, 'spider-panel')).toBe(false);
+  expect(data.panelIsShown(null, 'spider-panel')).toBe(false);
 });
 
 function panelHost(options: { checking?: boolean; hidden?: boolean; parked?: boolean; configured?: boolean; storage?: Map<string, unknown>; panelSource?: string; navigation?: typeof projectNavigation; paneService?: typeof requestPaneService; hc?: (args: string[]) => Promise<{ code: number; stdout: string }> } = {}) {
@@ -161,28 +79,22 @@ function panelHost(options: { checking?: boolean; hidden?: boolean; parked?: boo
 function flatten(root: any): any[] { return root && typeof root === 'object' ? [root, ...(root.items ?? []).flatMap(flatten)] : []; }
 function byId(root: any, id: string): any { return flatten(root).find(item => item.styles?.id?.[0] === id); }
 
-it('labels the received memory in the approval view without labeling local memory', async ({ onTestFinished }) => {
-  const h = panelHost();
+it.for([true, false])('opens a remote decision only for the verified machine core (%s)', async (matches, { onTestFinished }) => {
+  const h = panelHost({ hc: async (args: string[]) => ({ code: 0, stdout: JSON.stringify(args[0] === 'server'
+    ? { core: { id: 'local-core' } } : { machines: [{ name: 'box.invalid', id: matches ? 'remote-core' : 'replacement', state: 'connected' }] }) }) });
   onTestFinished(async () => { await h.drain(); await h.view.close(); });
-  const local = { uuid: 'local', scope: 'global', repoKey: null, ownerSessionId: null, category: 'insight', preview: 'Local note' };
-  const peer = { ...local, uuid: 'peer', preview: 'Received note', origin: 'box-preview.invalid' };
-  h.state.feeds[0].approvals = [local, peer];
-  h.state.memoryReply = (args: string[]) => {
-    expect(args).toEqual(['pending']);
-    return { code: 0, stdout: JSON.stringify({ ok: true, op: 'pending', items: [
-      { ...local, content: 'Local note', createdAt: 1 },
-      { ...peer, content: 'Received note', createdAt: 2, origin: 'box-a.invalid' },
-    ], unavailable: [] }) };
-  };
+  const source = h.state.feeds[0] as SessionFeed;
+  source.owner.terminal = { ...source.owner.terminal, coreId: 'remote-core' as never, terminalId: 'term' as never, address: 'box.invalid/term' as never };
+  source.needs = { openDecisions: 1, waiting: true, decision: { id: 'D1', at: Date.now(), preview: 'Choose' } };
+  h.state.terms = [{ address: 'box.invalid/term', state: 'live', labels: { 'spider.session': 'owner', 'spider.owner-core': 'remote-core', 'spider.owner-terminal': 'term' } }];
+  h.state.panes = [{ pane: 'remote-pane', terminal: 'box.invalid/term', tab: 'tab-a' }];
   await h.ready; await h.drain();
-  const text = (node: any): string => typeof node === 'string' ? node : (node?.items ?? []).map(text).join(' ');
-  h.view.showMemories(h.cx);
-  expect(text(byId(h.view.render(h.cx), 'memory-peer'))).toContain('From box-preview.invalid');
-  await h.drain();
-  const view = h.view.render(h.cx);
-  expect(text(byId(view, 'memory-peer'))).toContain('From box-a.invalid');
-  expect(text(byId(view, 'memory-local'))).toContain('Local note');
-  expect(text(byId(view, 'memory-local'))).not.toContain('From ');
+  const body = byId(h.view.render(h.cx), 'notification-body-["decision","owner","D1"]');
+  expect(body?.events.on_click).toBeTypeOf('function');
+  body.events.on_click({}, h.cx); await h.drain();
+  expect(h.calls.filter((call: any[]) => call[0] === 'run' && call[1] === 'pane.focus'))
+    .toEqual(matches ? [['run', 'pane.focus', { terminal: 'box.invalid/term' }]] : []);
+  expect(h.calls.filter((call: any[]) => call[0] === 'exec').some((call: any[]) => call[2]?.[1] === 'ipc')).toBe(matches);
 });
 
 it('keeps Agents, Notifications and Machines healthy with ten old and seven current feeds', async ({ onTestFinished }) => {
@@ -231,8 +143,8 @@ it('keeps Agents, Notifications and Machines healthy with ten old and seven curr
   };
   await h.ready; await h.drain();
   expect(h.view.errors).toEqual([]);
-  for (const original of current) expect(byId(h.view.render(h.cx), `session-${original.sessionId}`)).toBeDefined();
-  expect(h.view.notifications(h.state.spaces[0], at)).toMatchObject({ health: 'ready', counts: { all: 14, decisions: 7, status: 7 } });
+  for (const original of current) expect(byId(h.view.render(h.cx), `notification-[\"decision\",\"${original.sessionId}\",\"D1\"]`)).toBeDefined();
+  expect(h.view.notifications(h.state.spaces[0], at).rows).toHaveLength(14);
   h.config.rail = true; h.storage.set('spider.dock-view/space-a', { view: 'notifications', filter: 'all' });
   expect(byId(h.view.render(h.cx), 'notifications-list')).toBeDefined();
   const text = (node: any): string => typeof node === 'string' ? node : (node?.items ?? []).map(text).join(' ');
@@ -244,8 +156,9 @@ it('keeps Agents, Notifications and Machines healthy with ten old and seven curr
   expect(text(byId(machines, 'machine-0'))).toContain('local.invalid');
 });
 
-it('shows only active-space sessions and notices and switches both lists', async () => {
-  const h = panelHost(), b = feed('other'); b.updatedAt = Date.now(); b.notifications = [notice(b, 'other-notice', 'attention', Date.now())];
+it('follows verified decisions when the active space changes', async () => {
+  const h = panelHost(), b = feed('other'); b.updatedAt = Date.now();
+  for (const source of [h.state.feeds[0], b]) source.needs = { openDecisions: 1, waiting: true, decision: { id: 'D1', at: Date.now(), preview: 'Choose' } };
   h.state.feeds.push(b); h.state.liveOwners.add('other');
   h.state.spaces.push({ id: 'space-b', name: 'Other', active: false, tabs: [{ id: 'tab-b' }] });
   h.state.panes.push({ pane: 'pane-b', terminal: 'other', tab: 'tab-b' });
@@ -253,24 +166,15 @@ it('shows only active-space sessions and notices and switches both lists', async
   try {
     await h.ready; await h.drain();
     let root = h.view.render(h.cx);
-    expect(byId(root, 'session-owner')).toBeDefined(); expect(byId(root, 'session-other')).toBeUndefined();
-    expect(byId(root, 'card-intentional:owner:notice-1')).toBeDefined(); expect(byId(root, 'card-intentional:other:other-notice')).toBeUndefined();
+    expect(byId(root, 'notification-["decision","owner","D1"]')).toBeDefined();
+    expect(byId(root, 'notification-["decision","other","D1"]')).toBeUndefined();
     h.state.spaces[0].active = false; h.state.spaces[1].active = true;
-    h.timers.find(timer => timer.ms === 2000)!.fn(h.cx);
-    root = h.view.render(h.cx);
-    expect(byId(root, 'session-owner')).toBeUndefined(); expect(byId(root, 'session-other')).toBeDefined();
-    expect(byId(root, 'card-intentional:owner:notice-1')).toBeUndefined(); expect(byId(root, 'card-intentional:other:other-notice')).toBeDefined();
+    h.timers.find(timer => timer.ms === 2000)!.fn(h.cx); root = h.view.render(h.cx);
+    expect(byId(root, 'notification-["decision","owner","D1"]')).toBeUndefined();
+    expect(byId(root, 'notification-["decision","other","D1"]')).toBeDefined();
     h.state.liveOwners.delete('other'); await h.view.reload(h.cx);
-    root = h.view.render(h.cx);
-    expect(byId(root, 'session-other')).toBeUndefined(); expect(byId(root, 'card-intentional:other:other-notice')).toBeUndefined();
+    expect(byId(h.view.render(h.cx), 'notification-["decision","other","D1"]')).toBeUndefined();
   } finally { await h.view.close(); }
-});
-
-it('explains a timed-out notification open without exposing raw codes', async () => {
-  const h = panelHost({ parked: true }); await h.ready; await h.drain();
-  h.state.reply = async () => ({ code: 0, stdout: JSON.stringify({ ok: false, code: 'unavailable', message: 'pane-timeout' }) });
-  await expect(h.view.ipc(h.state.feeds[0], { op: 'openSession', destination: null })).rejects.toThrow('Timed out opening the pane');
-  await h.view.close();
 });
 
 it('plays at most one sound for a mixed batch of new intentional notices', async () => {
@@ -459,7 +363,7 @@ it('claims each arrival synchronously across duplicate visible panels', async ()
   await a.view.close(); await b.view.close();
 });
 
-it('keeps the card without replaying or showing a background playback failure', async () => {
+it('does not replay or show a background playback failure', async () => {
   const h = panelHost(); await h.ready; await h.drain(); h.state.failSound = true;
   h.state.feeds[0].notifications.push(notice(h.state.feeds[0], 'failed-sound', 'attention', Date.now()));
   await h.view.reload(h.cx); await h.view.reload(h.cx);
@@ -467,7 +371,7 @@ it('keeps the card without replaying or showing a background playback failure', 
   expect(h.view.errors.some((error: any) => error.source === 'Notification sound')).toBe(true);
   const tree = h.view.render(h.cx);
   expect(byId(tree, 'spider-problems')).toBeUndefined();
-  expect(byId(tree, 'card-intentional:owner:failed-sound')).toBeDefined(); await h.view.close();
+  expect(byId(tree, 'card-intentional:owner:failed-sound')).toBeUndefined(); await h.view.close();
 });
 
 it('does not show a background sound problem reported by the sidebar', async () => {
@@ -491,351 +395,44 @@ it('does not establish sound baselines or play sound while the app checks mods',
   expect(h.calls.filter(call => call[0] === 'playSound')).toEqual([]); await h.view.close();
 });
 
-it('renders a neutral intentional card named for its owner and does not dismiss on click', async () => {
-  const h = panelHost(); await h.ready; await h.drain();
-  const root = h.view.render(h.cx), card = byId(root, 'card-intentional:owner:notice-1');
-  expect(card).toBeDefined(); expect(card.styles.border).toBeUndefined(); expect(card.styles.shadow).toBeUndefined();
-  expect(data.notificationText(data.projectNotifications(h.view.feeds, Date.now())[0])).toContain('owner');
-  byId(root, 'need-intentional:owner:notice-1').events.on_click({}, h.cx); await h.drain();
-  expect(h.calls).toContainEqual(['run', 'pane.focus', { pane: 'pane-owner' }]);
-  expect(byId(h.view.render(h.cx), 'card-intentional:owner:notice-1')).toBeDefined(); await h.view.close();
-});
-
-it('0.1.16 opens a notification clicked during a feed reload', async () => {
-  const panelSource = patchedPanelSource();
-  const h = panelHost({ configured: true, panelSource });
-  await h.ready; await h.drain();
-  let release!: () => void;
-  h.state.readGate = new Promise<void>(resolve => { release = resolve; });
-  const reload = h.view.reload(h.cx);
-  const row = byId(h.view.render(h.cx), 'need-intentional:owner:notice-1');
-  row.events.on_click({}, h.cx);
-  h.state.panes = []; h.state.agents = [];
-  await Promise.resolve();
-  h.state.readGate = null; release();
-  await reload; await h.drain();
-  const args = h.calls.find(call => call[0] === 'exec' && call[2].includes('--request'))?.[2];
-  expect(args).toBeDefined();
-  expect(JSON.parse(args[args.indexOf('--request') + 1])).toMatchObject({ op: 'openSession', generation: 'g' });
-  await h.view.close();
-});
-
-function patchedPanelSource(_version = '0.1.21') {
-  return readFileSync(resolve('packages/herdr/assets/mods/spider-panel/main.js'), 'utf8');
-}
-function patchedNavigation() { return projectNavigation; }
-
-it('retries startup core discovery so a qualified local owner is usable during a pane service outage', async () => {
-  let coreReady = false;
-  const h = panelHost({ configured: true, panelSource: patchedPanelSource('0.1.21'),
-    hc: async () => coreReady ? { code: 0, stdout: '{"core":{"id":"core"}}' } : { code: 1, stdout: '' } });
-  h.state.feeds[0].owner.terminal.address = 'core/owner';
-  const row = () => byId(h.view.render(h.cx), 'need-intentional:owner:notice-1');
-  try {
-    await h.ready; await h.drain();
-    expect(h.view.paneService.state().unavailable).toBe(true);
-    expect(row()).toBeDefined();
-    expect(row().events.on_click).toBeUndefined();
-    coreReady = true;
-    h.timers.find(timer => timer.ms === 2000)!.fn(h.cx); await h.drain();
-    expect(h.view.paneService.state().unavailable).toBe(true);
-    expect(row().events.on_click).toBeTypeOf('function');
-  } finally { await h.view.close(); }
-});
-
-it.each(['0.1.21'])('%s restores remote actions on snapshot recovery without showing health warnings', async version => {
-  const navigation = patchedNavigation();
-  const clock = vi.spyOn(Date, 'now').mockReturnValue(100000);
-  const requests: any[] = []; let snapshot: any = null;
-  const paneService: any = async (_config: unknown, _exec: unknown, request: any) => { requests.push(request); if (request.op === 'snapshot') { if (!snapshot) throw Error('unavailable'); return snapshot; } return { status: 'complete' }; };
-  const h = panelHost({ parked: true, configured: true, navigation, panelSource: patchedPanelSource(version), paneService });
-  const source = h.state.feeds[0], address = 'box-1.invalid/owner';
-  source.owner.terminal.address = address; source.owner.terminal.coreId = 'remote-core'; source.owner.cwd = '/home/fixture';
-  h.state.terms = [{ address, parent: null, labels: {}, state: 'live', status: 'working' }];
-  h.state.panes = [{ pane: 'box-1.invalid/pane', terminal: address, tab: 'tab-a' }];
-  h.herdr.machines = () => [{ name: 'box-1.invalid', layout: 'ready' }];
-  h.herdr.hc = async (args: string[]) => ({ code: 0, stdout: JSON.stringify(args[0] === 'server' ? { core: { id: 'core' } } : { machines: [{ name: 'box-1.invalid', id: 'remote-core', state: 'connected' }] }) });
-  try {
-    await h.ready; await h.drain();
-    const startup = h.view.render(h.cx), startupRow = byId(startup, 'need-intentional:owner:notice-1');
-    expect.soft(h.view.paneService.state().unavailable).toBe(true);
-    expect.soft(startupRow?.events.on_click).toBeUndefined();
-    expect.soft(startupRow?.styles.tooltip).toEqual(['Owner unavailable']);
-    expect.soft(byId(startup, 'spider-problems')).toBeUndefined();
-    const target = { coreId: 'remote-core', terminalId: 'owner', address, createdMs: 42, identityLabels: {}, alias: 'box-1.invalid', machineId: 'm', kind: 'session', sessionId: 'owner', generation: 'g', homeEpoch: 1, runId: null, consoleId: null, name: 'owner', cwd: '/home/fixture' };
-    snapshot = { version: 1, kind: 'snapshot', complete: true, omittedRows: 0, rows: [{ sessionId: 'owner', generation: 'g', owner: { terminal: { address } }, target, name: 'owner', status: 'working', machineKey: 'box-1.invalid', children: [], consoles: [], unavailableReason: null }], presentations: [] };
-    clock.mockReturnValue(106000); h.timers.find(timer => timer.ms === 2000)!.fn(h.cx); await h.drain();
-    const recovered = h.view.render(h.cx);
-    expect.soft(h.view.paneService.state().unavailable).toBe(false);
-    expect.soft(byId(recovered, 'spider-problems')).toBeUndefined();
-    let row = byId(recovered, 'need-intentional:owner:notice-1');
-    expect.soft(row?.styles.tooltip).toEqual(['Open the agent']);
-    expect.soft(row?.events.on_click).toBeDefined(); row?.events.on_click?.({}, h.cx); await h.drain();
-    expect.soft(requests).toContainEqual(expect.objectContaining({ op: 'open-existing', sessionId: 'owner', generation: 'g' }));
-    expect.soft(h.calls.filter(call => call[0] === 'exec' && call[2].includes('--request'))).toEqual([]);
-    requests.length = 0; const healthySnapshot = snapshot; snapshot = null;
-    clock.mockReturnValue(112000); h.state.feeds[0].updatedAt = Date.now(); h.timers.find(timer => timer.ms === 2000)!.fn(h.cx); await h.drain();
-    row = byId(h.view.render(h.cx), 'need-intentional:owner:notice-1');
-    expect.soft(row?.events.on_click).toBeDefined(); row?.events.on_click?.({}, h.cx); await h.drain();
-    expect.soft(requests).toContainEqual(expect.objectContaining({ op: 'open-existing', sessionId: 'owner' }));
-    expect.soft(h.calls.filter(call => call[0] === 'exec' && call[2].includes('--request'))).toEqual([]);
-    clock.mockReturnValue(127001); h.state.feeds[0].updatedAt = Date.now(); h.timers.find(timer => timer.ms === 2000)!.fn(h.cx); await h.drain();
-    const stale = h.view.render(h.cx);
-    expect.soft(h.view.paneService.state().unavailable).toBe(true);
-    expect.soft(byId(stale, 'need-intentional:owner:notice-1')?.events.on_click).toBeUndefined();
-    expect.soft(byId(stale, 'spider-problems')).toBeUndefined();
-    expect.soft(h.calls.filter(call => call[0] === 'exec' && call[2].includes('--request'))).toEqual([]);
-    snapshot = healthySnapshot;
-    clock.mockReturnValue(137001); h.state.feeds[0].updatedAt = Date.now(); h.timers.find(timer => timer.ms === 2000)!.fn(h.cx); await h.drain();
-    const restored = h.view.render(h.cx);
-    expect.soft(h.view.paneService.state().unavailable).toBe(false);
-    expect.soft(byId(restored, 'need-intentional:owner:notice-1')?.events.on_click).toBeTypeOf('function');
-    expect.soft(byId(restored, 'spider-problems')).toBeUndefined();
-  } finally { clock.mockRestore(); await h.view.close(); }
-});
-
-it.each(['0.1.21'])('%s routes remote session and viewer actions through the pane service', async version => {
-  const clock = vi.spyOn(Date, 'now').mockReturnValue(100000), requests: any[] = [];
-  const address = 'box-1.invalid/owner';
-  const target = { coreId: 'remote-core', terminalId: 'owner', address, createdMs: 42, identityLabels: {}, alias: 'box-1.invalid', machineId: 'm', kind: 'session', sessionId: 'owner', generation: 'g', homeEpoch: 1, runId: null, consoleId: null, name: 'owner', cwd: '/home/fixture' };
-  const snapshot = { version: 1, kind: 'snapshot', complete: true, omittedRows: 0, rows: [{ sessionId: 'owner', generation: 'g', owner: { terminal: { address } }, target, name: 'owner', status: 'working', machineKey: 'box-1.invalid', children: [{ runId: 'run-one', name: 'Child', status: 'running' }], consoles: [], unavailableReason: null }], presentations: [] };
-  let paneDown = false;
-  const paneService: any = async (_config: unknown, _exec: unknown, request: any) => { requests.push(request); if (request.op === 'snapshot' && paneDown) throw new Error('offline'); return request.op === 'snapshot' ? snapshot : { status: 'complete' }; };
-  const h = panelHost({ configured: true, parked: true, navigation: patchedNavigation(), panelSource: patchedPanelSource(version), paneService });
-  const feed = h.state.feeds[0]; feed.owner.terminal.address = address; feed.owner.terminal.coreId = 'remote-core';
-  feed.runs = { rows: [{ id: 'run-one', ownerSessionId: 'owner', name: 'Child', status: 'running', childMode: 'rpc', canSteer: true, startedAt: Date.now(), finishedAt: null, viewer: 'box-1.invalid/viewer', result: null }], total: 1, truncated: false };
-  h.state.terms = [{ address, parent: null, labels: {}, state: 'live', status: 'working' }];
-  h.state.panes = [{ pane: 'box-1.invalid/pane', terminal: address, tab: 'tab-a' }];
-  h.herdr.machines = () => [{ name: 'box-1.invalid', layout: 'ready' }];
-  h.herdr.hc = async (args: string[]) => ({ code: 0, stdout: JSON.stringify(args[0] === 'server' ? { core: { id: 'core' } } : { machines: [{ name: 'box-1.invalid', id: 'remote-core', state: 'connected' }] }) });
-  try {
-    await h.ready; await h.drain();
-    byId(h.view.render(h.cx), 'focus-owner').events.on_click({}, h.cx); await h.drain();
-    expect.soft(requests).toContainEqual(expect.objectContaining({ op: 'open-existing', sessionId: 'owner', generation: 'g' }));
-    h.view.showSession('owner', h.cx);
-    byId(h.view.render(h.cx), 'session-run-run-one').events.on_click({}, h.cx); await h.drain();
-    expect.soft(requests).toContainEqual(expect.objectContaining({ op: 'open-auxiliary', sessionId: 'owner', view: { kind: 'subagent', runId: 'run-one' } }));
-    expect.soft(h.calls.filter(call => call[0] === 'run' && call[1] === 'pane.focus')).toEqual([]);
-    expect.soft(h.calls.filter(call => call[0] === 'exec' && call[2].includes('--request'))).toEqual([]);
-    clock.mockReturnValue(121001); paneDown = true; h.state.feeds[0].updatedAt = Date.now(); await h.view.reload(h.cx);
-    expect.soft(byId(h.view.render(h.cx), 'session-run-run-one')?.events.on_click).toBeUndefined();
-    h.view.showHome(h.cx);
-    expect.soft(byId(h.view.render(h.cx), 'focus-owner')?.events.on_click).toBeUndefined();
-  } finally { clock.mockRestore(); await h.view.close(); }
-});
-
-it.each(['0.1.21'])('%s keeps core-qualified local session focus when the service is down', async version => {
-  const h = panelHost({ configured: true, panelSource: patchedPanelSource(version), paneService: async () => { throw new Error('offline'); } });
-  h.state.feeds[0].owner.terminal.address = 'core/owner';
-  try {
-    await h.ready; await h.drain();
-    const focus = byId(h.view.render(h.cx), 'focus-owner');
-    expect(focus?.events.on_click).toBeDefined();
-    focus.events.on_click({}, h.cx); await h.drain();
-    expect(h.calls).toContainEqual(['run', 'pane.focus', { terminal: 'core/owner' }]);
-  } finally { await h.view.close(); }
-});
-
-it('an unconfigured remote notification focuses its visible pane', async () => {
-  const h = panelHost({ parked: true, panelSource: patchedPanelSource(), navigation: patchedNavigation() });
-  const address = 'box-1.invalid/owner', source = h.state.feeds[0];
-  source.owner.terminal.address = address; source.owner.terminal.coreId = 'remote-core';
-  h.state.terms = [{ address, parent: null, labels: {}, state: 'live', status: 'working' }];
-  h.state.panes = [{ pane: 'box-1.invalid/pane', terminal: address, tab: 'tab-a' }];
-  h.herdr.machines = () => [{ name: 'box-1.invalid', layout: 'ready' }];
-  h.herdr.hc = async (args: string[]) => ({ code: 0, stdout: JSON.stringify(args[0] === 'server' ? { core: { id: 'core' } } : { machines: [{ name: 'box-1.invalid', id: 'remote-core', state: 'connected' }] }) });
-  try {
-    await h.ready; await h.drain();
-    const row = byId(h.view.render(h.cx), 'need-intentional:owner:notice-1');
-    expect(row?.events.on_click).toBeDefined(); row.events.on_click({}, h.cx); await h.drain();
-    expect(h.calls).toContainEqual(['run', 'pane.focus', { pane: 'box-1.invalid/pane' }]);
-  } finally { await h.view.close(); }
-});
-
-it.each(['0.1.21'])('%s panel snapshots are throttled and retry failures with backoff', async version => {
-  const clock = vi.spyOn(Date, 'now').mockReturnValue(100000), requests: any[] = [];
-  const paneService: any = async (_config: unknown, _exec: unknown, request: any) => { requests.push(request); throw Error('offline'); };
-  const h = panelHost({ configured: true, panelSource: patchedPanelSource(version), paneService });
-  try {
-    await h.ready; await h.drain();
-    expect.soft(requests).toHaveLength(1);
-    await h.view.reload(h.cx); await h.view.reload(h.cx); await h.drain();
-    expect.soft(requests).toHaveLength(1);
-    clock.mockReturnValue(104999); h.timers.find(timer => timer.ms === 2000)!.fn(h.cx); await h.drain(); expect.soft(requests).toHaveLength(1);
-    clock.mockReturnValue(105000); h.timers.find(timer => timer.ms === 2000)!.fn(h.cx); await h.drain(); expect.soft(requests).toHaveLength(2);
-    clock.mockReturnValue(114999); h.timers.find(timer => timer.ms === 2000)!.fn(h.cx); await h.drain(); expect.soft(requests).toHaveLength(2);
-    clock.mockReturnValue(115000); h.timers.find(timer => timer.ms === 2000)!.fn(h.cx); await h.drain(); expect.soft(requests).toHaveLength(3);
-  } finally { clock.mockRestore(); await h.view.close(); }
-});
-
-it.each(['0.1.21'])('%s updates feeds and badge while the pane snapshot request is hung', async version => {
-  let release!: () => void, starts = 0;
-  const gate = new Promise<void>(resolve => { release = resolve; });
-  const paneService: any = async () => { starts++; await gate; throw Error('offline'); };
-  const h = panelHost({ configured: true, panelSource: patchedPanelSource(version), paneService });
-  try {
-    for (let i = 0; i < 20; i++) await Promise.resolve();
-    expect.soft(starts).toBe(1);
-    expect.soft(h.view.feeds).toHaveLength(1);
-    expect.soft(h.calls.filter(call => call[0] === 'badge')).toContainEqual(['badge', '1']);
-  } finally { release(); await h.ready; await h.drain(); await h.view.close(); }
-});
-
-it('does not focus a reused terminal address after the owner identity changes', async () => {
-  const h = panelHost(); await h.ready; await h.drain(); const root = h.view.render(h.cx);
+it('does not focus a reused terminal after the owner identity changes', async () => {
+  const h = panelHost(); h.state.feeds[0].needs = { openDecisions: 1, waiting: true, decision: { id: 'D1', at: Date.now(), preview: 'Choose' } };
+  await h.ready; await h.drain(); const root = h.view.render(h.cx);
   h.state.terms[0].labels['spider.session'] = 'another-session';
-  byId(root, 'need-intentional:owner:notice-1').events.on_click({}, h.cx); await h.drain();
+  byId(root, 'notification-body-["decision","owner","D1"]').events.on_click({}, h.cx); await h.drain();
   expect(h.calls.filter(call => call[0] === 'run')).toEqual([]);
-  expect(h.view.errors.some((error: any) => error.message === 'Owner unavailable')).toBe(true);
   await h.view.close();
 });
 
-it('updates the app badge for hidden panels and clears it on dismissal', async () => {
-  const h = panelHost({ hidden: true }); await h.ready; await h.drain();
-  expect(h.calls.filter(call => call[0] === 'badge')).toContainEqual(['badge', '1']);
-  byId(h.view.render(h.cx), 'dismiss-intentional:owner:notice-1').events.on_click({}, h.cx);
-  expect(h.calls.filter(call => call[0] === 'badge')).toContainEqual(['badge', null]); await h.view.close();
+it('keeps the app badge while decisions are open even if the panel is hidden', async () => {
+  const h = panelHost({ hidden: true }); h.state.feeds[0].needs = { openDecisions: 2, waiting: true };
+  await h.ready; await h.drain();
+  expect(h.calls.filter(call => call[0] === 'badge').at(-1)).toEqual(['badge', '1']);
+  h.state.feeds[0].needs.openDecisions = 0; await h.view.reload(h.cx);
+  expect(h.calls.filter(call => call[0] === 'badge').at(-1)).toEqual(['badge', null]); await h.view.close();
 });
 
-it('clears the badge after the last panel closes and restores it from a remaining panel', async () => {
+it('clears the badge on close and restores it from a remaining panel', async () => {
   const storage = new Map<string, unknown>(), a = panelHost({ storage }), b = panelHost({ storage });
+  for (const h of [a, b]) h.state.feeds[0].needs = { openDecisions: 1, waiting: true };
   await Promise.all([a.ready, b.ready]); await a.drain(); await b.drain();
   await a.view.close();
   expect(a.calls.filter(call => call[0] === 'badge').at(-1)).toEqual(['badge', null]);
-  b.view.updateBadge();
-  expect(b.calls.filter(call => call[0] === 'badge').at(-1)).toEqual(['badge', '1']);
-  await b.view.close();
-  expect(b.calls.filter(call => call[0] === 'badge').at(-1)).toEqual(['badge', null]);
+  b.view.updateBadge(); expect(b.calls.filter(call => call[0] === 'badge').at(-1)).toEqual(['badge', '1']);
+  await b.view.close(); expect(b.calls.filter(call => call[0] === 'badge').at(-1)).toEqual(['badge', null]);
 });
 
-it('reports when a child notice outlives navigation retention', async () => {
-  const h = panelHost(), source = h.state.feeds[0];
-  source.runs = { rows: [{ id: 'run-long-expired', ownerSessionId: 'owner', name: 'reviewer', status: 'done', childMode: 'print', canSteer: false, startedAt: Date.now() - 30 * 3600000, finishedAt: Date.now() - 30 * 3600000, viewer: null, result: null }], total: 1, truncated: false };
-  source.notifications[0] = { ...source.notifications[0], runId: 'run-long-expired', action: { kind: 'open-run', sessionId: 'owner', runId: 'run-long-expired' } };
+it('does not open a decision that disappears during owner verification', async () => {
+  const h = panelHost(); h.state.feeds[0].needs = { openDecisions: 1, waiting: true, decision: { id: 'D1', at: Date.now(), preview: 'Choose' } };
   await h.ready; await h.drain();
-  byId(h.view.render(h.cx), 'need-intentional:owner:notice-1').events.on_click({}, h.cx); await h.drain();
-  expect(h.view.errors.some((error: any) => error.message === 'Owner unavailable')).toBe(true);
-  expect(flatten(h.view.render(h.cx)).some(node => node.items?.some((part: unknown) => typeof part === 'string' && part.includes("Its pi session isn't reachable")))).toBe(true);
-  expect(h.calls.filter(call => call[0] === 'run' || call[0] === 'exec')).toEqual([]);
-  await h.view.close();
-});
-
-it('opens an older child when configured retention includes it', async () => {
-  const h = panelHost(), source = h.state.feeds[0]; h.config.retention.completedHours = 48;
-  source.runs = { rows: [{ id: 'run-long-retained', ownerSessionId: 'owner', name: 'reviewer', status: 'done', childMode: 'print', canSteer: false, startedAt: Date.now() - 30 * 3600000, finishedAt: Date.now() - 30 * 3600000, viewer: null, result: null }], total: 1, truncated: false };
-  source.notifications[0] = { ...source.notifications[0], runId: 'run-long-retained', action: { kind: 'open-run', sessionId: 'owner', runId: 'run-long-retained' } };
-  await h.ready; await h.drain();
-  byId(h.view.render(h.cx), 'need-intentional:owner:notice-1').events.on_click({}, h.cx); await h.drain();
-  const args = h.calls.find(call => call[0] === 'exec')?.[2];
-  expect(args).toBeDefined();
-  expect(JSON.parse(args[args.indexOf('--request') + 1])).toMatchObject({ op: 'openRun', runId: 'run-long-retained' });
-  expect(h.calls).toContainEqual(['run', 'pane.focus', { terminal: 'viewer' }]);
-  await h.view.close();
-});
-
-it('explains a restarted local core and a disconnected remote machine', async () => {
-  const local = panelHost(); local.state.feeds[0].owner.terminal.coreId = 'old-core';
-  await local.ready; await local.drain();
-  byId(local.view.render(local.cx), 'need-intentional:owner:notice-1').events.on_click({}, local.cx); await local.drain();
-  expect(local.view.errors.some((error: any) => error.message === "This computer's Herdr restarted; reopen the session")).toBe(true);
-  expect(flatten(local.view.render(local.cx)).some(node => node.items?.some((part: unknown) => typeof part === 'string' && part.includes("This computer's Herdr restarted; reopen the session")))).toBe(true);
-  await local.view.close();
-  const remote = panelHost(); remote.state.feeds[0].owner.terminal.address = 'box.invalid/owner'; remote.state.feeds[0].owner.terminal.coreId = 'remote-core';
-  remote.state.terms = [{ address: 'box.invalid/owner', parent: null, labels: {}, state: 'live', status: 'working' }];
-  remote.state.panes = [{ pane: 'box.invalid/pane', terminal: 'box.invalid/owner', tab: 'tab-a' }];
-  remote.herdr.hc = async (args: string[]) => ({ code: 0, stdout: JSON.stringify(args[0] === 'server' ? { core: { id: 'core' } } : { machines: [{ name: 'box.invalid', id: 'remote-core', state: 'disconnected' }] }) });
-  await remote.ready; await remote.drain();
-  byId(remote.view.render(remote.cx), 'need-intentional:owner:notice-1').events.on_click({}, remote.cx); await remote.drain();
-  expect(remote.view.errors.some((error: any) => error.message === 'Owner on box.invalid is unreachable')).toBe(true);
-  expect(flatten(remote.view.render(remote.cx)).some(node => node.items?.some((part: unknown) => typeof part === 'string' && part.includes('Owner on box.invalid is unreachable')))).toBe(true);
-  await remote.view.close();
-});
-
-it('reopens a primary parked during activation using the freshly read generation, once for a double click', async () => {
-  const h = panelHost(); await h.ready; await h.drain();
-  let entered!: () => void, release!: () => void;
-  const started = new Promise<void>(resolve => { entered = resolve; }), gate = new Promise<void>(resolve => { release = resolve; });
-  h.state.feeds[0].generation = 'g2'; h.state.feeds[0].owner.generation = 'g2';
-  h.state.reply = async (request: any) => { entered(); await gate; return { code: 0, stdout: JSON.stringify({ ok: true, op: request.op, terminal: 'owner' }) }; };
-  try {
-    const body = byId(h.view.render(h.cx), 'need-intentional:owner:notice-1');
-    h.state.panes = []; h.state.agents = [];
-    body.events.on_click({}, h.cx); await started; body.events.on_click({}, h.cx);
-    const execs = h.calls.filter(call => call[0] === 'exec'); expect(execs).toHaveLength(1);
-    const args = execs[0][2], request = JSON.parse(args[args.indexOf('--request') + 1]);
-    expect(request).toMatchObject({ op: 'openSession', generation: 'g2' });
-    release(); await h.drain(); expect(h.calls).toContainEqual(['run', 'pane.focus', { terminal: 'owner' }]);
-  } finally { release(); await h.view.close(); }
-});
-
-it('opens a retained child run and reports an old primary endpoint without replacement', async () => {
-  const h = panelHost();
-  h.state.feeds[0].runs = { rows: [{ id: 'run-1', ownerSessionId: 'owner', name: 'reviewer', status: 'done', childMode: 'print', canSteer: false, startedAt: Date.now() - 2000, finishedAt: Date.now() - 1000, viewer: null, result: null }], total: 1, truncated: false };
-  h.state.feeds[0].notifications[0] = { ...h.state.feeds[0].notifications[0], runId: 'run-1', action: { kind: 'open-run', sessionId: 'owner', runId: 'run-1' } };
-  await h.ready; await h.drain();
-  expect(data.notificationText(data.projectNotifications(h.view.feeds, Date.now())[0])).toBe('owner reviewer Choose a fix');
-  byId(h.view.render(h.cx), 'need-intentional:owner:notice-1').events.on_click({}, h.cx); await h.drain();
-  const args = h.calls.find(call => call[0] === 'exec')[2];
-  expect(JSON.parse(args[args.indexOf('--request') + 1])).toMatchObject({ op: 'openRun', runId: 'run-1' });
-  expect(h.calls).toContainEqual(['run', 'pane.focus', { terminal: 'viewer' }]); await h.view.close();
-  const old = panelHost(); await old.ready; await old.drain();
-  old.state.reply = async () => ({ code: 0, stdout: JSON.stringify({ ok: false, code: 'unknown-op', message: 'unknown-op' }) });
-  const row = byId(old.view.render(old.cx), 'need-intentional:owner:notice-1');
-  old.state.panes = []; old.state.agents = [];
-  row.events.on_click({}, old.cx); await old.drain();
-  expect(old.view.errors.some((error: any) => /\/reload/.test(error.message))).toBe(true);
-  expect(old.calls.filter(call => call[0] === 'run')).toEqual([]); await old.view.close();
-});
-
-it('does not open when the occurrence disappears during owner identity verification', async () => {
-  const h = panelHost(); await h.ready; await h.drain();
   let entered!: () => void, release!: () => void;
   const started = new Promise<void>(resolve => { entered = resolve; }), gate = new Promise<void>(resolve => { release = resolve; });
   h.herdr.hc = async () => { entered(); await gate; return { code: 0, stdout: JSON.stringify({ core: { id: 'core' } }) }; };
   try {
-    byId(h.view.render(h.cx), 'need-intentional:owner:notice-1').events.on_click({}, h.cx); await started;
-    h.state.feeds[0].notifications = []; release(); await h.drain();
+    byId(h.view.render(h.cx), 'notification-body-["decision","owner","D1"]').events.on_click({}, h.cx); await started;
+    h.state.feeds[0].needs.openDecisions = 0; release(); await h.drain();
     expect(h.calls.filter(call => call[0] === 'run' || call[0] === 'exec')).toEqual([]);
   } finally { release(); await h.view.close(); }
-});
-
-it('keeps stale owner cards dismissible without dispatch', async () => {
-  const h = panelHost(); h.state.feeds[0].updatedAt = Date.now() - 60000;
-  h.state.feeds[0].notifications[0].createdAt = h.state.feeds[0].updatedAt;
-  await h.ready; await h.drain();
-  const root = h.view.render(h.cx), body = byId(root, 'need-intentional:owner:notice-1'), dismiss = byId(root, 'dismiss-intentional:owner:notice-1');
-  expect(body.events.on_click).toBeUndefined(); expect(body.styles.tooltip).toEqual(['Owner unavailable']); expect(dismiss.events.on_click).toBeTypeOf('function');
-  dismiss.events.on_click({}, h.cx); expect(h.calls.filter(call => call[0] === 'run')).toEqual([]);
-  expect(byId(h.view.render(h.cx), 'card-intentional:owner:notice-1')).toBeUndefined(); await h.view.close();
-});
-
-it('keeps a dismissed occurrence hidden through missing feeds and status changes', async () => {
-  const h = panelHost(); await h.ready; await h.drain(); const original = structuredClone(h.state.feeds[0]);
-  byId(h.view.render(h.cx), 'dismiss-intentional:owner:notice-1').events.on_click({}, h.cx);
-  h.state.feeds = []; await h.view.reload(h.cx);
-  original.status.effective = 'blocked'; h.state.feeds = [original]; await h.view.reload(h.cx);
-  expect(byId(h.view.render(h.cx), 'card-intentional:owner:notice-1')).toBeUndefined();
-  original.notifications.push({ ...original.notifications[0], id: 'notice-2' }); await h.view.reload(h.cx);
-  expect(byId(h.view.render(h.cx), 'card-intentional:owner:notice-2')).toBeDefined();
-  expect(h.calls.filter(call => call[0] === 'run')).toEqual([]); await h.view.close();
-});
-
-it('keeps low-only notifications out of the badge and tolerates an absent badge API', async () => {
-  const h = panelHost(); h.state.feeds[0].notifications[0].urgency = 'low'; await h.ready; await h.drain();
-  expect(h.calls.filter(call => call[0] === 'badge').at(-1)).toEqual(['badge', null]);
-  h.state.feeds[0].notifications.push({ ...h.state.feeds[0].notifications[0], id: 'urgent', urgency: 'urgent' });
-  await h.view.reload(h.cx); expect(h.calls.filter(call => call[0] === 'badge').at(-1)).toEqual(['badge', '1']);
-  h.herdr.setBadge = undefined; h.state.feeds = []; await expect(h.view.reload(h.cx)).resolves.toBe(true); await h.view.close();
-});
-
-it('shares dismissal across duplicate panels without doubling the global badge', async () => {
-  const storage = new Map<string, unknown>(), a = panelHost({ storage }), b = panelHost({ storage, hidden: true });
-  await Promise.all([a.ready, b.ready]); await a.drain(); await b.drain();
-  expect(a.calls.filter(call => call[0] === 'badge').at(-1)).toEqual(['badge', '1']);
-  expect(b.calls.filter(call => call[0] === 'badge').at(-1)).toEqual(['badge', '1']);
-  byId(a.view.render(a.cx), 'dismiss-intentional:owner:notice-1').events.on_click({}, a.cx);
-  b.view.syncDismissed(); b.view.updateBadge(); expect(b.calls.filter(call => call[0] === 'badge').at(-1)).toEqual(['badge', null]);
-  await a.view.close(); await b.view.close();
 });
 
 it('accepts only the exact refresh command and cancels its retained watch on close', async () => {
@@ -857,46 +454,22 @@ it('does not report a notification action failure when a background core query f
   } finally { await h.view.close(); }
 });
 
-it('queries only core identity on explicit activation or refresh, not passive work', async () => {
-  const h = panelHost(); await h.ready; await h.drain();
-  expect(h.calls.filter(call => call[0] === 'hc')).toEqual([]);
+it('queries identity only for explicit activation, not refresh or passive work', async () => {
+  const h = panelHost(); h.state.feeds[0].needs = { openDecisions: 1, waiting: true, decision: { id: 'D1', at: Date.now(), preview: 'Choose' } };
+  await h.ready; await h.drain(); expect(h.calls.filter(call => call[0] === 'hc')).toEqual([]);
   h.view.render(h.cx); h.view.pendingReload = true; h.view.reloadAt = Date.now() - 4000; h.timers.find(timer => timer.ms === 2000).fn(h.cx); await h.drain();
   expect(h.calls.filter(call => call[0] === 'hc')).toEqual([]);
-  byId(h.view.render(h.cx), 'need-intentional:owner:notice-1').events.on_click({}, h.cx); await h.drain();
+  byId(h.view.render(h.cx), 'notification-body-["decision","owner","D1"]').events.on_click({}, h.cx); await h.drain();
   expect(h.calls.filter(call => call[0] === 'hc')).toEqual([['hc', ['server', 'status', '--json']]]);
   h.state.command('refresh'); for (let i = 0; i < 30; i++) await Promise.resolve();
-  expect(h.calls.filter(call => call[0] === 'hc')).toEqual([['hc', ['server', 'status', '--json']], ['hc', ['server', 'status', '--json']]]);
+  expect(h.calls.filter(call => call[0] === 'hc')).toEqual([['hc', ['server', 'status', '--json']]]);
   await h.view.close();
 });
 
-it.each([['matching', 'remote-core', true], ['replaced', 'new-core', false], ['missing', null, false]])('verifies a %s remote machine core before activating its card', async (_label, machineCore, enabled) => {
-  const h = panelHost(), remote = h.state.feeds[0];
-  remote.owner.terminal.coreId = 'remote-core'; remote.owner.terminal.address = 'box-1.invalid/owner';
-  remote.notifications[0].ownerAddress = remote.owner.terminal.address; remote.notifications[0].action.address = remote.owner.terminal.address;
-  h.state.terms = [{ address: 'box-1.invalid/owner', parent: null, labels: {}, state: 'live', status: 'working' }];
-  h.state.agents = [{ address: 'box-1.invalid/owner', pane: 'box-1.invalid/pane', space: 'space-a', tab: 'tab-a', title: 'Pi', program: { name: 'pi' }, status: 'working' }];
-  h.state.panes = [{ pane: 'box-1.invalid/pane', terminal: 'box-1.invalid/owner', tab: 'tab-a' }];
-  h.herdr.machines = () => [{ name: null, layout: 'ready' }, { name: 'box-1.invalid', layout: 'ready' }];
-  h.herdr.hc = async (args: string[]) => { h.calls.push(['hc', args]); return { code: 0, stdout: JSON.stringify(args[0] === 'server' ? { core: { id: 'core' } } : { machines: machineCore ? [{ name: 'box-1.invalid', id: machineCore, state: 'connected' }] : [] }) }; };
-  await h.ready; await h.drain(); expect(h.calls.filter(call => call[0] === 'hc')).toEqual([]);
-  byId(h.view.render(h.cx), 'need-intentional:owner:notice-1').events.on_click({}, h.cx); await h.drain();
-  expect(h.calls.filter(call => call[0] === 'hc')).toEqual([['hc', ['server', 'status', '--json']], ['hc', ['machine', 'ls', '--json']]]);
-  if (enabled) {
-    // With no pane service configured, the installed panel focuses the native remote pane after identity verification.
-    expect(h.calls.filter(call => call[0] === 'run')).toEqual([['run', 'pane.focus', { pane: 'box-1.invalid/pane' }]]);
-    expect(h.calls.filter(call => call[0] === 'exec' && call[2].includes('panes'))).toEqual([]);
-  }
-  else {
-    expect(h.calls.filter(call => call[0] === 'run')).toEqual([]);
-    expect(h.view.errors.some((error: any) => error.message === "box-1.invalid was rebuilt or can't be verified")).toBe(true);
-    expect(flatten(h.view.render(h.cx)).some(node => node.items?.some((part: unknown) => typeof part === 'string' && part.includes("box-1.invalid was rebuilt or can't be verified")))).toBe(true);
-  }
-  await h.view.close();
-});
-
-it('bounds a hanging core-identity query and never dispatches a stale action', async () => {
-  const h = panelHost(); await h.ready; await h.drain(); h.herdr.hc = () => new Promise(() => {});
-  byId(h.view.render(h.cx), 'need-intentional:owner:notice-1').events.on_click({}, h.cx);
+it('bounds a hanging identity query and never dispatches a stale action', async () => {
+  const h = panelHost(); h.state.feeds[0].needs = { openDecisions: 1, waiting: true, decision: { id: 'D1', at: Date.now(), preview: 'Choose' } };
+  await h.ready; await h.drain(); h.herdr.hc = () => new Promise(() => {});
+  byId(h.view.render(h.cx), 'notification-body-["decision","owner","D1"]').events.on_click({}, h.cx);
   for (let i = 0; i < 20; i++) await Promise.resolve();
   const timeout = h.timers.find(timer => timer.ms === 5000 && !timer.cancelled); expect(timeout).toBeDefined(); timeout.fn(h.cx);
   await h.drain(); expect(h.calls.filter(call => call[0] === 'run')).toEqual([]);
@@ -907,15 +480,6 @@ it('starts no reader, watch, timer, command, or badge work during checking', asy
   const h = panelHost({ checking: true }); await h.ready; await h.drain();
   expect(h.calls).toEqual([]); expect(h.timers).toEqual([]); await h.view.close();
 });
-
-// Track 3 Task 3.2 must make acceptance/i.ts stage the real navigation helpers
-// through the installer's rewrite function before this release-scene gate runs.
-it.skip('staged panel helpers focus an intentional owner occurrence', async () => {
-  const source = feed('owner'); source.updatedAt = Date.now(); source.notifications = [notice(source, 'notice-1', 'attention', Date.now())];
-  const result = await runPanelScene<{ card: boolean }>(`initView(panel,cx);await tasks[0];await drain();console.log(JSON.stringify({card:Boolean(byId(panel.render(cx),'card-intentional:owner:notice-1'))}));`, source);
-  expect(result.card).toBe(true);
-});
-
 
 describe('Machines view', () => {
   const reply = {

@@ -19,23 +19,24 @@ export async function checkSpiderPanel({ appBinary, appHome, feed }) {
   await mkdir(appHome, { recursive: true });
   if (await realpath(appHome) !== appHome) throw new Error('App check home must be fenced without symlinks');
   const probe = join(appHome, 'probe'); await mkdir(join(probe, 'shared'), { recursive: true });
-  for (const file of ['main.js', 'data.js']) {
+  for (const file of ['main.js', 'data.js', 'sound.js']) {
     await writeFile(join(probe, file === 'main.js' ? 'spider.js' : file), await readFile(new URL(`../../assets/mods/spider-panel/${file}`, import.meta.url), 'utf8'));
   }
-  await writeFile(join(probe, 'shared/feed.js'), await readFile(new URL('../../assets/shared/feed.js', import.meta.url), 'utf8'));
+  for (const file of ['feed.js', 'look.js', 'italic.js']) await writeFile(join(probe, 'shared', file), await readFile(new URL(`../../assets/shared/${file}`, import.meta.url), 'utf8'));
   await writeFile(join(probe, 'mod.json'), JSON.stringify({ place: 'none' }));
   await writeFile(join(probe, 'main.js'), `import Spider from './spider.js';
-import { projectSpacePanel } from './data.js';
+import { projectSpaceNotifications } from './data.js';
 export default class Probe extends Spider {
   init(_props, cx) {
     this.config = {}; this.feeds = [${JSON.stringify(feed)}];
     this.feeds[0].updatedAt = Date.now(); this.feeds[0].lifecycle = 'live';
-    this.errors = []; this.expanded = new Set([this.feeds[0].sessionId]); this.closed = false; this.view = { kind: 'home' }; this.dismissed = new Set();
-    this.handle = cx.focus_handle(); this.actions = { openRun: async () => null };
+    this.errors = []; this.closed = false; this.pendingActions = new Set();
+    this.all = true; this.noSpaceFilter = 'all'; this.notificationRead = 'ready'; this.handle = cx.focus_handle();
   }
-  panelModel(now) {
+  selection() { return { view: 'notifications', filter: 'all' }; }
+  notifications(_space, now) {
     const feed = this.feeds[0], address = feed.owner.terminal.address;
-    return projectSpacePanel(this.feeds, { id: 'check', name: 'Check' }, now, { dismissed: this.dismissed,
+    return projectSpaceNotifications({ feeds: this.feeds, space: { id: 'check', name: 'Check' }, now, read: 'ready', errors: [],
       scope: { spaces: [{ id: 'check', tabs: [{ id: 'tab' }] }], panes: [{ tab: 'tab', terminal: address }],
         terminals: [{ address, state: 'live', labels: {} }], liveOwners: new Set([feed.sessionId]) } });
   }

@@ -353,7 +353,7 @@ Enter opens the selected run's transcript. The chat bar sends steering messages 
 
 ## Background learning
 
-Spider's background learner runs only in parent sessions, at compaction and shutdown. A drain step processes accumulated session activity. Background memory writes are staged. Approve or reject them through `control memory`. Spider reviews and stages skill proposals, but never activates them automatically.
+Spider's background learner runs only in parent sessions, at compaction and shutdown. A drain step processes accumulated session activity. Background memory writes are staged. Approve or reject eligible local entries through `control memory`. A human must approve peer entries from a shell outside Pi; see [Review memories](guide/herdr.md#review-memories). Spider reviews and stages skill proposals, but never activates them automatically.
 
 The first `before_agent_start` freezes the memory block in the session's `spider_memory` section, including runs started by completion notifications. New writes and approvals persist at once, but enter the prompt in the next session. Use `recall` to read them sooner. Spider takes a fresh snapshot when the session ID or file changes, the extension reloads, or the memory binding target changes. Each subagent freezes its own snapshot.
 
@@ -369,9 +369,9 @@ When pi runs in a [Herdr](guide/herdr.md) terminal, spider shows its work in the
 
 `spider exec`, `exec_file`, and `batch` accept an `on` machine name. Each agent gets one console per machine. Spider returns a bounded result to the model and saves the full output in logs within its retention limits. Subagents can also use `on`. Spider refuses plain `ssh` and other SSH transports to managed machines, directing you to `on` instead. An audited admin command handles repairs that need SSH.
 
-The left sidebar lists sessions, subagent runs, consoles, and live commands. Rows show when their machine is unreachable. Each running RPC child can be steered through its viewer's separate message box. The spider panel shows items that need your attention in the selected space, session Ledger previews, triggers, credits this month, and the month's credit pace.
+The left sidebar lists sessions, subagent runs, consoles, and live commands. Rows show when their machine is unreachable. Each running RPC child can be steered through its viewer's separate message box. The right rail opens Reports, Machines, registered external panels, and Notifications.
 
-In Notifications, a row for a live session focuses its pane and opens Decisions or Status. **Dismiss** hides one row. **Clear all** hides the rows in the current space and filter. Neither action answers a decision or deletes a status report.
+In Notifications, choose **Current space** or **All**, then choose **All**, **Decisions**, or **Status updates**. A row focuses its live session pane and opens Decisions or Status. **Dismiss** hides one row. **Clear this space** or **Clear all spaces** hides the rows matching both choices. Neither action answers a decision or deletes a status report. The bell counts undismissed rows in the current space, independent of the choices. Sessions without a verified open pane or a local feed do not appear.
 
 Run `/herdr-setup` in pi to print the exact setup and doctor commands. Run setup from a plain shell with a config file outside the repository. See the [Herdr requirements](guide/herdr.md#requirements) for supported `hc` and `herdr-app` versions. The [Herdr guide](guide/herdr.md) also covers setup, configuration, the sidebar, shortcuts, resume, and doctor checks.
 

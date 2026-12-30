@@ -8,7 +8,6 @@ import { resolve, join } from 'node:path';
 import type { SessionFeed, HerdrNotification } from '../../contracts.js';
 import type { HerdrHarness } from '../testutil.js';
 import { parseFeed } from '../../../assets/shared/feed.js';
-import { projectSpiderPanel } from '../../../assets/mods/spider-panel/data.js';
 import { checkSpiderPanel } from '../panel-app-check.mjs';
 import { rewriteImportPrefix } from '../../../../host/src/herdr/ports.js';
 
@@ -45,7 +44,7 @@ export async function acceptanceI(h: HerdrHarness): Promise<void> {
   }
   await publish();
   let decoded = await current();
-  assert.deepEqual(projectSpiderPanel([decoded, decoded]).sharedApprovals.map(a=>[a.uuid,a.ownerSessionId]), [['shared-approval',null]]);
+  assert.equal(decoded.approvals[0]?.uuid, 'shared-approval');
   feed.revision++;feed.ledger={ready:true,active:6,paused:0,ended:1,due:0,review:0,total:7,staleReport:false,
     rows:[
       {id:'work-1',sessionId:feed.sessionId,state:'Ongoing',goal:'Changed work',next:'Check the output',latest:'Work updated'},
@@ -55,35 +54,24 @@ export async function acceptanceI(h: HerdrHarness): Promise<void> {
       {id:'work-5',sessionId:feed.sessionId,state:'Next',goal:'Check the result',next:'Inspect the result',latest:'Work added'},
     ],truncated:true};
   await publish();decoded=await current();
-  const projected = projectSpiderPanel([decoded]).sessions[0].feed.ledger;
-  assert(projected.ready);
-  assert.equal(projected.rows[0].goal, 'Changed work');
-  assert.equal(projected.active, 6);
-  assert.equal(projected.total, 7);
-  const document = await runPanelScene<{text:string[];facts:string[];view:string;session:string[];requests:{descriptor:{sessionId:string;generation:string};request:{op:string;view?:string}}[]}>(`
-    props.feedRoot=${JSON.stringify(join(h.directories.global,'herdr'))};props.nodePath=process.execPath;
-    props.cliPath=${JSON.stringify(join(h.directories.global,'cli.mjs'))};props.configPath=${JSON.stringify(join(h.directories.global,'config.json'))};
-    const requests=[];const {execFile}=await import('node:child_process');
-    api.exec=(command,args)=>args[1]==='ipc'?(requests.push({descriptor:JSON.parse(args[3]),request:JSON.parse(args[5])}),Promise.resolve({code:0,stdout:JSON.stringify(JSON.parse(args[5]).op==='ping'?{ok:true,op:'ping',status:{native:'idle',effective:'idle'}}:{ok:true,op:'openView'}),stderr:''}))
-      :new Promise((resolve,reject)=>execFile(command,args,{maxBuffer:8*1024*1024,env:{...process.env,TMPDIR:path.dirname(m.identifier)}},(error,stdout,stderr)=>error?reject(error):resolve({code:0,stdout,stderr})));
-    initView(panel,cx);await tasks[0];panel.expanded.add(${JSON.stringify(feed.sessionId)});
-    const tree=panel.render(cx);byId(tree,${JSON.stringify(`view-${feed.sessionId}-ledger`)}).events.on_click({},cx);await drain();
-    console.log(JSON.stringify({text:texts(tree),facts:byId(tree,${JSON.stringify(`facts-${feed.sessionId}`)}).items.map(f=>f.styles.tooltip[0]),view:panel.view.kind,session:texts(panel.render(cx)),requests}));`,decoded);
-  assert(document.text.includes('Ongoing · Changed work'));
-  assert(document.facts.includes('6 active workstreams'));
-  assert(document.text.includes('+1 more active in /ledger'));
+  assert(decoded.ledger.ready);
+  assert.equal(decoded.ledger.rows[0].goal, 'Changed work');
+  assert.equal(decoded.ledger.active, 6);
+  feed.needs = { openDecisions: 1, waiting: true, decision: { id: 'D1', at: now, preview: 'Choose a plan' } };
+  feed.revision++; await publish(); decoded = await current();
+  const document = await runPanelScene<{ text: string[]; controls: boolean[] }>(`
+    initView(panel,cx);await tasks[0];await drain();
+    const tree=panel.render(cx);
+    console.log(JSON.stringify({text:texts(tree),controls:['notifications-current','notifications-all','notifications-type-all','notifications-type-decisions','notifications-type-status'].map(id=>Boolean(byId(tree,id)))}));`, decoded);
+  assert(document.text.includes('Notifications'));
+  assert(document.text.includes('Choose a plan'));
+  assert.deepEqual(document.controls, [true, true, true, true, true]);
   if (h.mode === 'app') {
     const checked = await checkSpiderPanel({ appBinary: h.appBinary, appHome: join(h.root, 'panel-check-home'), feed: decoded });
-    assert(checked.stdout.includes('Changed work'), 'The actual app must materialize the changed work row');
-    assert(checked.stdout.includes(`view-${feed.sessionId}-ledger`), 'The actual app must materialize the action button');
+    assert(checked.stdout.includes('Choose a plan'), 'The actual app must materialize the decision');
+    assert(checked.stdout.includes('notifications-type-decisions'), 'The actual app must materialize the type choice');
     console.info(checked.stderr.trim());
   }
-  // Ledger, runs and usage open inside the panel; nothing is asked of the pi session.
-  assert.equal(document.view, 'session');
-  assert(document.session.includes('Ongoing · Changed work'));
-  assert(document.session.includes('Next: Check the output'));
-  assert(document.session.includes('Latest: Work updated'));
-  assert.deepEqual(document.requests, []);
 
   const budget: HerdrNotification = {id:'budget:0:80',kind:'budget',scope:'shared',sessionId:null,ownerAddress:null,createdAt:now,
     title:'Budget warning',body:'Shared credit pace',action:{kind:'open-usage',scope:'shared'}};
@@ -147,7 +135,7 @@ export async function runPanelScene<T = string[]>(body: string, fixture: Session
       const sceneTab=id=>'scene-tab:'+id;
       const api = { props: () => props, theme: () => ({foreground: '#fff', dim: '#aaa', background: '#161618', hover: '#242426', selected: '#2a2a2c'}),
         exec: async () => ({code: 0, stdout: JSON.stringify({feeds: files, errors: []}), stderr: ''}),
-        layout: () => ({ id: 'spider', content: { mod: props.modId } }), playSound: name => sounds.push(name),
+        layout: () => ({ id: 'spider', content: { mod: props.modId } }), window: () => ({ visible: true }), playSound: name => sounds.push(name),
         focused: () => null, agents: () => [], terminals: () => sceneFeeds().map(feed=>({address:feed.owner.terminal.address,state:'live',labels:{}})), machines: () => [],
         panes: () => sceneFeeds().map(feed=>({pane:'scene-pane:'+feed.sessionId,terminal:feed.owner.terminal.address,tab:sceneTab(sceneSpace(feed))})),
         spaces: () => sceneSpaces().map(space=>({...space,tabs:space.tabs??[{id:sceneTab(space.id)},{id:'t1'}]})), readTextFile: async () => null, watchFolder: async () => new Promise(() => {}), run: (name,args) => { commands.push({name,args}); },

@@ -16,7 +16,7 @@ Plain `ssh` and other SSH transports to a configured machine are refused, with a
 
 The left sidebar lists your sessions with their subagent runs, consoles, and live commands. Each subagent run gets a viewer with its own message box for steering.
 
-The spider panel shows, for the selected space, what needs your attention, each session's Ledger preview, triggers, and credits this month, and the month's credit pace.
+The right rail opens Reports, Machines, registered external panels, and Notifications.
 
 Setup opens each space in one named tab with your sessions as panes. After the core restarts, each restored shell offers to resume its saved session or resumes it automatically when configured.
 
@@ -502,11 +502,11 @@ Search the 200 icons by name or tag. Click an icon to save it, or move with the 
 Each tab shares `limits.auxiliaryPanes` auxiliary slots across all its sessions, 2 by default. Spider counts the viewer panes in the app layout, including viewers opened by another session process. Opening an auxiliary view never parks, moves, resizes, or hides your main agent panes.
 The close button in spider's pane header asks before closing a pi session. Cancel keeps the pane and session running. Confirm ends pi, but its supervised subagents keep running and reconnect when you resume the same session. Shell and mod panes still close normally. Spider does not park native local main sessions because Herdr cannot reliably give those terminals a pane again. The focused header also accepts `spider-pane.close`, which uses the same confirmation. It is not a new default key binding. Herdr's native `pane.close` command has no close hook, so a custom key binding or another mod that calls it directly can still close without asking. The move menu's explicit Kill session action instead stops its subagents before ending pi.
 
-Subagent viewers stay parked by default and appear under their parent in the sidebar. Local viewers can keep running without a pane; remote viewers use the disposable display leases described below. Open them from the sidebar, the spider panel, or an open or move menu. Consoles and command observers also wait for you to open them.
+Subagent viewers stay parked by default and appear under their parent in the sidebar. Local viewers can keep running without a pane; remote viewers use the disposable display leases described below. Open them from the sidebar or an open or move menu. Consoles and command observers also wait for you to open them.
 
 Set `automaticSubagentPanes: true` to let new subagent viewers fill free auxiliary slots automatically. The setting is off by default. When the tab is full, a new viewer stays parked. Spider never closes a displayed pane to make room for an automatic viewer.
 
-When you open an item from the sidebar or the spider panel, spider does one of these things:
+When you open an item from the sidebar, spider does one of these things:
 
 1. If the item is already displayed in any tab, spider focuses it.
 2. Otherwise, if the strip has a free slot, spider shows the item there and focuses it.
@@ -635,15 +635,15 @@ While the owning session is live, a viewer closes when its run finishes, fails, 
 
 Owner quit and replacement are exceptions. Those viewers stay open and read-only while the parent is absent. The supervised subagent can keep running or wait for a reply. Resuming the same session restores its live handle and lets the viewer reconnect. An unanswered wait expires after two hours with no parent attached. During `/reload`, the viewer reconnects without stopping the child.
 
-Opening an already-finished, failed, or cancelled run from the sidebar or the spider panel opens a saved read-only view until you close it. If the live viewer is still closing, spider waits for it to exit before opening the saved view. Viewers never start another subagent and never change how a child runs. Opening or closing a viewer does not change the agent pane.
+Opening an already-finished, failed, or cancelled run from the sidebar opens a saved read-only view until you close it. If the live viewer is still closing, spider waits for it to exit before opening the saved view. Viewers never start another subagent and never change how a child runs. Opening or closing a viewer does not change the agent pane.
 
-`hc` accepts only simple names for terminals. Spider names each viewer `run-<hash>`, each observer `obs-<hash>`, and each console `console-<hash>`, and keeps the readable name in the `spider.display-name` label. The sidebar, pane headers, and panel show the readable name, except that console rows in the sidebar show the machine name.
+`hc` accepts only simple names for terminals. Spider names each viewer `run-<hash>`, each observer `obs-<hash>`, and each console `console-<hash>`, and keeps the readable name in the `spider.display-name` label. The sidebar and pane headers show the readable name, except that console rows in the sidebar show the machine name.
 
 ## Use the spider panel
 
 The panel is hidden by default. Click a button on the right rail to open its panel. Click the same button again to hide it. Herdr remembers the open panel for each space. The dock opens at 368 pixels wide and resizes from 280 to 900 pixels. The [shortcuts](#shortcuts) open spider views in pi without opening the panel.
 
-The Spider panel shows notifications and sessions for the selected space, with a monthly usage bar below them. If spider detects problems, it lists them above the notifications.
+The right rail has Reports, Machines, registered external panels, and one Notifications bell. If spider detects problems, it lists them above Notifications.
 
 ### Reports
 
@@ -661,49 +661,43 @@ HTML previews expire after 7 days. If a preview is unavailable or expired, the r
 
 ### Notifications
 
-On the rail, open **Notifications**, **Decisions**, or **Status updates** to see that list for the current space. Click a row, or focus it and press Enter or Space, to focus the owning pane and open its Pi screen. Opening a status update marks it as read without hiding it.
+Open the bell to see open decisions and the latest status update for each session. Choose **Current space** or **All** in the first row. The second row chooses **All**, **Decisions**, or **Status updates**. The first All means all spaces; the second means both notification types. Current space is selected each time the panel is loaded. Spider remembers the type choice per space until you switch that space to Machines.
 
-Use a row's **Dismiss** button to hide it, or **Clear all** to hide the rows in the current filter. Hidden rows no longer count toward the rail badges. Decisions stay open and status reports remain available in Pi. A new decision or status update can appear again. Herdr keeps the 512 most recent dismissals.
+The bell counts undismissed rows in the current space, regardless of the choices in the panel. There is one row per session and type, so two open decisions in one session count as one row. While the Spider panel is running, the application badge counts sessions with open decisions in the current space, even if you dismiss their rows. It clears when those decisions close or the panel stops.
 
-In the layout without the rail, a bell heads the panel, with the number of items that need you. The panel shows dismissible cards for a live session that is blocked or failed and for memories waiting for review. A waiting card does not show the question.
+Click a row, or focus it and press Enter or Space, to focus the owning pane and open Decisions or Status in Pi. A status becomes read when its full row is visible or you open it. Read status rows remain visible and counted until dismissed.
 
-Click a session card to focus its pane. Click the memory card to open memory review in the panel. Use the dismiss control to hide a card until its underlying state changes. The panel never polls machines.
+Use **Dismiss** to hide one row. **Clear this space** hides the rows matching the type in the current space. **Clear all spaces** hides rows matching the type across the displayed spaces, including rows below the viewport. Neither action answers a decision or deletes a status report. A new decision or status can appear again. Herdr keeps the 512 most recent dismissals.
 
-A sound plays only if an intentional occurrence was created within 15 seconds of its producer's latest feed update. Older arrivals are marked seen silently. The sound check uses the producer's clock, so a clock difference between machines does not silence a fresh occurrence. A stopped producer can leave an old heartbeat, which cannot establish the true age of a newly discovered occurrence; that occurrence can still sound once. Muted arrivals do not sound later when sound is enabled. Card visibility still uses the viewer's clock, so a notice dated in its future appears later.
+Notifications use live, verified session feeds and the panes currently open in Herdr, not a session's saved space. A session without a verified open pane has no row. An agent on another machine without a feed on the Mac has no row, even under **All**. Intentional notice cards from older panels are not shown here.
 
-### Sessions
+Spider posts native toasts for new decisions and status updates. It does not post budget, subagent-result, escalation, or job-result toasts. Job results go to the owning agent through `spider.job_done`.
 
-The **Sessions** list has one row per session in the space. A session that has no tab in any space appears in every space. A row shows a terminal icon, the session name, counts for live subagents and active Ledger work, and the session's credits this month in the **Credits** column. The word `unavailable` means spider could not read the session's credits. While spider refreshes the figure, the row keeps showing the previous one. The row shows no status, because the sidebar shows it. A session that is not live has a dimmed name, and its tooltip names the state. A session counts as disconnected after more than 20 seconds without a matching heartbeat.
+A sound plays only if an intentional occurrence was created within 15 seconds of its producer's latest feed update. Older arrivals are marked seen silently. The sound check uses the producer's clock, so a clock difference between machines does not silence a fresh occurrence. A stopped producer can leave an old heartbeat, which cannot establish the true age of a newly discovered occurrence; that occurrence can still sound once. Muted arrivals do not sound later when sound is enabled.
 
-Click the terminal icon to focus the session. Click anywhere else on the row to expand it. The row shows up to five active workstreams, the session's triggers, and a **Ledger, runs and usage** link. The session view shows next actions, latest changes, and counts for paused and ended work. It also indicates due work or a stale report when present. If the Ledger is unavailable, the panel says so instead of showing an empty list. When available, **Open Ledger in Pi** opens the full authorized view.
+### Review memories
 
-When the panel reads the session folder and finds no feeds, it says `No live sessions` and offers **Run doctor**. If it could not read the folder, the list says `Spider couldn't read the session feeds, so sessions may be missing here.`, shows the technical reason below it, and offers **Run doctor**. If every feed it found was skipped, the list says `Spider couldn't read any session feed.`
+The panel no longer has memory approval controls. In Pi, Cmd-Shift-M lists pending memories. The `spider` tool can list pending entries with `action:"control"`, `command:"memory"`, and `sub:"pending"`, and can approve or reject eligible local entries. Peer memories require a human to approve them from a human shell outside Pi.
+
+To list pending memories with full text, run this command from a shell. Add `--repo <absolute-repo-key>` for each repository to include.
+
+```sh
+node <installed-package>/dist/herdr/cli.mjs memory pending --repo <absolute-repo-key>
+```
+
+To decide a global entry, use `approve` or `reject` and its UUID. For a repository entry, use `--scope repo --repo <absolute-repo-key>` instead of `--scope global`.
+
+```sh
+node <installed-package>/dist/herdr/cli.mjs memory approve --scope global --uuid <uuid>
+```
 
 ### Problems
 
-Problems that do not stop the panel appear in one group at the top, above the notifications. Each row has a red cross and a sentence, for example `Spider skipped a session feed larger than 1 MB.` or `The run's output didn't open. Its pi session isn't reachable.` The technical reason is in the row's tooltip. Repeated problems appear once, and skipped feeds of the same kind are counted in one row. The group shows three rows; click **+N more** to show the rest and **Show fewer** to fold them again. If doctor takes longer than 30 seconds, its row gives the doctor command to run in a shell.
-
-The panel reports these problems:
-
-- A session feed that is a link or a special file, larger than 1 MB, not valid, or unreadable. Spider skips it.
-- Feeds that together exceed what the panel reads at once. Spider hides the oldest sessions first.
-- A lost watch on the session folder. The panel then rereads the feeds every 8 seconds.
-- A run view, command output, memory review or spider view that did not open.
-- A doctor run that took longer than 30 seconds.
-
-An expanded session row also lists that session's own problems, such as `Spider can't read this session's commands.`
+Problems that do not stop the panel appear above Notifications. Spider groups repeated feed errors and puts the technical reason in a tooltip. The panel reports failed reads and feeds that are stale, invalid, or too large. With no feeds, it shows no notifications. A failed action is shown without changing the decision or status.
 
 ### When the panel can't start
 
-The panel needs absolute paths in its layout entry, which setup writes. If they are missing or not absolute, the panel shows only `Spider panel can't start`, a sentence that says what is wrong, and the fix: in pi, run `/herdr-setup`, then run the doctor command it prints. A muted line below names the layout props that are missing or not absolute. The panel then shows no sessions, notifications, month bar or **Run doctor** button, because none of them can work without those paths.
-
-### The month bar
-
-A slim bar at the bottom of the panel shows the month's credits: the month name, a track, and the amount used. When `usage.monthlyBudget` is set, the track fills to the share of the budget used, hatching shows the projection to month end, and a thin mark shows today. If the projection exceeds the budget, the fill turns red. Without a budget, the track stays empty. Hover over the bar to see the used amount, when the numbers were updated, and, with a budget, the projected, budget, and remaining amounts and whether you are on pace. Without a budget, the details say `No budget set, so no pace`. When usage data is missing, the bar says `Usage unavailable` and draws no track.
-
-### Herdr notices
-
-The panel does not post Herdr toasts for feed notices. There are no budget, subagent-result, escalation or job-result toasts. Job results go to the agent that started the job through `spider.job_done`.
+The panel needs absolute paths in its layout entry, which setup writes. If they are missing or not absolute, the panel shows `Spider panel can't start` and names the missing or invalid props. In Pi, run `/herdr-setup`, then run the doctor command it prints in a shell.
 
 ### Add a panel to the right rail
 
@@ -727,7 +721,7 @@ To add a button for your Herdr mod to the right rail, save `spider-rail.json` in
 - Optional: Set `props` to a JSON object. The panel mod receives it through `props()`.
 - Optional: Set `badge` to an absolute path or a path starting with `~/`. Write `{"count": 3}` to that file, with a nonnegative integer for `count`. The rail reads the file every five seconds, even when the panel mod isn't running because its block is hidden. Keep the file at or below 4 KiB. Zero, missing, or invalid counts show no badge. Counts above 99 show `99+`.
 
-Run `/herdr-setup` after you add, change, or remove a registration. You don't need to rerun setup when only the badge count changes. Doctor reports skipped registrations and entries that haven't been applied to the layout.
+Run `/herdr-setup` after you add, change, or remove a registration. You don't need to rerun setup when only the badge count changes. Doctor reports skipped registrations and entries that haven't been applied to the layout. Setup regenerates its layout, so a button added only by editing that layout is not retained. Register the mod or arrange for its owner to reapply it before setup.
 
 To open the panel from another mod, select the child named `ext-<mod>` in `panel-body`, then show `panel`:
 
@@ -852,8 +846,6 @@ node <installed-package>/dist/herdr/cli.mjs doctor --config <absolute-config-fil
 ```
 
 Without `--config`, the doctor uses the global `herdr.config` setting or the standard location. It reports the configured `resume` mode. The doctor prints each failure or warning as a code, a message, and a `Repair:` line. A check that it cannot run is a warning with an `unavailable` code, not a pass. When there are warnings, it prints a summary of passed, unavailable, and failed checks. When there are no warnings and no failures, it prints `Doctor checks passed`. It exits 1 if any check failed, and 0 otherwise. The doctor never restarts a core, changes the layout, sends terminal input, or edits a user database. It checks Node on each machine with a visible probe every time, and checks each machine's runtime directory. It also checks that the Node binaries that setup recorded for the resume block, the cutover, and the mods still exist and are supported.
-
-The spider panel's **Run doctor** button runs the same command.
 
 | Code | Cause | Fix |
 | --- | --- | --- |

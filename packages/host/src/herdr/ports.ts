@@ -450,7 +450,7 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
     const files: StagedFile[] = sources.map(file => ({ path: join(picker.directory, file.relative), bytes: file.bytes }));
     const navigation = rewriteImportPrefix((await readFile(join(assets, 'shared/navigation.js'))).toString('utf8'), '../agents/children.js', '../spider-children.js');
     const children = await readFile(join(assets, 'agents/children.js'));
-    for (const name of ['spider-agents', 'spider-panel', 'spider-picker']) {
+    for (const name of ['spider-agents', 'spider-picker']) {
       const directory = join(mods, name);
       if (!context.modProps.some(copy => copy.props.modId === name && resolve(copy.directory) === resolve(directory))) throw new HerdrError('missing-mod-id', `Missing validated mod props: ${name}`);
       files.push({ path: join(directory, 'spider-children.js'), bytes: children }, { path: join(directory, 'shared/navigation.js'), bytes: Buffer.from(navigation.source) });
@@ -652,7 +652,7 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
     files.push(...await planReportModFiles(assets, request.config.app.home), ...await railFiles(request.config.app.home), ...await spaceIconsFiles(request.config.app.home));
     for (const font of fonts.files) files.push({ path: join(request.config.app.home, 'fonts', font.fileName), bytes: font.bytes });
     const sharedMods = ['spider-agents', 'spider-spaces', 'spider-pane', 'spider-tabs', 'spider-chrome', 'spider-menu', 'spider-new-menu', ...PANE_ENTRY_MODS, 'spider-picker', 'spider-panel'];
-    for (const mod of sharedMods) for (const name of ['feed.js', 'look.js', 'italic.js', 'open-failure.js', 'presentations.js', ...(['spider-agents', 'spider-panel', 'spider-picker'].includes(mod) ? ['pane-service-state.js'] : [])]) {
+    for (const mod of sharedMods) for (const name of ['feed.js', 'look.js', 'italic.js', ...(mod === 'spider-panel' ? [] : ['open-failure.js', 'presentations.js']), ...(['spider-agents', 'spider-picker'].includes(mod) ? ['pane-service-state.js'] : [])]) {
       files.push({ path: join(mods, mod, 'shared', name), bytes: await readFile(join(assets, 'shared', name)) });
     }
     const panel = (await panelFiles()).map(file => ({ path: join(mods, 'spider-panel', file.relative), bytes: file.bytes }));

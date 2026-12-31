@@ -298,7 +298,7 @@ export interface HomeSupervisorPorts extends Partial<ArrivalFinalizer> {
   entries(): Promise<readonly SupervisorEntry[]>;
   owner(sessionId: SessionId): Promise<SessionOwner>;
   stop(sessionId: SessionId): Promise<V0Result<void>>;
-  activate: SessionMachinePorts["activate"];
+  activate(home: RunningHome, placement: SessionPlacement, activation?: { liveOwner: true }): Promise<V0Result<void>>;
   start: SessionMachinePorts["start"];
   report(sessionId: SessionId | null, refusal: V0Refusal): void;
 }

@@ -176,7 +176,7 @@ export function createHomeSupervisor(ports: StopSupervisorPorts, warn: (line: st
         }
         // Refresh membership even for a live owner: a restored source home may
         // have a newer epoch after an uncertain moving-home publication.
-        const activated = await ports.activate(home, placement);
+        const activated = owner.kind === "live" ? await ports.activate(home, placement, { liveOwner: true }) : await ports.activate(home, placement);
         if (ports.paused?.()) continue;
         if (!activated.ok) { report(sessionId, activated.refusal); continue; }
         if (owner.kind === "live") { timedOutHomes.delete(sessionId); clearRefusal(sessionId); continue; }

@@ -30,6 +30,24 @@ it('returns an uncertain release with job paths and preserves a later completion
   expect(f.notices[0].details.jobId).toBe(actual.result.remote.jobId);
 });
 
+it('renders a dropped connection without claiming the supervisor is gone', async () => {
+  const f = await monitorFixture(), bytes = Buffer.from('runtime');
+  f.hc.fileRead = async () => bytes;
+  f.options.outputCollector.collect = async () => { throw new Error('connection dropped'); };
+  const jobs = f.monitor();
+  const remote = createRemoteExecutor({ hc: withRuntimeLocationProbe(f.hc), jobs, prepare: program,
+    target: async () => ({ on, cwd: null, directory: f.f.root, commands: {}, environment: {}, nodePath: process.execPath, runtimePath: 'runtime', runtimeSha256: sha256(bytes) }),
+    environmentPolicy: env => env, clock: Date.now,
+    logSink: async () => ({ collect: async () => ({ stdout: '', stderr: '', stdoutBytes: 0, stderrBytes: 0, complete: false, capped: false, receipt: null }), dispose() {} }),
+  });
+  const result = await runExec({ on, language: 'shell', code: 'unused' }, { cwd: f.f.root, owner: f.owner, remote });
+  expect(result.text).toMatch(/may still be running/i);
+  expect(result.text).toContain('spider.job_done');
+  expect(result.text).toContain('outcome unknown');
+  expect(result.text).not.toContain('the supervisor process is gone');
+  expect(result.text).not.toContain('no exit receipt was ever written');
+});
+
 it('the safety bound rejects a stalled wait while execution timers are paused', async () => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
   try {
@@ -75,7 +93,8 @@ it(`a stalled collector respects liveness and cancellation with native finish ${
     }
     const result = await bounded(executing, 500);
     expect(result.details).toMatchObject({ outcome: 'unknown', exitCode: null });
-    expect(result.text).toContain('the supervisor process is gone and no exit receipt was ever written');
+    expect(result.text).toContain('outcome unknown');
+    expect(result.text).not.toContain('the supervisor process is gone');
     await expect(access(result.details.backgroundJob.receipt)).rejects.toMatchObject({ code: 'ENOENT' });
     expect(f.notices).toEqual([]);
     expect([...f.terminals.values()][0].state).toBe(nativeFinishes ? 'finished' : 'live');

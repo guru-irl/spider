@@ -95,7 +95,7 @@ export async function executeRemote(request: RemoteExecuteRequest, ports: Remote
   let finish: JobFinish | undefined; let finishedAt: number | undefined;
   let finishLost = false;
   let releaseCollection: (() => void) | undefined;
-  void job.finished.then(value => { finish = value; finishedAt = ports.clock(); if (value.reason === 'unknown' || value.reason === 'release-uncertain' || value.evidenceConflict) releaseCollection?.(); }, () => { finishLost = true; });
+  void job.finished.then(value => { finish = value; finishedAt = ports.clock(); if (value.reason === 'unknown' || value.reason === 'disconnected' || value.reason === 'release-uncertain' || value.evidenceConflict) releaseCollection?.(); }, () => { finishLost = true; });
   const result = (outcome: RemoteResult['outcome'], exitCode: number | null, signal?: string): RemoteResult => ({
     stdout: latest.stdout, stderr: latest.stderr, exitCode, outcome, timedOut, remote,
     ...(warnings.length ? { warnings } : {}),
@@ -141,7 +141,7 @@ export async function executeRemote(request: RemoteExecuteRequest, ports: Remote
         const remaining = timedOut ? Math.max(0, settlementDeadlineAt! - ports.clock()) : request.timeout === undefined ? undefined : Math.max(0, request.timeout - (ports.clock() - startedAt));
         if (remaining !== undefined) collectionTimer = setTimeout(() => { collectionExpired = true; releaseCollection?.(); }, remaining);
         void activeReader.collect().then(resolve, reject);
-        if (finish?.reason === 'unknown' || finish?.reason === 'release-uncertain' || finish?.evidenceConflict) releaseCollection();
+        if (finish?.reason === 'unknown' || finish?.reason === 'disconnected' || finish?.reason === 'release-uncertain' || finish?.evidenceConflict) releaseCollection();
       }).finally(() => {
         clearTimeout(collectionTimer);
         if (abortCollection) request.signal?.removeEventListener('abort', abortCollection);
@@ -167,7 +167,7 @@ export async function executeRemote(request: RemoteExecuteRequest, ports: Remote
         value.remoteAbortInfo = `Remote process ${state}. Job ${job.id}, terminal ${job.address}. Follow with hc read ${job.address}; logs: stdout ${logs.stdout}; stderr ${logs.stderr}.`;
         if (confirmed) return acknowledge(value);
         // If the original wrapper is lost, leave the monitor eligible to report a later receipt.
-        try { await ports.jobs.detach(job.id); } catch { /* The paths and unknown state remain useful. */ }
+        try { await ports.jobs.detach(job.id, !!request.background); } catch { /* The paths and unknown state remain useful. */ }
         return value;
       }
       if (latest.capped && !request.background) {
@@ -176,8 +176,26 @@ export async function executeRemote(request: RemoteExecuteRequest, ports: Remote
       }
       if (finish?.reason === 'release-uncertain') {
         const value = uncertainResult();
-        value.stderr += `${value.stderr ? '\n' : ''}Release acknowledgement was lost; the command may be running.`;
+        value.stderr += `${value.stderr ? '\n' : ''}Release or monitoring could not be confirmed; the command may be running.`;
         return value;
+      }
+      if (finish?.reason === 'disconnected') {
+        if (checks.get(checkKey) === check) checks.delete(checkKey);
+        const expired = () => !timedOut && !request.background && request.timeout !== undefined && ports.clock() - startedAt >= request.timeout;
+        if (expired()) {
+          timedOut = true;
+          try { await job.cancel('timeout'); } catch { /* A lost transport cannot prove the process stopped. */ }
+        }
+        let detached = true;
+        try { await ports.jobs.detach(job.id, !timedOut); } catch { detached = false; }
+        if (request.signal?.aborted && !aborted || expired()) { // Cancelled or expired meanwhile: try to stop it as usual.
+          // Even a failed handover may have been saved.
+          try { await ports.jobs.detach(job.id, false); } catch { /* The stop below still runs. */ }
+          continue;
+        }
+        // Warnings come first in the reply, so long output can't push this one out.
+        warn(`The connection dropped or output could not be read; the command may still be running. ${timedOut ? 'Its time limit passed, and Spider could not confirm that it stopped; a notice is not guaranteed.' : detached ? 'Wait for the spider.job_done notice.' : 'Detachment could not be confirmed; a notice is not guaranteed.'}`);
+        return uncertainResult();
       }
       if (outputUnreadable && finish) return acknowledge(unreadableResult(finish));
       if (finish?.reason === 'unknown' || finish?.evidenceConflict) return acknowledge(uncertainResult());

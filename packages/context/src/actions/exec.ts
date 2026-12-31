@@ -287,6 +287,8 @@ const shape = (r: ExecResult, ctx: ExecCtx, timeout?: number) => {
     if (r.evidenceConflict) {
       const native = r.exitEvidence?.native, receipt = r.exitEvidence?.receipt;
       text += `\n\n[outcome unknown. Exit uncertain: native exit ${native ? native.exitCode : 'unavailable'}, signal ${native ? native.signal : 'unavailable'}; receipt exit ${receipt ? receipt.exitCode : 'unavailable'}, signal ${receipt ? receipt.signal : 'unavailable'}. No trusted exit code is available.\n${receiptLine}${logsLines}]`;
+    } else if (r.remote) {
+      text += `\n\n[outcome unknown.\n${receiptLine}${logsLines}]`;
     } else {
       text += `\n\n[outcome unknown — the supervisor process is gone and no exit receipt was ever written; whether the real command succeeded, failed, or is still running cannot be determined from here.\n${receiptLine}${logsLines}]`;
     }

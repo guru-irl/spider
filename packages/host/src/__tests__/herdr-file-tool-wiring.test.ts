@@ -164,7 +164,7 @@ it.each([false, true])('refuses a disabled remote request but preserves default-
   expect(boundary.exec).not.toHaveBeenCalled();
 });
 
-it.each([false, true])('revokes remote files after core loss but keeps local reads (child=%s)', async child => {
+it.each([false, true])('refuses remote files while the core is down but keeps local reads (child=%s)', async child => {
   const f = fixture(child, true);
   await f.start();
   expect(f.mount().execution().remote).toBeDefined();
@@ -173,7 +173,8 @@ it.each([false, true])('revokes remote files after core loss but keeps local rea
   expect(refused.isError).toBe(true);
   expect(refused.content[0]).toMatchObject({ type: 'text', text: expect.stringContaining(`${on}:`) });
   expect(boundary.exec).not.toHaveBeenCalled();
-  expect(f.mount().execution().remote).toBeUndefined();
+  // A child gives up only after three failed checks (herdr-child-guard).
+  expect(f.mount().execution().remote === undefined).toBe(!child);
   expect((await f.invoke('read', { on: '' })).content).toEqual([{ type: 'text', text: 'local twin' }]);
 });
 

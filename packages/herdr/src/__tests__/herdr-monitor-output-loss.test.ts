@@ -15,7 +15,7 @@ vi.mock('node:child_process', async importOriginal => ({
   // Reconciliation needs a stable identity for this live writer, not a real ps process.
   execFile: Object.assign(() => { throw new Error('Unexpected subprocess'); }, {
     [promisify.custom]: async (file: string, args: string[]) => {
-      expect([file, ...args]).toEqual(['ps', '-p', String(process.pid), '-o', 'stat=', '-o', 'lstart=']);
+      expect([file, ...args]).toEqual(['/bin/ps', '-p', String(process.pid), '-o', 'stat=', '-o', 'lstart=']);
       return { stdout: 'S Thu Jan  1 00:00:00 2026\n', stderr: '' };
     },
   }),

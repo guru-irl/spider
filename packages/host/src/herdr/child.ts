@@ -49,8 +49,8 @@ export function mountChildHerdr(pi: ExtensionAPI, options: HostHerdrOptions, job
   let environment: ExecutionEnvironmentPolicy = ordinaryExecutionEnvironment;
   let inheritedDescriptor: CacheDescriptor | null = null, inactiveReason: InactiveReason = 'activation-problem';
   let activationEnv: Readonly<NodeJS.ProcessEnv> | null = null;
-  let coreWatch: ReturnType<typeof setInterval> | undefined, coreProbe: Promise<void> | undefined;
-  let coreLost = false, expectedHerdr = false;
+  let coreWatch: ReturnType<typeof setInterval> | undefined, coreProbe: Promise<boolean | undefined> | undefined;
+  let coreLost = false, expectedHerdr = false, watchChecking = false, coreFailures = 0;
   let activationMode: unknown = 'auto';
   let remoteUnavailableReason: string | undefined;
   const inactiveNotices = new Set<string>();
@@ -98,24 +98,33 @@ export function mountChildHerdr(pi: ExtensionAPI, options: HostHerdrOptions, job
     output?.dispose(); output = null; await client?.dispose(); client = null; owner = null;
     environment = coreLost ? disabledHerdrEnvironment : ordinaryExecutionEnvironment;
   }
-  const probeCore = (): Promise<void> => {
+  const probeCore = (): Promise<boolean | undefined> => {
     if (coreProbe) return coreProbe;
     const current = owner, descriptor = inheritedDescriptor, env = activationEnv;
-    if (!env || disposed || coreLost || !current && !descriptor) return Promise.resolve();
+    if (!env || disposed || coreLost || !current && !descriptor) return Promise.resolve(undefined);
     const pending = (async () => {
-      if (await isCoreAvailable(env) || disposed || owner !== current || inheritedDescriptor !== descriptor) return;
-      coreLost = true; inheritedDescriptor = null; owner = null;
-      environment = disabledHerdrEnvironment; remote = undefined;
-      inactiveReason = 'core-down';
-      notice(inactiveReason, new HerdrError('core-unavailable', 'Herdr core unavailable'), true);
-      await closeResources();
+      const available = await isCoreAvailable(env);
+      if (disposed || owner !== current || inheritedDescriptor !== descriptor) return undefined;
+      if (available) coreFailures = 0;
+      return available;
     })().finally(() => { if (coreProbe === pending) coreProbe = undefined; });
     coreProbe = pending; return pending;
   };
   const watchCore = () => {
     if (disposed || coreLost || !owner && !inheritedDescriptor) return;
     activationEnv = Object.freeze({ ...process.env });
-    coreWatch = setInterval(() => { void probeCore().catch(report); }, 2000); coreWatch.unref?.();
+    coreWatch = setInterval(() => {
+      if (watchChecking) return;
+      watchChecking = true;
+      void (async () => {
+        if (await probeCore() !== false || disposed || coreLost || ++coreFailures < 3) return;
+        coreLost = true; inheritedDescriptor = null; owner = null;
+        environment = disabledHerdrEnvironment; remote = undefined;
+        inactiveReason = 'core-down';
+        notice(inactiveReason, new HerdrError('core-unavailable', 'Herdr core unavailable'), true);
+        await closeResources();
+      })().finally(() => { watchChecking = false; }).catch(report);
+    }, 2000); coreWatch.unref?.();
   };
   const registrationPi = new Proxy(pi, { get(target, key) {
     if (key === 'on') return (name: string, handler: Function) => (pi.on as Function)(name, (event: unknown, ...args: unknown[]) =>
@@ -129,7 +138,7 @@ export function mountChildHerdr(pi: ExtensionAPI, options: HostHerdrOptions, job
     try {
       await monitor?.shutdown('reload'); await closeResources(); context = ctx ?? null; config = null;
       remoteUnavailableReason = undefined;
-      coreLost = false; environment = ordinaryExecutionEnvironment; activationMode = 'auto'; expectedHerdr = Boolean(process.env.HC_TERMINAL_ID);
+      coreLost = false; coreFailures = 0; environment = ordinaryExecutionEnvironment; activationMode = 'auto'; expectedHerdr = Boolean(process.env.HC_TERMINAL_ID);
       inactiveReason = 'activation-problem'; inheritPolicy();
       presenceFailure = undefined;
       const processReady = await recordPresence(ctx, true);
@@ -232,11 +241,11 @@ export function mountChildHerdr(pi: ExtensionAPI, options: HostHerdrOptions, job
   const localRouting: RoutingPorts = { ...routing, policy: makePolicy(false) };
   const guard: HerdrMount['guard'] = async event => {
     const on = event.input.on !== undefined;
-    if (on) await probeCore();
+    if (on && await probeCore() === false) return { block: true, reason: coreLost ? HERDR_NOTICES.childCoreLost.text : "Herdr isn't answering right now, try again" };
     if (!coreLost && !remote && remoteUnavailableReason && on) return { block: true, reason: remoteUnavailableReason };
     if (!owner && on) return { block: true, reason: coreLost ? HERDR_NOTICES.childCoreLost.text : HERDR_NOTICES.remoteDisabled.text };
     const refusal = await guardHerdrToolCall(event, on ? routing : localRouting);
-    if (refusal && on) await probeCore();
+    if (refusal && on && await probeCore() === false) return { block: true, reason: coreLost ? HERDR_NOTICES.childCoreLost.text : "Herdr isn't answering right now, try again" };
     if (coreLost) return on ? { block: true, reason: HERDR_NOTICES.childCoreLost.text } : undefined;
     return refusal;
   };

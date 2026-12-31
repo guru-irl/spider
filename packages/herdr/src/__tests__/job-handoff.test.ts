@@ -93,22 +93,30 @@ describe('remote child handoff', () => {
     const parent = h.monitor(); await parent.activate(h.owner); h.complete(job.address); await child.reconcile(); await parent.reconcile();
     expect(childNotices.map(n => n.details.runId)).toEqual(['run-one']); expect(h.notices).toEqual([]);
   });
-  it('parent adopts background and cancels foreground exactly once after a child process is SIGKILLed mid-job', async () => {
+  it('parent keeps background and dropped jobs and cancels the others after a child crash', async () => {
     const processChild = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { stdio: 'ignore' });
     cleanup.push(async () => { if (processChild.exitCode === null && processChild.signalCode === null) processChild.kill('SIGKILL'); });
     const exited = new Promise<void>(resolve => processChild.once('exit', () => resolve()));
     const h = await fixture(), child = h.monitor({ child: childRun('run-one', processChild.pid!) });
+    let markersWritten!: () => void;
+    const markersReady = new Promise<void>(resolve => { markersWritten = resolve; });
+    const fileWrite = h.options.hc.fileWrite;
+    h.options.hc.fileWrite = async (...args) => { await fileWrite(...args); if (h.markers.filter(path => path.endsWith('.spider-settled')).length === 2) markersWritten(); };
     const background = await child.start(program, h.owner, 'remote.invalid' as never, { background: true }); await child.detach(background.id);
+    const detached = await child.start(program, h.owner, 'remote.invalid' as never, {}); await child.detach(detached.id, true);
+    const stopping = await child.start(program, h.owner, 'remote.invalid' as never, {}); await child.detach(stopping.id);
     const foreground = await child.start(program, h.owner, 'remote.invalid' as never, {});
     // Abandon the extension without a graceful quit, just as a killed process leaves its journal.
     await child.shutdown('reload'); const parent = h.monitor(); await parent.activate(h.owner);
     expect(h.kills).toEqual([]); processChild.kill('SIGKILL'); await exited; await parent.reconcile();
-    await vi.waitFor(() => expect(h.kills).toEqual([foreground.address]), { timeout: 5000 });
-    h.complete(background.address); await parent.reconcile(); await parent.reconcile();
-    await vi.waitFor(() => expect(h.notices.map(n => ({ job: n.details.jobId, run: n.details.runId }))).toEqual([{ job: background.id, run: 'run-one' }]), { timeout: 5000 });
-    await vi.waitFor(() => expect(h.markers.filter(path => path.endsWith('.spider-settled'))).toHaveLength(1));
+    await vi.waitFor(() => expect([...h.kills].sort()).toEqual([foreground.address, stopping.address].sort()), { timeout: 5000 });
+    h.complete(background.address); h.complete(detached.address); await parent.reconcile(); await parent.reconcile();
+    await vi.waitFor(() => expect(h.notices.map(n => n.details.jobId).sort()).toEqual([background.id, detached.id].sort()), { timeout: 5000 });
+    expect(h.notices.every(n => n.details.runId === 'run-one')).toBe(true);
+    await markersReady;
+    expect(h.markers.filter(path => path.endsWith('.spider-settled'))).toHaveLength(2);
     await parent.shutdown('reload'); const reloaded = h.monitor(); await reloaded.activate({ ...h.owner, generation: 'g2' as never }); await reloaded.reconcile();
-    expect(h.notices).toHaveLength(1); await vi.waitFor(() => expect(h.kills).toEqual([foreground.address]), { timeout: 5000 });
+    expect(h.notices).toHaveLength(2); await vi.waitFor(() => expect([...h.kills].sort()).toEqual([foreground.address, stopping.address].sort()), { timeout: 5000 });
   });
   it('parent cancels a foreground launch recovered from labels after the child journal lost its reply', async () => {
     const h = await fixture(), child = h.monitor({ child: childRun('run-one') });

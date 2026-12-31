@@ -124,7 +124,7 @@ declare namespace Fixed {
   export interface JobPort extends Disposable {
     start(prepare: () => Promise<PreparedProgram>, owner: Owner, on: MachineName,
       options: { background?: boolean; signal?: AbortSignal; kind?: 'exec' | 'exec-file' | 'batch' }): Promise<JobHandle>;
-    detach(jobId: JobId): Promise<void>;
+    detach(jobId: JobId, keepRunning?: boolean): Promise<void>;
     toolReturned(jobId: JobId): Promise<void>;
     consumeNotice(jobId: JobId): Promise<void>;
   }

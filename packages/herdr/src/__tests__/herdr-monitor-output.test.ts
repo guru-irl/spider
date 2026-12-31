@@ -77,7 +77,7 @@ it('an unavailable finished job releases its foreground waiter and warns at most
   h.options.outputCollector.collect = async () => { throw new Error('unavailable output'); };
   const jobs = h.monitor(), handle = await jobs.start(program, h.owner, on, {});
   await jobs.reconcile(); await jobs.reconcile();
-  await expect(bounded(handle.finished)).resolves.toMatchObject({ reason: 'unknown' });
+  await expect(bounded(handle.finished)).resolves.toMatchObject({ reason: 'disconnected' });
   expect(h.errors).toHaveLength(1);
 });
 
@@ -99,7 +99,7 @@ it('a job finishing after an expired in-flight read still releases its waiter an
     await expect.poll(() => h.errors.length).toBe(1);
     expect(h.errors[0]).toMatchObject({ code: 'output-unavailable' });
     observable = true; h.complete(handle.address);
-    await expect(bounded(handle.finished)).resolves.toMatchObject({ reason: 'unknown' });
+    await expect(bounded(handle.finished)).resolves.toMatchObject({ reason: 'disconnected' });
     expect(calls).toBe(1); expect(h.errors).toHaveLength(1);
   } finally { observable = true; release.resolve(); await jobs.reconcile(); }
   await expect.poll(async () => (await createJobStore(h.f.root, h.owner.sessionId).read()).jobs[0].phase.kind).toBe('finished');
@@ -176,7 +176,7 @@ it('a rejected output read settles once even while its terminal remains live', a
   h.options.outputCollector.collect = async () => { throw new HerdrError('output-unavailable', 'Fixture output read was rejected'); };
   const jobs = h.monitor(), handle = await jobs.start(program, h.owner, on, {});
   try {
-    await expect(bounded(handle.finished)).resolves.toMatchObject({ reason: 'unknown' });
+    await expect(bounded(handle.finished)).resolves.toMatchObject({ reason: 'disconnected' });
     expect(h.errors).toHaveLength(1);
     expect(h.errors[0]).toMatchObject({ code: 'output-unavailable' });
     const settled = lookups; await delay(30);

@@ -15,7 +15,7 @@ export interface JobPruneContext {
 export function jobPruneCandidates(journal: JobJournal, context: JobPruneContext, pressure = false): JournalJob[] {
   const expired: JournalJob[] = [], recent: JournalJob[] = [], superseded: JournalJob[] = [];
   for (const job of journal.jobs) {
-    if (context.recoveringNotices.has(job.id) || job.localDirectory !== join(context.directory, 'logs', job.id)) continue;
+    if (job.evidenceConflict || context.recoveringNotices.has(job.id) || job.localDirectory !== join(context.directory, 'logs', job.id)) continue;
     const settled = job.terminalReleased && job.settledMarked && !job.uncertain && !job.evidenceConflict && !job.handoffCancelled && !context.holds.has(job.id) && !context.unreturned.has(job.id) && !journal.writer?.crashJobs?.includes(job.id);
     if (job.phase.kind === 'launch-failed') {
       if (!settled || job.detached || job.output !== null) continue;

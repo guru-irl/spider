@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Gurupungav Narayanan
+import { expect, it, vi } from 'vitest';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { chmod, readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createHerdrHarness } from './testutil.js';
+
+const recorder = fileURLToPath(new URL('../../e2e/fixtures/hc-record.mjs', import.meta.url));
+function alive(pid: number): boolean { try { process.kill(pid, 0); return true; } catch { return false; } }
+
+it('ends the real hc when a stop arrives right after its start', async () => {
+  const h = await createHerdrHarness('fake'); await h.start();
+  const pidFile = join(h.root, 'real.pid'), real = join(h.root, 'real-hc'), preload = join(h.root, 'stop-after-spawn.mjs');
+  await writeFile(real, '#!/bin/sh\nexec sleep 20\n'); await chmod(real, 0o700);
+  await writeFile(preload, `import childProcess from 'node:child_process'; import { writeFileSync } from 'node:fs'; import { syncBuiltinESMExports } from 'node:module';
+const { spawn } = childProcess;
+childProcess.spawn = (...args) => { const child = spawn(...args); writeFileSync(${JSON.stringify(pidFile)}, String(child.pid)); process.kill(process.pid, 'SIGTERM'); return child; };
+syncBuiltinESMExports();
+`);
+  const wrapper = spawn(process.execPath, ['--import', preload, recorder, 'events', '--json'], { stdio: 'ignore',
+    env: { ...h.localEnv, HC_RECORD_LOG: join(h.root, 'records.jsonl'), HC_REAL_BINARY: real } });
+  let pid = 0;
+  try {
+    const [, signal] = await once(wrapper, 'exit') as [number | null, string | null];
+    pid = Number(await readFile(pidFile, 'utf8')); h.trackProcess(pid, 'real hc');
+    expect(signal).toBe('SIGTERM');
+    await vi.waitFor(() => expect(alive(pid)).toBe(false), { timeout: 3000 });
+  } finally {
+    if (pid && alive(pid)) process.kill(pid, 'SIGKILL');
+    await h.close(); expect(await h.remainingOwnedResources()).toEqual([]);
+  }
+}, 10_000);

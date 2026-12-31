@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from "node:util";
 import { lstat, realpath, stat } from "node:fs/promises";
 import { getBinding, openDbReadOnly, projectRoot, type Db } from "@spider/db-core";
 import type { StoreKey } from "@spider/db-core/roam/types";
-import { realpathSync, watch } from "node:fs";
+import { realpathSync, statSync, watch } from "node:fs";
 import { openLinkedStore } from "@spider/db-core/roam/store-links";
 import { assertPinnedMoveLinks, contextStoreLinks, localContextPlacement } from "./context-placement";
 import { discoverOrdinarySource } from "./ordinary-source";
@@ -20,6 +20,7 @@ import { inspectSession, SessionNoteError } from "../session-file";
 import { readPause, readPauseGeneration, withAdmission } from "../maintenance";
 import { readAdmission } from "../deploy-admission";
 import { seedSession, enableMemoryCapture } from "@spider/db-core/roam/seed";
+import { validateRoamLayout } from "@spider/db-core/roam/layout";
 import { assertLocalUnprovedRows, isUnprovedSeed, readUpgrade } from "@spider/db-core/roam/upgrade-state";
 import { createStorePort } from "../stores";
 import { parseLegacyPlacement, parsePlacement, readLocalArrival, object, text, readInstalledPlacement, recordStartupSpawn, errorDiagnostic, type Diagnostic } from "./journal";
@@ -702,7 +703,7 @@ interface ContextStop {
 }
 
 export interface LocalRuntime extends SessionMachinePorts, ArrivalFinalizer {
-  activate(home: RunningHome, placement: SessionPlacement, options?: { afterAuthoritativeSync: true }): Promise<V0Result<void>>;
+  activate(home: RunningHome, placement: SessionPlacement, options?: { afterAuthoritativeSync?: true; liveOwner?: true }): Promise<V0Result<void>>;
   start(home: RunningHome, placement: SessionPlacement, options?: { waitForSessionRow: true }): Promise<V0Result<{terminal:string}>>;
   confirm(home: RunningHome, placement: SessionPlacement, exact?: true, admitted?: true): Promise<V0Result<{terminal:string}>>;
   owner(id: SessionId, placement?: SessionPlacement, purpose?: "start"): Promise<SessionOwner>;
@@ -787,9 +788,12 @@ function waitForCheckoutRow(file: string, signal: AbortSignal, read: () => V0Res
   });
 }
 
+type CaptureStoreIdentity = readonly [key: StoreKey, file: string, device: string, inode: string, schemaVersion: unknown];
+
 export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO = createLocalIO(options)): LocalRuntime {
   const lockRoot = join(options.root, "herdr");
   const leases = createSessionLeases(lockRoot);
+  const seeded = new Map<SessionId, { home: RunningHome; placement: SessionPlacement; stores: CaptureStoreIdentity[]; at: number }>();
   function withSessionState<T>(id: SessionId, run: () => Promise<T>, signal?: AbortSignal, timeoutMs?: number): Promise<T> {
     return withProcessLock(lockRoot, `v0-state:${id}`, run, { signal, timeoutMs });
   }
@@ -1240,7 +1244,7 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
     try { return machineId === options.config.machineId && exactHome(await options.homes.read(home.sessionId),home) ? {ok:true,value:undefined} : refusal("sync-failed","The exact home is not present on the local machine."); }
     catch {return refusal("sync-failed","The local home cannot be read back.");}
   }
-  async function activate(home: RunningHome, placement: SessionPlacement, activation?: { afterAuthoritativeSync: true }): Promise<V0Result<void>> {
+  async function activate(home: RunningHome, placement: SessionPlacement, activation?: { afterAuthoritativeSync?: true; liveOwner?: true }): Promise<V0Result<void>> {
     async function apply(time?: ReadinessDeadline): Promise<V0Result<void>> {
       let entered = false;
       try { return await withSessionState(home.sessionId,async()=>{
@@ -1254,20 +1258,38 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
         if (!await authorized() || home.state !== "running" || home.destination !== null || home.machineId !== options.config.machineId || placement.machineId !== home.machineId || home.sessionId !== placement.sessionId) return refusal("home-conflict","The home does not authorize this local activation.");
         if (timeExpired(time)) return launchTimedOut();
         if (placement.version === 1) proveContextLaunch(home, placement, placement.cwd, undefined, "activate");
-        const stores=createStorePort(options.config,options.globalDb);
+        const stores=createStorePort(options.config,options.globalDb), identities: CaptureStoreIdentity[] = [];
+        let intact = true;
         try { for(const key of placement.stores) if(key.startsWith("worktree:")) {
           await checkHome();
           const db=stores.openStore(key).db;
           assertLedgerArrival(options.globalDb, db, options.config.hubMachineId, home,
             placement.version === 1 || activation?.afterAuthoritativeSync ? "arrival" : "legacy-activation");
-          const old=db.prepare("SELECT epoch FROM roam_sessions WHERE session_id=?").get(home.sessionId) as {epoch:number}|undefined;
+          const old=db.prepare("SELECT epoch,state FROM roam_sessions WHERE session_id=?").get(home.sessionId) as {epoch:number;state:string}|undefined;
           if(old && old.epoch>home.epoch) return refusal("home-conflict","The local membership has a newer epoch.");
+          const meta = db.prepare("SELECT store_key,capture_enabled,importing FROM roam_meta WHERE id=1").get() as {store_key:string|null;capture_enabled:number;importing:number};
+          const layout = validateRoamLayout(db, "worktree");
+          const file = statSync(db.raw.name, { bigint: true });
+          // The schema cookie also changes if triggers are dropped and restored between sweeps.
+          identities.push([key, db.raw.name, String(file.dev), String(file.ino), db.pragma("schema_version")]);
+          if (!old || old.epoch !== home.epoch || old.state !== "active" || !layout.captureSafe ||
+              meta.store_key !== key || meta.capture_enabled !== 1 || meta.importing !== 0) intact = false;
           db.prepare("INSERT INTO roam_sessions(session_id,epoch,state) VALUES (?,?,'active') ON CONFLICT(session_id) DO UPDATE SET epoch=excluded.epoch,state='active'").run(home.sessionId,home.epoch);
         }} finally {stores.close();}
-        await seedLocalPlacement(placement,home.epoch,options,checkHome);
+        const previous = seeded.get(home.sessionId), age = previous && options.clock.now() - previous.at;
+        const skip = activation?.liveOwner && intact && previous && age !== undefined && age >= 0 && age < 600_000 &&
+          sameManagedHome(previous.home, home) && isDeepStrictEqual(previous.placement, placement) && isDeepStrictEqual(previous.stores, identities);
+        if (skip) {
+          const memory = createStorePort(options.config, options.globalDb);
+          try { for (const key of placement.stores) if (!key.startsWith("worktree:")) {
+            await checkHome(); enableMemoryCapture(memory.openStore(key).db, key);
+          }} finally { memory.close(); }
+        } else await seedLocalPlacement(placement,home.epoch,options,checkHome);
         await checkHome();
         writeLocalRecord(options.globalDb,"relocate-managed",home.sessionId,placement);
         recordLocation(options.globalDb,{sessionId:home.sessionId,stores:placement.stores,home,file:placement.file,cwd:placement.cwd});
+        // Keep the pre-seed identities: changes during seeding force another scan next sweep.
+        if (!skip) seeded.set(home.sessionId, { home: structuredClone(home), placement: structuredClone(placement), stores: identities, at: options.clock.now() });
         return {ok:true,value:undefined};
       }, time?.signal, time && Math.min(1_000, time.remaining())); }
       catch (error) {
@@ -1276,8 +1298,12 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
         throw error;
       }
     }
-    try { return await (placement.version === 1 ? withContextReadiness(home, apply) : apply()); }
-    catch (error) {
+    try {
+      const result = await (placement.version === 1 ? withContextReadiness(home, apply) : apply());
+      if (!result.ok) seeded.delete(home.sessionId);
+      return result;
+    } catch (error) {
+      seeded.delete(home.sessionId);
       if (error instanceof LedgerRefusal) return { ok: false, refusal: error.refusal };
       return error instanceof SessionSeedBusy ? seedBusyRefusal(error) : refusal("install-failed","Local capture membership could not be activated.");
     }

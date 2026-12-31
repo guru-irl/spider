@@ -107,20 +107,18 @@ describe('README contracts', () => {
       .map(([, alt, file]) => [file, alt.trim()]));
     expect(readme.trimStart()).toMatch(/^(?:# )?!\[[^\]]+\]\(docs\/assets\/readme\/banner\.png\)/);
     expect(images.get('banner.png')).toBe('SPIDER. Give pi a memory and a team.');
-    for (const file of ['banner.png', 'transcript.png', 'agents-table.png', 'run-view.png', 'herdr.png', 'roaming.png', 'skills.png', 'ledger.png', 'status.png', 'decisions.png', 'routing.png', 'usage.png']) {
+    for (const file of ['banner.png', 'transcript.png', 'agents-table.png', 'run-view.png', 'herdr.png', 'roaming.png', 'skills.png', 'ledger.png', 'status.png', 'decisions.png', 'routing-tree.png', 'routing.png', 'usage.png']) {
       expect(images.get(file), file).toBeTruthy();
       const png = readFileSync(join(root, 'docs/assets/readme', file));
       expect(png.subarray(0, 8).toString('hex'), file).toBe('89504e470d0a1a0a');
     }
   });
 
-  it('lists every automatic worker assignment in the routing table', () => {
-    const table = readme.split('### Let spider pick the model for each task')[1]?.split('### Track work in the Ledger')[0];
-    expect(table).toBeDefined();
+  it('describes every automatic worker assignment in the routing picture', () => {
+    const alt = readme.match(/!\[([^\]]*)\]\(docs\/assets\/readme\/routing-tree\.png\)/)?.[1];
     for (const [slot, reference] of Object.entries(ROUTE_REFS)) {
-      const row = table!.split('\n').find(line => line.toLowerCase().startsWith(`| ${slot}:`));
       const [model, thinking] = reference.replace(/^github-copilot\//, '').split(':');
-      expect(row, slot).toContain(`| \`${model}\`, ${thinking} |`);
+      expect(alt, slot).toContain(`${slot} with ${model} at ${thinking}`);
     }
   });
 

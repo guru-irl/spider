@@ -15,7 +15,7 @@ import { observe, readObserved, type ObservedEvent } from '../harness/pi.js';
 import { identityAlive, identityOf } from '../harness/resources.js';
 import type { InvokeResult, Suite } from '../harness/suite.js';
 import { deadline, waitFor } from '../harness/wait.js';
-import { reopenDeadline, stopReport, stopSample, stopSources } from './roam-stop-evidence.js';
+import { reopenDeadline, sourceStopCheck, stopReport, stopSample, stopSources } from './roam-stop-evidence.js';
 import { mark } from './child-scripts.js';
 import { shellQuote } from './payloads/index.js';
 import { assertNativeLaunch } from './relocate-assertions.js';
@@ -54,17 +54,6 @@ fi
 exec ${shellQuote(suite.cores.wrapper)} "$@"
 `, { mode: 0o700, flag: 'wx' });
   return wrapper;
-}
-
-function sourceStopCheck(root: string, moveId: string) {
-  const journal = openDbReadOnly(join(root, 'roam', 'journal.db'), { busyTimeoutMs: 0 });
-  try {
-    return journal?.prepare(`SELECT json_extract(result_json, '$.substep') AS substep,
-      json_extract(result_json, '$.shutdown.delivered') AS delivered,
-      json_extract(result_json, '$.shutdown.transport.code') AS transport,
-      json_extract(result_json, '$.fallback') AS fallback FROM roam_operation_actions
-      WHERE operation_id=? AND action='relocate-stop-check-failed' ORDER BY seq DESC LIMIT 1`).get(moveId) ?? null;
-  } finally { journal?.close(); }
 }
 
 const SOURCE = ['src', 'relocate-source'] as const;
@@ -200,15 +189,24 @@ export async function relocateFixture(suite: Suite, { hubCoreWrapper, dirtySourc
       // Keep evidence writes off the first-return path.
       receipts.push({ name: `v0-${command}-${++calls}.json`, result });
       // The CI archive retains Vitest output, not the source catalog or observer log.
-      if (command === 'relocate' && calls === 1 && result.exitCode !== 0) {
+      const returning = suite.story === 'R18-return' && calls === 2;
+      if (command === 'relocate' && (calls === 1 || returning) && result.exitCode !== 0) {
         try {
           const { step, moveId } = JSON.parse(result.stdout);
           if (step === 'stop-source') {
-            const events = await readObserved(suite.pi.observerDir, original.pid);
-            const lock = await inspectIdLock(join(hub.root, 'herdr'), sessionId);
-            console.info(`${suite.story} source stop: ${JSON.stringify({ check: sourceStopCheck(hub.root, moveId),
-              sourceAlive: identityAlive(sourceIdentity), lockPid: lock?.identity.pid ?? null,
-              shutdownAt: events.find(row => row.type === 'session_shutdown')?.at ?? null })}`);
+            const source = returning ? box : hub;
+            const check = sourceStopCheck(source.root, moveId);
+            const lock = await inspectIdLock(join(source.root, 'herdr'), sessionId).catch(() => 'unavailable' as const);
+            const lockPid = lock === 'unavailable' ? lock : lock?.identity.pid ?? null;
+            const targetPid = check === 'unavailable' ? null : check?.pid ?? null;
+            const observerPid = returning ? (typeof lockPid === 'number' ? lockPid : targetPid) : original.pid;
+            const events = observerPid ? await readObserved(suite.pi.observerDir, observerPid).catch(() => []) : [];
+            const start = events.findLast(row => row.type === 'session_start');
+            const startedAt = start?.sessionId === sessionId ? start.at : null;
+            const shutdownAt = start && startedAt === null ? null
+              : events.findLast(row => row.type === 'session_shutdown' && (startedAt === null || row.at >= startedAt))?.at ?? null;
+            console.info(`${suite.story} source stop: ${JSON.stringify({ side: source.side, check, lockPid, observerPid,
+              startedAt, shutdownAt, ...(!returning && { sourceAlive: identityAlive(sourceIdentity) }) })}`);
           }
         } catch { console.info(`${suite.story} source stop: diagnostics unavailable`); }
       }

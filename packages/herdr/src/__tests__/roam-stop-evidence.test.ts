@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { expect, it } from 'vitest';
+import { join } from 'node:path';
 import { createReplica } from '@spider/db-core/testutil';
 import { createHomeStore } from '../../../roam/src/relocate/home.js';
+import { openJournal, relocateStopCheckFailed } from '../../../roam/src/journal.js';
+import { processStartIdentity } from '../jobs/handoff.js';
 import type { SessionId } from '../../../roam/src/relocate/types.js';
-import { reopenDeadline, stopReport, stopSample } from '../../e2e/fixtures/roam-stop-evidence.js';
+import { reopenDeadline, sourceStopCheck, stopReport, stopSample } from '../../e2e/fixtures/roam-stop-evidence.js';
 import { HarnessError } from '../../e2e/harness/environment.js';
 
 const last = { homeEpoch: 4, status: 'stop-pending', observedAt: 1000 };
@@ -55,6 +58,20 @@ it('retains the committed home and cached status when the replica cannot be samp
   expect(line.startsWith('Stop timeline: ')).toBe(true);
   expect(JSON.parse(line.slice('Stop timeline: '.length))).toMatchObject({ samples: 2, ms: { replica: null, absence: null },
     changes: [{ state: { hub: { home, status: 'stop-pending' }, box: 'unavailable', alive: true } }] });
+});
+
+it('reads the latest Stop result for a return from the participant journal', ({ onTestFinished }) => {
+  const machine = '19751964-89df-4520-92a1-94290431637c';
+  const box = createReplica('global', machine);
+  onTestFinished(box.close);
+  const journal = openJournal(join(box.root, 'roam', 'journal.db'));
+  journal.record('return', relocateStopCheckFailed, { at: 100, substep: 'shutdown' });
+  journal.record('return', relocateStopCheckFailed, { at: 200, substep: 'wait-exit', pid: process.pid,
+    startIdentity: processStartIdentity(process.pid), shutdown: { delivered: false, transport: { code: 'ENOENT', message: 'private' } },
+    fallback: 'delivered', message: 'private' });
+  journal.record('another-move', relocateStopCheckFailed, { at: 300, substep: 'wait-terminal' });
+  expect(sourceStopCheck(box.root, 'return')).toEqual({ at: 200, substep: 'wait-exit', pid: process.pid, target: 'same',
+    sampledAt: expect.any(Number), delivered: 0, replyCode: null, transport: 'ENOENT', fallback: 'delivered' });
 });
 
 it('separates delivery, supervisor, exit, absence and cache delay for the requested epoch', () => {

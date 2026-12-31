@@ -1242,7 +1242,9 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
   }
   async function activate(home: RunningHome, placement: SessionPlacement, activation?: { afterAuthoritativeSync: true }): Promise<V0Result<void>> {
     async function apply(time?: ReadinessDeadline): Promise<V0Result<void>> {
-      return withSessionState(home.sessionId,async()=>{
+      let entered = false;
+      try { return await withSessionState(home.sessionId,async()=>{
+        entered = true;
         parsePlacement(placement);
         const authorized = async () => sameManagedHome(await options.homes.read(home.sessionId), home);
         const checkHome = async () => {
@@ -1267,7 +1269,12 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
         writeLocalRecord(options.globalDb,"relocate-managed",home.sessionId,placement);
         recordLocation(options.globalDb,{sessionId:home.sessionId,stores:placement.stores,home,file:placement.file,cwd:placement.cwd});
         return {ok:true,value:undefined};
-      }, time?.signal, time?.remaining());
+      }, time?.signal, time && Math.min(1_000, time.remaining())); }
+      catch (error) {
+        // Recheck the home only for this lock's timeout, not an error from its work.
+        if (time && !entered && (error as {code?: unknown} | null)?.code === "lock-occupied") throw new BusyArrivalRead("The session state is busy.");
+        throw error;
+      }
     }
     try { return await (placement.version === 1 ? withContextReadiness(home, apply) : apply()); }
     catch (error) {

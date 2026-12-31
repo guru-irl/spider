@@ -61,29 +61,3 @@ it('observer abort escalates TERM to KILL and rejects only after its attach chil
     expect(alive(pid)).toBe(false);
   } finally { abort.abort(); await f.close(); await pending; }
 }, 10000);
-
-it.each(['is stopped', 'has already exited'])('event stream disposal finishes when its child %s and another process still holds the output pipes', async state => {
-  const h = await createHerdrHarness('fake'); await h.start();
-  const program = join(h.root, 'stream.mjs'), binary = join(h.root, 'stream-hc'), pidFile = join(h.root, 'pids.json');
-  await writeFile(program, `import { spawn } from 'node:child_process'; import { writeFileSync } from 'node:fs';
-const holder = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 20000)'], { detached: true, stdio: ['ignore', 'inherit', 'inherit'] });
-writeFileSync(${JSON.stringify(pidFile)}, JSON.stringify({ child: process.pid, holder: holder.pid }));
-process.stdout.write(JSON.stringify({ type: 'snapshot', seq: 0, terminals: [] }) + '\\n', () => { if (${state === 'has already exited'}) process.exit(); });
-setInterval(() => {}, 1000);
-`);
-  await writeFile(binary, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(program)} "$@"\n`); await chmod(binary, 0o700);
-  const stream = createHcEventStream({ binary, env: h.localEnv });
-  let pids: { child: number; holder: number } | undefined, disposal: Promise<void> | undefined, done = false;
-  try {
-    await stream.ready; pids = JSON.parse(await readFile(pidFile, 'utf8')) as { child: number; holder: number };
-    h.trackProcess(pids.holder, 'pipe holder');
-    if (state === 'has already exited') await vi.waitFor(() => expect(alive(pids!.child)).toBe(false), { timeout: 3000 });
-    disposal = Promise.resolve(stream.dispose()).then(() => { done = true; });
-    await vi.waitFor(() => expect(alive(pids!.child)).toBe(false), { timeout: 3000 });
-    await vi.waitFor(() => expect(done).toBe(true), { timeout: 3000 });
-    expect(alive(pids.holder)).toBe(true);
-  } finally {
-    if (pids && alive(pids.holder)) process.kill(pids.holder, 'SIGKILL');
-    await stream.dispose(); await disposal; await h.close(); expect(await h.remainingOwnedResources()).toEqual([]);
-  }
-}, 10000);

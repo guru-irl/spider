@@ -453,8 +453,6 @@ export async function runStandaloneHub(ports: StandaloneHubPorts): Promise<{ sto
         onProblem: (entry, error) => writeLocal(ports.globalDb, "artifact-sweep-problem", entry,
           { reason: error instanceof Error ? error.message : "Artifact sweep failed" }),
       });
-      try { journal.prune?.(ports.clock.now(), ports.config.limits.retentionMs, value => pendingReference(ports.globalDb, value)); }
-      catch (error) { writeLocal(ports.globalDb, "artifact-sweep-problem", "journal", { reason: error instanceof Error ? error.message : "Journal sweep failed" }); }
       sync = createSync({ config: ports.config, globalDb: ports.globalDb, transport: ports.transport,
         journal: ports.journal, clock: ports.clock, stores, async onPeerSync(peer, results) {
           await onPeerSync(peer, results);

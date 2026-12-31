@@ -5,7 +5,7 @@ import * as registry from "@spider/herdr/sessions/registry";
 import { expect, it, vi } from "vitest";
 import { main } from "../cli";
 import type { Peer } from "../contracts";
-import { openJournal } from "../journal";
+import { openJournal, pruneJournal } from "../journal";
 import { withProvisionConfiguration } from "../provision-config";
 import { readV0Routes } from "../relocate/intercom-routes";
 import { handleRelocateAgent } from "../relocate/remote";
@@ -158,7 +158,7 @@ it("replays a removal without an explicit ID after journal pruning", async () =>
   const { f, peer } = await enrolled();
   const done = await remove(peer, { id: null });
   expectRemoved(done, peer, `remove-peer-${peer.machineId}`);
-  f.journal.prune(Date.now() + 60_000, 1);
+  await pruneJournal(journalPath(f), Date.now() + 60_000, "hub", new Set(), () => false);
   expect((await remove(peer, { id: null })).result).toEqual(done.result);
 });
 

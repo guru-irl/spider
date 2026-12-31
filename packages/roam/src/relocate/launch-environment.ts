@@ -1,8 +1,31 @@
-import { delimiter, dirname, isAbsolute } from "node:path";
+import { delimiter, dirname, isAbsolute, join } from "node:path";
 import { validUnicode } from "@spider/db-core/roam/hlc";
+import { isDeepStrictEqual } from "node:util";
+import { createProcessPresence } from "@spider/herdr/sessions/presence";
+import { processRestrictionArguments } from "@spider/herdr/sessions/registry";
+import { inspectIdLock, localBootId } from "@spider/herdr/sessions/id-lock";
+import { processStartIdentity } from "@spider/herdr/jobs/handoff";
+import { MoveRefusal } from "./logical-path";
 import type { MachineId } from "@spider/db-core/roam/types";
 import { isMachineId } from "../machine-id";
 import type { SessionId } from "./types";
+
+/** A move cannot carry tool limits in the existing placement or protocol. */
+export async function assertMovableToolLimits(root: string, sessionId: SessionId, file: string): Promise<void> {
+  const lockRoot = join(root, "herdr");
+  let limits: string[];
+  try {
+    const lock = await inspectIdLock(lockRoot, sessionId), boot = await localBootId();
+    if (!lock || !boot || lock.bootId !== boot || lock.pendingOperationId !== null ||
+        processStartIdentity(lock.identity.pid) !== lock.identity.startIdentity) return;
+    const rows = (await createProcessPresence(lockRoot).list()).filter(row => row.pid === lock.identity.pid &&
+      row.startIdentity === lock.identity.startIdentity && row.sessionId === String(sessionId) && row.sessionFile === file && row.kind === "top-level" && row.hcAddress);
+    if (rows.length !== 1 || !rows[0].hcAddress) return;
+    ({ limits } = await processRestrictionArguments(lockRoot, { ...lock.identity, sessionId, sessionFile: file, address: rows[0].hcAddress }));
+    if (!isDeepStrictEqual(await inspectIdLock(lockRoot, sessionId), lock) || processStartIdentity(lock.identity.pid) !== lock.identity.startIdentity) return;
+  } catch { return; }
+  if (limits.length) throw new MoveRefusal("unsupported-workspace", `This session has tool limits (${limits.join(", ")}); a move would lose them. Nothing was stopped.`);
+}
 
 const launchKey = "SPIDER_ROAM_V0_LAUNCH";
 export type ManagedLaunch = { sessionId: SessionId; machineId: MachineId; homeEpoch: number };

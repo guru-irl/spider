@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
 import { SCHEMA_VERSION, type Db } from "@spider/db-core";
-import { assertBatchHeader, storeScope } from "@spider/db-core/roam/codec";
+import { storeScope } from "@spider/db-core/roam/codec";
 import { localEntries } from "@spider/db-core/roam/local-state";
-import { peerRemovalKind } from "./journal";
+import { assertStoredBatchHeader, peerRemovalKind } from "./journal";
 import { isMachineId } from "./machine-id";
 import { decodeManagedHome, readManagedHome, sameManagedHome } from "./relocate/home";
 import { json, object, parseCaptured, parseCheckpoint, parseContextCapture, parsePlacement, parsePlan, readLocalArrival, text } from "./relocate/journal";
@@ -188,7 +188,7 @@ export function readAuthoritativeHubMoveReceipt(
   }
 }
 
-function readPendingSync(db: Db, localMachineId: string) {
+export function readPendingSync(db: Db, localMachineId: string): { acceptPeers: Map<string, string>; pendingPeers: Set<string>; batchIds: Set<string> } {
   const acceptPeers = new Map<string, string>();
   const pendingPeers = new Set<string>();
   const peers = new Set<string>();
@@ -208,13 +208,13 @@ function readPendingSync(db: Db, localMachineId: string) {
       const saved = pull ? batch.exported : batch.batch;
       if (saved === null) continue;
       const header = object(saved).header;
-      assertBatchHeader(header);
+      assertStoredBatchHeader(header);
       if (header.batchId !== id || header.storeKey !== key || header.after !== after || header.senderMachine !== (pull ? peer : localMachineId))
         throw new Error("Pending sync header mismatch");
       if (pull && header.count > 0) acceptPeers.set(`accept-${id}`, peer);
     }
   }
-  return { acceptPeers, pendingPeers };
+  return { acceptPeers, pendingPeers, batchIds };
 }
 
 function hasUnboundMirror(global: Db, journal: Db, localMachineId: string): boolean {

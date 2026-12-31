@@ -46,6 +46,7 @@ import { assertContextMoving, assertPinnedMoveLinks, contextMovingHome, contextS
 import { assertParkedGeneration, assertParkedRoute, hasParkedDeparture, preparedRoute, selectParkedBase } from "./prepared-transcript";
 import { expectedStartupProof, packStartupPages, prepareStartupIndex, prepareStartupRows } from "./startup-rows";
 import { MoveRefusal } from "./logical-path";
+import { assertMovableToolLimits } from "./launch-environment";
 import type { MoveTargetRequest } from "./folder-registry";
 import type { MoveSyncFence } from "../move-store-cuts";
 import { legacyRecordedHomeRefusal, readExactHome, sameManagedHome } from "./home";
@@ -360,6 +361,7 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
         if (placement.nativeOrigin !== null || placement.machineId !== source.machineId || placement.sessionId !== source.sessionId)
           return refusal("home-conflict", "The box source placement has a different identity.");
       }
+      if (source.machineId === hubMachineId) await assertMovableToolLimits(options.root, source.sessionId, placement.file);
       if (!placement.logicalPath) return cannotMoveLegacy();
       const release = readRelease(options.globalDb, placement.stores[0], source.sessionId);
       const upgrade = readUpgrade(options.globalDb);

@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdirSync, readFileSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, readdirSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createReplica } from "@spider/db-core/testutil";
 import { openDbAt, paths, registerProject, setGlobalDbPathForTests, writeRoamMachineRole } from "@spider/db-core";
@@ -22,10 +22,13 @@ import { createV0Runtime } from "../relocate/runtime";
 import { relocate } from "../relocate/relocate";
 import { readAwayHomeFence } from "../relocate/away-home";
 import { claimIdLock, inspectIdLock, localBootId } from "@spider/herdr/sessions/id-lock";
+import * as idLocks from "@spider/herdr/sessions/id-lock";
 import { createSessionLeases } from "@spider/herdr/sessions/lease";
+import { createProcessPresence } from "@spider/herdr/sessions/presence";
+import { createTerminalRegistry } from "@spider/herdr/sessions/registry";
 import * as identities from "@spider/herdr/jobs/handoff";
 import * as hcApi from "@spider/herdr/client/hc";
-import type { MovingHome, RelocateAdapterOptions, RelocateId, ContextRelocatePlan, RelocatePorts, RunningHome, SessionId } from "../relocate/types";
+import type { MovingHome, RelocateAdapterOptions, RelocateId, ContextRelocatePlan, RelocatePorts, SessionId } from "../relocate/types";
 
 const mac = "11111111-1111-4111-8111-111111111111", box = "22222222-2222-4222-8222-222222222222";
 const sid = "ordinary-session" as SessionId;
@@ -87,6 +90,33 @@ async function plan(f: ReturnType<typeof fixture>): Promise<{ plan: ContextReloc
     destinationPlacement: { ...placement, machineId: box, nativeOrigin: null, cwd: "/box/src/checkout", file: "/box/agent/sessions/roaming/file.jsonl" },
     moveId: "v0-33333333-3333-4333-8333-333333333333" as RelocateId, startedAt: 1 };
   return { plan, moving: contextMovingHome(plan) };
+}
+async function registeredSource(f: ReturnType<typeof fixture>, argv: string[] | null,
+  identity = { pid: process.pid, startIdentity: identities.processStartIdentity(process.pid)! }) {
+  const lockRoot = join(f.global.root, "herdr");
+  const lock = await claimIdLock(lockRoot, sid, identity, async () => ({ kind: "live", startIdentity: identity.startIdentity }), { bootId: localBootId });
+  cleanups.push(() => lock.release());
+  await createProcessPresence(lockRoot).record({ ...identity, sessionId: sid as any, sessionFile: f.file, sessionName: null, kind: "top-level", hcAddress: "terminal" as any });
+  if (argv !== null) await createTerminalRegistry(lockRoot).record({
+    owner: { sessionId: sid, generation: "generation", sessionFile: f.file, cwd: f.cwd, name: null,
+      terminal: { coreId: "core", terminalId: "terminal", address: "terminal", socket: join(f.global.root, "sock"), sessionNamespace: "fixture" } } as any,
+    recordedAt: 10, coreStartedAt: 1, activityId: "0123456789abcdef0123456789abcdef",
+    environment: { agentDirectory: join(f.global.root, "agent"), extensionArguments: [] },
+    launch: { program: "/fixture/pi", cwd: f.cwd, variables: {}, argv },
+  }, identity);
+  return { lockRoot, identity };
+}
+async function checkSource(f: ReturnType<typeof fixture>, p: ContextRelocatePlan) {
+  vi.stubEnv("SPIDER_ROAM_PI", process.execPath);
+  f.options.config = { ...f.options.config, peers: [{ machineId: box, alias: "box.invalid", node: "/node", pi: "/pi", cli: "/spider", core: "/core", globalRoot: "/root" }] };
+  f.options.transport.exec = async (_peer, _argv, options) => {
+    const request = JSON.parse(options.stdin!.toString());
+    const reply = request.kind === "hello"
+      ? { ok: true, value: { version: 1, machineId: box, pi: true, spider: true, contextOnlyMove: 1, repoMemoryStartV1: true, boxOrigin: 1 } }
+      : { ok: false, refusal: { code: "destination-not-provisioned", message: "Destination reached", nextStep: "Retry." } };
+    return Buffer.from(JSON.stringify(reply));
+  };
+  return f.adapters.ports.check({ sessionId: sid, destinationMachine: box }, p.source, p.moveId);
 }
 describe("ordinary Mac source", () => {
   it.each(["running", "starting"] as const)("restarts the local home with its own %s background job", async state => {
@@ -208,6 +238,79 @@ describe("ordinary Mac source", () => {
     expect(f.global.db.prepare("SELECT * FROM session_homes").all()).toEqual(before);
     expect(f.project.prepare("SELECT * FROM roam_sessions").all()).toEqual([]);
   });
+  it.each([
+    { argv: ["--tools", "read"], limited: true },
+    { argv: ["-t", "read"], limited: true },
+    { argv: ["--exclude-tools", "write"], limited: true },
+    { argv: ["-xt", "write"], limited: true },
+    { argv: ["--no-tools"], limited: true },
+    { argv: ["-nt"], limited: true },
+    { argv: ["--no-builtin-tools"], limited: true },
+    { argv: ["-nbt"], limited: true },
+    { argv: ["--no-mcp"], limited: true },
+    { argv: ["--no-extensions"], limited: true },
+    { argv: ["-ne"], limited: true },
+    { argv: ["--no-approve"], limited: false },
+    { argv: ["-na"], limited: false },
+    { argv: ["--approve", "--no-approve"], limited: false },
+    { argv: ["--system-prompt", "fixture-prompt", "--no-tools"], limited: true },
+    { argv: ["--custom-policy=restricted", "--no-tools"], limited: true },
+    { argv: ["--custom-policy", "--no-tools"], limited: true },
+    { argv: ["--append-system-prompt", "fixture", "--tools", "read"], limited: true },
+    { argv: ["--plan", "--tools", "read"], limited: true },
+    { argv: ["--tools", "-bash"], limited: true },
+    { argv: ["--tools", "+codemode"], limited: false },
+    { argv: ["--tools", "+codemode,-bash"], limited: true },
+    { argv: ["--tools", "-bash,+bash"], limited: true },
+    { argv: ["--tools", "+codemode,-bash,+bash"], limited: true },
+    { argv: ["--tools", "-bash", "-t", "+codemode"], limited: false },
+    { argv: ["--tools", ""], limited: true },
+    { argv: ["--exclude-tools", ""], limited: false },
+    { argv: null, limited: false },
+    { argv: ["--tools"], limited: false },
+    { argv: ["--system-prompt", "fixture-prompt", "--models", "provider/model", "--no-skills", "--custom-policy=restricted"], limited: false },
+    { argv: ["--api-key", "--tools", "--name", "--no-tools", "--", "--tools", "read"], limited: false },
+  ])("checks tool limits before Stop for $argv", async ({ argv, limited }) => {
+    const f = fixture(), { plan: p } = await plan(f);
+    const { lockRoot, identity } = await registeredSource(f, argv);
+    const result = await checkSource(f, p);
+    if (limited) {
+      expect(result).toMatchObject({ ok: false, refusal: { message: expect.stringMatching(/tool limits.*move would lose them.*nothing was stopped/i) } });
+      if (argv && !result.ok) expect(argv.some(flag => result.refusal.message.includes(flag) && flag.startsWith("-"))).toBe(true);
+    } else {
+      expect(result).toMatchObject({ ok: false, refusal: { message: "Destination reached" } });
+    }
+    expect(await f.homes.read(sid)).toEqual(p.source);
+    expect(await inspectIdLock(lockRoot, sid)).toMatchObject({ identity });
+  });
+
+  it("allows the check to continue when a live session's launch record is unreadable", async () => {
+    const f = fixture(), { plan: p } = await plan(f);
+    await registeredSource(f, ["--no-tools"]);
+    const directory = join(f.global.root, "agent", "spider", "herdr", "launch-environments");
+    writeFileSync(join(directory, readdirSync(directory)[0]), "{broken", { mode: 0o600 });
+    expect(await checkSource(f, p)).toMatchObject({ ok: false, refusal: { message: "Destination reached" } });
+  });
+
+  it("does not refuse from a record when the source owner changes during inspection", async () => {
+    const f = fixture(), { plan: p } = await plan(f);
+    await registeredSource(f, ["--no-tools"]);
+    const inspect = idLocks.inspectIdLock;
+    let reads = 0;
+    vi.spyOn(idLocks, "inspectIdLock").mockImplementation(async (...args) => {
+      const lock = await inspect(...args);
+      return ++reads === 2 && lock ? { ...lock, identity: { ...lock.identity, startIdentity: "replacement" } } : lock;
+    });
+    expect(await checkSource(f, p)).toMatchObject({ ok: false, refusal: { message: "Destination reached" } });
+  });
+
+  it("allows source inspection when the running session has no launch record", async () => {
+    const f = fixture(), { plan: p } = await plan(f);
+    f.project.prepare("INSERT INTO roam_sessions(session_id,epoch,state) VALUES (?,1,'active')").run(sid);
+    await registeredSource(f, null);
+    await expect(inspectContextSource(p.sourcePlacement, p.source, f.options)).resolves.toMatchObject({ cwd: f.cwd });
+  });
+
   it("discovers an ordinary session without enabling capture during check", async () => {
     const f = fixture(); pristine(f);
     const before = readFileSync(f.file), head = f.git("rev-parse", "HEAD");

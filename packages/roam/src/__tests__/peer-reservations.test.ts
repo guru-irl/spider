@@ -5,7 +5,7 @@ import { openDb } from "@spider/db-core";
 import { createReplica } from "@spider/db-core/testutil";
 import { withProcessLock } from "@spider/herdr/sessions/registry";
 import type { Peer } from "../contracts";
-import { openJournal } from "../journal";
+import { openJournal, pruneJournal } from "../journal";
 import { publishDirectPeerLocked, readDirectPeerIntent } from "../peer-publication";
 import { openPeerReservations, type EnrollmentReservation, type FreshEnrollmentRequest, type PeerReservations, type ProvisionAttemptBinding } from "../peer-reservations";
 import { prepareOrdinaryPublicationLocked } from "../provision-config";
@@ -357,9 +357,12 @@ it("does not record consent or abandon when a reservation has lost its attempt o
 it("retains the active reservation and both completed receipts across pruning and reopen", async () => {
   const f = fixture(), saved = await f.locked(store => store.reserve(fresh("box-a", "trial")));
   consent(f.journal, saved, true); failedInstall(f.journal, saved);
-  f.journal.begin({ id: "settled-sync", kind: "sync", machineId: OTHER, expectedEpoch: null, args: {} });
-  f.journal.record("settled-sync", "done", { ok: true });
-  expect(f.journal.prune(Date.now() + 2_000, 1_000)).toEqual(["settled-sync"]);
+  const id = "accept-00000000-0000-4000-8000-000000000099";
+  f.journal.begin({ id, kind: "sync-accept", machineId: OTHER, expectedEpoch: null, args: {} });
+  f.journal.record(id, "done", { ok: true });
+  const db = openDb(f.file);
+  try { db.prepare("UPDATE roam_operations SET released=1 WHERE operation_id=?").run(id); } finally { db.close(); }
+  expect(await pruneJournal(f.file, Date.now() + 1_000, "hub", new Set(), () => false)).toBe(1);
   expect(f.journal.lookupOperation("trial")?.state).toBe("done");
   expect(f.journal.lookupOperation("trial-install")?.state).toBe("done");
   await f.locked(store => store.importLegacy());

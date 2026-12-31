@@ -181,6 +181,7 @@ function cardRow(prefix: string, text: string, width: number, expanded: boolean,
 }
 
 interface ChainStep { step: number; total: number; color?: "error"; compactOutput?: boolean }
+interface RunRoute { slot: string; reason: string }
 
 function chainBadge(t: T, step: number, total: number, color: string): string {
   return t.pill!(color, String(step).padStart(String(total).length), "solid");
@@ -194,7 +195,7 @@ function chainNameIndent(t: T, total: number): string {
   return " ".repeat(visibleWidth(chainMarker(t, total, total, "dim")));
 }
 
-function runBlock(t: T, r: RunLike, width: number, expanded: boolean, formatRunCost: RunCostFormatter, chain?: ChainStep): string[] {
+function runBlock(t: T, r: RunLike, width: number, expanded: boolean, formatRunCost: RunCostFormatter, chain?: ChainStep, route?: RunRoute): string[] {
   const status = r.status ?? (chain ? "unknown" : "running");
   const glyph = t.fg(status === "failed" ? "error" : status === "cancelled" || status === "waiting" ? "warning" : status === "done" ? "success" : "toolTitle",
     status === "failed" ? icon(t.iconStyle, "failure")
@@ -224,6 +225,16 @@ function runBlock(t: T, r: RunLike, width: number, expanded: boolean, formatRunC
   if (r.override) right += sep + t.fg("muted", "override");
   if (r.fallback) right += sep + t.fg("muted", "worker fallback");
   const fits = () => visibleWidth(left) + 1 + visibleWidth(right) <= width;
+  if (route) {
+    const hint = ["classified", "planner"].includes(route.reason) ? ""
+      : ["uncertain", "insufficient"].includes(route.reason) ? "not sure" : "no answer";
+    const kind = t.fg("toolOutput", route.slot);
+    const arrow = t.fg("dim", ` ${icon(t.iconStyle, "arrowRight")} `);
+    const original = right;
+    right = (hint ? t.fg("dim", `${hint}, `) : "") + kind + arrow + original;
+    if (!fits()) right = (hint ? t.fg("dim", hint) : kind) + arrow + original;
+    if (!fits()) right = original;
+  }
   if (!fits()) left = base;
   if (!fits()) right = model;
   if (!fits()) right = truncateToWidth(model, Math.max(0, width - visibleWidth(base) - 1), "…");
@@ -263,32 +274,26 @@ function thinkingNoticeLines(t: T, details: any, width: number, expanded: boolea
     .flatMap(notice => cardRow(indent, t.fg("muted", notice), width, expanded, visibleWidth(indent)));
 }
 
-function routeNoticeLines(t: T, details: any, indent: string): string[] {
+// Copies of a parallel task share its entry; every other run has its own place.
+function runRoutes(details: any, args: any, runs: RunLike[]): Array<RunRoute | undefined> {
   if (!Array.isArray(details?.routeDiagnostics)) return [];
-  const fallbacks = new Set<string>();
-  const choices: string[] = [];
-  for (const route of details.routeDiagnostics) {
-    if (!route) continue;
-    const { item, slot, reason, copies } = route;
-    const count = copies > 1 ? ` · ${copies} copies` : "";
-    if (reason === "planner") choices.push(`Planner: ${slot}`);
-    else if (reason === "classified") choices.push(`Automatic: #${item} ${slot}${count}`);
-    else fallbacks.add(`Routing fallback: #${item} ${slot} (${reason})${count}`);
-  }
-  return [...Array.from(fallbacks, line => indent + t.fg("warning", line)), ...choices.map(line => indent + t.fg("muted", line))];
+  const places: number[] | undefined = !Array.isArray(args?.pipeline) && !Array.isArray(args?.chain) && Array.isArray(args?.tasks)
+    ? args.tasks.flatMap((task: any, i: number) => Array(task.count ?? 1).fill(i + 1)) : undefined;
+  return runs.map((_, i) => details.routeDiagnostics.find((route: any) => route?.item === (places ? places[i] : i + 1)));
 }
 
-function renderRun(t: T, details: any, expanded: boolean, formatRunCost: RunCostFormatter = makeRunCostFormatter(() => undefined), chain?: Omit<ChainStep, "step"> & { step?: number }): Component {
+function renderRun(t: T, details: any, expanded: boolean, formatRunCost: RunCostFormatter = makeRunCostFormatter(() => undefined), chain?: Omit<ChainStep, "step"> & { step?: number }, args?: any): Component {
   const runs: RunLike[] = Array.isArray(details?.runs) ? details.runs : details?.run ? [details.run] : [];
+  const routes = runRoutes(details, args, runs);
   return {
     render(width: number): string[] {
       const indent = chain ? chainNameIndent(t, chain.total) : cardDetailIndent();
-      const lines = routeNoticeLines(t, details, indent);
+      const lines: string[] = [];
       if (!runs.length) lines.push(indent + t.fg("muted", "(no runs)"));
       for (const [i, run] of runs.entries()) {
         if (i > 0) lines.push("");
         const step = chain ? { ...chain, step: chain.step ?? i + 1 } : undefined;
-        lines.push(...runBlock(t, run, width, expanded, formatRunCost, step));
+        lines.push(...runBlock(t, run, width, expanded, formatRunCost, step, routes[i]));
       }
       lines.push(...thinkingNoticeLines(t, details, width, expanded, indent));
       return fitResultLines(lines, width, expanded, CARD_TEXT_COLUMN);
@@ -924,7 +929,7 @@ function renderSpiderResultBody(
       const args = context?.args;
       const chain = !Array.isArray(args?.pipeline) && Array.isArray(args?.chain) && args.chain.length > 0
         && (!Array.isArray(details?.runs) || details.runs.length <= args.chain.length) ? { total: args.chain.length } : undefined;
-      return renderRun(t, details, expanded, context?.formatRunCost, chain);
+      return renderRun(t, details, expanded, context?.formatRunCost, chain, args);
     }
     case "exec":
     case "exec_file":

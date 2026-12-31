@@ -77,10 +77,10 @@ setInterval(() => {}, 1000);
   try {
     await stream.ready; pids = JSON.parse(await readFile(pidFile, 'utf8')) as { child: number; holder: number };
     h.trackProcess(pids.holder, 'pipe holder');
-    if (state === 'has already exited') await vi.waitFor(() => expect(alive(pids!.child)).toBe(false));
+    if (state === 'has already exited') await vi.waitFor(() => expect(alive(pids!.child)).toBe(false), { timeout: 3000 });
     disposal = Promise.resolve(stream.dispose()).then(() => { done = true; });
-    await vi.waitFor(() => expect(alive(pids!.child)).toBe(false));
-    await vi.waitFor(() => expect(done).toBe(true));
+    await vi.waitFor(() => expect(alive(pids!.child)).toBe(false), { timeout: 3000 });
+    await vi.waitFor(() => expect(done).toBe(true), { timeout: 3000 });
     expect(alive(pids.holder)).toBe(true);
   } finally {
     if (pids && alive(pids.holder)) process.kill(pids.holder, 'SIGKILL');

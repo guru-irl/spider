@@ -24,8 +24,10 @@ export async function invokeExecResult(
       clearTimeout(timer);
       options.signal?.removeEventListener('abort', aborted);
       try {
-        if (child.pid && process.platform !== 'win32') process.kill(-child.pid, 'SIGKILL');
-        else child.kill('SIGKILL');
+        if (child.pid !== undefined) {
+          if (process.platform !== 'win32') process.kill(-child.pid, 'SIGKILL');
+          else child.kill('SIGKILL');
+        }
       } catch { /* The group may already be gone. */ }
       // Detached descendants can outlive the group with a copy of a pipe.
       child.stdin.destroy(); child.stdout.destroy(); child.stderr.destroy();

@@ -21,7 +21,9 @@ describe('machines CLI', () => {
     let started!: () => void;
     const childStarted = new Promise<void>(resolve => { started = resolve; });
     const fakeChild = () => Object.assign(new EventEmitter(), { kill: vi.fn(() => true), unref: () => {}, stdout: new PassThrough(), stderr: new PassThrough() });
-    const child = fakeChild();
+    const child = Object.assign(fakeChild(), { pid: 123456789 });
+    const kill = process.kill;
+    const groupKill = vi.spyOn(process, 'kill').mockImplementation((pid, signal) => pid === -child.pid ? true : kill(pid, signal));
     const exec = vi.spyOn(childProcess, 'spawn').mockImplementation(((file: string, args: string[]) => {
       if (file === executable) { started(); return child; }
       const output = file === 'hc' && args[0] === 'machine' ? JSON.stringify({ machines: [row('slow.invalid')] }) : '';
@@ -36,16 +38,18 @@ describe('machines CLI', () => {
     const machines = cli.createMachineStatusPorts(root, { env: { PATH: root }, coreAvailable: async () => true });
     vi.doMock('../../../host/src/herdr/ports.js', () => ({ createProductionHerdrCliPorts: () => ({ machines, stdout: (text: string) => { output += text; }, stderr: () => {}, dispose: async () => {} }) }));
     vi.useFakeTimers();
-    onTestFinished(() => { vi.useRealTimers(); process.argv = argv; uptime.mockRestore(); exit.mockRestore(); exec.mockRestore(); syncBuiltinESMExports(); vi.doUnmock('../../../host/src/herdr/ports.js'); });
+    onTestFinished(() => { vi.useRealTimers(); process.argv = argv; uptime.mockRestore(); exit.mockRestore(); groupKill.mockRestore(); exec.mockRestore(); syncBuiltinESMExports(); vi.doUnmock('../../../host/src/herdr/ports.js'); });
     // The entry module performs work at import time; importing it is the CLI exit path under test.
     const command = import('../bin/cli.js');
     await childStarted;
     await vi.advanceTimersByTimeAsync(500);
     await command;
     expect(JSON.parse(output).machines[1].tunnel).toBe('unknown');
-    expect(child.kill).toHaveBeenCalledWith('SIGKILL');
+    const signalCall = process.platform === 'win32' ? child.kill : groupKill;
+    expect(signalCall).toHaveBeenCalledWith(...(process.platform === 'win32' ? ['SIGKILL'] : [-child.pid, 'SIGKILL']));
     expect(exit).toHaveBeenCalledWith(0);
-    expect(child.kill.mock.invocationCallOrder[0]!).toBeLessThan(exit.mock.invocationCallOrder[0]!);
+    const signalIndex = process.platform === 'win32' ? 0 : groupKill.mock.calls.findIndex(([pid, signal]) => pid === -child.pid && signal === 'SIGKILL');
+    expect(signalCall.mock.invocationCallOrder[signalIndex]!).toBeLessThan(exit.mock.invocationCallOrder[0]!);
   });
 
   it('lists machines in help', async () => { let output = ''; await runHerdrCli(['--help'], { stdout: (text: string) => { output += text; } } as never); expect(output).toContain('machines --json'); });

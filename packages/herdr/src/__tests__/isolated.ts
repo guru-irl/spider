@@ -61,14 +61,31 @@ export interface HerdrHarness {
   calls(side?: 'local' | 'remote'): Promise<{ argv: string[]; env: NodeJS.ProcessEnv }[]>;
   cli(argv: string[], side?: 'local' | 'remote'): Promise<unknown>; cleanupProof: unknown;
 }
-function processSnapshot(pid: number): { identity: string; state?: string } | null {
+function processSnapshot(pid: number, onError?: (error: unknown) => void): { identity: string; state?: string } | null {
   try {
     process.kill(pid, 0);
     if (process.platform === 'win32') return { identity: String(pid) };
     const value = execFileSync('ps', ['-p', String(pid), '-o', 'stat=', '-o', 'lstart=', '-o', 'command='], { encoding: 'utf8' }).trim();
     const space = value.indexOf(' ');
     return space < 0 || value.startsWith('Z') ? null : { identity: value.slice(space).trim(), state: value.slice(0, space) };
-  } catch { return null; }
+  } catch (error) { onError?.(error); return null; }
+}
+function errorCode(error: unknown): string {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  return typeof code === 'string' && /^[A-Z][A-Z0-9_]{0,31}$/.test(code) ? code : 'unknown';
+}
+function linuxSignalState(pid: number): Record<string, string> {
+  if (process.platform !== 'linux') return {};
+  const result: Record<string, string> = {};
+  try {
+    const status = readFileSync(`/proc/${pid}/status`, 'utf8');
+    for (const match of status.matchAll(/^(SigPnd|ShdPnd|SigBlk|SigIgn|SigCgt):\s*([0-9a-f]+)$/gm)) result[match[1]] = match[2];
+  } catch { /* The process may already have exited. */ }
+  try {
+    const wait = readFileSync(`/proc/${pid}/wchan`, 'utf8').trim();
+    if (/^[A-Za-z0-9_.]+$/.test(wait)) result.wchan = wait;
+  } catch { /* The kernel may not expose the wait channel. */ }
+  return result;
 }
 function defaultIdentity(): string | null {
   const path = join(homedir(), '.local/state/herdr-core/default/core.json');
@@ -144,7 +161,6 @@ export async function createHerdrHarness(mode: AcceptanceMode): Promise<HerdrHar
   const viaBinary = await wrapper('via', `exec ${quoted(process.execPath)} ${quoted(fileURLToPath(new URL('./fake-via.mjs', import.meta.url)))} ${quoted(descriptor)} "$@"`);
   const clients = new Set<ReturnType<typeof createHcClient>>(); const mutationLog: string[] = []; const pids = new Map<number, { identity: string; label: string }>(); let started = false; let closed = false;
   const track = (pid: number, label = 'process') => { const snapshot = processSnapshot(pid); if (snapshot) pids.set(pid, { identity: snapshot.identity, label }); };
-  const owned = (pid: number, identity: string) => processSnapshot(pid)?.identity === identity;
   const defaultBefore = defaultIdentity();
   const ownClient = (env: NodeJS.ProcessEnv, isolationProof?: TestIsolationProof): HcClient => {
     const client = createHcClient({ binary: hcBinary, env, isolationProof });
@@ -290,7 +306,17 @@ export async function createHerdrHarness(mode: AcceptanceMode): Promise<HerdrHar
         }
         const deadline = Date.now() + 1000;
         while ((await h.remainingOwnedResources()).length && Date.now() < deadline) await delay(50);
-        for (const [pid, { identity }] of pids) if (owned(pid, identity)) { try { process.kill(pid, 'SIGTERM'); } catch {} }
+        const signalDiagnostics = new Map<number, { pid: number; identity: string; signal: string; error?: string }>();
+        for (const [pid, { identity }] of pids) {
+          let lookupError: string | undefined;
+          const snapshot = processSnapshot(pid, error => { lookupError = errorCode(error); });
+          if (snapshot?.identity !== identity) {
+            signalDiagnostics.set(pid, { pid, identity: lookupError ? 'error' : 'not-matched', signal: 'not-sent', ...(lookupError ? { error: lookupError } : {}) });
+            continue;
+          }
+          try { process.kill(pid, 'SIGTERM'); signalDiagnostics.set(pid, { pid, identity: 'matched', signal: 'sent' }); }
+          catch (error) { signalDiagnostics.set(pid, { pid, identity: 'matched', signal: 'error', error: errorCode(error) }); }
+        }
         const stopped = Date.now() + 5000;
         while ((await h.remainingOwnedResources()).some(r => r.kind === 'process') && Date.now() < stopped) await delay(50);
         for (const socketPath of [localSocket, remoteSocket, appSocket]) {
@@ -299,7 +325,12 @@ export async function createHerdrHarness(mode: AcceptanceMode): Promise<HerdrHar
           if (!listening) await unlink(socketPath).catch(() => {});
         }
         const remaining = await h.remainingOwnedResources();
-        if (remaining.length) cleanupError ??= new HerdrError('cleanup-unproved', `Owned resources survived cleanup: ${JSON.stringify(remaining)}`, remaining);
+        if (remaining.length) {
+          const diagnostics = remaining.flatMap(resource => resource.kind === 'process' && resource.pid !== undefined
+            ? [{ ...(signalDiagnostics.get(resource.pid) ?? { pid: resource.pid, identity: 'not-checked', signal: 'not-sent' }), ...linuxSignalState(resource.pid) }] : []);
+          const detail = diagnostics.length ? `\nCleanup signal diagnostics: ${JSON.stringify(diagnostics)}` : '';
+          cleanupError ??= new HerdrError('cleanup-unproved', `Owned resources survived cleanup: ${JSON.stringify(remaining)}${detail}`, remaining);
+        }
         else {
           h.cleanupProof = { mode, localSocket, remoteSocket, localCoreId: h.localCoreId, remoteCoreId: h.remoteCoreId, observed, remaining, defaultCoreUnchanged: defaultIdentity() === defaultBefore };
           await writeFile(join(scratch, `cleanup-${root.split('/').at(-1)}.json`), JSON.stringify(h.cleanupProof, null, 2));

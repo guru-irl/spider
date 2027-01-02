@@ -109,7 +109,7 @@ During an active run, stopping or replacing a loop seals only its name until `ag
 
 Listing uses stable name order. Each line includes the kind and timing spec, the origin, and an 80-character single-line prompt preview. Structured rows keep the full prompt and numeric `nextAt`, plus UTC and stored-zone renderings. States are `scheduled`, `due`, and `waiting-for-rearm`. An overdue row says `due, waiting for idle`. No timing fields and no prompt means listing; a timing field without a prompt is an error.
 
-Delivery more than two minutes late appends the original scheduled time in UTC and the stored zone. The note says the session was busy, pi was closed, or the machine was asleep, without claiming which occurred. Exactly two minutes late has no note. User slash prompts never receive the note, so their command text stays intact.
+Delivery more than two minutes late appends the original scheduled time in UTC and the stored zone. The note says the session was busy, pi was closed, or the machine was asleep, without claiming which occurred. Exactly two minutes late has no note. User slash prompts receive no late note, but a repeated prompt includes a note that it is a repeat.
 
 ## Session lifetime and storage
 
@@ -117,11 +117,11 @@ Triggers survive `/reload` and resuming the same saved session after restart. A 
 
 Missed one-shot and cron triggers fire once, late, when the session is idle. Intervals resume at the first future anchored time without catching up. An interval's immediate first prompt still waiting at reload is dropped. A pending self-paced re-arm survives; a consumed iteration repeats only if it failed without an answer.
 
-When a one-shot, cron, or self-paced prompt ends in an error without an answer, spider retries after 10, 20, 40, then 60 minutes, for up to 24 hours; a cron's next regular time takes precedence if it comes first. Retries survive reload, but an answer, a user abort, or stopping or replacing the name prevents them. If you press Escape during Pi's automatic retry wait, spider may still retry; use `/loop stop <name>` to cancel it.
+When a one-shot, cron, or self-paced prompt ends in an error without an answer, spider repeats it up to 25 times: after 10, 20, and 40 minutes, then hourly; a cron's next regular time takes precedence if it comes first. Nothing is counted while the computer sleeps, and repeats survive reload. An answer, a user abort, or stopping or replacing the name prevents repeats; Escape during Pi's automatic retry wait may not, so use `/loop stop <name>` to cancel it.
 
-Spider appends a full `spider-triggers` snapshot in pi session entries after each changed definition, re-arm, and non-interval fire. It also saves a snapshot after a fire that fails its checks or cannot advance, including an interval. Successful interval ticks do not write snapshots. Each snapshot copies every full prompt, so session files grow with non-interval activity. Restore selects the newest matching snapshot in file order, even across tree branches. Print, JSON, and child starts do not read, consume, or write this state.
+Spider appends a full `spider-triggers` snapshot in pi session entries after each changed definition, re-arm, non-interval fire, and failed run that is scheduled to repeat. It also saves a snapshot after a fire that fails its checks or cannot advance, including an interval. Successful interval ticks do not write snapshots. Each snapshot copies every full prompt, so session files grow with non-interval activity. Restore selects the newest matching snapshot in file order, even across tree branches. Print, JSON, and child starts do not read, consume, or write this state.
 
-A snapshot is saved before delivery. A crash between the save and the send can lose an occurrence. If a write fails, spider keeps the change in memory and warns once. A failed fire snapshot suppresses that send without retrying it. Restart may recover the older durable snapshot. Opening the same session in two pi processes makes both fire its triggers. There is no cross-process coordination.
+A snapshot is saved before delivery. A crash after that save and before the run settles can lose an occurrence. If a write fails, spider keeps the change in memory and warns once. A failed fire snapshot suppresses that send without retrying it. Restart may recover the older durable snapshot. Opening the same session in two pi processes makes both fire its triggers. There is no cross-process coordination.
 
 Subagents have a separate lifetime. Eligible running children can survive `/reload` through handover, while triggers are restored from session entries. Quitting or replacing the session stops owned children; resuming that saved session can still restore its triggers.
 

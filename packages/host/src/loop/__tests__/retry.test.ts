@@ -31,11 +31,27 @@ describe("unanswered scheduled prompts", () => {
     expect(h.prompts()).toEqual(["check CI"]);
     await vi.advanceTimersByTimeAsync(1);
     expect(h.prompts()).toEqual(["check CI", expect.stringContaining("2026-10-20T12:01:00.000Z UTC")]);
-    expect(h.prompts()[1]).toContain("Running late");
+    expect(h.prompts()[1]).toContain("Sent again");
     await finish(h, [answer()]);
     await vi.advanceTimersByTimeAsync(2 * 60 * MINUTE);
     expect(h.prompts()).toHaveLength(2);
     expect((await h.runtime.loop({}, h.ctx)).details.triggers).toEqual([]);
+  });
+
+  it("explains a repeat even after a later unrelated answer", async () => {
+    const h = await firedOnce();
+    await h.emit("agent_start"); h.appendMessage(answer()); await h.emit("agent_settled", { aborted: false });
+    await vi.advanceTimersByTimeAsync(10 * MINUTE);
+    expect(h.prompts()[1]).toContain("Sent again because the last attempt got no answer. Skip anything already done.");
+    expect(h.prompts()[1]).not.toMatch(/busy|closed|asleep/);
+  });
+
+  it("marks a repeated user prompt template without changing its command", async () => {
+    const h = setup(); await h.slash("/check"); await finish(h);
+    await vi.advanceTimersByTimeAsync(10 * MINUTE);
+    expect(h.prompts()[1]).toMatch(/^\/check\n/);
+    expect(h.prompts()[1]).toContain("Sent again because the last attempt got no answer. Skip anything already done.");
+    expect(h.messages[1]!.options).toMatchObject({ expandPromptTemplates: true });
   });
 
   it("backs off by ten, twenty, forty, then sixty minutes", async () => {
@@ -67,7 +83,7 @@ describe("unanswered scheduled prompts", () => {
     await h.runtime.loop({ cron: "0 * * * *", prompt: "cron work" }, h.ctx);
     await vi.advanceTimersByTimeAsync(MINUTE); await finish(h);
     await vi.advanceTimersByTimeAsync(10 * MINUTE);
-    expect(h.prompts()).toEqual(["cron work", expect.stringContaining("Running late")]);
+    expect(h.prompts()).toEqual(["cron work", expect.stringContaining("Sent again")]);
     await finish(h, [answer()]);
     expect((await h.runtime.loop({}, h.ctx)).details.triggers).toEqual([expect.objectContaining({ nextAt: NOW + 60 * MINUTE })]);
     await vi.advanceTimersByTimeAsync(49 * MINUTE);
@@ -82,10 +98,10 @@ describe("unanswered scheduled prompts", () => {
     await h.runtime.loop({ cron: "* * * * *", prompt: "frequent cron" }, h.ctx);
     await vi.advanceTimersByTimeAsync(MINUTE); await finish(h);
     await vi.advanceTimersByTimeAsync(10 * MINUTE);
-    expect(h.prompts()).toEqual(["frequent cron", expect.stringContaining("Running late")]);
+    expect(h.prompts()).toEqual(["frequent cron", expect.stringContaining("Sent again")]);
     await finish(h);
     await vi.advanceTimersByTimeAsync(5 * MINUTE);
-    expect(h.prompts()).toEqual(["frequent cron", expect.stringContaining("Running late"), "frequent cron"]);
+    expect(h.prompts()).toEqual(["frequent cron", expect.stringContaining("Sent again"), "frequent cron"]);
     await finish(h, [answer()]);
     await vi.advanceTimersByTimeAsync(15 * MINUTE);
     expect(h.prompts()).toHaveLength(4);
@@ -112,7 +128,7 @@ describe("unanswered scheduled prompts", () => {
     const h = setup();
     await h.runtime.loop({ prompt: "watch CI" }, h.ctx); await finish(h);
     await vi.advanceTimersByTimeAsync(10 * MINUTE);
-    expect(h.prompts()).toEqual([expect.stringContaining("watch CI\n"), expect.stringContaining("Running late")]);
+    expect(h.prompts()).toEqual([expect.stringContaining("watch CI\n"), expect.stringContaining("Sent again")]);
     expect(h.prompts()[1]).toContain('"/loop watch CI"');
     await finish(h, [answer()]);
     await vi.advanceTimersByTimeAsync(60 * MINUTE);
@@ -183,19 +199,114 @@ describe("unanswered scheduled prompts", () => {
     if (kind === "cron") expect((await h.runtime.loop({}, h.ctx)).details.triggers).toEqual([expect.objectContaining({ nextAt: NOW + 180 * MINUTE })]);
   });
 
-  it("reports an expired retry before a later missed cron occurrence after sleep", async () => {
+  it.each(["asleep", "closed"])("still sends a saved repeat after Pi was %s for a weekend", async how => {
+    let h = await firedOnce(); const before = h.prompts().length;
+    if (how === "closed") await h.emit("session_shutdown");
+    vi.setSystemTime(NOW + 60 * 60 * MINUTE);
+    if (how === "closed") h = await h.restart("resume");
+    await vi.advanceTimersByTimeAsync(31_000);
+    expect(h.prompts()).toHaveLength(how === "closed" ? 1 : before + 1);
+    await finish(h);
+    await vi.advanceTimersByTimeAsync(20 * MINUTE);
+    expect(h.prompts()).toHaveLength(how === "closed" ? 2 : before + 2);
+    expect(h.prompts().at(-1)).toContain("2026-10-20T12:01:00.000Z UTC");
+    expect(h.notifications).toEqual([]);
+  });
+
+  it("sends a cron repeat and a regular time missed during sleep only once", async () => {
     const time = fakeTime();
-    time.occurrences.set("0 0 * * *", [NOW + MINUTE, NOW + 2 * 24 * 60 * MINUTE, NOW + 3 * 24 * 60 * MINUTE]);
-    const h = setup(time);
-    await h.runtime.loop({ cron: "0 0 * * *", prompt: "daily work" }, h.ctx);
+    time.occurrences.set("0 * * * *", [NOW + MINUTE, NOW + 60 * MINUTE, NOW + 240 * MINUTE]);
+    const h = setup(time); await h.runtime.loop({ cron: "0 * * * *", prompt: "cron work" }, h.ctx);
     await vi.advanceTimersByTimeAsync(MINUTE); await finish(h);
+    vi.setSystemTime(NOW + 90 * MINUTE); await vi.advanceTimersByTimeAsync(31_000);
+    expect(h.prompts()).toHaveLength(2);
+    expect(h.prompts()[1]).toContain("2026-10-20T12:01:00.000Z UTC");
+    await finish(h, [answer()]);
+    await vi.advanceTimersByTimeAsync(30 * MINUTE); expect(h.prompts()).toHaveLength(2);
+    expect(h.runtime.listTriggers()).toEqual([expect.objectContaining({ nextAt: NOW + 240 * MINUTE })]);
+  });
+
+  it("reports a cron that never gets an answer and keeps its regular times", async () => {
+    const time = fakeTime(), day = 24 * 60 * MINUTE;
+    const regular = Array.from({ length: 9 }, (_, i) => NOW + MINUTE + i * day);
+    time.occurrences.set("0 0 * * *", regular);
+    const h = setup(time); await h.runtime.loop({ cron: "0 0 * * *", prompt: "daily" }, h.ctx);
+    let seen = 0; const sent: number[] = [];
+    for (let i = 0; i < 3 * 24 * 60; i++) {
+      await vi.advanceTimersByTimeAsync(MINUTE);
+      if (h.prompts().length > seen) { seen = h.prompts().length; sent.push(Date.now()); await finish(h); }
+    }
+    expect(h.notifications.filter(n => n.level === "error").length).toBeGreaterThan(0);
+    expect(regular.slice(0, 3).every(at => sent.some(t => Math.abs(t - at) <= MINUTE))).toBe(true);
+    expect(seen).toBeLessThanOrEqual(3 * 26);
+  });
+
+  it("counts failures across regular hourly cron runs", async () => {
+    const time = fakeTime(), hour = 60 * MINUTE;
+    const regular = Array.from({ length: 76 }, (_, i) => NOW + MINUTE + i * hour);
+    time.occurrences.set("0 * * * *", regular);
+    const h = setup(time); await h.runtime.loop({ cron: "0 * * * *", prompt: "hourly" }, h.ctx);
+    let seen = 0;
+    for (let i = 0; i < 3 * 24 * 60; i++) {
+      await vi.advanceTimersByTimeAsync(MINUTE);
+      if (h.prompts().length > seen) { seen = h.prompts().length; await finish(h); }
+    }
+    expect(h.notifications.filter(n => n.level === "error").length).toBeGreaterThan(0);
+    expect(seen).toBeLessThanOrEqual(84);
+  });
+
+  it("ignores a damaged retry without losing any trigger", async () => {
+    let h = await firedOnce(); await h.runtime.schedule({ name: "other", delaySeconds: 3600, prompt: "x" }, h.ctx);
+    const entry = h.entries.at(-1)!;
+    if (entry.type === "custom") (entry.data as { triggers: { retry?: unknown }[] }).triggers[0]!.retry = { failures: 0, scheduledAt: NOW + MINUTE };
+    h = await h.restart("reload");
+    expect(h.runtime.listTriggers().map(t => [t.name, t.retry])).toEqual([["other", undefined], ["wakeup", undefined]]);
+  });
+
+  it("does not repeat after an error on a branch without the delivered prompt", async () => {
+    const h = await firedOnce(); const earlier = h.entries[0]!.id;
     await vi.advanceTimersByTimeAsync(10 * MINUTE);
-    expect(h.prompts()).toHaveLength(2); await finish(h);
-    vi.setSystemTime(NOW + 2 * 24 * 60 * MINUTE + 5 * MINUTE);
-    await vi.advanceTimersByTimeAsync(30_001);
-    expect(h.notifications.filter(n => n.level === "error")).toEqual([expect.objectContaining({ text: expect.stringMatching(/retry|repeat/i) })]);
+    await h.emit("agent_start"); h.branch(earlier); h.appendMessage(error());
+    await h.emit("agent_settled", { aborted: false });
+    await vi.advanceTimersByTimeAsync(60 * MINUTE); expect(h.prompts()).toHaveLength(2);
+  });
+
+  it("does not save or retry when ownership is lost before settlement", async () => {
+    let admitted = true;
+    const h = setup(fakeTime(), undefined, () => admitted);
+    await h.runtime.schedule({ delaySeconds: 60, prompt: "owned work" }, h.ctx);
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    await h.emit("agent_start"); h.appendMessage(error());
+    const saves = h.snapshots().length;
+    admitted = false; await h.emit("agent_settled", { aborted: false });
+    expect(h.snapshots()).toHaveLength(saves);
+    admitted = true; await vi.advanceTimersByTimeAsync(60 * MINUTE);
+    expect(h.prompts()).toEqual(["owned work"]);
+  });
+
+  it("treats a self-paced re-arm as a new iteration, not a repeat", async () => {
+    const h = setup(); await h.runtime.loop({ prompt: "watch" }, h.ctx); await finish(h);
+    await h.runtime.schedule({ name: "loop", delaySeconds: 60, prompt: "/loop watch" }, h.ctx);
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    expect(h.prompts()[1]).not.toContain("Sent again");
+    await finish(h); await vi.advanceTimersByTimeAsync(10 * MINUTE);
     expect(h.prompts()).toHaveLength(3);
-    expect(h.prompts()[2]).toContain(new Date(NOW + 2 * 24 * 60 * MINUTE).toISOString());
+  });
+
+  it("loop stop cannot cancel a one-shot of the same name while it runs", async () => {
+    const h = setup(); await h.runtime.schedule({ name: "shared", delaySeconds: 60, prompt: "once" }, h.ctx);
+    await vi.advanceTimersByTimeAsync(MINUTE); await h.emit("agent_start");
+    expect((await h.runtime.loop({ name: "shared", stop: true }, h.ctx)).details.stopped).toBe(false);
+    h.appendMessage(error()); await h.emit("agent_settled", { aborted: false });
+    await vi.advanceTimersByTimeAsync(10 * MINUTE); expect(h.prompts()).toHaveLength(2);
+  });
+
+  it("delivers without retry when the session has no leaf API", async () => {
+    const h = setup(); Object.assign(h.ctx.sessionManager, { getLeafId: undefined });
+    await h.runtime.schedule({ delaySeconds: 60, prompt: "once" }, h.ctx);
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    await finish(h); await vi.advanceTimersByTimeAsync(60 * MINUTE);
+    expect(h.prompts()).toEqual(["once"]);
   });
 
   it("reserves a trigger slot while an in-flight one-shot may need a retry", async () => {
@@ -211,9 +322,10 @@ describe("unanswered scheduled prompts", () => {
     expect(h.prompts()[2]).toContain("check CI");
   });
 
-  it("expires after 24 hours with one error notice, including after reload", async () => {
-    let h = await firedOnce();
-    const deadline = Date.now() + 24 * 60 * MINUTE;
+  it.each(["once", "self-paced"])("stops a failed %s after 25 repeats, including after reload", async kind => {
+    let h: Harness;
+    if (kind === "once") h = await firedOnce();
+    else { h = setup(); await h.runtime.loop({ prompt: "watch" }, h.ctx); await finish(h); }
     await vi.advanceTimersByTimeAsync(10 * MINUTE); expect(h.prompts()).toHaveLength(2); await finish(h);
     h = await h.restart("reload");
     for (const [index, minutes] of [20, 40, ...Array<number>(22).fill(60)].entries()) {
@@ -221,11 +333,10 @@ describe("unanswered scheduled prompts", () => {
       expect(h.prompts()).toHaveLength(index + 1);
       await finish(h);
     }
-    await vi.advanceTimersByTimeAsync(deadline - Date.now());
     expect(h.notifications.filter(n => n.level === "error")).toEqual([expect.objectContaining({ text: expect.stringMatching(/retry|repeat/i) })]);
-    const count = h.prompts().length;
+    expect(h.runtime.listTriggers()).toEqual([]);
     await vi.advanceTimersByTimeAsync(2 * 60 * MINUTE);
-    expect(h.prompts()).toHaveLength(count);
+    expect(h.prompts()).toHaveLength(24);
     expect(h.notifications.filter(n => n.level === "error")).toHaveLength(1);
   });
 });

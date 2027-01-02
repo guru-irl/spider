@@ -54,7 +54,7 @@ export interface Harness {
   slash(args: string): Promise<void>;
 }
 
-export function setup(time: SchedulerTimeMath = fakeTime(), saved?: { sessionId: string; entries: SessionEntry[]; leafId: string | null }): Harness {
+export function setup(time: SchedulerTimeMath = fakeTime(), saved?: { sessionId: string; entries: SessionEntry[]; leafId: string | null }, admitted: () => boolean = () => true): Harness {
   let idle = true;
   let leafId = saved?.leafId ?? null;
   const sessionId = saved?.sessionId ?? "test-session";
@@ -85,7 +85,7 @@ export function setup(time: SchedulerTimeMath = fakeTime(), saved?: { sessionId:
     },
     ui: { notify: (text: string, level?: string) => { notifications.push({ text, level }); } },
   } as ExtensionContext;
-  const { scheduler: runtime } = registerLoopSchedule(pi as unknown as ExtensionAPI, time);
+  const { scheduler: runtime } = registerLoopSchedule(pi as unknown as ExtensionAPI, time, admitted);
   const emit = async (name: string, event: unknown = {}) => {
     for (const handler of hooks.get(name) ?? []) await handler(event, ctx);
   };
@@ -104,7 +104,7 @@ export function setup(time: SchedulerTimeMath = fakeTime(), saved?: { sessionId:
     snapshots: () => structuredClone(entries.filter(e => e.type === "custom" && e.customType === "spider-triggers").map(e => e.type === "custom" ? e.data as TriggerSnapshot : undefined) as TriggerSnapshot[]),
     async restart(reason, start) {
       await emit("session_shutdown", { reason });
-      const h = setup(time, { sessionId, entries, leafId });
+      const h = setup(time, { sessionId, entries, leafId }, admitted);
       h.ctx.mode = start?.mode ?? "tui";
       vi.stubEnv("PI_SUBAGENT_CHILD", start?.child ? "1" : "0");
       await h.emit("session_start", { reason });

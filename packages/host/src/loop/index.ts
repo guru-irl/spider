@@ -23,7 +23,7 @@ export interface ScheduleArgs extends TriggerArgs {}
 export interface LoopArgs extends TriggerArgs {}
 export type Result = { text: string; details: Record<string, unknown> };
 export type PromptOrigin = "user" | "model";
-interface Retry { firstFailedAt: number; failures: number; scheduledAt: number; regularAt?: number }
+interface Retry { failures: number; scheduledAt: number }
 interface TriggerBase { name: string; prompt: string; origin: PromptOrigin; tz: string; retry?: Retry }
 type OnceTiming = { at: string; delaySeconds?: never } | { delaySeconds: number; at?: never };
 export type Trigger = TriggerBase & (
@@ -37,7 +37,8 @@ export type TriggerListing = Trigger & { state: "scheduled" | "due" | "waiting-f
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$/;
 const MIN_DELAY_S = 60;
 const MAX_DELAY_S = 3600;
-const RETRY_LIMIT_MS = 24 * 60 * 60_000;
+/** 10, 20, 40, then 60 minutes each: about 24 hours in which the machine was awake. */
+const MAX_REPEATS = 25;
 const TRIGGERS_UNAVAILABLE = "Saved triggers could not be read. Reopen the session to restore them.";
 
 function assertModelPrompt(prompt: string): void {
@@ -96,16 +97,10 @@ function parseSnapshot(value: unknown, time: SchedulerTimeMath): SnapshotCandida
       || typeof raw.prompt !== "string" || !raw.prompt.trim() || (raw.origin !== "model" && raw.origin !== "user")) return fail();
     names.add(raw.name);
     if (raw.origin === "model") assertModelPrompt(raw.prompt);
-    let retry: Retry | undefined;
-    if (raw.retry !== undefined) {
-      const value = raw.retry;
-      if (!record(value) || !instant(value.firstFailedAt) || !instant(value.scheduledAt)
-        || !Number.isSafeInteger(value.failures) || (value.failures as number) < 1
-        || !instant(raw.nextAt) || raw.kind === "interval"
-        || (value.regularAt !== undefined && (raw.kind !== "cron" || !instant(value.regularAt) || raw.nextAt > value.regularAt))) return fail();
-      retry = { firstFailedAt: value.firstFailedAt, failures: value.failures as number, scheduledAt: value.scheduledAt,
-        ...(value.regularAt === undefined ? {} : { regularAt: value.regularAt as number }) };
-    }
+    // Only affects repeats, so a damaged value must not disable the triggers.
+    const saved = record(raw.retry) ? raw.retry : {};
+    const retry = Number.isSafeInteger(saved.failures) && (saved.failures as number) > 0 && instant(saved.scheduledAt)
+      ? { failures: saved.failures as number, scheduledAt: saved.scheduledAt } : undefined;
     const base: Omit<TriggerBase, "tz"> & { tz: unknown } = { name: raw.name, prompt: raw.prompt, origin: raw.origin, tz: raw.tz, ...(retry ? { retry } : {}) };
     if (raw.kind === "self-paced") {
       if (raw.nextAt !== null && !instant(raw.nextAt)) return fail();
@@ -149,7 +144,7 @@ export class SessionScheduler {
   private ctx?: ExtensionContext;
   private activated = false;
   private restoreUnavailable = false;
-  private gate?: { sentAt: number; started: boolean; delivery?: { trigger: Trigger; leafId: string | null; cancelled: boolean } };
+  private gate?: { sentAt: number; started: boolean; delivery?: { trigger: Trigger; leafId: string | null } };
   running = false;
 
   constructor(private readonly pi: ExtensionAPI, private readonly time: SchedulerTimeMath,
@@ -242,17 +237,15 @@ export class SessionScheduler {
       return { text: `${result.text} Warning: ${warning}`, details: { ...result.details, warning } };
     } finally { this.publishChange(); }
   }
-  private cancelDelivery(name: string, kind?: "once" | "loop"): boolean {
-    const delivery = this.gate?.delivery;
-    if (!delivery || delivery.cancelled || delivery.trigger.name !== name
-      || (kind === "once" && delivery.trigger.kind !== "once") || (kind === "loop" && delivery.trigger.kind === "once")) return false;
-    delivery.cancelled = true;
+  private cancelDelivery(name: string): boolean {
+    if (this.gate?.delivery?.trigger.name !== name) return false;
+    this.gate.delivery = undefined;
     return true;
   }
   private put(trigger: Trigger, ctx: ExtensionContext, notify = true): string | undefined {
-    const delivery = this.gate?.delivery;
-    const reserved = delivery && !delivery.cancelled && delivery.trigger.name !== trigger.name && !this.triggers.has(delivery.trigger.name);
-    if (!this.triggers.has(trigger.name) && this.triggers.size + (reserved ? 1 : 0) >= 20) throw new Error("A session can hold at most 20 triggers.");
+    const inFlight = this.gate?.delivery?.trigger.name;
+    const names = new Set([...this.triggers.keys(), ...(inFlight === undefined ? [] : [inFlight])]);
+    if (!names.has(trigger.name) && names.size >= 20) throw new Error("A session can hold at most 20 triggers.");
     this.cancelDelivery(trigger.name);
     if (this.running && trigger.kind !== "once") this.seals.add(trigger.name);
     this.triggers.set(trigger.name, trigger);
@@ -277,18 +270,6 @@ export class SessionScheduler {
     if (this.gate && !this.gate.started && now - this.gate.sentAt >= 5000 && !this.running && ctx?.isIdle()) this.gate = undefined;
     const due = [...this.triggers.values()].filter(t => t.nextAt !== null && t.nextAt <= now).sort((a, b) => a.nextAt! - b.nextAt! || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))[0];
     if (due && ctx?.isIdle() && !this.running && !this.gate) {
-      if (due.retry && now >= due.retry.firstFailedAt + RETRY_LIMIT_MS
-        && (due.retry.regularAt === undefined || due.retry.firstFailedAt + RETRY_LIMIT_MS < due.retry.regularAt)) {
-        if (due.kind === "cron" && due.retry.regularAt !== undefined) {
-          due.nextAt = due.retry.regularAt; delete due.retry;
-        } else this.triggers.delete(due.name);
-        this.changed({ text: "", details: {} }, ctx);
-        ctx.ui.notify(`Stopped retrying trigger ${JSON.stringify(due.name)} after 24 hours without an answer.`, "error");
-        this.arm(true); return;
-      }
-      if (due.retry && due.kind === "cron" && due.retry.regularAt !== undefined && now >= due.retry.regularAt) {
-        due.nextAt = due.retry.regularAt; delete due.retry;
-      }
       const scheduledAt = due.retry?.scheduledAt ?? due.nextAt!;
       const delivered = structuredClone(due);
       this.gate = { sentAt: now, started: false };
@@ -309,11 +290,12 @@ export class SessionScheduler {
       }
       if (canSend) {
         try {
-          if (delivered.kind !== "interval" && typeof ctx.sessionManager.getLeafId === "function") {
-            this.gate.delivery = { trigger: delivered, leafId: ctx.sessionManager.getLeafId(), cancelled: false };
+          if (due.kind !== "interval" && typeof ctx.sessionManager.getLeafId === "function") {
+            this.gate.delivery = { trigger: delivered, leafId: ctx.sessionManager.getLeafId() };
           }
           let prompt = due.kind === "self-paced" ? dynamicPrompt(due.prompt, due.name) : due.prompt;
-          if (now - scheduledAt > 120_000 && !due.prompt.trimStart().startsWith("/")) prompt += `\n\n[spider schedule] Scheduled for ${this.time.formatInZone(scheduledAt, due.tz)} (${new Date(scheduledAt).toISOString()} UTC). Running late because the session was busy, pi was closed or the machine was asleep.`;
+          const repeated = delivered.retry && delivered.retry.scheduledAt !== delivered.nextAt;
+          if (repeated || (now - scheduledAt > 120_000 && !due.prompt.trimStart().startsWith("/"))) prompt += `\n\n[spider schedule] Scheduled for ${this.time.formatInZone(scheduledAt, due.tz)} (${new Date(scheduledAt).toISOString()} UTC). ${repeated ? "Sent again because the last attempt got no answer. Skip anything already done." : "Running late because the session was busy, pi was closed or the machine was asleep."}`;
           this.pi.sendUserMessage(prompt, { deliverAs: "followUp", expandPromptTemplates: due.origin === "user" });
         }
         catch (error) { canSend = false; errors.push(String(error)); }
@@ -325,53 +307,38 @@ export class SessionScheduler {
   }
   settled(aborted = false): void {
     this.running = false; this.seals.clear();
-    const gate = this.gate;
-    if (gate?.started) this.gate = undefined;
-    const delivery = gate?.started ? gate.delivery : undefined;
-    const ctx = this.ctx;
-    if (delivery && !delivery.cancelled && !aborted && ctx) {
-      // Read the raw branch, not the model projection: Pi omits failed retries with context edits.
-      let id = ctx.sessionManager.getLeafId(), failed = false, answered = false, stopped = false;
-      while (id !== null && id !== delivery.leafId) {
-        const entry = ctx.sessionManager.getEntry(id);
-        if (!entry) break;
-        if (entry.type === "message" && entry.message.role === "assistant") {
-          if (entry.message.stopReason === "error") failed = true;
-          else if (entry.message.stopReason === "aborted") stopped = true;
-          else if (!entry.message.errorMessage) answered = true;
-        }
-        id = entry.parentId;
-      }
-      if (id === delivery.leafId && failed && !answered && !stopped) this.retry(delivery.trigger, ctx);
-    }
+    const delivery = this.gate?.started ? this.gate.delivery : undefined;
+    if (this.gate?.started) this.gate = undefined;
+    if (delivery && !aborted && this.ctx && this.admitted() && this.unanswered(delivery.leafId, this.ctx)) this.retry(delivery.trigger, this.ctx);
     this.arm(true);
   }
+  /** Reads the raw branch: Pi hides failed attempts from the model context. */
+  private unanswered(since: string | null, ctx: ExtensionContext): boolean {
+    let failed = false, id = ctx.sessionManager.getLeafId();
+    while (id !== null && id !== since) {
+      const entry = ctx.sessionManager.getEntry(id);
+      if (!entry) return false;
+      if (entry.type === "message" && entry.message.role === "assistant") {
+        if (entry.message.stopReason !== "error") return false;
+        failed = true;
+      }
+      id = entry.parentId;
+    }
+    return failed && id === since;
+  }
   private retry(trigger: Trigger, ctx: ExtensionContext): void {
-    if (trigger.kind === "interval") return;
-    const now = Date.now(), previous = trigger.retry;
-    const firstFailedAt = previous?.firstFailedAt ?? now;
-    const failures = (previous?.failures ?? 0) + 1;
-    const regularAt = trigger.kind === "cron" ? previous?.regularAt ?? this.triggers.get(trigger.name)?.nextAt ?? undefined : undefined;
-    const deadline = firstFailedAt + RETRY_LIMIT_MS;
-    if (regularAt !== undefined && regularAt <= now && regularAt <= deadline) return;
-    if (now >= deadline) {
-      if (trigger.kind === "self-paced") this.triggers.delete(trigger.name);
-      this.changed({ text: "", details: {} }, ctx);
-      ctx.ui.notify(`Stopped retrying trigger ${JSON.stringify(trigger.name)} after 24 hours without an answer.`, "error");
-      return;
-    }
-    const retryAt = Math.min(now + Math.min(60, 10 * 2 ** Math.min(failures - 1, 3)) * 60_000, deadline);
-    if (regularAt !== undefined && regularAt <= retryAt) return;
-    const nextAt = retryAt;
-    const retry: Retry = { firstFailedAt, failures, scheduledAt: previous?.scheduledAt ?? trigger.nextAt!, ...(regularAt === undefined ? {} : { regularAt }) };
-    const next: Trigger = trigger.kind === "once" && trigger.at !== undefined
-      ? { ...trigger, at: new Date(nextAt).toISOString(), nextAt, retry }
-      : { ...trigger, nextAt, retry };
-    if (!this.triggers.has(next.name) && this.triggers.size >= 20) {
-      ctx.ui.notify(`Cannot retry trigger ${JSON.stringify(next.name)}: the session has 20 triggers.`, "error"); return;
-    }
-    this.triggers.set(next.name, next);
+    const failures = (trigger.retry?.failures ?? 0) + 1;
+    const repeatAt = failures > MAX_REPEATS ? Infinity : Date.now() + Math.min(60, 10 * 2 ** (failures - 1)) * 60_000;
+    // A cron already moved to its next regular time when it was sent.
+    const regularAt = trigger.kind === "cron" ? this.triggers.get(trigger.name)?.nextAt ?? Infinity : Infinity;
+    const nextAt = Math.min(repeatAt, regularAt);
+    if (nextAt === Infinity) this.triggers.delete(trigger.name);
+    else this.triggers.set(trigger.name, {
+      ...trigger, nextAt, ...(trigger.kind === "once" && trigger.at !== undefined ? { at: new Date(nextAt).toISOString() } : {}),
+      retry: failures > MAX_REPEATS ? undefined : { failures, scheduledAt: nextAt === regularAt ? regularAt : trigger.retry?.scheduledAt ?? trigger.nextAt! },
+    } as Trigger);
     this.changed({ text: "", details: {} }, ctx);
+    if (failures > MAX_REPEATS) ctx.ui.notify(`Stopped repeating trigger ${JSON.stringify(trigger.name)}: no answer after ${failures} attempts.`, "error");
   }
   shutdown(): void {
     clearTimeout(this.timer); this.timer = undefined; this.triggers.clear(); this.ctx = undefined;
@@ -387,7 +354,7 @@ export class SessionScheduler {
     const name = validName(args.name ?? "loop");
     if (args.stop) {
       const old = this.triggers.get(name);
-      const cancelledDelivery = this.cancelDelivery(name, "loop");
+      const cancelledDelivery = this.gate?.delivery?.trigger.kind !== "once" && this.cancelDelivery(name);
       if (this.running && old?.kind !== "once") this.seals.add(name);
       const stopped = (old !== undefined && old.kind !== "once" && this.triggers.delete(name)) || cancelledDelivery;
       this.arm();
@@ -423,7 +390,7 @@ export class SessionScheduler {
     if (args.cron !== undefined) throw new Error("spider schedule does not accept cron; use spider loop");
     if (args.tz !== undefined) throw new Error("spider schedule does not accept tz; use spider loop with cron");
     if (args.stop) {
-      const cancelledDelivery = this.cancelDelivery(name, "once");
+      const cancelledDelivery = this.gate?.delivery?.trigger.kind === "once" && this.cancelDelivery(name);
       const cancelled = (this.triggers.get(name)?.kind === "once" && this.triggers.delete(name)) || cancelledDelivery;
       this.arm(); const result = { text: cancelled ? "Pending wakeup cancelled." : "No named one-shot was pending.", details: { cancelled: !!cancelled } };
       return cancelled ? this.changed(result, ctx) : result;
@@ -432,7 +399,7 @@ export class SessionScheduler {
     const seconds = args.delaySeconds === undefined ? undefined : Math.min(MAX_DELAY_S, Math.max(MIN_DELAY_S, Math.round(args.delaySeconds)));
     const nextAt = args.at === undefined ? Date.now() + seconds! * 1000 : this.time.parseAt(args.at, Date.now());
     if (rearm) {
-      this.cancelDelivery(name); delete rearm.retry;
+      delete rearm.retry;
       rearm.nextAt = nextAt; this.arm();
       return this.changed({ text: `Wakeup scheduled for ${name}, at ${this.time.formatInZone(nextAt, this.time.resolveTimeZone())}.`, details: { ...(seconds === undefined ? {} : { delaySeconds: seconds }), fireAt: new Date(nextAt).toISOString(), noop: args.noop === true } }, ctx);
     }

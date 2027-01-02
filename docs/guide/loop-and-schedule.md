@@ -10,7 +10,7 @@ These actions need a persistent, top-level pi session, including top-level RPC. 
 
 Each trigger has a case-sensitive name. A name starts with a letter or digit and contains up to 40 letters, digits, dots, underscores, or hyphens. A session holds at most 20 triggers.
 
-`spider loop` and `/loop` default to `loop`. `spider schedule` defaults to `wakeup`. A valid definition replaces only the same name, even when the kind changes. Other names remain independent. A failed definition leaves the old trigger and its due time unchanged. Replacing an existing name succeeds at the 20-name limit.
+`spider loop` and `/loop` default to `loop`. `spider schedule` defaults to `wakeup`. A valid definition replaces only the same name, even when the kind changes. Other names remain independent. A failed definition leaves the old trigger and its due time unchanged. Replacing an existing name succeeds at the 20-name limit. A one-shot being delivered reserves its trigger slot until the run settles.
 
 ## Fixed intervals
 
@@ -85,7 +85,7 @@ A create requires a nonblank prompt and exactly one timing field. `delaySeconds`
 
 `at` requires `YYYY-MM-DDTHH:mm[:ss[.fff]](Z|±HH:MM)`, with uppercase `T` and `Z`. Seconds are optional. Fractions require seconds and contain one through three digits. Offset hours are 00 through 14 and minutes are 00 through 59. Calendar dates must be valid and strictly future. Offsetless input and basic `+0530` offsets are rejected. There is no one-hour cap on `at`.
 
-`reason` is an optional explanation. `noop:true` labels a routine check but does not suppress delivery. A one-shot stays due through a busy session or manual compaction and fires once after idle. Results include its effective delay, when relative, and its due ISO timestamp.
+`reason` is an optional explanation. `noop:true` labels a routine check but does not suppress delivery. A one-shot stays due through a busy session or manual compaction and fires after idle. Results include its effective delay, when relative, and its due ISO timestamp.
 
 Only users can run slash commands. Model-origin loop and schedule prompts cannot start with `/`, including after whitespace, except for an exact named self-paced re-arm. User-typed `/loop` prompts keep command and prompt-template expansion on every firing. Model-origin prompts disable template expansion. Restore preserves that origin.
 
@@ -115,7 +115,9 @@ Delivery more than two minutes late appends the original scheduled time in UTC a
 
 Triggers survive `/reload` and resuming the same saved session after restart. A new session or fork starts empty. Shutdown clears in-memory timers but does not erase saved definitions. Nothing fires while pi is closed or the machine is asleep.
 
-Missed one-shot and cron triggers fire once, late, when the session is idle. Intervals resume at the first future anchored time without catching up. An interval's immediate first prompt still waiting at reload is dropped. A pending self-paced re-arm survives; a consumed iteration does not repeat.
+Missed one-shot and cron triggers fire once, late, when the session is idle. Intervals resume at the first future anchored time without catching up. An interval's immediate first prompt still waiting at reload is dropped. A pending self-paced re-arm survives; a consumed iteration repeats only if it failed without an answer.
+
+When a one-shot, cron, or self-paced prompt ends in an error without an answer, spider retries after 10, 20, 40, then 60 minutes, for up to 24 hours; a cron's next regular time takes precedence if it comes first. Retries survive reload, but an answer, a user abort, or stopping or replacing the name prevents them. If you press Escape during Pi's automatic retry wait, spider may still retry; use `/loop stop <name>` to cancel it.
 
 Spider appends a full `spider-triggers` snapshot in pi session entries after each changed definition, re-arm, and non-interval fire. It also saves a snapshot after a fire that fails its checks or cannot advance, including an interval. Successful interval ticks do not write snapshots. Each snapshot copies every full prompt, so session files grow with non-interval activity. Restore selects the newest matching snapshot in file order, even across tree branches. Print, JSON, and child starts do not read, consume, or write this state.
 

@@ -35,14 +35,13 @@ it('restarts without replaying an unreadable stop warning list', async () => {
   expect(JSON.parse(readFileSync(join(root, 'restart-warnings.json'), 'utf8'))).toEqual([]);
 });
 
-it('writes a restart failure report when the exited-agent list is incomplete', async () => {
+it.each(['[', '{}', '["saved",42]'])('continues restart when exited-agent notes are invalid (%s)', async content => {
   const root = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, 'exited-agents-'));
   onTestFinished(() => rmSync(root, { recursive: true, force: true }));
-  writeFileSync(join(root, 'exited-agents.json'), '[');
-  await expect(agents(root, root, 'fixture', '', 'fixture').restart(false)).rejects.toThrow();
-  expect(JSON.parse(readFileSync(join(root, 'restart-failures.json'), 'utf8'))).toMatchObject([
-    { session: 'site', reason: expect.any(String) },
-  ]);
+  writeFileSync(join(root, 'exited-agents.json'), content);
+  await expect(agents(root, root, 'fixture', '', 'fixture').restart(false)).resolves.toBeUndefined();
+  expect(JSON.parse(readFileSync(join(root, 'restart-failures.json'), 'utf8'))).toEqual([]);
+  expect(JSON.parse(readFileSync(join(root, 'restart-warnings.json'), 'utf8'))).toContain('Could not read the exited-agent list');
 });
 
 it('assigns only a locally running home to the supervisor', () => {
@@ -625,7 +624,9 @@ it.each(['darwin', 'linux'])('closes the captured idle shell through Herdr after
   try { site = agents(root, root, 'fixture', '', BOX); }
   finally { Object.defineProperty(process, 'platform', platform); }
   await site.stop();
+  writeFileSync(join(root, 'exited-agents.json'), '[');
   await site.restart(false);
+  expect(JSON.parse(readFileSync(join(root, 'restart-warnings.json'), 'utf8'))).toContain('Could not read the exited-agent list');
   expect(kill).toHaveBeenCalledOnce();
   expect(kill).toHaveBeenCalledWith('fixture/old');
   expect(time).toBeGreaterThanOrEqual(35_000);

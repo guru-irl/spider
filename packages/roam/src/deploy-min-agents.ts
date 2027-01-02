@@ -827,8 +827,11 @@ export function agents(root: string, dir: string, alias: string, controller: str
     let selected: Agent[] = [], items: RestartItem[] = [];
     try {
       const exited = join(dir, 'exited-agents.json');
-      if (!last && existsSync(exited)) for (const session of JSON.parse(readFileSync(exited, 'utf8')) as string[])
-        note(`${session}: exited before the deploy stopped it; not restarted`);
+      if (!last && existsSync(exited)) try {
+        const sessions: unknown = JSON.parse(readFileSync(exited, 'utf8'));
+        if (!Array.isArray(sessions) || sessions.some(session => typeof session !== 'string')) throw Error('Invalid exited-agent list');
+        for (const session of sessions) note(`${session}: exited before the deploy stopped it; not restarted`);
+      } catch { note('Could not read the exited-agent list'); }
       const saved: Agent[] = existsSync(roster) ? JSON.parse(readFileSync(roster, 'utf8')) : [];
       selected = saved.filter(a => (hub && a.address === controller) === last);
       const units = !last ? savedTimers(committed) : [];

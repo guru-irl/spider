@@ -5,10 +5,9 @@ import { expect, test } from 'vitest';
 const guide = () => readFile(new URL('../../../../docs/guide/herdr.md', import.meta.url), 'utf8');
 test('the guide lists the supported app and core releases', async () => {
   const doc = await guide();
-  expect(doc).toContain('`hc` `0.1.16` and `0.1.17`');
-  expect(doc).toContain('`herdr-app` `0.1.12`');
-  expect(doc).toContain('string-only target ids');
-  expect(doc).toContain('`watch()` root-path batches');
+  expect(doc).toContain('`hc` `0.1.16` or later');
+  expect(doc).toContain('`herdr-app` `0.1.21`');
+  expect(doc).not.toContain('`herdr-app` `0.1.12`');
 });
 test('the guide describes notification choices, dismissal and human memory approval', async () => {
   const doc = await guide();

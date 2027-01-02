@@ -11,7 +11,7 @@ import { ROUTE_REFS } from '../../../subagents/src/worker-policy';
 const root = resolve(import.meta.dirname, '../../../..');
 const readme = readFileSync(join(root, 'README.md'), 'utf8');
 const release = 'npm:@guru-irl/spider@https://github.com/guru-irl/spider/releases/latest/download/guru-irl-spider.tgz';
-const pinned = 'npm:@guru-irl/spider@https://github.com/guru-irl/spider/releases/download/v0.1.0/guru-irl-spider-0.1.0.tgz';
+const pinned = 'npm:@guru-irl/spider@https://github.com/guru-irl/spider/releases/download/v${VERSION}/guru-irl-spider-${VERSION}.tgz';
 
 function anchors(text: string): Set<string> {
   const headings = [...text.matchAll(/^#{1,6}\s+(.+)$|<h[1-6][^>]*>([\s\S]*?)<\/h[1-6]>/gm)];
@@ -82,14 +82,13 @@ describe('README contracts', () => {
     expect(manifest.pi.skills).toContain('./skills/setup-spider');
   });
 
-  it('gives matching install, update, and removal commands for both release URLs', () => {
+  it('updates latest releases and reinstalls pinned releases with matching sources', () => {
     const reference = readFileSync(join(root, 'docs/reference.md'), 'utf8');
-    for (const source of [release, pinned]) {
-      for (const command of ['install', 'update', 'remove']) {
-        expect(reference).toContain(`pi ${command} ${source}`);
-      }
-      expect(reference.indexOf(`pi install ${source}`)).toBeLessThan(reference.indexOf('git clone'));
-    }
+    for (const command of ['install', 'update', 'remove']) expect(reference).toContain(`pi ${command} ${release}`);
+    expect(reference).toContain(`pi install "${pinned}"`);
+    expect(reference).toContain(`pi remove "${pinned}"`);
+    expect(reference).not.toContain(`pi update "${pinned}"`);
+    expect(reference.indexOf(`pi install "${pinned}"`)).toBeLessThan(reference.indexOf('git clone'));
   });
 
   it('explains Linux tarball installation and switching release sources', () => {

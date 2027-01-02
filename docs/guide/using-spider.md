@@ -33,7 +33,7 @@ If you linked a checkout before this feature, rerun `npm run link` or `npm run d
 
 - Use `exec` when a command might print a lot. Filter the output inside the script, so that only the text you select enters the model's context.
 - Execution is not an operating-system security boundary. Scripts can run commands with your user's permissions.
-- The built-in bash tool is blocked by default. The [user-only enforcement command](../reference.md#slash-commands-and-overlays) describes the local scope and how state is reported.
+- To allow the built-in `bash` tool in this worktree, run `/exec-enforce off` in pi. See the [enforcement command](../reference.md#slash-commands-and-overlays) for its scope and status.
 - By design, the message that blocks bash does not explain how to turn enforcement off. It points the agent to spider execution.
 
 ```text

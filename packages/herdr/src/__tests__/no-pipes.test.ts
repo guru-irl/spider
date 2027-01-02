@@ -93,7 +93,7 @@ test('event stream reports a failed start without pipes', async () => {
   await Promise.resolve();
   const result = await Promise.race([ready, Promise.resolve('still waiting')]);
   await stream.dispose();
-  expect(result).toMatchObject({ code: 'events-disconnected' });
+  expect(result).toMatchObject({ code: 'events-disconnected', message: 'no descriptors' });
 });
 
 test('feed reader reports the actual failed start without output pipes', async ({ onTestFinished }) => {

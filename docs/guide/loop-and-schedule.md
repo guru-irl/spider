@@ -10,7 +10,7 @@ These actions need a persistent, top-level pi session, including top-level RPC. 
 
 Each trigger has a case-sensitive name. A name starts with a letter or digit and contains up to 40 letters, digits, dots, underscores, or hyphens. A session holds at most 20 triggers.
 
-`spider loop` and `/loop` default to `loop`. `spider schedule` defaults to `wakeup`. A valid definition replaces only the same name, even when the kind changes. Other names remain independent. A failed definition leaves the old trigger and its due time unchanged. Replacing an existing name succeeds at the 20-name limit.
+`spider loop` and `/loop` default to `loop`. `spider schedule` defaults to `wakeup`. A valid definition replaces only the same name, even when the kind changes. Other names remain independent. A failed definition leaves the old trigger and its due time unchanged. Replacing an existing name succeeds at the 20-name limit. A one-shot being delivered reserves its trigger slot until the run settles.
 
 ## Fixed intervals
 
@@ -70,7 +70,7 @@ For the named `build` loop, use `name:"build"` instead. Both the name and the tr
 
 A re-arm accepts either a relative delay or an absolute `at`. It keeps the loop's original prompt and origin. If an iteration skips the call, no further iteration runs. Listing shows `waiting for re-arm` until stop or replacement. A reload drops a self-paced loop that has no pending re-arm.
 
-If a user starts a self-paced loop with a prompt template, such as `/loop /check`, that template must include `$@`. Without `$@`, expansion drops the appended instructions and the loop may end after one iteration.
+If a user starts a self-paced loop with a prompt template, such as `/loop /check`, that template must include `$@`. Without `$@`, expansion drops the appended instructions and the loop may end after one iteration. It also drops the note that a prompt is a repeat.
 
 ## One-shot wakeups
 
@@ -85,7 +85,7 @@ A create requires a nonblank prompt and exactly one timing field. `delaySeconds`
 
 `at` requires `YYYY-MM-DDTHH:mm[:ss[.fff]](Z|±HH:MM)`, with uppercase `T` and `Z`. Seconds are optional. Fractions require seconds and contain one through three digits. Offset hours are 00 through 14 and minutes are 00 through 59. Calendar dates must be valid and strictly future. Offsetless input and basic `+0530` offsets are rejected. There is no one-hour cap on `at`.
 
-`reason` is an optional explanation. `noop:true` labels a routine check but does not suppress delivery. A one-shot stays due through a busy session or manual compaction and fires once after idle. Results include its effective delay, when relative, and its due ISO timestamp.
+`reason` is an optional explanation. `noop:true` labels a routine check but does not suppress delivery. A one-shot stays due through a busy session or manual compaction and fires after idle. Results include its effective delay, when relative, and its due ISO timestamp.
 
 Only users can run slash commands. Model-origin loop and schedule prompts cannot start with `/`, including after whitespace, except for an exact named self-paced re-arm. User-typed `/loop` prompts keep command and prompt-template expansion on every firing. Model-origin prompts disable template expansion. Restore preserves that origin.
 
@@ -109,17 +109,19 @@ During an active run, stopping or replacing a loop seals only its name until `ag
 
 Listing uses stable name order. Each line includes the kind and timing spec, the origin, and an 80-character single-line prompt preview. Structured rows keep the full prompt and numeric `nextAt`, plus UTC and stored-zone renderings. States are `scheduled`, `due`, and `waiting-for-rearm`. An overdue row says `due, waiting for idle`. No timing fields and no prompt means listing; a timing field without a prompt is an error.
 
-Delivery more than two minutes late appends the original scheduled time in UTC and the stored zone. The note says the session was busy, pi was closed, or the machine was asleep, without claiming which occurred. Exactly two minutes late has no note. User slash prompts never receive the note, so their command text stays intact.
+Delivery more than two minutes late appends the original scheduled time in UTC and the stored zone. The note says the session was busy, pi was closed, or the machine was asleep, without claiming which occurred. Exactly two minutes late has no note. User slash prompts receive no late note, but a repeated prompt includes a note that it is a repeat.
 
 ## Session lifetime and storage
 
 Triggers survive `/reload` and resuming the same saved session after restart. A new session or fork starts empty. Shutdown clears in-memory timers but does not erase saved definitions. Nothing fires while pi is closed or the machine is asleep.
 
-Missed one-shot and cron triggers fire once, late, when the session is idle. Intervals resume at the first future anchored time without catching up. An interval's immediate first prompt still waiting at reload is dropped. A pending self-paced re-arm survives; a consumed iteration does not repeat.
+Missed one-shot and cron triggers fire once, late, when the session is idle. Intervals resume at the first future anchored time without catching up. An interval's immediate first prompt still waiting at reload is dropped. A pending self-paced re-arm survives; a consumed iteration repeats only if it failed without an answer.
 
-Spider appends a full `spider-triggers` snapshot in pi session entries after each changed definition, re-arm, and non-interval fire. It also saves a snapshot after a fire that fails its checks or cannot advance, including an interval. Successful interval ticks do not write snapshots. Each snapshot copies every full prompt, so session files grow with non-interval activity. Restore selects the newest matching snapshot in file order, even across tree branches. Print, JSON, and child starts do not read, consume, or write this state.
+When a one-shot, cron, or self-paced prompt ends in an error without an answer, spider repeats it up to 25 times: after 10, 20, and 40 minutes, then hourly; a cron's next regular time takes precedence if it comes first. Nothing is counted while the computer sleeps, and repeats survive reload. An answer to that prompt, a user abort, or stopping or replacing the name prevents repeats. If you continued by hand, the prompt is still sent once more, marked as a repeat. Escape during Pi's automatic retry wait may not stop them, so use `/loop stop <name>`. After the last attempt, spider shows a notice; a cron keeps its regular times.
 
-A snapshot is saved before delivery. A crash between the save and the send can lose an occurrence. If a write fails, spider keeps the change in memory and warns once. A failed fire snapshot suppresses that send without retrying it. Restart may recover the older durable snapshot. Opening the same session in two pi processes makes both fire its triggers. There is no cross-process coordination.
+Spider appends a full `spider-triggers` snapshot in pi session entries after each changed definition, re-arm, non-interval fire, and failed run that is scheduled to repeat. It also saves a snapshot after a fire that fails its checks or cannot advance, including an interval. Successful interval ticks do not write snapshots. Each snapshot copies every full prompt, so session files grow with non-interval activity. Restore selects the newest matching snapshot in file order, even across tree branches. Print, JSON, and child starts do not read, consume, or write this state.
+
+A snapshot is saved before delivery. A crash after that save and before the run settles can lose an occurrence. If a write fails, spider keeps the change in memory and warns once. A failed fire snapshot suppresses that send without retrying it. Restart may recover the older durable snapshot. Opening the same session in two pi processes makes both fire its triggers. There is no cross-process coordination.
 
 Subagents have a separate lifetime. Eligible running children can survive `/reload` through handover, while triggers are restored from session entries. Quitting or replacing the session stops owned children; resuming that saved session can still restore its triggers.
 

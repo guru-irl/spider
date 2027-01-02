@@ -214,6 +214,7 @@ describe("ticker reconciliation", () => {
     expect(h.prompts()).toHaveLength(1);
     await h.emit("agent_settled"); await vi.advanceTimersByTimeAsync(0);
     expect(h.prompts()).toEqual(equal ? ["a", "b"] : ["b", "a"]);
+    await vi.advanceTimersByTimeAsync(5000);
     expect(vi.getTimerCount()).toBe(0);
   });
 

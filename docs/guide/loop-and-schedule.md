@@ -70,7 +70,7 @@ For the named `build` loop, use `name:"build"` instead. Both the name and the tr
 
 A re-arm accepts either a relative delay or an absolute `at`. It keeps the loop's original prompt and origin. If an iteration skips the call, no further iteration runs. Listing shows `waiting for re-arm` until stop or replacement. A reload drops a self-paced loop that has no pending re-arm.
 
-If a user starts a self-paced loop with a prompt template, such as `/loop /check`, that template must include `$@`. Without `$@`, expansion drops the appended instructions and the loop may end after one iteration.
+If a user starts a self-paced loop with a prompt template, such as `/loop /check`, that template must include `$@`. Without `$@`, expansion drops the appended instructions and the loop may end after one iteration. It also drops the note that a prompt is a repeat.
 
 ## One-shot wakeups
 

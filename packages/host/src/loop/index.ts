@@ -401,6 +401,7 @@ export class SessionScheduler {
     const seconds = args.delaySeconds === undefined ? undefined : Math.min(MAX_DELAY_S, Math.max(MIN_DELAY_S, Math.round(args.delaySeconds)));
     const nextAt = args.at === undefined ? Date.now() + seconds! * 1000 : this.time.parseAt(args.at, Date.now());
     if (rearm) {
+      this.cancelDelivery(name);
       delete rearm.retry;
       rearm.nextAt = nextAt; this.arm();
       return this.changed({ text: `Wakeup scheduled for ${name}, at ${this.time.formatInZone(nextAt, this.time.resolveTimeZone())}.`, details: { ...(seconds === undefined ? {} : { delaySeconds: seconds }), fireAt: new Date(nextAt).toISOString(), noop: args.noop === true } }, ctx);

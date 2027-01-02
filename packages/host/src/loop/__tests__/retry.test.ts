@@ -319,6 +319,16 @@ describe("unanswered scheduled prompts", () => {
     expect(h.prompts()).toHaveLength(3);
   });
 
+  it("keeps a re-arm made while the failing attempt is still running", async () => {
+    const h = setup(); await h.runtime.loop({ prompt: "watch" }, h.ctx);
+    await h.emit("agent_start");
+    await h.runtime.schedule({ name: "loop", delaySeconds: 60, prompt: "/loop watch" }, h.ctx);
+    h.appendMessage(error()); await h.emit("agent_settled", { aborted: false });
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    expect(h.prompts()).toHaveLength(2);
+    expect(h.prompts()[1]).not.toContain("Sent again");
+  });
+
   it("loop stop cannot cancel a one-shot of the same name while it runs", async () => {
     const h = setup(); await h.runtime.schedule({ name: "shared", delaySeconds: 60, prompt: "once" }, h.ctx);
     await vi.advanceTimersByTimeAsync(MINUTE); await h.emit("agent_start");

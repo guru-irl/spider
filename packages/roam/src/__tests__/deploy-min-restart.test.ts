@@ -41,7 +41,7 @@ it.each(['[', '{}', '["saved",42]'])('continues restart when exited-agent notes 
   writeFileSync(join(root, 'exited-agents.json'), content);
   await expect(agents(root, root, 'fixture', '', 'fixture').restart(false)).resolves.toBeUndefined();
   expect(JSON.parse(readFileSync(join(root, 'restart-failures.json'), 'utf8'))).toEqual([]);
-  expect(JSON.parse(readFileSync(join(root, 'restart-warnings.json'), 'utf8'))).toContain('Could not read the exited-agent list');
+  expect(JSON.parse(readFileSync(join(root, 'restart-warnings.json'), 'utf8'))).toContain('Could not read which agents had already exited; they stay stopped');
 });
 
 it('assigns only a locally running home to the supervisor', () => {
@@ -626,7 +626,7 @@ it.each(['darwin', 'linux'])('closes the captured idle shell through Herdr after
   await site.stop();
   writeFileSync(join(root, 'exited-agents.json'), '[');
   await site.restart(false);
-  expect(JSON.parse(readFileSync(join(root, 'restart-warnings.json'), 'utf8'))).toContain('Could not read the exited-agent list');
+  expect(JSON.parse(readFileSync(join(root, 'restart-warnings.json'), 'utf8'))).toContain('Could not read which agents had already exited; they stay stopped');
   expect(kill).toHaveBeenCalledOnce();
   expect(kill).toHaveBeenCalledWith('fixture/old');
   expect(time).toBeGreaterThanOrEqual(35_000);

@@ -1175,10 +1175,10 @@ export class PolyglotExecutor {
           startOutputDrain();
         });
         for (const [stream, chunks, decoder] of [
-          [proc.stdout!, stdoutChunks, stdoutDecoder],
-          [proc.stderr!, stderrChunks, stderrDecoder],
+          [proc.stdout, stdoutChunks, stdoutDecoder],
+          [proc.stderr, stderrChunks, stderrDecoder],
         ] as const) {
-          stream.on("data", (chunk: Buffer) => {
+          stream?.on("data", (chunk: Buffer) => {
             totalBytes += chunk.length;
             if (totalBytes <= this.#hardCapBytes) {
               chunks.push(chunk);

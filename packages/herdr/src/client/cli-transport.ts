@@ -35,6 +35,7 @@ export async function invokeCli(binary: string, argv: readonly string[], env: Re
   if (options.signal?.aborted) throw new HerdrError('cli-aborted', 'CLI request aborted');
   return new Promise((resolve, reject) => {
     const child = spawn(binary, [...argv], { env: { ...env }, stdio: ['pipe', 'pipe', 'pipe'], shell: false });
+    child.once('error', error => stop(new HerdrError((error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing-hc' : 'spawn-error', error.message, { pid: child.pid })));
     if (child.pid !== undefined) { try { options.processObserver?.started(child.pid); } catch { /* Observation must not change transport cleanup. */ } }
     const stdout: Buffer[] = []; const stderr: Buffer[] = []; let size = 0; let errorSize = 0; let failure: HerdrError | null = null;
     let finished = false;
@@ -46,7 +47,7 @@ export async function invokeCli(binary: string, argv: readonly string[], env: Re
       clearTimeout(deadline);
       if (child.pid !== undefined) child.kill('SIGTERM');
       killTimer = setTimeout(() => {
-        if (child.pid !== undefined) child.kill('SIGKILL');
+        child.kill('SIGKILL');
         reapTimer = setTimeout(() => {
           finished = true; cleanup();
           reject(new HerdrError(error.code, error.message, { pid: child.pid, timeoutMs, unreaped: true }));
@@ -57,10 +58,9 @@ export async function invokeCli(binary: string, argv: readonly string[], env: Re
     const deadline = setTimeout(() => stop(new HerdrError('cli-timeout', `CLI request exceeded ${timeoutMs} ms`, { pid: child.pid, timeoutMs })), timeoutMs);
     options.signal?.addEventListener('abort', aborted, { once: true });
     const overflow = (limit: number, source: 'reply' | 'error-output') => stop(new HerdrError('reply-too-large', `CLI reply exceeded its byte limit (${limit} bytes)`, { pid: child.pid, limit, source }));
-    child.stdout.on('data', (bytes: Buffer) => { if (failure) return; size += bytes.length; if (size > maxBytes) overflow(maxBytes, 'reply'); else stdout.push(bytes); });
+    child.stdout?.on('data', (bytes: Buffer) => { if (failure) return; size += bytes.length; if (size > maxBytes) overflow(maxBytes, 'reply'); else stdout.push(bytes); });
     const stderrLimit = options.raw ? SINGLE_REPLY_BYTES : Math.min(maxBytes, SINGLE_REPLY_BYTES);
-    child.stderr.on('data', (bytes: Buffer) => { if (failure) return; errorSize += bytes.length; if (errorSize > stderrLimit) overflow(stderrLimit, 'error-output'); else stderr.push(bytes); });
-    child.once('error', error => stop(new HerdrError((error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing-hc' : 'spawn-error', error.message, { pid: child.pid })));
+    child.stderr?.on('data', (bytes: Buffer) => { if (failure) return; errorSize += bytes.length; if (errorSize > stderrLimit) overflow(stderrLimit, 'error-output'); else stderr.push(bytes); });
     child.once('close', (code, signal) => {
       if (finished) return;
       if (child.pid !== undefined) { try { options.processObserver?.exited(child.pid); } catch { /* Missing evidence stays unknown. */ } }
@@ -87,7 +87,7 @@ export async function invokeCli(binary: string, argv: readonly string[], env: Re
       if (options.raw) { resolve(Buffer.concat(stdout)); return; }
       try { resolve(parseJson(Buffer.concat(stdout))); } catch (e) { reject(e); }
     });
-    child.stdin.on('error', () => {
+    child.stdin?.on('error', () => {
       if ((options.raw || options.strictInput) && input !== undefined) stop(new HerdrError('stdin-error', 'CLI could not receive the complete request', { pid: child.pid }));
     });
     if (input !== undefined && options.onStdinHandoff) {
@@ -99,8 +99,8 @@ export async function invokeCli(binary: string, argv: readonly string[], env: Re
         }
       };
       child.once('spawn', () => { spawned = true; reportHandoff(); });
-      child.stdin.once('finish', () => { inputFinished = true; reportHandoff(); });
+      child.stdin?.once('finish', () => { inputFinished = true; reportHandoff(); });
     }
-    child.stdin.end(input);
+    child.stdin?.end(input);
   });
 }

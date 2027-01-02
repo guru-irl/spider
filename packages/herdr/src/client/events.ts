@@ -69,8 +69,9 @@ export function createHcEventStream(options: HcClientOptions): HcEventStream {
     // hc auto-starts absent cores. No await between the socket probe and spawn:
     // only a core exiting in this unavoidable check-then-call gap can race us.
     const child = spawn(options.binary, ['events', '--json'], { env: { ...env }, stdio: ['pipe', 'pipe', 'pipe'], shell: false });
+    child.once('error', error => fail(new HerdrError((error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing-hc' : 'events-disconnected', error.message)));
     const stopChild = createChildTerminator(child);
-    children.set(child, stopChild); child.stdin.end(); let pending: Buffer[] = []; let pendingBytes = 0; let stderrBytes = 0;
+    children.set(child, stopChild); child.stdin?.end(); let pending: Buffer[] = []; let pendingBytes = 0; let stderrBytes = 0;
     let lastAt = Date.now(); let initial = true; let failed = false; let terminalFailure = false;
     const watchdog = setInterval(() => { if (Date.now() - lastAt >= 30000) void stopChild(); }, 1000); watchdog.unref();
     const fail = (error: Error) => {
@@ -80,7 +81,7 @@ export function createHcEventStream(options: HcClientOptions): HcEventStream {
       if (terminalFailure) { ready = Promise.reject(error); void ready.catch(() => {}); }
       void stopChild();
     };
-    child.stdout.on('data', (bytes: Buffer) => {
+    child.stdout?.on('data', (bytes: Buffer) => {
       if (disposed || failed) return;
       let offset = 0;
       while (offset < bytes.length) {
@@ -120,8 +121,7 @@ export function createHcEventStream(options: HcClientOptions): HcEventStream {
         } catch (error) { fail(error instanceof Error ? error : new HerdrError('invalid-reply', 'Invalid event')); return; }
       }
     });
-    child.stderr.on('data', (bytes: Buffer) => { stderrBytes += bytes.length; if (stderrBytes > maxErrorBytes) fail(new HerdrError('reply-too-large', `Event stderr exceeded its byte limit (${maxErrorBytes} bytes)`, { source: 'error-output' })); });
-    child.once('error', error => fail(new HerdrError((error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing-hc' : 'events-disconnected', error.message)));
+    child.stderr?.on('data', (bytes: Buffer) => { stderrBytes += bytes.length; if (stderrBytes > maxErrorBytes) fail(new HerdrError('reply-too-large', `Event stderr exceeded its byte limit (${maxErrorBytes} bytes)`, { source: 'error-output' })); });
     child.once('close', () => {
       clearInterval(watchdog); children.delete(child);
       if (disposed || terminalFailure) return;

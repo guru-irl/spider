@@ -16,6 +16,7 @@ export async function invokeExecResult(
   if (options.signal?.aborted) return { exit: null, signal: null, stdout: Buffer.alloc(0), hcError: 'cli-aborted' };
   return new Promise(resolve => {
     const child = spawn(binary, [...argv], { env: { ...env }, stdio: ['pipe', 'pipe', 'pipe'], shell: false, detached: process.platform !== 'win32' });
+    child.once('error', () => stop('spawn-error'));
     const out: Buffer[] = [], err: Buffer[] = [];
     let size = 0, errorSize = 0, failure: string | undefined;
     const stop = (reason: string) => {
@@ -30,24 +31,23 @@ export async function invokeExecResult(
         }
       } catch { /* The group may already be gone. */ }
       // Detached descendants can outlive the group with a copy of a pipe.
-      child.stdin.destroy(); child.stdout.destroy(); child.stderr.destroy();
+      child.stdin?.destroy(); child.stdout?.destroy(); child.stderr?.destroy();
       resolve({ exit: null, signal: null, stdout: Buffer.alloc(0), hcError: reason });
     };
     const aborted = () => stop('cli-aborted');
     const timer = setTimeout(() => stop('cli-timeout'), options.timeoutMs);
     options.signal?.addEventListener('abort', aborted, { once: true });
-    child.stdout.on('data', (chunk: Buffer) => {
+    child.stdout?.on('data', (chunk: Buffer) => {
       size += chunk.length;
       if (size > options.maxStdout) stop('reply-too-large');
       else out.push(Buffer.from(chunk));
     });
-    child.stderr.on('data', (chunk: Buffer) => {
+    child.stderr?.on('data', (chunk: Buffer) => {
       const remaining = Math.max(0, 4096 - errorSize);
       if (remaining) err.push(Buffer.from(chunk.subarray(0, remaining)));
       errorSize += chunk.length;
     });
-    child.once('error', () => stop('spawn-error'));
-    child.stdin.on('error', () => { if (options.stdin !== undefined) stop('stdin-error'); });
+    child.stdin?.on('error', () => { if (options.stdin !== undefined) stop('stdin-error'); });
     child.once('close', (exit, signal) => {
       clearTimeout(timer);
       options.signal?.removeEventListener('abort', aborted);
@@ -64,7 +64,7 @@ export async function invokeExecResult(
       }
       resolve({ exit, signal, stdout: Buffer.concat(out), ...(hcError ? { hcError } : {}) });
     });
-    child.stdin.end(options.stdin === undefined ? undefined : Buffer.from(options.stdin));
+    child.stdin?.end(options.stdin === undefined ? undefined : Buffer.from(options.stdin));
   });
 }
 

@@ -31,7 +31,7 @@ Spider bundles the superpowers workflow skills and 33 skills adapted from [pstac
 - Spider uses `better-sqlite3`, a Node addon, and `sqlite-vec`, a platform library. Build the addon for pi's Node ABI.
 - If no native prebuild is available, `better-sqlite3` needs Python and a C or C++ toolchain for `node-gyp`.
 - CI runs on Linux. The workflows do not cover other operating systems.
-- Memory review and background learning use `github-copilot/gpt-6-luna`. Skill review uses `github-copilot/gpt-6-luna` at xhigh thinking. Sign in to GitHub Copilot with pi's `/login`, or [configure another authenticated provider](guide/configuration.md#reviewer-and-learner-models).
+- Memory review and background learning use `github-copilot/gpt-6-luna` by default. Skill review uses the same model at xhigh thinking.
 
 ## Install, update, and remove
 
@@ -70,31 +70,26 @@ pi remove npm:@guru-irl/spider@https://github.com/guru-irl/spider/releases/lates
 
 A version-specific URL stays on that release. If you already installed from one, run the `pi install` command above to switch to the latest-release URL. If the latest release has no alias yet, use the version-specific command on its release page.
 
-To pin a specific release, use the versioned URL from its release notes. The following example requires a published `v0.1.0` release:
+To pin a specific release, choose a version from the [releases page](https://github.com/guru-irl/spider/releases). Replace `replace-with-release-version` below with its version number without the leading `v`:
 
 ```bash
-pi install npm:@guru-irl/spider@https://github.com/guru-irl/spider/releases/download/v0.1.0/guru-irl-spider-0.1.0.tgz
+VERSION=replace-with-release-version
+pi install "npm:@guru-irl/spider@https://github.com/guru-irl/spider/releases/download/v${VERSION}/guru-irl-spider-${VERSION}.tgz"
 ```
 
 Keep `@guru-irl/spider@` before the URL. Pi needs the package name to find the installed extension. Run `pi list` to see the configured source. After installation or an update, start pi again and run `/doctor` to check the installation. Each release includes `SHA256SUMS` for its tarball. See the [release verification instructions](release-process.md#install-or-verify-the-release).
 
-The versioned URL pins the version. To refresh a pinned installation without choosing another release, quit pi and run:
+To reinstall the same pinned version, quit pi and run the same `pi install` command again. `pi update` normally skips a version that is already current. To change versions, run `pi install` with the new release's command. Pi replaces the entry for the same package name. Start pi again after either change.
+
+To remove the pinned release package, quit pi and run the following command with `VERSION` set as above:
 
 ```bash
-pi update npm:@guru-irl/spider@https://github.com/guru-irl/spider/releases/download/v0.1.0/guru-irl-spider-0.1.0.tgz
-```
-
-This does not select a newer release. To change versions, run `pi install` with the new release's command. Pi replaces the entry for the same package name. Start pi again after either change.
-
-To remove the release package, quit pi and run:
-
-```bash
-pi remove npm:@guru-irl/spider@https://github.com/guru-irl/spider/releases/download/v0.1.0/guru-irl-spider-0.1.0.tgz
+pi remove "npm:@guru-irl/spider@https://github.com/guru-irl/spider/releases/download/v${VERSION}/guru-irl-spider-${VERSION}.tgz"
 ```
 
 ### Install a clone for development
 
-Use a clone if you want to change spider or build it yourself. Do not load a clone and a release package at the same time.
+Use a clone if you want to change spider or build it yourself. Do not load a clone and a release package at the same time. On Linux x64, prefix `npm ci` with `ONNXRUNTIME_NODE_INSTALL_CUDA=skip`.
 
 ```bash
 git clone https://github.com/guru-irl/spider.git
@@ -331,7 +326,7 @@ By default, `memory.snapshotCharCap` does not limit active memory injected into 
 | Repository | `<git-common-dir>/spider/repo.db` | Memory, skills, embeddings, curator state, skill review queue. |
 | Worktree | `<worktree>/.spider/project.db` | Sessions, runs, Ledger work and reports, content, events, embeddings. |
 
-Sibling worktrees share repository memory and skills, but not runs or Ledger work. Temporary files and logs live under `<worktree>/.spider/`. Global work uses `~/.pi/agent/spider/`. Spider writes a managed block between `<!-- spider:start -->` and `<!-- spider:end -->` in `~/.pi/agent/AGENTS.md` when it activates. Keep personal notes outside the markers. Spider overwrites their contents.
+Sibling worktrees share repository memory and skills, but not runs or Ledger work. Temporary files and logs live under `<worktree>/.spider/`. Global work uses `~/.pi/agent/spider/`. The [managed instructions](../README.md#install) are between `<!-- spider:start -->` and `<!-- spider:end -->`. Spider replaces the block's contents when it activates.
 
 Databases, local config, logs, and temporary files stay on the machine by default. Never commit them. This repository's ignore rules cover the worktree files.
 
@@ -380,6 +375,8 @@ Run `/herdr-setup` in pi to print the exact setup and doctor commands. Run setup
 When you move a session through Herdr, the move popup shows four phases: Preparing, Stopping, Copying, and Starting. Check marks show the completed phases. The sidebar and machine pill show the current phase and elapsed seconds until the session arrives. If Herdr cannot reopen the session in the same tab, the popup tells you how to reopen it.
 
 Roaming is disabled by default; `spider roam enable` turns it on. It requires Herdr on each machine, and your Mac's Herdr must reach each machine over SSH. Upgrade all roaming machines together.
+
+For a global `pi install`, the shell command is normally `~/.pi/agent/npm/node_modules/.bin/spider`. If `PI_CODING_AGENT_DIR` is set, use its value instead of `~/.pi/agent`. Add that `node_modules/.bin` directory to your `PATH`, or use the full path. A linked clone uses `~/.local/bin/spider`.
 
 Use `spider roam relocate <session> <machine>` on your Mac (the roaming hub in this preview) to move a running session. To bring it back, use the same command with `mac` as the destination. Herdr switches between a native pane and a remote view as described under [Cross-machine panes](guide/herdr.md#hand-started-agents-and-remote-views). If a move pauses, follow its recovery instructions rather than copying the transcript or opening a second copy.
 

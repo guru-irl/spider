@@ -14,6 +14,12 @@ On Linux x64, prefix the GitHub tarball command below with `ONNXRUNTIME_NODE_INS
 
 2. Start pi and run `/doctor`.
 
+For memory review and learning, sign in to GitHub Copilot with pi's `/login`, or [choose another provider](docs/guide/configuration.md#reviewer-and-learner-models).
+
+Spider blocks the agent's built-in `bash` tool by default. See [execution](docs/guide/using-spider.md#execution) to allow it.
+
+On startup, Spider adds a marked block to pi's instructions, normally `~/.pi/agent/AGENTS.md`. Keep your notes outside the markers. See [data and privacy](docs/reference.md#data-and-privacy).
+
 Or ask your agent to set up spider:
 
 ```text
@@ -92,7 +98,7 @@ Start a session on your Mac and continue it on a Linux machine without opening a
 
 Herdr shows the progress and reopens the session, in the same tab when it can. Subagents and background jobs must finish before a session can move. Your checkout and uncommitted changes stay where they are, on both machines.
 
-Roaming is off by default. Every machine needs Herdr, and your Mac's Herdr must reach each one over SSH. Upgrade all of them together. To set it up, follow the [roaming guide](docs/guide/roaming.md). If you have an older setup, start with the [upgrade guide](docs/guide/roaming-upgrade.md). The [roaming reference](docs/reference.md#roaming-preview) lists every command.
+Roaming is off by default. Every machine needs Herdr, and your Mac's Herdr must reach each one over SSH. Upgrade all of them together. To set it up, follow the [roaming guide](docs/guide/roaming.md). If you have an older setup, start with the [upgrade guide](docs/guide/roaming-upgrade.md). The [roaming reference](docs/reference.md#roaming-preview) lists the commands and where to find the shell executable.
 
 ![Herdr shows a session moving to build-box, with its progress in the sidebar, the machine label, and a popup](docs/assets/readme/roaming.png)
 

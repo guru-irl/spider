@@ -1,6 +1,6 @@
 # Manage roaming boxes
 
-Run enrollment, upgrades, and removal on the Mac hub. Run each box's enable and disable commands from a terminal on that box's Herdr core.
+Run enrollment, upgrades, and removal on the Mac hub. Run each box's enable and disable commands from a terminal on that box's Herdr core. See the [roaming reference](../reference.md#roaming-preview) for the shell command's location.
 
 At every install and upgrade, Roam replaces the box's Pi `theme` and the Spider `ui.*` values carried from the hub. On upgrade, `--no-settings` keeps the box's own theme choice while still carrying the theme files and `ui.*` settings.
 
@@ -10,7 +10,7 @@ When Roam writes the look, the agent folder, its `themes` folder, and the Spider
 
 ## Enroll another box
 
-1. Keep roaming enabled on the hub. Choose an unused alias and check that its Herdr route reaches the intended Linux box. Use a separate Linux user service environment for each box.
+1. For a new hub, run `spider roam setup` on the Mac. If there is no Herdr configuration, pass `--hc <absolute-path-to-hc>`. Run `spider roam doctor` and follow its instructions, then run `spider roam enable`. Choose an unused alias and check that its Herdr route reaches the intended Linux box. Use a separate Linux user service environment for each box.
 2. Choose fresh paths for the Spider root, npm prefix, and Pi agent directory. Sign in to Pi in that agent directory before enrollment. Enrollment keeps the box's sign-in and other Pi agent settings.
 3. Run `spider roam enroll <alias>` on the hub with the paths and authentication options shown in `spider --help`. Check the destination paths and release before confirming. If the result is pending, repeat the same request with the same operation ID, if one was assigned. Use the abandon form only for an unpublished attempt that the command confirms can be abandoned.
 4. From a terminal on the enrolled box's Herdr core, run the enable command printed by enrollment. Enrollment leaves the box disabled until you run that command.

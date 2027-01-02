@@ -40,6 +40,8 @@ export interface Harness {
   notifications: { text: string; level?: string }[];
   entries: SessionEntry[];
   appendEntry: Mock<(customType: string, data?: unknown) => void>;
+  appendMessage(message: Extract<SessionEntry, { type: "message" }>["message"]): void;
+  omitMessage(id: string): void;
   getEntries(): SessionEntry[];
   getSessionId(): string;
   branch(id: string | null): void;
@@ -77,7 +79,10 @@ export function setup(time: SchedulerTimeMath = fakeTime(), saved?: { sessionId:
   const ctx = {
     mode: "tui",
     isIdle: () => idle,
-    sessionManager: { getEntries: () => structuredClone(entries), getSessionId: () => sessionId },
+    sessionManager: {
+      getEntries: () => structuredClone(entries), getSessionId: () => sessionId,
+      getLeafId: () => leafId, getEntry: (id: string) => entries.find(entry => entry.id === id),
+    },
     ui: { notify: (text: string, level?: string) => { notifications.push({ text, level }); } },
   } as ExtensionContext;
   const { scheduler: runtime } = registerLoopSchedule(pi as unknown as ExtensionAPI, time);
@@ -86,6 +91,14 @@ export function setup(time: SchedulerTimeMath = fakeTime(), saved?: { sessionId:
   };
   return {
     runtime, ctx, messages, notifications, entries, appendEntry,
+    appendMessage(message) {
+      const entry: SessionEntry = { type: "message", message, id: `entry-${entries.length}`, parentId: leafId, timestamp: new Date().toISOString() };
+      entries.push(entry); leafId = entry.id;
+    },
+    omitMessage(id) {
+      const entry: SessionEntry = { type: "context_edit", targetId: id, replacement: null, id: `entry-${entries.length}`, parentId: leafId, timestamp: new Date().toISOString() };
+      entries.push(entry); leafId = entry.id;
+    },
     getEntries: () => structuredClone(entries), getSessionId: () => sessionId,
     branch: id => { leafId = id; },
     snapshots: () => structuredClone(entries.filter(e => e.type === "custom" && e.customType === "spider-triggers").map(e => e.type === "custom" ? e.data as TriggerSnapshot : undefined) as TriggerSnapshot[]),

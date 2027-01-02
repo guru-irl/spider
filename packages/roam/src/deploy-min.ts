@@ -134,7 +134,7 @@ export async function deployFleet<Site>(sites: Site[], trial: boolean,
     else committed = true;
   } catch (failure) {
     errors.push(failure);
-    // No Pi has restarted yet, so no store has newer writes than its backup.
+    // A legacy backup can overwrite writes made by an unknown process.
     if (migrating) await each('restore', true);
     await each('revert', true, [], revertBroken);
     // Hub sync runs each box's command, so keep it off if recovery left a site stopped.

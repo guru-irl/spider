@@ -269,7 +269,7 @@ export function ownRpcChild(child: ChildProcess, prompt: string, onEvent?: (even
   child.stderr?.on("error", error => report({ type: "warning", message: `Child stderr failed: ${error.message}` }));
   // A child's diagnostics must not fill stderr while the parent is busy.
   child.stderr?.on("data", chunk => { stderrTail = (stderrTail + String(chunk)).slice(-4096); });
-  attachRpcReader(child.stdout!, event => {
+  if (child.stdout) attachRpcReader(child.stdout, event => {
     if (event.type === "extension_ui_request") {
       if (["select", "confirm", "input", "editor"].includes(event.method)) {
         send({ type: "extension_ui_response", id: event.id, cancelled: true });

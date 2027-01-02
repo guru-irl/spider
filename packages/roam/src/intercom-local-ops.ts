@@ -34,6 +34,7 @@ export async function runForeground(argv: readonly string[], options: { timeoutM
       !Number.isSafeInteger(options.maxBytes) || options.maxBytes < 1) throw new Error("invalid-intercom-operation");
   return new Promise((resolve, reject) => {
     const child = spawn(argv[0], [...argv.slice(1)], { shell: false, detached: false, stdio: ["ignore", "pipe", "pipe"] });
+    child.once("error", error => { failure ??= error; });
     const chunks: Buffer[] = [], errors: Buffer[] = [];
     let size = 0, errorSize = 0, failure: Error | null = null, killTimer: NodeJS.Timeout | undefined;
     const terminate = (error: Error) => {
@@ -41,15 +42,14 @@ export async function runForeground(argv: readonly string[], options: { timeoutM
       killTimer = setTimeout(() => child.kill("SIGKILL"), 500); killTimer.unref();
     };
     const timer = setTimeout(() => terminate(new Error("intercom-command-timeout")), options.timeoutMs); timer.unref();
-    child.stdout.on("data", chunk => {
+    child.stdout?.on("data", chunk => {
       const bytes = Buffer.from(chunk); size += bytes.length;
       if (size > options.maxBytes) terminate(new Error("intercom-command-output-too-large")); else chunks.push(bytes);
     });
-    child.stderr.on("data", chunk => {
+    child.stderr?.on("data", chunk => {
       const bytes = Buffer.from(chunk); errorSize += bytes.length;
       if (errorSize <= options.maxBytes) errors.push(bytes); else errors.length = 0;
     });
-    child.once("error", error => { failure ??= error; });
     child.once("close", code => {
       clearTimeout(timer); if (killTimer) clearTimeout(killTimer);
       if (failure) { reject(failure); return; }

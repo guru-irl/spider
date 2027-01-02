@@ -297,8 +297,8 @@ async function launch(root: string): Promise<void> {
       const timer = setTimeout(() => reject(new Error('Feed reader did not start')), 10000);
       child.once('error', error => { clearTimeout(timer); reject(error); });
       child.once('exit', () => { clearTimeout(timer); reject(new Error(errors || 'Feed reader exited before ready')); });
-      child.stderr!.on('data', data => { errors = (errors + String(data)).slice(-4096); });
-      child.stdout!.on('data', data => {
+      child.stderr?.on('data', data => { errors = (errors + String(data)).slice(-4096); });
+      child.stdout?.on('data', data => {
         text += String(data);
         if (text.length > 4096) { clearTimeout(timer); reject(new Error('Invalid reader acknowledgement')); }
         else if (text.includes('\n')) { clearTimeout(timer); resolveReady(text.slice(0, text.indexOf('\n'))); }
@@ -307,7 +307,7 @@ async function launch(root: string): Promise<void> {
     const parsed = JSON.parse(ready) as FeedReaderConnection & { error?: string };
     if (parsed.error) throw Object.assign(new Error(parsed.error), { code: parsed.error });
     if (!isConnection(parsed) || parsed.pid !== child.pid) throw new Error('Invalid reader acknowledgement');
-    process.stdout.write(ready + '\n'); child.stdout!.destroy(); child.stderr!.destroy(); child.unref();
+    process.stdout.write(ready + '\n'); child.stdout?.destroy(); child.stderr?.destroy(); child.unref();
   } catch (error) { child.kill('SIGTERM'); throw error; }
 }
 export async function runFeedReaderCli(argv: readonly string[], movePoller?: (root: string) => MovePoller): Promise<number> {

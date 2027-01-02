@@ -327,6 +327,8 @@ export async function runRemoteRuntime(requestFile: string): Promise<number> {
     });
     let publication = Promise.resolve();
     const capture = async (stream: PayloadStream) => {
+      const output = child?.[stream];
+      if (!output) return;
       let pending = Buffer.alloc(0);
       let failure: unknown;
       const flush = (force: boolean) => {
@@ -353,7 +355,7 @@ export async function runRemoteRuntime(requestFile: string): Promise<number> {
       };
       const timer = setInterval(() => { void flush(true).catch(error => { failure = error; forward('SIGTERM'); }); }, 100);
       try {
-        for await (const data of child![stream]!) {
+        for await (const data of output) {
           if (failure) throw failure;
           pending = Buffer.concat([pending, Buffer.from(data)]);
           await flush(false);

@@ -15,7 +15,7 @@ const namespace = env.HC_SESSION?.trim() || 'default';
 const socket = env.HC_SOCKET || (env.XDG_STATE_HOME ? join(env.XDG_STATE_HOME, 'herdr-core', namespace, `${namespace}.sock`) : null);
 appendFileSync(log, JSON.stringify({ at: Date.now(), pid: process.pid, ppid: process.ppid, argv: process.argv.slice(2), namespace, socket, cwd: process.cwd(), terminal: env.HC_TERMINAL_ID ?? null }) + '\n');
 // Listen before the start: a stop in between would end only this wrapper and leave hc running with the caller's pipes.
-for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(signal, () => child.kill(signal));
+for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP', 'SIGALRM']) process.on(signal, () => child.kill(signal));
 const child = spawn(real, process.argv.slice(2), { env, stdio: 'inherit' });
 child.once('error', error => { process.stderr.write(`hc-record: ${error.message}\n`); process.exit(98); });
 child.once('exit', (code, signal) => { if (signal) { process.removeAllListeners(signal); process.kill(process.pid, signal); } else process.exit(code ?? 1); });

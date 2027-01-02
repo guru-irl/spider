@@ -29,8 +29,9 @@ export function createMachineStatusPorts(root: string, options: { env?: Readonly
   const children = new Map<ChildProcess, () => void>();
   let disposed = false;
   const stop = (child: ChildProcess) => {
+    if (child.pid === undefined) return;
     try {
-      if (process.platform !== 'win32' && child.pid) process.kill(-child.pid, 'SIGKILL');
+      if (process.platform !== 'win32') process.kill(-child.pid, 'SIGKILL');
       else child.kill?.('SIGKILL');
     } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error; }
   };

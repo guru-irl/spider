@@ -1,6 +1,7 @@
 import { registryDirectories, repositoryDirectories } from "@spider/context";
 import { existsSync } from "node:fs";
 import { openGlobalReadOnly, openForWrite, openExistingStore, resolveProject } from "@spider/db-core";
+import { liveStore } from "../session-run-db.js";
 import type { ConversationJob, ConversationTarget } from "./protocol.js";
 
 export function resolveTarget(cwd: string, job?: ConversationJob["type"]): ConversationTarget | undefined {
@@ -15,7 +16,7 @@ export function resolveTarget(cwd: string, job?: ConversationJob["type"]): Conve
     const registry = registryDirectories(handle, info.repoKey);
     return {
       open() {
-        if (job !== "sweep") return openForWrite(info, "repo");
+        if (job !== "sweep") return liveStore(info, "repo");
         const db = openExistingStore(info, "repo");
         if (!db) throw new Error("Conversation store disappeared before the sweep");
         try { return openForWrite(info, "repo", undefined, db); }

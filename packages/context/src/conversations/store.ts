@@ -52,6 +52,7 @@ export interface Batch {
 }
 
 export function commitBatch(db: Db, batch: Batch): { inserted: number } | "conflict" {
+  db.openForWrite?.();
   const { session, rows, progress } = batch;
   return db.withRetry(db.raw.transaction((): { inserted: number } | "conflict" => {
     const current = readProgress(db, session.id);

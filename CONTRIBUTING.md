@@ -70,7 +70,7 @@ export ROAM_V14_SOURCE LEDGER_V14_SOURCE ROAM_V14_REQUIRED=1
 [[ -d "$ROAM_V14_SOURCE" && -d "$LEDGER_V14_SOURCE" && "$ROAM_V14_SOURCE" != "$LEDGER_V14_SOURCE" ]] || exit 1
 ```
 
-The offline command never fetches. If a pinned commit is missing, replace the first line above with `archives=$(bash scripts/ci/roam-v14-source.sh) || exit 1`. That command fetches missing commits from `origin` into a temporary repository. Each run creates clean archives under the checkout's ignored `.spider/scratch` directory.
+The offline command never fetches. If it reports missing commits, run `git fetch --no-tags origin <commit>` for each one, then start again. Each run creates clean archives under the checkout's ignored `.spider/scratch` directory.
 
 ### CI checks
 

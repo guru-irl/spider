@@ -103,6 +103,7 @@ test.each([
 test.each([
   ['fullscreen', '1.10.0'], ['regular', '1.10.0'],
   ['fullscreen', '1.11.0'], ['regular', '1.11.0'],
+  ['fullscreen', '1.12.0'], ['regular', '1.12.0'],
 ] as const)('Pi %s mode opens Run View on %s', async (mode, version) => {
   const f = fixture(mode, { version });
   await f.direct();
@@ -356,7 +357,7 @@ test.each([
   expect(notify).not.toHaveBeenCalled();
 });
 
-test.each(['1.2.0', '1.12.0'])('unsupported Pi %s keeps the table available and leaves focus there', async version => {
+test.each(['1.2.0', '1.13.0'])('unsupported Pi %s keeps the table available and leaves focus there', async version => {
   const f = fixture('regular', { version });
   await f.table();
   const focus = f.tui.getFocusedComponent();

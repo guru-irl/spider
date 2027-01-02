@@ -223,8 +223,11 @@ export function createPaneProxyTty(options: { pythonBinary?: string; inputFd?: n
   // Initialize them while the inherited terminal is still present.
   void process.stdout; void process.stderr;
   const helper = spawn(options.pythonBinary ?? '/usr/bin/python3', ['-c', PROXY_TTY_PROGRAM, Buffer.from(PROXY_RESET_MODES).toString('hex'), '3', '4'], { env: options.env ?? process.env, stdio: [options.inputFd ?? 0, options.outputFd ?? 1, 2, 'pipe', 'pipe'] });
-  const controlStream = helper.stdio[3]; const eventStream = helper.stdio[4];
-  if (!(controlStream instanceof Writable) || !(eventStream instanceof Readable)) throw new HerdrError('tty-unavailable', 'TTY gate pipes unavailable');
+  const controlStream = helper.stdio?.[3]; const eventStream = helper.stdio?.[4];
+  if (!(controlStream instanceof Writable) || !(eventStream instanceof Readable)) {
+    helper.once('error', () => {});
+    throw new HerdrError('tty-unavailable', 'TTY gate pipes unavailable');
+  }
   const control: Writable = controlStream; const events: Readable = eventStream;
   let sequence = 0; let buffer = ''; let ended = false; let gate: ProxyInputGate | null = null;
   const replies = new Map<number, { resolve(): void; reject(error: unknown): void }>();

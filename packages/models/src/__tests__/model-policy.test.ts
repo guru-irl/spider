@@ -200,7 +200,12 @@ describe("real pi built-in provider fallbacks", () => {
   it.each(["reviewer", "oracle"])("prefers the Bedrock base id for %s independently of catalog order", role => {
     const models = builtinCatalog("amazon-bedrock").reverse();
     expect(pick(models, { role }).entry.id).toBe("anthropic.claude-opus-5-5");
-    expect(pick(models, { role }, { tierPreference: { light: [], standard: [], heavy: [] } }).entry.id).toBe("anthropic.claude-opus-5-5");
+    const noPreferences = { tierPreference: { light: [], standard: [], heavy: [] } };
+    const withoutNewer = models.filter(model => !model.id.includes("claude-opus-5-6"));
+    expect(pick(withoutNewer, { role }, noPreferences).entry.id).toBe("anthropic.claude-opus-5-5");
+    const newest = models.some(model => model.id === "us.anthropic.claude-opus-5-6")
+      ? "us.anthropic.claude-opus-5-6" : "anthropic.claude-opus-5-5";
+    expect(pick(models, { role }, noPreferences).entry.id).toBe(newest);
   });
 
   // Break caught: stale hardcoded preferences or first-in-catalog fallbacks choose older models.

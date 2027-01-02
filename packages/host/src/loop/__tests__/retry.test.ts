@@ -204,7 +204,7 @@ describe("unanswered scheduled prompts", () => {
     if (how === "closed") await h.emit("session_shutdown");
     vi.setSystemTime(NOW + 60 * 60 * MINUTE);
     if (how === "closed") h = await h.restart("resume");
-    await vi.advanceTimersByTimeAsync(31_000);
+    await vi.advanceTimersByTimeAsync(how === "closed" ? 0 : 30_000);
     expect(h.prompts()).toHaveLength(how === "closed" ? 1 : before + 1);
     await finish(h);
     await vi.advanceTimersByTimeAsync(20 * MINUTE);
@@ -231,12 +231,16 @@ describe("unanswered scheduled prompts", () => {
     const regular = Array.from({ length: 9 }, (_, i) => NOW + MINUTE + i * day);
     time.occurrences.set("0 0 * * *", regular);
     const h = setup(time); await h.runtime.loop({ cron: "0 0 * * *", prompt: "daily" }, h.ctx);
-    let seen = 0; const sent: number[] = [];
+    let seen = 0, sentAtLimit = 0; const sent: number[] = [];
     for (let i = 0; i < 3 * 24 * 60; i++) {
       await vi.advanceTimersByTimeAsync(MINUTE);
       if (h.prompts().length > seen) { seen = h.prompts().length; sent.push(Date.now()); await finish(h); }
+      if (!sentAtLimit && h.notifications.some(n => n.level === "error")) sentAtLimit = seen;
     }
-    expect(h.notifications.filter(n => n.level === "error").length).toBeGreaterThan(0);
+    expect(h.notifications.find(n => n.level === "error")?.text).toContain("It runs again at its next regular time.");
+    // The next regular time starts a fresh count, so its own repeats follow.
+    expect(sentAtLimit).toBeGreaterThan(0);
+    expect(seen - sentAtLimit).toBeGreaterThan(3);
     expect(regular.slice(0, 3).every(at => sent.some(t => Math.abs(t - at) <= MINUTE))).toBe(true);
     expect(seen).toBeLessThanOrEqual(3 * 26);
   });
@@ -269,6 +273,28 @@ describe("unanswered scheduled prompts", () => {
     await h.emit("agent_start"); h.branch(earlier); h.appendMessage(error());
     await h.emit("agent_settled", { aborted: false });
     await vi.advanceTimersByTimeAsync(60 * MINUTE); expect(h.prompts()).toHaveLength(2);
+  });
+
+  it.each(["one-shot", "slash loop", "slash loop beside a later trigger"])("does not repeat a %s without a run when a later run fails", async kind => {
+    const h = setup();
+    if (kind === "slash loop beside a later trigger") await h.runtime.schedule({ name: "later", delaySeconds: 3600, prompt: "later work" }, h.ctx);
+    if (kind === "one-shot") { await h.runtime.schedule({ delaySeconds: 60, prompt: "refused" }, h.ctx); await vi.advanceTimersByTimeAsync(MINUTE); }
+    else await h.slash("/done-at-once");
+    expect(h.prompts()).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(5000);
+    await finish(h);
+    await vi.advanceTimersByTimeAsync(30 * MINUTE);
+    expect(h.prompts()).toHaveLength(1);
+  });
+
+  it("still repeats a prompt whose run starts after the gate would expire", async () => {
+    const h = setup(); await h.runtime.schedule({ delaySeconds: 60, prompt: "slow start" }, h.ctx);
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    h.setIdle(false); await vi.advanceTimersByTimeAsync(2 * MINUTE);
+    await h.emit("agent_start"); h.appendMessage(error()); h.setIdle(true);
+    await h.emit("agent_settled", { aborted: false });
+    await vi.advanceTimersByTimeAsync(10 * MINUTE);
+    expect(h.prompts()).toEqual(["slow start", expect.stringContaining("Sent again")]);
   });
 
   it("does not save or retry when ownership is lost before settlement", async () => {

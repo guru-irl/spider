@@ -256,11 +256,13 @@ export class SessionScheduler {
   private arm(immediate = false): void {
     clearTimeout(this.timer); this.timer = undefined;
     const times = [...this.triggers.values()].flatMap(t => t.nextAt === null ? [] : [t.nextAt]);
-    if (!times.length) return;
+    // Without a run, the gate must expire even with no trigger left, or a later run would claim it.
+    const gateExpiry = this.gate && !this.gate.started ? this.gate.sentAt + 5000 : undefined;
+    if (!times.length && gateExpiry === undefined) return;
     const now = Date.now();
     const next = Math.min(...times);
     let delay = next <= now ? 1000 : Math.min(30_000, next - now);
-    if (next <= now && this.gate && !this.gate.started && now < this.gate.sentAt + 5000) delay = Math.min(delay, this.gate.sentAt + 5000 - now);
+    if (gateExpiry !== undefined) delay = Math.min(delay, now < gateExpiry ? gateExpiry - now : 1000);
     this.timer = setTimeout(() => { this.timer = undefined; this.reconcile(); }, immediate ? 0 : delay).unref();
   }
   private reconcile(): void {
@@ -338,7 +340,7 @@ export class SessionScheduler {
       retry: failures > MAX_REPEATS ? undefined : { failures, scheduledAt: nextAt === regularAt ? regularAt : trigger.retry?.scheduledAt ?? trigger.nextAt! },
     } as Trigger);
     this.changed({ text: "", details: {} }, ctx);
-    if (failures > MAX_REPEATS) ctx.ui.notify(`Stopped repeating trigger ${JSON.stringify(trigger.name)}: no answer after ${failures} attempts.`, "error");
+    if (failures > MAX_REPEATS) ctx.ui.notify(`Stopped repeating trigger ${JSON.stringify(trigger.name)}: no answer after ${failures} attempts.${nextAt === Infinity ? "" : " It runs again at its next regular time."}`, "error");
   }
   shutdown(): void {
     clearTimeout(this.timer); this.timer = undefined; this.triggers.clear(); this.ctx = undefined;

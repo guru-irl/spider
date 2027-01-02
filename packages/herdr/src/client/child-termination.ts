@@ -9,6 +9,7 @@ export function createChildTerminator(child: ChildProcess): () => Promise<void> 
   return () => {
     if (stopping) return stopping;
     if (closed) return exit;
+    if (child.pid === undefined) return stopping = exit;
     stopping = (async () => {
       child.kill('SIGTERM');
       const timer = setTimeout(() => child.kill('SIGKILL'), 1000);

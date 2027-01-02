@@ -44,9 +44,9 @@ export async function invokeCli(binary: string, argv: readonly string[], env: Re
       if (finished || failure) return;
       failure = error;
       clearTimeout(deadline);
-      child.kill('SIGTERM');
+      if (child.pid !== undefined) child.kill('SIGTERM');
       killTimer = setTimeout(() => {
-        child.kill('SIGKILL');
+        if (child.pid !== undefined) child.kill('SIGKILL');
         reapTimer = setTimeout(() => {
           finished = true; cleanup();
           reject(new HerdrError(error.code, error.message, { pid: child.pid, timeoutMs, unreaped: true }));
